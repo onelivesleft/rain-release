@@ -1,0 +1,450 @@
+// Global_Illumination (M13, Lumen): multi-bounce dynamic diffuse global
+// illumination and glossy reflections, from a Surface Cache of mesh cards
+// (each instance's six orthographic views, lit and fed back a bounce a
+// frame), rays traced as a `Trace` says (by the hardware, `Shader.Ray_Query`
+// against a `Shader.Acceleration_Structure`, or in software, as Lumen's
+// software ray tracing, through Scene_GPU's tree of the instances to the
+// boxes their cards make, with no ray queries), screen probes a few pixels
+// apart, a World Radiance Cache of probes for what the rays leave the scene
+// toward (a lattice about a place the caller gives, each probe lit by rays
+// traced from it into the world each frame, as the screen probes' are), and
+// a temporal resolve that reprojects last frame's GI by the motion vectors.
+// The screen probes' and the glossy rays are traced on the screen first, as
+// Lumen's are, given this frame's depth pyramid and last frame's lit image:
+// each marched across the pyramid, coarse levels first, and where it meets a
+// surface drawn there, last frame's light at that place; in the world only
+// from where it leaves the screen, passes behind what's drawn, or meets what
+// last frame didn't see.
+//
+// Each frame: `begin_frame(atlas)`, `generate_instance_cards` for what's new
+// or moved (a card whose tile was given to another is left with none:
+// `card_has_tile`), then `add_lumen_passes` into the frame's graph, with the
+// pipelines `create_pipelines` made for the trace.
+//
+// The declarations in its module block are the interface.
+
+
+Global_Illumination :: module {
+    #import Bvh
+    #import Math
+    #import Page_Cache
+    #import Render_Graph
+    #import Scene_GPU
+    #import Shader
+
+    V2 :: #alias Math.Vector2(f32)
+    V3 :: #alias Math.Vector3(f32)
+    V4 :: #alias Math.Vector4(f32)
+    U4 :: #alias Math.Vector4(u32)
+
+    ////////////////////////////////
+    // Constants
+
+    // The cards an instance has: one facing each way along each axis.
+    CARDS_PER_INSTANCE :: 6
+
+    // A card's texels along each side, unless given.
+    DEFAULT_CARD_RES :: 8
+
+    // The pixels from one screen probe to the next, each way.
+    PROBE_SPACING :: 8
+
+    // The rays a screen probe traces, unless given.
+    PROBE_RAYS_DEFAULT :: 16
+
+    // The radiance cache's probes along x and z, and along y, unless given.
+    RADIANCE_CACHE_RES_XZ :: 8
+    RADIANCE_CACHE_RES_Y :: 4
+
+    // The most lights a card is lit by: those that reach it, the first this
+    // many of them.
+    CARD_LIGHTS_MAX :: 64
+
+    // A card index that names no card.
+    NO_CARD : u32 : 0xFFFF_FFFF
+
+    ////////////////////////////////
+    // Rays (Stochastic_Lighting's too)
+
+    // How the passes trace their rays: by the hardware's ray queries against
+    // the scene's acceleration structure (`Lumen_Inputs.tlas`), or in
+    // software, through the instances' tree (`Lumen_Inputs.bvh_nodes` and
+    // `Lumen_Inputs.bvh_indices`) to the boxes their cards make, which needs
+    // no ray queries (a Vulkan device's has_ray_query). A hit is shaded alike
+    // either way, from the Surface Cache.
+    Trace :: enum u32 {
+        HARDWARE
+        SOFTWARE
+    }
+
+    // Whether anything in `scene` lies on the ray from `from` along `toward`
+    // between `near` and `far` (in toward's lengths): a shadow ray, ended at
+    // the first hit found. A shader's stage's.
+    occluded :: (scene: Shader.Acceleration_Structure, from: V3, toward: V3, near: f32, far: f32 -> bool)
+
+    // The nearest hit in `scene` on the ray from `from` along `toward`
+    // between `near` and `far`: whether there's one, how far, and its
+    // instance's id (the Ray_Instance's; `far` and 0 where there's none, as
+    // a shader's stage can't test a fail state). A shader's stage's.
+    closest_hit :: (scene: Shader.Acceleration_Structure, from: V3, toward: V3, near: f32, far: f32 -> hit: bool, distance: f32, instance: u32)
+
+    // closest_hit in software: Bvh's walk (next_leaf) of the instances' tree
+    // (Scene_GPU's build_instance_bvh: its nodes, a Bvh.Packed_Node's bytes,
+    // and its leaves' instances), each box grown by a hundredth, and each
+    // instance a leaf reaches tested by the box its cards make (`card_box`;
+    // `inst_cards` at each instance's id, its place among the instances the
+    // tree was built over). A hit is where the ray enters a box from
+    // outside: one that holds the ray's start (or that it entered before
+    // `near`) is passed through, so nothing meets itself. An instance with
+    // no card among the first `card_count` is passed through too. A
+    // shader's stage's.
+    closest_hit_software :: (
+        nodes: Shader.Storage(Bvh.Packed_Node),
+        indices: Shader.Storage(u32),
+        cards: Shader.Storage(Gpu_Mesh_Card),
+        inst_cards: Shader.Storage(Gpu_Instance_Cards),
+        card_count: u32,
+        from: V3,
+        toward: V3,
+        near: f32,
+        far: f32,
+        -> hit: bool, distance: f32, instance: u32)
+
+    // occluded in software: closest_hit_software, ended at the first hit
+    // found. A shader's stage's.
+    occluded_software :: (
+        nodes: Shader.Storage(Bvh.Packed_Node),
+        indices: Shader.Storage(u32),
+        cards: Shader.Storage(Gpu_Mesh_Card),
+        inst_cards: Shader.Storage(Gpu_Instance_Cards),
+        card_count: u32,
+        from: V3,
+        toward: V3,
+        near: f32,
+        far: f32,
+        -> bool)
+
+    // Two numbers from 0 up to 1 for a texel or probe (x, y) and a frame:
+    // Patterns.hash3's, the same on every GPU and the CPU.
+    random_pair :: (x: u32, y: u32, frame: u32 -> V2) #pure
+
+    ////////////////////////////////
+    // The Surface Cache
+
+    // Which way a card faces.
+    Card_Axis :: enum u32 {
+        POSITIVE_X
+        NEGATIVE_X
+        POSITIVE_Y
+        NEGATIVE_Y
+        POSITIVE_Z
+        NEGATIVE_Z
+    }
+
+    // A card: the instance it's of, and which of its six.
+    Card_Key :: struct {
+        instance_id: u32
+        axis: Card_Axis
+    }
+
+    // A mesh card as the GPU reads it (96 bytes, std430): an orthographic
+    // view of one side of an instance's box, its texels a tile of the
+    // atlas.
+    Gpu_Mesh_Card :: struct {
+        origin_pad: V4 // xyz = the card's centre (camera-relative), w = its texels a side (0: it has no tile)
+        axis_x_half: V4 // xyz = its u axis, w = its half size along it
+        axis_y_half: V4 // xyz = its v axis, w = its half size along it
+        normal_depth: V4 // xyz = the way it faces, w = the box's half depth behind it
+        albedo_rough: V4 // xyz = linear albedo, w = roughness
+        emissive_meta: V4 // xyz = linear emitted RGB, w = f32'its tile's first texel in the atlas
+    }
+
+    // An instance's cards (28 bytes, std430): the index of each Card_Axis's
+    // card among the cards (NO_CARD for none), and how many it has.
+    // `Lumen_Inputs.instance_cards` holds an instance's at its id.
+    Gpu_Instance_Cards :: struct {
+        card_indices: [6] u32
+        card_count: u32
+    }
+
+    // The atlas of card tiles (`max_tiles` tiles of `tile_res` × `tile_res`
+    // RGBA32F texels, one after another): which card holds each, a
+    // Page_Cache's, the least recently used given to the next card when
+    // every tile's taken, and the card each tile was last given to (to take
+    // it from that card). Its members are this module's to change.
+    Surface_Cache_Atlas :: struct #sealed {
+        tile_res: i32 #init
+        max_tiles: i32 #init
+        tiles: Page_Cache.Page_Cache(Card_Key)
+        card_of_slot: [..] u32 // the index among the cards of each tile's card (NO_CARD: none)
+    }
+
+    // An atlas of `max_tiles` tiles, each `tile_res` texels a side, in the
+    // current arena.
+    init_surface_cache :: (max_tiles: i32 = 256, tile_res: i32 = DEFAULT_CARD_RES -> Surface_Cache_Atlas)
+
+    // Starts a frame: the cards given tiles in the last can be put out now
+    // (one given a tile this frame never is). Call it at each frame's start.
+    begin_frame :: (atlas: *Surface_Cache_Atlas)
+
+    // The tile for a card (its slot and first texel), and whether it had it,
+    // was given a free one or the least recently used card's. Fails with
+    // full when every tile is a card's of this frame.
+    allocate_card_tile :: (atlas: *Surface_Cache_Atlas, key: Card_Key -> slot: i32, tile_offset: u32, outcome: Page_Cache.Outcome) [full]
+
+    // The six cards of an instance's box (from `bounds_min` to `bounds_max`,
+    // camera-relative), each given a tile, in `out_cards`, and their
+    // indexes. A card made again (one whose tile its key still has) is
+    // written over where `out_cards` holds it, so a card list kept from
+    // frame to frame doesn't grow; one with a new tile is added, and the
+    // card that held that tile before (another instance's, put out) is left
+    // with none (`card_has_tile`) where `out_cards` still has it there. A
+    // card with no tile to be had this frame isn't made (NO_CARD).
+    generate_instance_cards :: (
+        atlas: *Surface_Cache_Atlas,
+        instance_id: u32,
+        bounds_min: V3,
+        bounds_max: V3,
+        albedo: V3,
+        emissive: V3 = ⟨0, 0, 0⟩,
+        roughness: f32 = 0.8,
+        out_cards: *[..] Gpu_Mesh_Card,
+        -> Gpu_Instance_Cards)
+
+    // Whether a card has a tile of the atlas still: one whose tile was given
+    // to another card is skipped by every pass.
+    card_has_tile :: (card: Gpu_Mesh_Card -> bool) #pure
+
+    // The card axis best aligned with `n`.
+    dominant_card_axis :: (n: V3 -> Card_Axis) #pure
+
+    // Where a point falls on a card: its uv, each from 0 to 1 (clamped), and
+    // whether it's on the card (a little past its edges allowed).
+    project_onto_card :: (card: Gpu_Mesh_Card, pos: V3 -> uv: V2, inside: bool) #pure
+
+    // The box whose face a card is: its instance's, as each of its six cards
+    // gives it (the software trace's stand-in for the instance's surface).
+    card_box :: (card: Gpu_Mesh_Card -> low: V3, high: V3) #pure
+
+    ////////////////////////////////
+    // Hemisphere rays
+
+    // One of `sample_count` rays about `normal`, cosine-weighted: a
+    // Fibonacci spiral turned by `frame_jitter` (two numbers from 0 to 1)
+    // each frame.
+    cosine_hemisphere_ray :: (normal: V3, sample_index: u32, sample_count: u32, frame_jitter: V2 -> V3) #pure
+
+    ////////////////////////////////
+    // The sky and the World Radiance Cache
+
+    // The sky's radiance along `dir` (unit): the horizon's colour below the
+    // horizon, blending to the zenith's (`zenith_intensity`'s xyz) straight
+    // up, × the sky's intensity (its w). What a ray that leaves
+    // the world sees, the passes' and fill_radiance_cache_sky's alike.
+    sky_radiance :: (zenith_intensity: V4, horizon: V3, dir: V3 -> V3) #pure
+
+    // A probe (96 bytes, std430): the radiance arriving along each axis's
+    // two ways (+X, -X, +Y, -Y, +Z, -Z), w 1 where it's been traced or set.
+    Gpu_Radiance_Probe :: struct {
+        radiance: [6] V4
+    }
+
+    // The cache's lattice of probes: its lowest corner, the distance from
+    // one probe to the next, and how many along each axis.
+    Radiance_Cache_Config :: struct {
+        origin: V3
+        cell_size: f32
+        dim_x: u32
+        dim_y: u32
+        dim_z: u32
+    }
+
+    // A lattice of probes about `center`, `cell_size` apart (0.25 at least).
+    make_radiance_cache_config :: (center: V3, cell_size: f32 = 4.0, dim_x: u32 = RADIANCE_CACHE_RES_XZ, dim_y: u32 = RADIANCE_CACHE_RES_Y, dim_z: u32 = RADIANCE_CACHE_RES_XZ -> Radiance_Cache_Config) #pure
+
+    // How many probes the lattice has.
+    radiance_cache_probe_count :: (cfg: Radiance_Cache_Config -> i64) #pure
+
+    // Where a probe of the lattice is.
+    radiance_cache_probe_pos :: (cfg: Radiance_Cache_Config, px: u32, py: u32, pz: u32 -> V3) #pure
+
+    // Each probe of `out` (radiance_cache_probe_count of them at least) set
+    // to the sky (sky_radiance along each of its six ways, the uniforms'
+    // `sky_zenith_intensity` and `sky_horizon_bounce.xyz`): what the probes
+    // start as, before the passes trace them.
+    fill_radiance_cache_sky :: (cfg: Radiance_Cache_Config, sky_zenith_intensity: V4, sky_horizon: V3, out: [] *Gpu_Radiance_Probe)
+
+    // The radiance arriving at `pos` along `dir` (toward the surface it
+    // comes from), trilinear between the eight probes about it (0 where the
+    // lattice is empty). The passes' shaders call it as the CPU does.
+    sample_radiance_cache :: (cfg: Radiance_Cache_Config, probes: [] Gpu_Radiance_Probe, pos: V3, dir: V3 -> V3) #pure
+
+    ////////////////////////////////
+    // The passes
+
+    // The uniforms every Lumen pass reads (240 bytes, std140). The screen
+    // trace's are left 0 for none: then every ray's traced in the world.
+    Lumen_Uniforms :: struct {
+        sky_zenith_intensity: V4 // xyz = zenith RGB, w = sky intensity
+        sky_horizon_bounce: V4 // xyz = horizon RGB, w = indirect bounce gain (e.g. 0.85)
+        camera_trace: V4 // xyz = the camera's place (camera-relative), which glossy rays reflect the view from; w = how far a ray is traced before the radiance cache stands in
+        rc_origin_cell: V4 // xyz = radiance cache's lowest corner, w = cell_size
+        rc_dims: U4 // xyz = dim_x, dim_y, dim_z (w unused)
+        screen_trace: V4 // x = the screen trace's most steps (0: none), y = how far behind a surface (in linear depth) a ray still meets it, z = what last frame's lit image is multiplied by to be radiance (1 / its exposure), w = the depth pyramid's levels (add_lumen_passes sets it)
+        screen_sizes: U4 // xy = the render's width and height (add_lumen_passes sets them from the params), zw = last frame's lit image's width and height
+        clip_from_world: Math.Matrix4(f32) // this frame's projection of camera-relative places (the depth pyramid's: depth 0 near to 1 far)
+        prev_clip_from_world: Math.Matrix4(f32) // last frame's projection of this frame's camera-relative places (where its lit image has them)
+    }
+
+    // The push constants every Lumen pass reads (32 bytes). How the rays
+    // are traced is the pipelines' (`Pipelines.trace`); a card's texels are
+    // the atlas's tile_res a side.
+    Lumen_Pass_Params :: struct {
+        width: u32
+        height: u32
+        card_count: u32
+        light_count: u32
+        ray_count: u32
+        frame_index: u32
+        temporal_alpha: f32 // the current frame's share, of the GI and of the radiance cache's probes: 1 keeps no history
+        glossy_roughness_cutoff: f32 // rougher than this, the specular is the diffuse GI's (no glossy ray)
+    }
+
+    // A screen probe's result (32 bytes, std430).
+    Gpu_Screen_Probe :: struct {
+        irradiance_depth: V4 // xyz = cosine-weighted diffuse GI, w = the probe's depth
+        normal_valid: V4 // xyz = the probe's normal, w = 1 where it's valid, else 0
+    }
+
+    // What the passes read of a frame: of the scene to trace, the
+    // acceleration structure (`tlas`) where the pipelines trace by the
+    // hardware, the instances' tree (`bvh_nodes` and `bvh_indices`) where
+    // they trace in software; the other is never read, and needn't be given.
+    Lumen_Inputs :: struct {
+        gbuf_pos_depth: Render_Graph.Texture_Handle // RGBA32F: xyz = camera-relative position, w = linear depth (0 = sky)
+        gbuf_normal_rough: Render_Graph.Texture_Handle // RGBA32F: xyz = normal, w = roughness
+        gbuf_albedo_metal: Render_Graph.Texture_Handle // RGBA32F: xyz = albedo, w = metallic
+        history_gi: Render_Graph.Texture_Handle // RGBA32F: last frame's diffuse_gi (w its depth)
+        motion: Render_Graph.Buffer_Handle // Temporal's motion vectors (see its module's comment): a Vector4(f32) a render pixel, rows from the top, xy = last frame's place less this one's as a fraction of the screen, y down
+        cards: Render_Graph.Buffer_Handle // Storage(Gpu_Mesh_Card)
+        instance_cards: Render_Graph.Buffer_Handle // Storage(Gpu_Instance_Cards): an instance's at its id, the Ray_Instance's id the acceleration structure gives a hit, which is its place among the instances the tree was built over (a hit whose id is past them is unlit)
+        surface_cache_prev: Render_Graph.Buffer_Handle // Storage(V4): last bounce's card texels
+        surface_cache_cur: Render_Graph.Buffer_Handle // Storage(V4): this bounce's
+        lights: Render_Graph.Buffer_Handle // Storage(Scene_GPU.Gpu_Light), the sun among them (a DIRECTIONAL light)
+        radiance_probes: Render_Graph.Buffer_Handle // Storage(Gpu_Radiance_Probe), kept from frame to frame: the passes trace them again
+        tlas: Render_Graph.Acceleration_Structure_Handle // Trace.HARDWARE's
+        bvh_nodes: Render_Graph.Buffer_Handle // Trace.SOFTWARE's: Storage(Bvh.Packed_Node), Scene_GPU.build_instance_bvh's nodes
+        bvh_indices: Render_Graph.Buffer_Handle // Trace.SOFTWARE's: Storage(u32), its leaves' instances
+        hzb: Scene_GPU.Hzb_Pyramid // the screen trace's: this frame's depth pyramid (Scene_GPU.add_hzb_passes', of the G-buffer's depth), none for no screen trace
+        prev_lit: Render_Graph.Buffer_Handle // the screen trace's: last frame's lit image, Storage(V4), screen_sizes.zw of them, rows from the top (w the linear depth: 0, or another surface's, where it has nothing of a place), none for no screen trace
+    }
+
+    // What `add_lumen_passes` makes.
+    Lumen_Outputs :: struct {
+        screen_probes: Render_Graph.Buffer_Handle // Storage(Gpu_Screen_Probe)
+        glossy_reflections: Render_Graph.Texture_Handle // RGBA32F: w = 1 where a glossy ray was traced
+        diffuse_gi: Render_Graph.Texture_Handle // RGBA32F, temporally resolved: w = linear depth (next frame's history_gi)
+        combined_indirect: Render_Graph.Texture_Handle // RGBA32F: diffuse GI × diffuse albedo + specular × specular albedo
+    }
+
+    // The passes' compute pipelines, made to trace as `trace` says.
+    Pipelines :: struct {
+        trace: Trace
+        card_lights: Render_Graph.Pipeline
+        card_update: Render_Graph.Pipeline
+        radiance_update: Render_Graph.Pipeline
+        probe_trace: Render_Graph.Pipeline
+        glossy_reflect: Render_Graph.Pipeline
+        temporal_resolve: Render_Graph.Pipeline
+    }
+
+    // The passes' pipelines on `device`, tracing as `trace` says (.HARDWARE
+    // needs ray queries: a Vulkan device's has_ray_query), destroyed by
+    // destroy_pipelines (or nothing made, where one fails); a with's are
+    // destroyed as its block ends.
+    create_pipelines :: (device: *Render_Graph.Device, trace: Trace -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_pipelines :: #with (device: *Render_Graph.Device, trace: Trace -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines)
+
+    // The passes added to `g`: each card's lights found (those whose reach
+    // touches it, CARD_LIGHTS_MAX at most), the cards lit (each of its lights
+    // by Scene_GPU.light_at, shadowed by a ray, and a bounce of last frame's
+    // cards), the radiance cache's probes traced (each way of each probe, its
+    // rays meeting this frame's cards or the sky, blended with last frame's
+    // by temporal_alpha), the screen probes traced, the glossy reflections
+    // (as rough as glossy_roughness_cutoff), and the probes resolved per
+    // pixel with last frame's GI reprojected by `inputs.motion`; those that
+    // trace do as `pipelines.trace` says. The cards' tiles are `atlas`'s. The
+    // uniforms and push constants are copied into the graph. The screen
+    // probes' and the glossy rays go on the screen first where
+    // `uniforms.screen_trace.x` gives them steps and `inputs` has the depth
+    // pyramid and last frame's lit image.
+    add_lumen_passes :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        atlas: Surface_Cache_Atlas,
+        uniforms: Lumen_Uniforms,
+        params: Lumen_Pass_Params,
+        inputs: Lumen_Inputs,
+        -> Lumen_Outputs)
+
+    // The pure arithmetic of the temporal resolve, a pixel at a time: the
+    // history (where valid) clamped to the range of the probes about the
+    // pixel (`low` to `high`, widened a little) then blended toward
+    // `current` by `alpha`. With no valid probe about it (`has_range`
+    // false) it's the history alone, unclamped (as there's no range to
+    // clamp to), or `current` where there's no history either.
+    resolve_temporal :: (current: V3, low: V3, high: V3, has_range: bool, history: V3, history_valid: bool, alpha: f32 -> V3) #pure
+
+    // The indirect light a pixel reflects: the diffuse GI × its diffuse
+    // albedo, and × its specular albedo the glossy reflection where one was
+    // traced (`glossy.w` 1) or, rougher than the cutoff, the diffuse GI.
+    combine_indirect :: (albedo: V3, metallic: f32, roughness: f32, diffuse: V3, glossy: V4 -> V3) #pure
+
+    ////////////////////////////////
+    // The screen trace
+
+    // A ray from `from` along `toward` (unit length) marched on the screen,
+    // as many steps as `u.screen_trace.x` (none at 0): across this frame's
+    // depth pyramid, `hzb` (each level's least depth, `u.screen_trace.w` of
+    // them, each texel the 2 × 2 below it, a level's last column and row
+    // taking an odd one left over, as Scene_GPU's make them), a coarser
+    // level where it's in front of all a texel holds, a finer one where it
+    // isn't, to the pixel where it reaches the surface `gbuf_pos` has there;
+    // there it's a hit if it's no further behind than `u.screen_trace.y`,
+    // and it falls through if it is. Whether it hit and where, and how far
+    // along the ray it's known to be in front of what's drawn (where the
+    // world's trace takes it on: where it left the screen, passed behind a
+    // surface or ran out of steps, or short of its hit; 0 with no steps). A
+    // shader's stage's.
+    screen_march :: (u: Lumen_Uniforms, hzb: Shader.Texture_2D_Table(f32), gbuf_pos: Shader.Texture_2D(f32), from: V3, toward: V3 -> hit: bool, pixel: Math.Vector2(i32), known: f32)
+
+    // The light last frame's lit image, `prev_lit`, has at `place` (this
+    // frame's camera-relative): where `place` was on it, of the same surface
+    // (its depth within a tenth), × `u.screen_trace.z`; and whether it has
+    // it. A shader's stage's.
+    previous_radiance :: (u: Lumen_Uniforms, prev_lit: Shader.Storage(V4), place: V3 -> found: bool, radiance: V3)
+
+    // A ray traced on the screen: screen_march's hit, where it faces the
+    // ray, and last frame's light there (previous_radiance). Whether it found
+    // the light, the light, and how far along the ray the world's trace takes
+    // it on where it didn't. A shader's stage's.
+    screen_trace :: (
+        u: Lumen_Uniforms,
+        hzb: Shader.Texture_2D_Table(f32),
+        gbuf_pos: Shader.Texture_2D(f32),
+        gbuf_norm: Shader.Texture_2D(f32),
+        prev_lit: Shader.Storage(V4),
+        from: V3,
+        toward: V3,
+        -> seen: bool, radiance: V3, known: f32)
+}
+
+
+#import Color
+#import Patterns
+#import Temporal
+
+#include "passes.rain"
+#include "radiance_cache.rain"
+#include "surface_cache.rain"

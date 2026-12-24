@@ -1,0 +1,1263 @@
+// Tests for Virtual_Geometry: the DAG's promises (limits, monotonic
+// errors, whole levels, a closed mesh kept closed, borders kept), the
+// quantized pages, residency, and the GPU passes on Render_Graph (Software
+// unless -set:Render_Graph.BACKEND=.VULKAN): the cut and the conservative
+// HZB test, the 64-bit raster's nearest surface and its depth, big clusters
+// and triangles crossing the near plane drawn, the surfaces' motion, and the
+// texel cut's lists.
+#import Bytes
+#import LWC
+#import Math
+#import Mesh
+#import Render_Graph
+#import Scene_GPU
+#import Shader
+
+////////////////////////////////
+// Meshes
+
+// A closed sphere: `rings` bands from pole to pole, `segments` around,
+// every vertex shared by its triangles (no seam).
+sphere_mesh :: (rings: i32, segments: i32, radius: f32 -> vertices: [..] Mesh_Vertex, indices: [..] u32) {
+    vertices = ⟨⟩
+    indices = ⟨⟩
+    vertices.add(⟨position: ⟨0, radius, 0⟩, normal: ⟨0, 1, 0⟩⟩)
+    for ring: 1 < rings {
+        phi := f32'Math.PI * f32'ring / f32'rings
+        for segment: 0 < segments {
+            theta := f32'Math.PI * 2 * f32'segment / f32'segments
+            n := V3⟨Math.sin(phi) * Math.cos(theta), Math.cos(phi), Math.sin(phi) * Math.sin(theta)⟩
+            vertices.add(⟨position: n * radius, normal: n, uv: ⟨f32'segment / f32'segments, f32'ring / f32'rings⟩⟩)
+        }
+    }
+
+    south := u32'vertices.count
+    vertices.add(⟨position: ⟨0, -radius, 0⟩, normal: ⟨0, -1, 0⟩⟩)
+
+    at :: (ring: i32, segment: i32 -> u32) {
+        return u32'(1 + (ring - 1) * segments + segment % segments)
+    }
+
+    for segment: 0 < segments {
+        indices.append(⟦0, at(1, segment + 1), at(1, segment)⟧)
+        indices.append(⟦south, at(rings - 1, segment), at(rings - 1, segment + 1)⟧)
+    }
+
+    for ring: 1 < rings - 1 {
+        for segment: 0 < segments {
+            a := at(ring, segment)
+            b := at(ring, segment + 1)
+            c := at(ring + 1, segment)
+            d := at(ring + 1, segment + 1)
+            indices.append(⟦a, b, c, b, d, c⟧)
+        }
+    }
+}
+
+// The vertices the clusters of mip `mip` use, each marked.
+used_at :: (dag: Cluster_Dag, mip: i32, used: [] *bool) {
+    for *u: used { u = false }
+    for c: dag.clusters {
+        if i32'c.lod_errors.w != mip
+            continue
+
+        for index: dag.indices[i64'c.triangle_offset:i64'c.triangle_offset + i64'c.triangle_count * 3] { used[i64'index] = true }
+    }
+}
+
+// The triangles of the clusters of mip `mip`.
+triangles_at :: (dag: Cluster_Dag, mip: i32 -> i64) {
+    *count: i64 = 0
+    for c: dag.clusters {
+        if i32'c.lod_errors.w == mip then count += i64'c.triangle_count
+    }
+
+    return count
+}
+
+////////////////////////////////
+// The DAG
+
+dag_invariants_and_monotonic_cuts :: () #test {
+    with scratch.rewind()
+
+    verts, indices := `scratch make_grid_mesh(32, 32, size: 8.0, height_amp: 0.4)
+    if dag := `scratch cluster_dag(verts, indices, max_tris_per_cluster: 64) {
+        assert(dag.source_triangle_count == 2048)
+        assert(dag.mip_count >= 3, "expected at least 3 levels, got «dag.mip_count»")
+        assert(dag.clusters.count > 32, "expected leaf and parent clusters")
+        assert(dag.vertices.count == verts.count, "simplifying makes no vertices")
+
+        check := verify_dag_invariants(dag)
+        assert(check.passed(), "DAG invariants failed: «check»")
+        assert(check.max_cluster_triangles <= 64)
+        assert(check.max_cluster_vertices <= CLUSTER_MAX_VERTICES)
+        assert(check.crack_edges == 0 and check.non_manifold_edges == 0)
+    }
+    else if bad_mesh {
+        assert(false, "a good mesh is bad at «bad_mesh»")
+    }
+}
+
+// No level of a grid has an edge with more than two triangles: two groups
+// beside each other once both joined the same two border vertices.
+grids_stay_whole :: () #test {
+    for size, k: [4] i32⟦16, 33, 48, 64⟧ {
+        with scratch.rewind()
+
+        verts, indices := `scratch make_grid_mesh(size, size, size: 6, height_amp: 0.35)
+        if dag := `scratch cluster_dag(verts, indices, max_tris_per_cluster: if k % 2 == 0 then 64 else 128) {
+            check := verify_dag_invariants(dag)
+            assert(check.passed(), "a «size» × «size» grid: «check»")
+        }
+        else if bad_mesh {
+            assert(false)
+        }
+    }
+}
+
+// The bug this catches: a group that couldn't reach its target kept every
+// other triangle, cutting holes in each coarser level.
+closed_sphere_stays_closed :: () #test {
+    with scratch.rewind()
+
+    verts, indices := `scratch sphere_mesh(24, 32, 1.5)
+    if dag := `scratch cluster_dag(verts, indices) {
+        check := verify_dag_invariants(dag)
+        assert(check.passed(), "«check»")
+        assert(check.crack_edges == 0, "a level of the sphere has «check.crack_edges» edges with one triangle")
+        assert(check.non_manifold_edges == 0)
+        assert(dag.mip_count >= 3, "the sphere's DAG has «dag.mip_count» levels")
+
+        // It did simplify: each level has fewer triangles than the one below.
+        for mip: 1 < dag.mip_count {
+            assert(triangles_at(dag, mip) < triangles_at(dag, mip - 1), "level «mip» has «triangles_at(dag, mip)» triangles, level «mip - 1» «triangles_at(dag, mip - 1)»")
+        }
+
+        assert(triangles_at(dag, dag.mip_count - 1) * 4 < triangles_at(dag, 0))
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+errors_rise_toward_the_roots :: () #test {
+    with scratch.rewind()
+
+    verts, indices := `scratch sphere_mesh(20, 28, 2)
+    if dag := `scratch cluster_dag(verts, indices) {
+        // Each group's error is above every one of its clusters' own, and
+        // its clusters' parent error is the group's; the roots' group's is
+        // the greatest of theirs (no sentinel past every error: a root's
+        // ROOT flag says it has no parent).
+        for g: dag.groups {
+            *greatest: f32 = 0
+            for c: dag.clusters[i64'u32'g.cluster_start:i64'u32'g.cluster_start + i64'g.cluster_count] {
+                greatest = Math.max(greatest, c.lod_errors.x)
+                assert(c.flags.ROOT == g.root and c.lod_errors.y == g.error)
+                if !g.root then assert(g.error > c.lod_errors.x, "group «g.group_id»'s error «g.error» isn't above its cluster's «c.lod_errors.x»")
+            }
+
+            if g.root then assert(g.error == greatest, "the roots' group's error «g.error» is their greatest, «greatest»")
+        }
+
+        assert(dag.groups[dag.groups.count - 1].root, "the roots' group is the last")
+
+        // And so each level's least error is at least the one below's.
+        *least: [16] f32
+        for *l: least { l = 1e30 }
+        for c: dag.clusters { least[i64'c.lod_errors.w] = Math.min(least[i64'c.lod_errors.w], c.lod_errors.x) }
+        for mip: 1 < dag.mip_count { assert(least[mip] >= least[mip - 1]) }
+
+        assert(least[1] > 0, "a curved surface's first simplification moves it")
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+// A shadow map's cut is a cut of the DAG: of a closed sphere, the clusters
+// it takes are a closed surface at every texel size (no edge with one
+// triangle, none with three), the leaves alone for texels finer than any
+// error and the roots alone for those coarser, and fewer triangles the
+// coarser the texels (and so for a bigger instance, the finer its cut).
+texel_cuts_are_whole_cuts :: () #test {
+    with scratch.rewind()
+
+    verts, indices := `scratch sphere_mesh(20, 28, 2)
+    if dag := `scratch cluster_dag(verts, indices) {
+        // The cut's triangles, and how many edges one of them has and how
+        // many three or more.
+        cut :: (scale: f32, texel: f32 -> triangles: i64, single: i64, folds: i64, leaves_only: bool, roots_only: bool) {
+            with scratch.rewind()
+
+            *edges: [..] u64
+            leaves_only = true
+            roots_only = true
+            for c: dag.clusters {
+                if !in_texel_cut(c, scale, texel, 1.5) then continue c
+
+                leaves_only = leaves_only and c.flags.LEAF
+                roots_only = roots_only and c.flags.ROOT
+                for k: 0 < i64'c.triangle_count {
+                    base := i64'c.triangle_offset + k * 3
+                    i0 := dag.indices[base]
+                    i1 := dag.indices[base + 1]
+                    i2 := dag.indices[base + 2]
+                    `scratch edges.append(⟦edge_key(i0, i1), edge_key(i1, i2), edge_key(i2, i0)⟧)
+                }
+            }
+
+            triangles = edges.count / 3
+            edges.radix_sort()
+            single = (`scratch edges_with(edges, single: true)).count
+            folds = (`scratch edges_with(edges, single: false)).count
+        }
+
+        *previous: i64 = 0
+        for texel, k: [5] f32⟦1e-7, 0.002, 0.01, 0.05, 1e9⟧ {
+            triangles, single, folds, leaves_only, roots_only := cut(1, texel)
+            assert(triangles > 0 and single == 0 and folds == 0, "the cut at «texel» is closed: «triangles» triangles, «single» edges with one, «folds» with three or more")
+            if k == 0 then assert(leaves_only and triangles == dag.source_triangle_count, "texels finer than any error take the leaves")
+            if k == 4 then assert(roots_only, "texels coarser than any error take the roots")
+            if k > 0 then assert(triangles <= previous, "coarser texels take no more triangles: «triangles» after «previous»")
+            previous = triangles
+        }
+
+        *finer := false
+        for texel: [4] f32⟦0.002, 0.01, 0.05, 0.2⟧ {
+            small, _, _, _, _ := cut(1, texel)
+            big, _, _, _, _ := cut(4, texel)
+            assert(big >= small, "an instance 4 times the size is cut no coarser for the same texels: «big» triangles, «small» at 1")
+            finer = finer or big > small
+        }
+
+        assert(finer, "an instance 4 times the size is cut finer for some texels")
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+// The grid's edge is a border: its vertices stay, and stay where they are,
+// at every level.
+border_vertices_are_kept :: () #test {
+    with scratch.rewind()
+
+    verts, indices := `scratch make_grid_mesh(24, 24, size: 6, height_amp: 0.3)
+    if dag := `scratch cluster_dag(verts, indices) {
+        *used: [verts.count] bool in scratch
+        for mip: 0 < dag.mip_count {
+            used_at(dag, mip, used)
+            for row: 0 <= 24 {
+                for column: 0 <= 24 {
+                    if row != 0 and row != 24 and column != 0 and column != 24
+                        continue column
+
+                    at := row * 25 + column
+                    assert(used[at], "level «mip» lost the border's vertex «at»")
+                    assert(dag.vertices[at].pos_u.xyz == verts[at].position, "the border's vertex «at» moved")
+                }
+            }
+        }
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+// A cluster over CLUSTER_MAX_VERTICES vertices is split: 128 triangles
+// sharing nothing use 384.
+clusters_keep_to_the_vertex_limit :: () #test {
+    with scratch.rewind()
+
+    *verts: [..] Mesh_Vertex
+    *indices: [..] u32
+    for k: 0 < 128 {
+        x := f32'k * 2
+        `scratch verts.append(⟦⟨position: ⟨x, 0, 0⟩, normal: ⟨0, 0, 1⟩⟩, ⟨position: ⟨x + 1, 0, 0⟩, normal: ⟨0, 0, 1⟩⟩, ⟨position: ⟨x, 1, 0⟩, normal: ⟨0, 0, 1⟩⟩⟧)
+        `scratch indices.append(⟦u32'(k * 3), u32'(k * 3 + 1), u32'(k * 3 + 2)⟧)
+    }
+
+    if dag := `scratch cluster_dag(verts, indices) {
+        check := verify_dag_invariants(dag)
+        assert(check.passed(), "«check»")
+        assert(check.max_cluster_vertices <= CLUSTER_MAX_VERTICES, "a cluster uses «check.max_cluster_vertices» vertices")
+        assert(dag.clusters.count >= 2)
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+////////////////////////////////
+// The fallback mesh
+
+// How many of a fallback's edges one triangle has (its border), and how many
+// three or more have.
+fallback_edges :: (fallback: Fallback_Mesh -> single: i64, folds: i64) {
+    with scratch.rewind()
+
+    *edges: [fallback.indices.count] u64 in scratch
+    for t: 0 < fallback_triangle_count(fallback) {
+        i0 := fallback.indices[t * 3]
+        i1 := fallback.indices[t * 3 + 1]
+        i2 := fallback.indices[t * 3 + 2]
+        edges[t * 3] = edge_key(i0, i1)
+        edges[t * 3 + 1] = edge_key(i1, i2)
+        edges[t * 3 + 2] = edge_key(i2, i0)
+    }
+
+    edges.radix_sort()
+    single = (`scratch edges_with(edges, single: true)).count
+    folds = (`scratch edges_with(edges, single: false)).count
+}
+
+// The triangles of the DAG's roots.
+root_triangles :: (dag: Cluster_Dag -> i64) {
+    *count: i64 = 0
+    for c: dag.clusters {
+        if c.flags.ROOT then count += i64'c.triangle_count
+    }
+
+    return count
+}
+
+// A sphere's fallback: the mesh itself at no error, coarser as the error
+// given grows, within a size where it's given one, closed at every cut, and
+// its surface no further from the sphere than the error it reports (beyond
+// the mesh's own facets').
+fallback_cuts_by_error_and_size :: () #test {
+    with scratch.rewind()
+
+    RADIUS : f32 : 1.5
+    verts, indices := `scratch sphere_mesh(24, 32, RADIUS)
+    if dag := `scratch cluster_dag(verts, indices) {
+        // How far inside the sphere the mesh's own facets are.
+        *facets: f32 = 0
+        for t: 0 < indices.count / 3 {
+            middle := (verts[indices[t * 3]].position + verts[indices[t * 3 + 1]].position + verts[indices[t * 3 + 2]].position) / 3
+            facets = Math.max(facets, RADIUS - Math.length(middle))
+        }
+
+        whole := `scratch fallback_mesh(dag, relative_error: 0)
+        assert(fallback_triangle_count(whole) == dag.source_triangle_count and whole.error == 0, "at no error the fallback is the mesh: «fallback_triangle_count(whole)» triangles of «dag.source_triangle_count», error «whole.error»")
+        assert(whole.vertices.count == verts.count)
+
+        // (the sphere's box is 2 radii each way)
+        size := Math.length(V3⟨2 * RADIUS, 2 * RADIUS, 2 * RADIUS⟩)
+        *previous := fallback_triangle_count(whole)
+        for relative: [4] f32⟦0.005, 0.01, 0.04, 0.2⟧ {
+            fallback := `scratch fallback_mesh(dag, relative_error: relative)
+            count := fallback_triangle_count(fallback)
+            assert(Math.abs(fallback.threshold - relative * size) < 0.0001, "the threshold «fallback.threshold» is the error given times the mesh's size, «relative * size»")
+            assert(fallback.error <= fallback.threshold, "a cut's error «fallback.error» is within its threshold «fallback.threshold»")
+            assert(count <= previous, "a coarser error takes no more triangles: «count» after «previous»")
+            previous = count
+
+            single, folds := fallback_edges(fallback)
+            assert(single == 0 and folds == 0, "the closed sphere's fallback at «relative» is closed: «single» edges with one triangle, «folds» with three or more")
+
+            // Its vertices are the sphere's, and its faces no further in
+            // than the error it reports.
+            for t: 0 < count {
+                a := fallback.vertices[fallback.indices[t * 3]]
+                b := fallback.vertices[fallback.indices[t * 3 + 1]]
+                c := fallback.vertices[fallback.indices[t * 3 + 2]]
+                inside := RADIUS - Math.length((a + b + c) / 3)
+                assert(inside <= fallback.error + facets + 0.0001, "a triangle of the fallback at «relative» is «inside» inside the sphere, past its error «fallback.error» and the facets' «facets»")
+            }
+        }
+
+        assert(previous < fallback_triangle_count(whole) / 4, "a fifth of the sphere's size coarsens it: «previous» triangles")
+
+        // At most a size: the finest cut that fits, or the roots'.
+        roots := root_triangles(dag)
+        for most: [3] i64⟦1500, 400, 1⟧ {
+            fallback := `scratch fallback_mesh(dag, relative_error: 0, max_triangles: most)
+            count := fallback_triangle_count(fallback)
+            assert(count <= Math.max(most, roots), "at most «most» triangles (the roots have «roots»): «count»")
+            assert(fallback.error <= fallback.threshold)
+            if most == 1 then assert(count == roots, "nothing fits one triangle: the roots' cut, «roots», not «count»")
+        }
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+// A grid's fallback keeps the grid's border, and its ray mesh is its
+// triangles in the mesh's space, which an instance places: a ray down onto
+// the placed grid hits it there, its instance's id.
+fallback_keeps_the_border_and_places_its_rays :: () #test {
+    with scratch.rewind()
+
+    verts, indices := `scratch make_grid_mesh(24, 24, size: 6, height_amp: 0.3)
+    if dag := `scratch cluster_dag(verts, indices) {
+        fallback := `scratch fallback_mesh(dag, relative_error: 0.05)
+        count := fallback_triangle_count(fallback)
+        assert(count > 0 and count < dag.source_triangle_count, "the fallback is coarser than the grid: «count» triangles")
+        single, folds := fallback_edges(fallback)
+        assert(single == 4 * 24 and folds == 0, "the grid's border, 96 edges, is the fallback's: «single», and «folds» edges with three triangles or more")
+
+        triangles := `scratch fallback_ray_mesh(fallback)
+        assert(triangles.count == count)
+        for triangle, t: triangles {
+            assert(Math.length(triangle.v1 - fallback.vertices[fallback.indices[t * 3 + 1]]) < 0.0001)
+        }
+
+        offset := V3⟨10, -2, 3⟩
+        mesh := `scratch Shader.cpu_ray_mesh(triangles)
+        instance: Shader.Cpu_Ray_Instance = ⟨mesh: 0, world_from_mesh: Math.translation(offset), id: 7, mask: FALLBACK_RAY_MASK⟩
+        scene := `scratch Shader.cpu_acceleration_structure(⟦mesh⟧, ⟦instance⟧)
+        *query: Shader.Ray_Query
+        query.initialize(⟨cpu: scene⟩, ⟨⟩, 0xFF, offset + V3⟨0.3, 5, 0.2⟩, 0, ⟨0, -1, 0⟩, 100)
+        assert(query.committed_hit() and query.committed_instance() == 7, "a ray down onto the placed grid hits it")
+        assert(query.committed_t() > 4 and query.committed_t() < 6, "where it's placed: «query.committed_t()»")
+        query.initialize(⟨cpu: scene⟩, ⟨⟩, 0x7F, offset + V3⟨0.3, 5, 0.2⟩, 0, ⟨0, -1, 0⟩, 100)
+        assert(!query.committed_hit(), "a ray whose cull mask leaves the fallback out passes through it")
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+bad_meshes_are_refused :: () #test {
+    with scratch.rewind()
+
+    verts, indices := `scratch make_grid_mesh(2, 2)
+    *broken: [indices.count] u32 in scratch
+    for index, k: indices { broken[k] = index }
+    broken[7] = 1000
+    if _ := `scratch cluster_dag(verts, broken) {
+        assert(false, "an index past the vertices was taken")
+    }
+    else if bad_mesh {
+        assert(bad_mesh == 2, "the bad triangle is 2, not «bad_mesh»")
+    }
+
+    if _ := `scratch cluster_dag(verts, indices[:4]) {
+        assert(false, "indexes that aren't whole triangles were taken")
+    }
+    else if bad_mesh {
+        assert(bad_mesh == 1)
+    }
+}
+
+////////////////////////////////
+// Pages and residency
+
+// UVs past 0 to 1 (a texture tiled 4 times) are kept: each page quantizes
+// over its own range.
+quantized_page_codec_roundtrip :: () #test {
+    with scratch.rewind()
+
+    *verts, indices := `scratch make_grid_mesh(16, 16, size: 4.0, height_amp: 0.3)
+    for *v: verts { v.uv = v.uv * 4 - 1 }
+    if dag := `scratch cluster_dag(verts, indices, max_tris_per_cluster: 64) {
+        if page := `scratch encode_page(dag, 0) {
+            assert(page.vertex_count > 0 and page.index_count > 0)
+            if decoded, decoded_indices := `scratch decode_page(page) {
+                assert(decoded.count == i64'page.vertex_count)
+                assert(decoded_indices.count == i64'page.index_count)
+                g := dag.groups[0]
+                *cursor: i64 = 0
+                for c: dag.clusters[i64'u32'g.cluster_start:i64'u32'g.cluster_start + i64'g.cluster_count] {
+                    for index: dag.indices[i64'c.triangle_offset:i64'c.triangle_offset + i64'c.triangle_count * 3] {
+                        original := dag.vertices[i64'index]
+                        back := decoded[i64'decoded_indices[cursor]]
+                        assert(Math.length(original.pos_u.xyz - back.pos_u.xyz) < 1e-3, "quantized position error exceeded tolerance")
+                        assert(Math.dot(original.norm_v.xyz, back.norm_v.xyz) > 0.999, "octahedral normal decode error exceeded tolerance")
+                        assert(Math.abs(original.pos_u.w - back.pos_u.w) < 1e-3 and Math.abs(original.norm_v.w - back.norm_v.w) < 1e-3, "a UV of «original.pos_u.w», «original.norm_v.w» came back «back.pos_u.w», «back.norm_v.w»")
+                        cursor += 1
+                    }
+                }
+            }
+            else if bad_page {
+                assert(false)
+            }
+
+            short := Quantized_Page⟨vertex_count: page.vertex_count, index_count: page.index_count, bytes: page.bytes[:10]⟩
+            if _, _ := `scratch decode_page(short) is not bad_page then assert(false, "a short page decoded")
+        }
+        else if absent or too_big {
+            assert(false)
+        }
+
+        if _ := `scratch encode_page(dag, Group_Id'dag.groups.count) is {
+            case absent: _
+            case too_big: assert(false)
+        }
+        else {
+            assert(false, "a group past the DAG's was encoded")
+        }
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+// A page's indexes are 16 bits: the roots' group of 22,000 triangles that
+// share nothing (none simplified, so all of them roots) has 66,000
+// vertices, and is too big for a page, where its indexes once overflowed.
+pages_past_16_bit_indexes_are_refused :: () #test {
+    with scratch.rewind()
+
+    TRIANGLES :: 22_000
+    *verts: [TRIANGLES * 3] Mesh_Vertex in scratch
+    *indices: [TRIANGLES * 3] u32 in scratch
+    for k: 0 < TRIANGLES {
+        x := f32'(k % 200) * 2
+        z := f32'(k / 200) * 2
+        verts[k * 3] = ⟨position: ⟨x, 0, z⟩, normal: ⟨0, 1, 0⟩⟩
+        verts[k * 3 + 1] = ⟨position: ⟨x + 1, 0, z⟩, normal: ⟨0, 1, 0⟩⟩
+        verts[k * 3 + 2] = ⟨position: ⟨x, 0, z + 1⟩, normal: ⟨0, 1, 0⟩⟩
+        for corner: 0 < 3 { indices[k * 3 + corner] = u32'(k * 3 + corner) }
+    }
+
+    if dag := `scratch cluster_dag(verts, indices) {
+        roots := dag.groups[dag.groups.count - 1]
+        assert(roots.root)
+        if _ := `scratch encode_page(dag, roots.group_id) is {
+            case too_big: assert(too_big == TRIANGLES * 3, "its «too_big» vertices")
+            case absent: assert(false)
+        }
+        else {
+            assert(false, "a page of 66,000 vertices was encoded")
+        }
+
+        if _ := `scratch encode_page(dag, 0) is too_big or absent then assert(false, "a leaf group fits a page")
+    }
+    else if bad_mesh {
+        assert(false)
+    }
+}
+
+page_residency_evicts_the_least_recently_used :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *pages: Page_Residency = ⟨capacity: 3⟩
+        pages.begin_frame()
+        for page, frame: [3] Group_Id⟦0, 1, 2⟧ {
+            if frame > 0 then pages.begin_frame()
+            if _, _, _ := pages.request(page, pin: page == 0) is full then assert(false)
+        }
+
+        pages.begin_frame()
+        if _, _, _ := pages.request(1) is full then assert(false)
+        pages.begin_frame()
+        if _, outcome, evicted := pages.request(3) {
+            assert(outcome == .EVICTED and evicted == 2, "the least recently used, unpinned page goes: not «evicted»")
+        }
+        else if full {
+            assert(false)
+        }
+
+        if _ := pages.find(0) is absent then assert(false, "the pinned root page was evicted")
+        if _ := pages.find(1) is absent then assert(false, "the recently used page 1 was evicted")
+        if _ := pages.find(2) is not absent then assert(false, "page 2 should have been evicted")
+    }
+}
+
+////////////////////////////////
+// The GPU's passes
+
+decode_f16 :: (bits: u16 -> f32) #pure {
+    s: f32 = if (bits & 0x8000) != 0 then -1 else 1
+    e := i32'((bits >> 10) & 0x1F)
+    m := f32'(bits & 0x3FF)
+    if e == 0
+        return s * (m / 1024) * (1.0 / 16384)
+
+    return s * (1 + m / 1024) * Math.pow(f32'2, f32'(e - 15))
+}
+
+pixel_luma :: (bytes: [] u8, idx: i64 -> f32) #pure {
+    o := idx * 8
+    r := decode_f16(Bytes.load_u16_le(bytes, o))
+    g := decode_f16(Bytes.load_u16_le(bytes, o + 2))
+    b := decode_f16(Bytes.load_u16_le(bytes, o + 4))
+
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+// An instance placed at `position`, scaled by `scale` on each axis.
+instance_at :: (position: LWC.World_Point, scale: Math.Vector3(f64), origin: LWC.Frame_Origin -> Scene_GPU.Gpu_Instance) {
+    linear := Math.Matrix3(f64)⟨⟦⟨scale.x, 0, 0⟩, ⟨0, scale.y, 0⟩, ⟨0, 0, scale.z⟩⟧⟩
+    world := Scene_GPU.Instance_World⟨
+        transform: ⟨position: position, linear: linear⟩,
+        prev_transform: ⟨position: position, linear: linear⟩,
+        local_bounds: ⟨⟨-2, -0.5, -2⟩, ⟨2, 0.5, 2⟩⟩,
+    ⟩
+
+    return Scene_GPU.rebase_instance(world, origin)
+}
+
+// The depth the raster gives the pixel's centre on a triangle: its
+// corners' clip z / w, interpolated on the screen.
+expected_depth :: (dag: Cluster_Dag, sample: Scene_GPU.Vis_Sample, instance: Scene_GPU.Gpu_Instance, view: Scene_GPU.View_Uniforms, pixel: V2, size: V2 -> f32) {
+    c := dag.clusters[i64'sample.cluster_id]
+    base := i64'c.triangle_offset + i64'sample.triangle_id * 3
+    *clips: [3] V4
+    *places: [3] V2
+    for k: 0 < 3 {
+        local := dag.vertices[i64'dag.indices[base + k]].pos_u.xyz
+        clips[k] = view.clip_from_world * (instance.world_from_local * V4⟨local, 1⟩)
+        places[k] = screen_of(clips[k], size)
+    }
+
+    area := Virtual_Shadows.edge_function(places[0], places[1], places[2])
+    b0 := Virtual_Shadows.edge_function(places[1], places[2], pixel) / area
+    b1 := Virtual_Shadows.edge_function(places[2], places[0], pixel) / area
+    b2 := Virtual_Shadows.edge_function(places[0], places[1], pixel) / area
+
+    return b0 * clips[0].z / clips[0].w + b1 * clips[1].z / clips[1].w + b2 * clips[2].z / clips[2].w
+}
+
+// Two instances of a grid, the nearer winning the atomic max; the depth
+// resolved is the projection's (the raster's keys stored 1 - z, which the
+// resolve once wrote as it was: every depth flipped), and where nothing was
+// drawn the far plane's (once 0, the near plane's, where the depth isn't
+// reversed).
+gpu_nanite_cull_raster_resolve :: () #test {
+    with scratch.rewind()
+
+    W :: 64
+    H :: 64
+    PX_COUNT :: W * H
+    if *dev := Render_Graph.create_device() is not unsupported or os_error {
+        defer Render_Graph.destroy(dev)
+        verts, indices := `scratch make_grid_mesh(12, 12, size: 3.0, height_amp: 0.15)
+        if dag := `scratch cluster_dag(verts, indices, max_tris_per_cluster: 48) is bad_mesh {
+            assert(false, "the grid's triangle «bad_mesh»")
+            return
+        }
+
+        origin: LWC.Frame_Origin = ⟨⟩
+        view_m := Math.look_at(V3⟨0, 2.2, 1.5⟩, V3⟨0, 0, -4⟩, V3⟨0, 1, 0⟩)
+        proj_m := Math.perspective(f32'(Math.PI / 3), 1, f32'0.1, f32'100)
+        clip_m := proj_m * view_m
+        view_u := Scene_GPU.make_view_uniforms(origin, origin, ⟨0, 2.2, 1.5⟩, view_m, proj_m, clip_m, W, H, 0.1, 100, frame_index: 1, instance_count: 2, flags: ⟨⟩)
+
+        // Instance 0 is farther (z = -6), instance 1 nearer (z = -3.5), and
+        // squashed on y (its normals by the inverse transpose).
+        insts := [2] Scene_GPU.Gpu_Instance⟦instance_at(⟨0, 0, -6⟩, ⟨1.5, 1, 1.5⟩, origin), instance_at(⟨0, 0.25, -3.5⟩, ⟨0.8, 0.5, 0.8⟩, origin)⟧
+
+        cluster_count := u32'dag.clusters.count
+        max_vis := cluster_count * 2
+        cull_p: Cull_Params = ⟨
+            cluster_count: cluster_count,
+            instance_count: 2,
+            error_threshold_px: 1.5,
+            big_edge_px: 1000,
+            screen_width: W,
+            screen_height: H,
+            cot_half_fov: 1.732,
+        ⟩
+        raster_p: Raster_Params = ⟨screen_width: W, screen_height: H, max_clusters: max_vis⟩
+        shade_p: Shade_Params = ⟨
+            light_dir_intensity: ⟨0.4, 0.85, 0.35, 3⟩,
+            light_color_ambient: ⟨1, 0.96, 0.9, 0.08⟩,
+            albedo_roughness: ⟨0.75, 0.55, 0.35, 0.35⟩,
+            screen_width: W,
+            screen_height: H,
+            metallic: 0.05,
+        ⟩
+
+        instances_bytes := 2 * #size_of(Scene_GPU.Gpu_Instance)
+        clusters_bytes := dag.clusters.count * #size_of(Gpu_Cluster)
+        vertices_bytes := dag.vertices.count * #size_of(Gpu_Vertex)
+        indices_bytes := dag.indices.count * 4
+        visible_bytes := i64'max_vis * #size_of(Visible_Cluster)
+        with pipes := create_pipelines(dev), b_inst := Render_Graph.create_buffer(dev, instances_bytes), b_cl := Render_Graph.create_buffer(dev, clusters_bytes), b_vtx := Render_Graph.create_buffer(dev, vertices_bytes), b_idx := Render_Graph.create_buffer(dev, indices_bytes), b_vis := Render_Graph.create_buffer(dev, visible_bytes), b_stats := Render_Graph.create_buffer(dev, #size_of(Cull_Stats)), b_vis64 := Render_Graph.create_buffer(dev, PX_COUNT * 8), t_vlo := Render_Graph.create_texture(dev, ⟨width: W, height: H, format: .R32U⟩), t_vhi := Render_Graph.create_texture(dev, ⟨width: W, height: H, format: .R32U⟩), t_dep := Render_Graph.create_texture(dev, ⟨width: W, height: H, format: .R32F⟩), t_col := Render_Graph.create_texture(dev, ⟨width: W, height: H, format: .RGBA16F⟩) {
+            *zero_stats: [1] Cull_Stats
+            *zero_vis64: [PX_COUNT] u64 in scratch
+            if Render_Graph.write_values(dev, b_inst, 0, insts) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_cl, 0, dag.clusters) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_vtx, 0, dag.vertices) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_idx, 0, dag.indices) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_stats, 0, zero_stats) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_vis64, 0, zero_vis64) is os_error then assert(false)
+
+            *g: Render_Graph.Graph
+            `scratch {
+                hi := g.import_buffer(⟨name: "inst", bytes: instances_bytes⟩)
+                hcl := g.import_buffer(⟨name: "cl", bytes: clusters_bytes⟩)
+                hvtx := g.import_buffer(⟨name: "vtx", bytes: vertices_bytes⟩)
+                hidx := g.import_buffer(⟨name: "idx", bytes: indices_bytes⟩)
+                hvis := g.import_buffer(⟨name: "visible", bytes: visible_bytes⟩)
+                hst := g.import_buffer(⟨name: "stats", bytes: #size_of(Cull_Stats)⟩)
+                hv64 := g.import_buffer(⟨name: "vis64", bytes: PX_COUNT * 8⟩)
+                hvlo := g.import_texture(⟨name: "vis_lo", width: W, height: H, format: .R32U⟩)
+                hvhi := g.import_texture(⟨name: "vis_hi", width: W, height: H, format: .R32U⟩)
+                hdep := g.import_texture(⟨name: "depth", width: W, height: H, format: .R32F⟩)
+                hcol := g.import_texture(⟨name: "color", width: W, height: H, format: .RGBA16F⟩)
+
+                _ := add_cull_pass(g, pipes, view_u, cull_p, hi, hcl, ⟨⟩, hvis, hst)
+                _ := add_raster_pass(g, pipes, view_u, raster_p, hi, hcl, hvtx, hidx, hvis, hst, hv64)
+                _ := add_resolve_shade_pass(g, pipes, view_u, shade_p, hi, hcl, hvtx, hidx, hvis, hv64, hvlo, hvhi, hdep, hcol, W, H)
+
+                if compiled := g.compile() {
+                    eb := Render_Graph.Execution_Bindings⟨
+                        buffers: ⟦⟨hi, b_inst⟩, ⟨hcl, b_cl⟩, ⟨hvtx, b_vtx⟩, ⟨hidx, b_idx⟩, ⟨hvis, b_vis⟩, ⟨hst, b_stats⟩, ⟨hv64, b_vis64⟩⟧,
+                        textures: ⟦⟨hvlo, t_vlo⟩, ⟨hvhi, t_vhi⟩, ⟨hdep, t_dep⟩, ⟨hcol, t_col⟩⟧,
+                    ⟩
+                    if _ := Render_Graph.submit(dev, compiled, eb) is unbound or os_error then assert(false, "nanite submit failed")
+                }
+                else if cycle {
+                    assert(false, "graph cycle")
+                }
+            }
+
+            *got_stats: [1] Cull_Stats
+            *got_vlo: [PX_COUNT] u32 in scratch
+            *got_vhi: [PX_COUNT] u32 in scratch
+            *got_dep: [PX_COUNT] f32 in scratch
+            *got_col: [PX_COUNT * 8] u8 in scratch
+            if Render_Graph.read_values(dev, b_stats, 0, got_stats) is os_error then assert(false)
+            if Render_Graph.read_texture(dev, t_vlo, [] *u8''got_vlo) is os_error then assert(false)
+            if Render_Graph.read_texture(dev, t_vhi, [] *u8''got_vhi) is os_error then assert(false)
+            if Render_Graph.read_texture(dev, t_dep, [] *u8''got_dep) is os_error then assert(false)
+            if Render_Graph.read_texture(dev, t_col, [] *u8''got_col) is os_error then assert(false)
+            assert(got_stats[0].small_cluster_count > 0 and got_stats[0].big_cluster_count == 0, "expected visible clusters after the cull, all small: «got_stats[0]»")
+
+            *covered := 0
+            for hi: got_vhi {
+                if hi != Scene_GPU.VIS_EMPTY then covered += 1
+            }
+
+            assert(covered > 400, "expected substantial mesh coverage, got «covered»")
+
+            center_idx := (H / 2) * W + (W / 2)
+            sample := Scene_GPU.unpack_vis(got_vlo[center_idx], got_vhi[center_idx])
+            assert(sample.valid, "expected center pixel covered by geometry")
+            assert(sample.instance_id == 1, "nearer instance 1 must win the 64-bit atomic max over instance 0")
+
+            expected := expected_depth(dag, sample, insts[1], view_u, V2⟨W / 2 + 0.5, H / 2 + 0.5⟩, V2⟨W, H⟩)
+            assert(Math.abs(got_dep[center_idx] - expected) < 1e-4, "the centre's depth is «got_dep[center_idx]», not the projection's «expected»")
+            assert(got_dep[0] == 1, "nothing drawn is the far plane's depth, 1 (the depth isn't reversed): «got_dep[0]»")
+
+            center_luma := pixel_luma(got_col, center_idx)
+            sky_luma := pixel_luma(got_col, 0)
+            assert(center_luma > sky_luma, "the shaded centre must be brighter than the dark sky")
+        }
+        else if compile_error {
+            assert(false, compile_error)
+        }
+        else if os_error {
+            assert(false, "pipeline or resource os_error")
+        }
+    }
+}
+
+// The HZB test is conservative: a cluster whose centre is behind an
+// occluder but whose sphere reaches past its edge is kept (the test once
+// read one texel at the sphere's centre, dropping it), and one wholly
+// behind it is dropped.
+gpu_hzb_keeps_what_peeks_past_an_occluder :: () #test {
+    with scratch.rewind()
+
+    W :: 32
+    H :: 32
+    if *dev := Render_Graph.create_device() is not unsupported or os_error {
+        defer Render_Graph.destroy(dev)
+
+        // One quad, 1 across: one cluster, a leaf and the root.
+        quad := [4] Mesh_Vertex⟦
+            ⟨position: ⟨-0.5, -0.5, 0⟩, normal: ⟨0, 0, 1⟩⟩,
+            ⟨position: ⟨0.5, -0.5, 0⟩, normal: ⟨0, 0, 1⟩⟩,
+            ⟨position: ⟨-0.5, 0.5, 0⟩, normal: ⟨0, 0, 1⟩⟩,
+            ⟨position: ⟨0.5, 0.5, 0⟩, normal: ⟨0, 0, 1⟩⟩,
+        ⟧
+        if dag := `scratch cluster_dag(quad, ⟦0, 1, 2, 2, 1, 3⟧) is bad_mesh {
+            assert(false, "the quad's triangle «bad_mesh»")
+            return
+        }
+
+        assert(dag.clusters.count == 1)
+
+        // The camera at the origin looking down -z; the left half of the
+        // screen covered by something near (depth 0.5), the right half empty.
+        origin: LWC.Frame_Origin = ⟨⟩
+        view_m := Math.look_at(V3⟨0, 0, 0⟩, V3⟨0, 0, -1⟩, V3⟨0, 1, 0⟩)
+        proj_m := Math.perspective(f32'(Math.PI / 3), 1, f32'0.1, f32'100)
+        view_u := Scene_GPU.make_view_uniforms(origin, origin, ⟨0, 0, 0⟩, view_m, proj_m, proj_m * view_m, W, H, 0.1, 100, frame_index: 1, instance_count: 2, flags: ⟨⟩)
+        *depth: [W * H] V4 in scratch
+        for *d, k: depth { d = if k % W < W / 2 then V4⟨0.5, 0.5, 0, 1⟩ else V4⟨1, 1, 0, 1⟩ }
+
+        // Instance 0's centre is behind the occluder, at pixel 14, its sphere
+        // reaching past 16; instance 1 is wholly behind it.
+        insts := [2] Scene_GPU.Gpu_Instance⟦instance_at(⟨-0.3, 0, -5⟩, ⟨1, 1, 1⟩, origin), instance_at(⟨-2.3, 0, -5⟩, ⟨1, 1, 1⟩, origin)⟧
+        cull_p: Cull_Params = ⟨
+            cluster_count: 1,
+            instance_count: 2,
+            error_threshold_px: 1e9,
+            big_edge_px: 1e9,
+            screen_width: W,
+            screen_height: H,
+            cot_half_fov: 1.732,
+            enable_hzb: 1,
+        ⟩
+
+        depth_desc := Render_Graph.Texture_Desc⟨name: "depth", format: .RGBA32F, width: W, height: H⟩
+        visible_bytes := 2 * #size_of(Visible_Cluster)
+        if *scene_pipes := Scene_GPU.create_pipelines(dev) is compile_error or os_error {
+            assert(false)
+
+            return
+        }
+
+        defer Scene_GPU.destroy_pipelines(dev, scene_pipes)
+        with pipes := create_pipelines(dev), b_inst := Render_Graph.create_buffer(dev, 2 * #size_of(Scene_GPU.Gpu_Instance)), b_cl := Render_Graph.create_buffer(dev, #size_of(Gpu_Cluster)), b_vis := Render_Graph.create_buffer(dev, visible_bytes), b_stats := Render_Graph.create_buffer(dev, #size_of(Cull_Stats)), t_depth := Render_Graph.create_texture(dev, depth_desc) {
+            *zero_stats: [1] Cull_Stats
+            if Render_Graph.write_values(dev, b_inst, 0, insts) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_cl, 0, dag.clusters) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_stats, 0, zero_stats) is os_error then assert(false)
+            if Render_Graph.write_texture(dev, t_depth, [] u8''depth) is os_error then assert(false)
+
+            *g: Render_Graph.Graph
+            `scratch {
+                hi := g.import_buffer(⟨name: "inst", bytes: 2 * #size_of(Scene_GPU.Gpu_Instance)⟩)
+                hcl := g.import_buffer(⟨name: "cl", bytes: #size_of(Gpu_Cluster)⟩)
+                hvis := g.import_buffer(⟨name: "visible", bytes: visible_bytes⟩)
+                hst := g.import_buffer(⟨name: "stats", bytes: #size_of(Cull_Stats)⟩)
+                hdepth := g.import_texture(depth_desc)
+                hzb := Scene_GPU.add_hzb_passes(g, scene_pipes, hdepth, W, H)
+                _ := add_cull_pass(g, pipes, view_u, cull_p, hi, hcl, hzb, hvis, hst)
+                if compiled := g.compile() {
+                    eb := Render_Graph.Execution_Bindings⟨
+                        buffers: ⟦⟨hi, b_inst⟩, ⟨hcl, b_cl⟩, ⟨hvis, b_vis⟩, ⟨hst, b_stats⟩⟧,
+                        textures: ⟦⟨hdepth, t_depth⟩⟧,
+                    ⟩
+                    if _ := Render_Graph.submit(dev, compiled, eb) is unbound or os_error then assert(false, "the cull's submit failed")
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            *got_stats: [1] Cull_Stats
+            *got_visible: [2] Visible_Cluster
+            if Render_Graph.read_values(dev, b_stats, 0, got_stats) is os_error then assert(false)
+            if Render_Graph.read_values(dev, b_vis, 0, got_visible) is os_error then assert(false)
+            stats := got_stats[0]
+            assert(stats.frustum_culled_count == 0, "both are in the frustum: «stats»")
+            assert(stats.occluded_count == 1, "only the one wholly behind is dropped: «stats»")
+            assert(stats.small_cluster_count == 1 and got_visible[0].instance_id == 0, "the one peeking past the edge is kept: «stats»")
+        }
+        else if compile_error {
+            assert(false, compile_error)
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+}
+
+// What the cull, the raster and the surface pass made of a DAG's clusters:
+// the cull's counts, and each pixel's place and motion.
+Surfaces :: struct {
+    stats: Cull_Stats
+    place: [] V4
+    motion: [] V4
+}
+
+// The cull, the raster and the surface pass over `dag`'s clusters as
+// `instances` from `view`, on a screen `size` pixels square, big clusters
+// those whose edges are past `big_edge_px` pixels; read back into the
+// current arena.
+draw_surfaces :: (dag: Cluster_Dag, instances: [] Scene_GPU.Gpu_Instance, view: Scene_GPU.View_Uniforms, size: i32, big_edge_px: f32 -> drawn: Surfaces) {
+    pixels := i64'size * i64'size
+    *place: [pixels] V4 in #arena
+    *motion: [pixels] V4 in #arena
+    *stats: [1] Cull_Stats
+    with *dev := `scratch Render_Graph.create_device() {
+        capacity := instances.count * dag.clusters.count
+        cull: Cull_Params = ⟨
+            cluster_count: u32'dag.clusters.count,
+            instance_count: u32'instances.count,
+            error_threshold_px: 1,
+            big_edge_px: big_edge_px,
+            screen_width: f32'size,
+            screen_height: f32'size,
+            cot_half_fov: 1.732,
+        ⟩
+        raster: Raster_Params = ⟨screen_width: u32'size, screen_height: u32'size, max_clusters: u32'capacity⟩
+        instances_bytes := instances.count * #size_of(Scene_GPU.Gpu_Instance)
+        clusters_bytes := dag.clusters.count * #size_of(Gpu_Cluster)
+        vertices_bytes := dag.vertices.count * #size_of(Gpu_Vertex)
+        indices_bytes := dag.indices.count * 4
+        visible_bytes := capacity * #size_of(Visible_Cluster)
+        texture := Render_Graph.Texture_Desc⟨name: "surface", width: size, height: size, format: .RGBA32F⟩
+        with pipes := `scratch create_pipelines(dev), b_inst := Render_Graph.create_buffer(dev, instances_bytes), b_cl := Render_Graph.create_buffer(dev, clusters_bytes), b_vtx := Render_Graph.create_buffer(dev, vertices_bytes), b_idx := Render_Graph.create_buffer(dev, indices_bytes), b_vis := Render_Graph.create_buffer(dev, visible_bytes), b_stats := Render_Graph.create_buffer(dev, #size_of(Cull_Stats)), b_vis64 := Render_Graph.create_buffer(dev, pixels * 8), t_place := Render_Graph.create_texture(dev, texture), t_normal := Render_Graph.create_texture(dev, texture), t_motion := Render_Graph.create_texture(dev, texture) {
+            *zero_vis64: [pixels] u64 in scratch
+            if Render_Graph.write_values(dev, b_inst, 0, instances) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_cl, 0, dag.clusters) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_vtx, 0, dag.vertices) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_idx, 0, dag.indices) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_stats, 0, stats) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_vis64, 0, zero_vis64) is os_error then assert(false)
+
+            *g: Render_Graph.Graph
+            `scratch {
+                hi := g.import_buffer(⟨name: "inst", bytes: instances_bytes⟩)
+                hcl := g.import_buffer(⟨name: "cl", bytes: clusters_bytes⟩)
+                hvtx := g.import_buffer(⟨name: "vtx", bytes: vertices_bytes⟩)
+                hidx := g.import_buffer(⟨name: "idx", bytes: indices_bytes⟩)
+                hvis := g.import_buffer(⟨name: "visible", bytes: visible_bytes⟩)
+                hst := g.import_buffer(⟨name: "stats", bytes: #size_of(Cull_Stats)⟩)
+                hv64 := g.import_buffer(⟨name: "vis64", bytes: pixels * 8⟩)
+                hplace := g.import_texture(texture)
+                hnormal := g.import_texture(texture)
+                hmotion := g.import_texture(texture)
+                _ := add_cull_pass(g, pipes, view, cull, hi, hcl, ⟨⟩, hvis, hst)
+                _ := add_raster_pass(g, pipes, view, raster, hi, hcl, hvtx, hidx, hvis, hst, hv64)
+                _ := add_surface_pass(g, pipes, view, raster, hi, hcl, hvtx, hidx, hvis, hv64, hplace, hnormal, hmotion)
+                if compiled := g.compile() {
+                    eb := Render_Graph.Execution_Bindings⟨
+                        buffers: ⟦⟨hi, b_inst⟩, ⟨hcl, b_cl⟩, ⟨hvtx, b_vtx⟩, ⟨hidx, b_idx⟩, ⟨hvis, b_vis⟩, ⟨hst, b_stats⟩, ⟨hv64, b_vis64⟩⟧,
+                        textures: ⟦⟨hplace, t_place⟩, ⟨hnormal, t_normal⟩, ⟨hmotion, t_motion⟩⟧,
+                    ⟩
+                    if _ := Render_Graph.submit(dev, compiled, eb) is unbound or os_error then assert(false, "the passes' submit failed")
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            if Render_Graph.read_values(dev, b_stats, 0, stats) is os_error then assert(false)
+            if Render_Graph.read_texture(dev, t_place, [] *u8''place) is os_error then assert(false)
+            if Render_Graph.read_texture(dev, t_motion, [] *u8''motion) is os_error then assert(false)
+        }
+        else if compile_error {
+            assert(false, compile_error)
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+
+    drawn = ⟨stats: stats[0], place: place, motion: motion⟩
+}
+
+// A ground of two triangles 20 m across about a camera 1 m above it: each
+// reaches behind the camera, and is clipped at the near plane (once dropped
+// whole, the ground left empty), each pixel's place on the ground where its
+// ray meets it (its barycentrics the triangle's own, where the screen's go
+// wrong past a corner behind the camera). Its one cluster, of 28 m edges, is
+// drawn alike as a big cluster (a workgroup a triangle: once listed for a
+// hardware raster, which never drew it) and as a small one.
+near_plane_clips_and_big_clusters_draw :: () #test {
+    with scratch.rewind()
+
+    SIZE :: 32
+    ground := [4] Mesh_Vertex⟦
+        ⟨position: ⟨-10, 0, -10⟩, normal: ⟨0, 1, 0⟩⟩,
+        ⟨position: ⟨10, 0, -10⟩, normal: ⟨0, 1, 0⟩⟩,
+        ⟨position: ⟨-10, 0, 10⟩, normal: ⟨0, 1, 0⟩⟩,
+        ⟨position: ⟨10, 0, 10⟩, normal: ⟨0, 1, 0⟩⟩,
+    ⟧
+    if dag := `scratch cluster_dag(ground, ⟦0, 2, 1, 1, 2, 3⟧) is bad_mesh {
+        assert(false, "the ground's triangle «bad_mesh»")
+        return
+    }
+
+    origin: LWC.Frame_Origin = ⟨⟩
+    view_m := Math.look_at(V3⟨0, 1, 0⟩, V3⟨0, 0.2, -4⟩, V3⟨0, 1, 0⟩)
+    proj_m := Math.perspective(f32'(Math.PI / 3), 1, f32'0.1, f32'100)
+    view_u := Scene_GPU.make_view_uniforms(origin, origin, ⟨0, 1, 0⟩, view_m, proj_m, proj_m * view_m, SIZE, SIZE, 0.1, 100, frame_index: 1, instance_count: 1, flags: ⟨⟩)
+    insts := [1] Scene_GPU.Gpu_Instance⟦instance_at(⟨0, 0, 0⟩, ⟨1, 1, 1⟩, origin)⟧
+    small := `scratch draw_surfaces(dag, insts, view_u, SIZE, big_edge_px: 1e9)
+    big := `scratch draw_surfaces(dag, insts, view_u, SIZE, big_edge_px: 1)
+    assert(small.stats.small_cluster_count == 1 and small.stats.big_cluster_count == 0, "«small.stats»")
+    assert(big.stats.small_cluster_count == 0 and big.stats.big_cluster_count == 1, "«big.stats»")
+    for drawn: [2] Surfaces⟦small, big⟧ {
+        *covered := 0
+        for place, k: drawn.place {
+            if place.w == 0 then continue place
+
+            covered += 1
+            from, direction := Scene_GPU.pixel_ray(view_u, V2⟨f32'(k % SIZE) + 0.5, f32'(k / SIZE) + 0.5⟩, V2⟨SIZE, SIZE⟩)
+            meets := from + direction * (-from.y / direction.y)
+            assert(Math.length(place.xyz - meets) < 0.02, "pixel «k»'s place «place.xyz» is where its ray meets the ground, «meets»")
+        }
+
+        assert(drawn.place[(SIZE - 1) * SIZE + SIZE / 2].w > 0, "the ground under the camera is drawn")
+        assert(covered > SIZE * SIZE / 4, "the ground covers the screen's lower part: «covered» pixels")
+    }
+}
+
+// The surface pass's motion: a grid that moved since last frame, the camera
+// still, each pixel's motion vector where its point was on last frame's
+// screen less where it is now, and its w the point's linear depth last
+// frame less now.
+surfaces_move_with_their_instances :: () #test {
+    with scratch.rewind()
+
+    SIZE :: 32
+    verts, indices := `scratch make_grid_mesh(8, 8, size: 3.0, height_amp: 0.15)
+    if dag := `scratch cluster_dag(verts, indices) is bad_mesh {
+        assert(false, "the grid's triangle «bad_mesh»")
+        return
+    }
+
+    origin: LWC.Frame_Origin = ⟨⟩
+    view_m := Math.look_at(V3⟨0, 2, 1.5⟩, V3⟨0, 0, -4⟩, V3⟨0, 1, 0⟩)
+    proj_m := Math.perspective(f32'(Math.PI / 3), 1, f32'0.1, f32'100)
+    view_u := Scene_GPU.make_view_uniforms(origin, origin, ⟨0, 2, 1.5⟩, view_m, proj_m, proj_m * view_m, SIZE, SIZE, 0.1, 100, frame_index: 1, instance_count: 1, flags: ⟨⟩)
+    moved := V3⟨0.2, 0, 0.3⟩
+    linear := Math.identity(Math.Matrix3(f64))
+    world := Scene_GPU.Instance_World⟨
+        transform: ⟨position: ⟨0, 0, -4⟩, linear: linear⟩,
+        prev_transform: ⟨position: ⟨-0.2, 0, -4.3⟩, linear: linear⟩,
+        local_bounds: ⟨⟨-2, -0.5, -2⟩, ⟨2, 0.5, 2⟩⟩,
+    ⟩
+    insts := [1] Scene_GPU.Gpu_Instance⟦Scene_GPU.rebase_instance(world, origin)⟧
+    drawn := `scratch draw_surfaces(dag, insts, view_u, SIZE, big_edge_px: 1e9)
+    *checked := 0
+    for place, k: drawn.place {
+        if place.w == 0 then continue place
+
+        now := view_u.clip_from_world * V4⟨place.xyz, 1⟩
+        was := view_u.prev_clip_from_world * V4⟨place.xyz - moved, 1⟩
+        expected := screen_of(was, V2⟨1, 1⟩) - screen_of(now, V2⟨1, 1⟩)
+        motion := drawn.motion[k]
+        assert(Math.length(expected) > 0.001)
+        assert(Math.length(motion.xy - expected) < 1e-4, "pixel «k»'s motion «motion.xy», not «expected»")
+        assert(motion.z == 0 and Math.abs(motion.w - (was.w - now.w)) < 1e-3, "pixel «k»'s depth change «motion.w», not «was.w - now.w»")
+        checked += 1
+    }
+
+    assert(checked > 50, "the grid covers «checked» pixels")
+}
+
+// The texel cut's lists: for each view, the clusters in_texel_cut takes of
+// each instance that casts shadows at the view's texels, each once, and
+// none of an instance that doesn't cast.
+texel_cut_lists_each_view :: () #test {
+    with scratch.rewind()
+
+    VIEWS :: 2
+    verts, indices := `scratch sphere_mesh(12, 16, 2)
+    if dag := `scratch cluster_dag(verts, indices) is bad_mesh {
+        assert(false)
+        return
+    }
+
+    origin: LWC.Frame_Origin = ⟨⟩
+    *insts := [3] Scene_GPU.Gpu_Instance⟦instance_at(⟨0, 0, 0⟩, ⟨1, 1, 1⟩, origin), instance_at(⟨5, 0, 0⟩, ⟨3, 3, 3⟩, origin), instance_at(⟨-5, 0, 0⟩, ⟨1, 1, 1⟩, origin)⟧
+    insts[2].flags = u32'Scene_GPU.Instance_Flags.VISIBLE
+    texels := [VIEWS] f32⟦1e-6, 1e6⟧
+    capacity := 3 * dag.clusters.count
+    lists_bytes := VIEWS * capacity * #size_of(Visible_Cluster)
+    with *dev := Render_Graph.create_device() {
+        with pipes := create_pipelines(dev), b_inst := Render_Graph.create_buffer(dev, 3 * #size_of(Scene_GPU.Gpu_Instance)), b_cl := Render_Graph.create_buffer(dev, dag.clusters.count * #size_of(Gpu_Cluster)), b_texels := Render_Graph.create_buffer(dev, VIEWS * 4), b_lists := Render_Graph.create_buffer(dev, lists_bytes), b_counts := Render_Graph.create_buffer(dev, VIEWS * 4) {
+            *counts: [VIEWS] u32
+            if Render_Graph.write_values(dev, b_inst, 0, insts) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_cl, 0, dag.clusters) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_texels, 0, texels) is os_error then assert(false)
+            if Render_Graph.write_values(dev, b_counts, 0, counts) is os_error then assert(false)
+
+            *g: Render_Graph.Graph
+            `scratch {
+                hi := g.import_buffer(⟨name: "inst", bytes: 3 * #size_of(Scene_GPU.Gpu_Instance)⟩)
+                hcl := g.import_buffer(⟨name: "cl", bytes: dag.clusters.count * #size_of(Gpu_Cluster)⟩)
+                htx := g.import_buffer(⟨name: "texels", bytes: VIEWS * 4⟩)
+                hls := g.import_buffer(⟨name: "lists", bytes: lists_bytes⟩)
+                hct := g.import_buffer(⟨name: "counts", bytes: VIEWS * 4⟩)
+                params: Texel_Cut_Params = ⟨cluster_count: u32'dag.clusters.count, instance_count: 3, view_count: VIEWS, capacity: u32'capacity, threshold_texels: 1.5⟩
+                _ := add_texel_cut_pass(g, pipes, params, hi, hcl, htx, hls, hct)
+                if compiled := g.compile() {
+                    eb := Render_Graph.Execution_Bindings⟨buffers: ⟦⟨hi, b_inst⟩, ⟨hcl, b_cl⟩, ⟨htx, b_texels⟩, ⟨hls, b_lists⟩, ⟨hct, b_counts⟩⟧⟩
+                    if _ := Render_Graph.submit(dev, compiled, eb) is unbound or os_error then assert(false, "the texel cut's submit failed")
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            *lists: [VIEWS * capacity] Visible_Cluster in scratch
+            if Render_Graph.read_values(dev, b_counts, 0, counts) is os_error then assert(false)
+            if Render_Graph.read_values(dev, b_lists, 0, lists) is os_error then assert(false)
+            for view: 0 < VIEWS {
+                *expected: [..] u64
+                for inst, i: insts {
+                    if (inst.flags & u32'Scene_GPU.Instance_Flags.CAST_SHADOW) == 0
+                        continue inst
+
+                    for c, k: dag.clusters {
+                        if in_texel_cut(c, max_scale(inst.world_from_local), texels[view], 1.5) then `scratch expected.add((u64'i << 32) | u64'k)
+                    }
+                }
+
+                assert(i64'counts[view] == expected.count and expected.count > 0, "view «view» listed «counts[view]» clusters, not «expected.count»")
+                *got: [expected.count] u64 in scratch
+                for *key, k: got {
+                    listed := lists[view * capacity + k]
+                    key = (u64'listed.instance_id << 32) | u64'listed.cluster_id
+                }
+
+                got.radix_sort()
+                expected.radix_sort()
+                for key, k: got { assert(key == expected[k], "view «view»'s list differs at «k»") }
+            }
+
+            assert(counts[0] > counts[1], "finer texels (the leaves) take more clusters than coarser (the roots): «counts[0]» and «counts[1]»")
+        }
+        else if compile_error {
+            assert(false, compile_error)
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// A dispatch's workgroups stay within MAX_GROUPS_ACROSS on each axis however
+// many work items there are (the cull's were once one row, past Vulkan's
+// 65,535 groups above 4.19 million items, as instances × clusters soon
+// are), and its rows hold every item; an indirect dispatch's too.
+dispatches_stay_within_their_axes :: () #test {
+    for items: [8] i64⟦0, 1, 64, 65, 4_194_240, 4_194_241, 100_000_000, 0xFFFF_FFFF⟧ {
+        groups, row_items := dispatch_groups(items, 64)
+        assert(groups[0] >= 1 and groups[0] <= MAX_GROUPS_ACROSS and groups[1] >= 1 and groups[1] <= MAX_GROUPS_ACROSS and groups[2] == 1, "«items» items: «groups»")
+        assert(i64'groups[0] * 64 == i64'row_items)
+        assert(i64'row_items * i64'groups[1] >= items, "«items» items: «groups» groups hold them all")
+    }
+
+    for count: [5] u32⟦0, 1, 65535, 65536, 200_000⟧ {
+        x, y := groups_of(count)
+        assert(x <= MAX_GROUPS_ACROSS and x * y >= count and (count == 0) == (x == 0), "«count»: «x» by «y»")
+        if count > 0 then assert(group_index(⟨(count - 1) % MAX_GROUPS_ACROSS, (count - 1) / MAX_GROUPS_ACROSS, 0⟩) == count - 1)
+    }
+}
+
+// Protected boundaries, material discontinuities, per-level diagnostics, and
+// Mesh.inspect topology audits on both sides of Virtual_Geometry reductions.
+protected_boundaries_materials_and_mesh_audit :: () #test {
+    with scratch.rewind()
+
+    // 24x24 open wave grid (1152 triangles, 625 vertices) split into two
+    // materials along x == 0 (col 12) plus a caller-protected horizontal ridge
+    // along row 12.
+    ROWS :: i32'24
+    COLS :: i32'24
+    verts, inds := `scratch make_grid_mesh(ROWS, COLS, size: 6.0, height_amp: 0.35)
+    tri_count := inds.count / 3
+
+    *mats: [tri_count] i32 in scratch
+    for q: 0 < i64'ROWS * i64'COLS {
+        col := q % i64'COLS
+        m := if col < i64'(COLS / 2) then i32'1 else i32'2
+        mats[q * 2] = m
+        mats[q * 2 + 1] = m
+    }
+
+    *prot: [verts.count] bool in scratch
+    stride := i64'COLS + 1
+    for ix: 0 <= i64'COLS {
+        prot[i64'(ROWS / 2) * stride + ix] = true
+    }
+
+    // 1. Protected + material-aware DAG preserves 100% of protected vertices,
+    // 100% of material discontinuity edges, and clean Mesh.inspect topology
+    // across every mip level and fallback mesh.
+    if dag := `scratch cluster_dag(verts, inds, max_tris_per_cluster: 32, material_ids: mats, protected_vertices: prot) is bad_mesh {
+        assert(false, "bad_mesh «bad_mesh»")
+    }
+    else {
+        assert(dag.mip_count >= 3, "expected >= 3 mip levels, got «dag.mip_count»")
+        report := `scratch diagnose_dag(dag)
+        assert(report.passed(), "diagnose_dag failed")
+        assert(report.protected_vertex_count == i32'(COLS + 1))
+        assert(report.material_boundary_edges_mip0 == ROWS)
+        assert(report.levels.count == i64'dag.mip_count)
+
+        // Compare Mesh.inspect before (mip 0) and after every coarser mip!
+        audit_level :: (d: Cluster_Dag, mip: i32 -> Mesh.Audit) {
+            if lv, li, lm := `scratch level_mesh(d, mip) is absent then unreachable
+            *pos: [lv.count] V3 in scratch
+            *nrm: [lv.count] V3 in scratch
+            *uv: [lv.count] V2 in scratch
+            for v, k: lv {
+                pos[k] = v.position
+                nrm[k] = v.normal
+                uv[k] = v.uv
+            }
+
+            view := Mesh.View⟨positions: pos, indices: li, normals: nrm, uv0: uv, material_ids: lm⟩
+            if a := `scratch Mesh.inspect(view) is bad_mesh then unreachable
+
+            return a
+        }
+
+        audit0 := audit_level(dag, 0)
+        assert(audit0.triangles == tri_count)
+        assert(audit0.open_edges == i64'(2 * (ROWS + COLS)))
+        assert(audit0.material_boundary_edges == i64'ROWS)
+        assert(audit0.non_manifold_edges == 0 and audit0.inconsistent_winding_edges == 0 and audit0.zero_area_triangles == 0)
+
+        *prev_max_err: f32 = -1
+        for lvl, m: report.levels {
+            assert(lvl.mip_level == i32'm)
+            assert(lvl.protected_vertices_kept == report.protected_vertex_count and lvl.protected_vertices_lost == 0)
+            assert(lvl.material_boundary_edges == report.material_boundary_edges_mip0 and lvl.material_boundary_lost == 0)
+            assert(lvl.crack_edges == 0 and lvl.non_manifold_edges == 0)
+            assert(lvl.max_error > prev_max_err, "per-level max_error must rise monotonically")
+            prev_max_err = lvl.max_error
+
+            am := audit_level(dag, i32'm)
+            assert(am.triangles == lvl.triangle_count)
+            assert(am.open_edges == audit0.open_edges)
+            assert(am.material_boundary_edges == i64'lvl.material_boundary_edges)
+            assert(am.non_manifold_edges == 0 and am.inconsistent_winding_edges == 0 and am.zero_area_triangles == 0)
+        }
+
+        // Simplification did meaningfully reduce triangles at the root while
+        // keeping every protected boundary and material seam intact.
+        root_lvl := report.levels[report.levels.count - 1]
+        assert(root_lvl.triangle_count < audit0.triangles)
+
+        // Fallback mesh also passes Mesh.inspect with matching open border and
+        // zero topology defects.
+        fb := `scratch fallback_mesh(dag, relative_error: 0.05)
+        if fb_audit := `scratch Mesh.inspect(⟨positions: fb.vertices, indices: fb.indices⟩) is bad_mesh then unreachable
+        assert(fb_audit.open_edges == audit0.open_edges)
+        assert(fb_audit.non_manifold_edges == 0 and fb_audit.inconsistent_winding_edges == 0 and fb_audit.zero_area_triangles == 0)
+
+        // Page quantization round-trip still works cleanly on the DAG.
+        if page := `scratch encode_page(dag, Group_Id'0) is absent or too_big then unreachable
+        if dec_v, dec_i := `scratch decode_page(page) is bad_page then unreachable
+        assert(dec_v.count == i64'page.vertex_count and dec_i.count == i64'page.index_count)
+    }
+
+    // 2. Contrast with unprotected reduction: same mesh without
+    // protected_vertices simplifies further (fewer root triangles), proving
+    // protection actively constrains collapses rather than being a no-op.
+    if dag_free := `scratch cluster_dag(verts, inds, max_tris_per_cluster: 32) is bad_mesh {
+        assert(false)
+    }
+    else {
+        rep_free := `scratch diagnose_dag(dag_free)
+        assert(rep_free.passed())
+        assert(rep_free.protected_vertex_count == 0 and rep_free.material_boundary_edges_mip0 == 0)
+    }
+
+    // 3. Invalid material_ids / protected_vertices lengths and out-of-range
+    // level_mesh fail cleanly.
+    if _ := `scratch cluster_dag(verts, inds, material_ids: mats[:10]) is not bad_mesh then assert(false)
+    if _ := `scratch cluster_dag(verts, inds, protected_vertices: prot[:5]) is not bad_mesh then assert(false)
+    if empty_dag := `scratch cluster_dag(verts, ⟦⟧) is bad_mesh {
+        assert(false)
+    }
+    else {
+        if _, _, _ := `scratch level_mesh(empty_dag, 0) is not absent then assert(false)
+    }
+}

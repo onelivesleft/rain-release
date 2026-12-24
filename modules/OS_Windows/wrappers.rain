@@ -1,0 +1,3487 @@
+// OS_Windows's private part: the bodies of its procedures, each around the
+// Win32 call its declaration names.
+
+#import Intrinsics
+#import Unicode
+
+////////////////////////////////
+// Helpers
+
+wide_text :: ($$text: string -> units: [] u16) {
+    #if #is_constant(text) {
+        UNITS :: padded_utf16(text)
+        COUNT :: text.utf16_count()
+        units = UNITS[:COUNT + 1]
+    }
+    #else {
+        count := text.utf16_count()
+        *all: [count + 1] u16 in #arena
+        text.write_utf16(all)
+        all[count] = 0
+        units = all
+    }
+}
+
+wide_path_of :: ($$path: string -> units: [] u16) {
+    units = wide_text(path)
+    for u: units[:# - 1] {
+        if u == 0
+            return wide_text("")
+    }
+}
+
+// Text known while compiling as UTF-16, then zeros to its byte count and
+// one: as many units as it can need, so its 0 is there.
+padded_utf16 :: ($text: string -> units: [text.count + 1] u16) {
+    units = ⟨⟩
+    text.write_utf16(units)
+}
+
+// Text as C takes it: its bytes, ending with a 0: a literal's (or a
+// constant's) own, which have it, and other text's copied (in the current
+// arena).
+zero_ended :: ($$text: string -> bytes: [] u8) {
+    #if #is_constant(text) {
+        bytes = view_from(text.data, text.count + 1)
+    }
+    #else {
+        *all: [text.count + 1] u8 in #arena
+        for c, i: text { all[i] = c }
+        all[text.count] = 0
+        bytes = all
+    }
+}
+
+// Text into a buffer of UTF-16, ending with a 0 (cut short if it doesn't fit).
+fill_wide :: (text: string, buffer: [] *u16) {
+    used := text.write_utf16(buffer[:# - 1])
+    buffer[used] = 0
+}
+
+// 0xRRGGBB as Windows' COLORREF, 0x00BBGGRR: the bytes the other way
+// round, 0xBBGGRR00, moved down one.
+colorref_from_rgb :: (rgb: u32 -> COLORREF) {
+    return COLORREF'(Intrinsics.byte_swap(rgb) >> 8)
+}
+
+// The most a ReadFile or WriteFile is asked for at once.
+MOST_AT_ONCE :: 0x4000_0000
+
+////////////////////////////////
+// Console
+
+standard_handle :: (which: Standard_Handle -> handle: File_Handle) [absent, os_error: Windows_Error] {
+    handle = GetStdHandle(which)
+    if handle == INVALID_HANDLE_VALUE then fail: os_error = GetLastError()
+    if handle == null then fail: absent
+}
+
+set_standard_handle :: (which: Standard_Handle, handle: File_Handle) [os_error: Windows_Error] {
+    if !SetStdHandle(which, handle) then fail: os_error = GetLastError()
+}
+
+ATTACH_PARENT_PROCESS :: 0xFFFF_FFFF // (DWORD)-1
+
+attach_parent_console :: (-> bool) {
+    if !AttachConsole(ATTACH_PARENT_PROCESS) then return false
+
+    // (each it has none of made the console's: AttachConsole sets them on some
+    // versions of Windows, not others)
+    kinds := [3] Standard_Handle⟦.INPUT, .OUTPUT, .ERROR⟧
+    for which: kinds {
+        had := GetStdHandle(which)
+        if had != null and had != INVALID_HANDLE_VALUE
+            continue
+
+        name := if which == .INPUT then "CONIN$" else "CONOUT$"
+        if console := create_file(name, .READ | .WRITE, .READ | .WRITE, .OPEN_EXISTING) is not absent or os_error {
+            _ := SetStdHandle(which, console)
+        }
+    }
+
+    return true
+}
+
+console_mode :: (console: File_Handle -> mode: u32) [os_error: Windows_Error] {
+    *bits: DWORD
+    if !GetConsoleMode(console, ^bits)
+        fail: os_error = GetLastError()
+
+    return bits
+}
+
+// Converted to UTF-16 a buffer at a time.
+write_console :: (console: File_Handle, text: string) [os_error: Windows_Error] {
+    *buffer: [256] WCHAR
+    *used := 0
+    *at := 0
+    while at < text.count {
+        code_point, length := Unicode.decode_utf8(text, at)
+        at += length
+        used += Unicode.encode_utf16(code_point, buffer, used)
+
+        // Flush when a pair might not fit, and at the end.
+        if used >= buffer.count - 1 or at >= text.count {
+            *written: DWORD
+            if !WriteConsoleW(console, ^buffer[0], DWORD'used, ^written, null)
+                fail: os_error = GetLastError()
+
+            used = 0
+        }
+    }
+}
+
+read_console :: (console: File_Handle, units: [] *u16 -> read: i64) [os_error: Windows_Error] {
+    count := if units.count > MOST_AT_ONCE then MOST_AT_ONCE else units.count
+    *n: DWORD
+    if !ReadConsoleW(console, units.data, DWORD'count, ^n, null)
+        fail: os_error = GetLastError()
+
+    return i64'n
+}
+
+////////////////////////////////
+// Files
+
+create_file :: (path: string, access: File_Access, share: File_Share, disposition: Creation_Disposition, attributes: File_Attributes = .NORMAL -> file: File_Handle) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_path_of(path)
+    file = CreateFileW(wide.data, access, share, null, disposition, attributes, null)
+    if file == INVALID_HANDLE_VALUE {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+}
+
+write_file :: (file: File_Handle, bytes: [] u8 -> written: i64) [os_error: Windows_Error] {
+    written = 0
+    while written < bytes.count {
+        rest := bytes[written:]
+        chunk := if rest.count > MOST_AT_ONCE then MOST_AT_ONCE else rest.count
+        *wrote: DWORD
+        if !WriteFile(file, rest.data, DWORD'chunk, ^wrote, null)
+            fail: os_error = GetLastError()
+
+        if wrote == 0 then break
+
+        written += i64'wrote
+    }
+}
+
+read_file :: (file: File_Handle, bytes: [] *u8 -> read: i64) [os_error: Windows_Error] {
+    count := if bytes.count > MOST_AT_ONCE then MOST_AT_ONCE else bytes.count
+    *n: DWORD
+    if !ReadFile(file, bytes.data, DWORD'count, ^n, null)
+        fail: os_error = GetLastError()
+
+    return i64'n
+}
+
+file_size :: (file: File_Handle -> size: i64) [os_error: Windows_Error] {
+    *bytes: LARGE_INTEGER
+    if !GetFileSizeEx(file, ^bytes)
+        fail: os_error = GetLastError()
+
+    return bytes
+}
+
+read_file_at :: (file: File_Handle, bytes: [] *u8, offset: i64 -> read: i64) [os_error: Windows_Error] {
+    count := if bytes.count > MOST_AT_ONCE then MOST_AT_ONCE else bytes.count
+    *at: Overlapped
+    at.offset = u64'offset
+    *n: DWORD
+    if !ReadFile(file, bytes.data, DWORD'count, ^n, ^at) {
+        code := GetLastError()
+        if code == .HANDLE_EOF then return 0
+
+        fail: os_error = code
+    }
+
+    return i64'n
+}
+
+file_type :: (file: File_Handle -> File_Type) {
+    return File_Type'GetFileType(file)
+}
+
+flush_file_buffers :: (file: File_Handle) [os_error: Windows_Error] {
+    if !FlushFileBuffers(file) then fail: os_error = GetLastError()
+}
+
+file_attributes :: (path: string -> attributes: File_Attributes) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_path_of(path)
+    bits := GetFileAttributesW(wide.data)
+    if bits == INVALID_FILE_ATTRIBUTES {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+
+    // Unchecked: a newer Windows may give attributes these don't name.
+    return File_Attributes''bits
+}
+
+file_attributes_ex :: (path: string -> found: Found_File) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    found = ⟨⟩
+    wide := `scratch wide_path_of(path)
+    *data: WIN32_FILE_ATTRIBUTE_DATA
+    if !GetFileAttributesExW(wide.data, GET_FILE_EX_INFO_STANDARD, ^data) {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+
+    found.attributes = data.dwFileAttributes
+    found.size = (u64'data.nFileSizeHigh << 32) | u64'data.nFileSizeLow
+    found.created = (u64'data.ftCreationTime[1] << 32) | u64'data.ftCreationTime[0]
+    found.accessed = (u64'data.ftLastAccessTime[1] << 32) | u64'data.ftLastAccessTime[0]
+    found.written = (u64'data.ftLastWriteTime[1] << 32) | u64'data.ftLastWriteTime[0]
+}
+
+set_file_attributes :: (path: string, attributes: File_Attributes) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_path_of(path)
+    if !SetFileAttributesW(wide.data, DWORD'attributes) {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+}
+
+delete_file :: (path: string) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_path_of(path)
+    if !DeleteFileW(wide.data) {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+}
+
+// What a WIN32_FIND_DATAW says, its name up to its 0.
+found_file_of :: (data: WIN32_FIND_DATAW -> Found_File) {
+    *count := 0
+    while count < 260 and data.cFileName[count] != 0 { count += 1 }
+    *found: Found_File
+    found.name = Unicode.to_utf8(data.cFileName[:count])
+    found.attributes = data.dwFileAttributes
+    found.size = (u64'data.nFileSizeHigh << 32) | u64'data.nFileSizeLow
+    found.created = (u64'data.ftCreationTime[1] << 32) | u64'data.ftCreationTime[0]
+    found.accessed = (u64'data.ftLastAccessTime[1] << 32) | u64'data.ftLastAccessTime[0]
+    found.written = (u64'data.ftLastWriteTime[1] << 32) | u64'data.ftLastWriteTime[0]
+
+    return found
+}
+
+find_first_file :: (pattern: string -> find: Find_Handle, found: Found_File) [absent, os_error: Windows_Error] {
+    *data: WIN32_FIND_DATAW
+    with scratch.rewind() {
+        wide := `scratch wide_path_of(pattern)
+        find = FindFirstFileW(wide.data, ^data)
+    }
+
+    if find == INVALID_FIND_HANDLE {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+
+    found = found_file_of(data)
+}
+
+find_next_file :: (find: Find_Handle -> found: Found_File) [out_of_files, os_error: Windows_Error] {
+    *data: WIN32_FIND_DATAW
+    if !FindNextFileW(find, ^data) {
+        code := GetLastError()
+        if code == .NO_MORE_FILES then fail: out_of_files
+
+        fail: os_error = code
+    }
+
+    found = found_file_of(data)
+}
+
+find_close :: (find: Find_Handle) {
+    FindClose(find)
+}
+
+create_directory :: (path: string) [already_exists, absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_path_of(path)
+    if !CreateDirectoryW(wide.data, null) {
+        code := GetLastError()
+        if code == .ALREADY_EXISTS then fail: already_exists
+        if code == .PATH_NOT_FOUND then fail: absent
+
+        fail: os_error = code
+    }
+}
+
+remove_directory :: (path: string) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_path_of(path)
+    if !RemoveDirectoryW(wide.data) {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+}
+
+move_file :: (from: string, to: string, flags: Move_File_Flags = .REPLACE_EXISTING | .COPY_ALLOWED) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide_from := `scratch wide_path_of(from)
+    wide_to := `scratch wide_path_of(to)
+    if !MoveFileExW(wide_from.data, wide_to.data, flags) {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+}
+
+copy_file :: (from: string, to: string, fail_if_exists: bool = false) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide_from := `scratch wide_path_of(from)
+    wide_to := `scratch wide_path_of(to)
+    if !CopyFileW(wide_from.data, wide_to.data, BOOL'fail_if_exists) {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+}
+
+// Asked again with room for what it said it needs, until it fits. (The
+// UTF-16 is in an arena of its own: the result is built in the caller's,
+// which may be scratch, so scratch can't be rewound under it.)
+full_path_name :: (path: string -> full: string) [os_error: Windows_Error] {
+    full = ""
+    *temp := arena()
+    wide := `temp wide_text(path)
+    *room: DWORD = 260
+    loop {
+        *attempt := arena() // a buffer each time round, released as it ends
+        *buffer: [i64'room] u16 in attempt
+        needed := GetFullPathNameW(wide.data, room, buffer.data, null)
+        if needed == 0 then fail: os_error = GetLastError()
+
+        if needed < room {
+            full = Unicode.to_utf8(buffer[:i64'needed])
+            return
+        }
+
+        room = needed
+    }
+}
+
+close_handle :: (file: File_Handle) {
+    CloseHandle(^void'file)
+}
+
+close_handle :: (thread: Thread_Handle) {
+    CloseHandle(^void'thread)
+}
+
+close_handle :: (process: Process_Handle) {
+    CloseHandle(^void'process)
+}
+
+close_handle :: (event: Event_Handle) {
+    CloseHandle(^void'event)
+}
+
+close_handle :: (job: Job_Handle) {
+    CloseHandle(^void'job)
+}
+
+////////////////////////////////
+// Events, and overlapped reads and writes
+
+CREATE_WAITABLE_TIMER_HIGH_RESOLUTION : u32 : 0x0000_0002
+TIMER_ALL_ACCESS : u32 : 0x001F_0003
+
+create_precise_timer :: (-> Event_Handle) [os_error: Windows_Error] {
+    timer := CreateWaitableTimerExW(null, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
+    if timer == null then fail: os_error = GetLastError()
+
+    return Event_Handle'timer
+}
+
+set_timer :: (timer: Event_Handle, microseconds: i64) [os_error: Windows_Error] {
+    // (a time from now is negative, in 100 nanoseconds)
+    *due: i64 = if microseconds > 0 then 0 - microseconds * 10 else 0
+    if !SetWaitableTimer(HANDLE'timer, ^due, 0, null, null, FALSE)
+        fail: os_error = GetLastError()
+}
+
+create_event :: (manual_reset: bool = true, signalled: bool = false -> Event_Handle) [os_error: Windows_Error] {
+    event := CreateEventW(null, BOOL'manual_reset, BOOL'signalled, null)
+    if event == null then fail: os_error = GetLastError()
+
+    return event
+}
+
+set_event :: (event: Event_Handle) {
+    SetEvent(event)
+}
+
+reset_event :: (event: Event_Handle) {
+    ResetEvent(event)
+}
+
+wait_for_multiple_objects :: (events: [] Event_Handle, milliseconds: u32 = INFINITE -> index: i64) [timed_out, os_error: Windows_Error] {
+    assert(events.count > 0 and events.count <= MAXIMUM_WAIT_OBJECTS, "from 1 to 64 events")
+    result := WaitForMultipleObjects(DWORD'events.count, events.data, FALSE, milliseconds)
+    if result == WAIT_FAILED then fail: os_error = GetLastError()
+    if result == WAIT_TIMEOUT then fail: timed_out
+
+    if result >= WAIT_ABANDONED
+        return i64'(result - WAIT_ABANDONED)
+
+    return i64'(result - WAIT_OBJECT_0)
+}
+
+read_file_overlapped :: (file: File_Handle, bytes: [] *u8, overlapped: ^Overlapped) [os_error: Windows_Error] {
+    count := if bytes.count > MOST_AT_ONCE then MOST_AT_ONCE else bytes.count
+    ResetEvent(overlapped.event)
+    if !ReadFile(file, bytes.data, DWORD'count, null, overlapped) {
+        code := GetLastError()
+        if code != .IO_PENDING then fail: os_error = code
+    }
+}
+
+write_file_overlapped :: (file: File_Handle, bytes: [] u8, overlapped: ^Overlapped) [os_error: Windows_Error] {
+    count := if bytes.count > MOST_AT_ONCE then MOST_AT_ONCE else bytes.count
+    ResetEvent(overlapped.event)
+    if !WriteFile(file, bytes.data, DWORD'count, null, overlapped) {
+        code := GetLastError()
+        if code != .IO_PENDING then fail: os_error = code
+    }
+}
+
+overlapped_result :: (file: File_Handle, overlapped: ^Overlapped, wait: bool -> transferred: i64) [incomplete, os_error: Windows_Error] {
+    transferred = 0
+    *n: DWORD
+    if !GetOverlappedResult(file, overlapped, ^n, BOOL'wait) {
+        code := GetLastError()
+        if code == .IO_INCOMPLETE then fail: incomplete
+
+        fail: os_error = code
+    }
+
+    transferred = i64'n
+}
+
+wait_named_pipe :: (name: string, milliseconds: u32) [absent, timed_out, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(name)
+    if !WaitNamedPipeW(wide.data, milliseconds) {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND then fail: absent
+        if code == .SEM_TIMEOUT then fail: timed_out
+
+        fail: os_error = code
+    }
+}
+
+////////////////////////////////
+// Memory
+
+virtual_alloc :: (address: ^void, size: u64, allocation: Allocation_Type, protection: Page_Protection -> memory: ^void) [os_error: Windows_Error] {
+    memory = VirtualAlloc(address, size, allocation, protection)
+    if memory == null then fail: os_error = GetLastError()
+}
+
+virtual_free :: (address: ^void, size: u64, free: Free_Type) [os_error: Windows_Error] {
+    if !VirtualFree(address, size, free) then fail: os_error = GetLastError()
+}
+
+////////////////////////////////
+// Threads and time
+
+create_thread :: (start: Thread_Start, parameter: ^void, stack_size: u64 = 0, flags: Thread_Creation = ⟨⟩ -> thread: Thread_Handle, id: u32) [os_error: Windows_Error] {
+    *n: DWORD
+    thread = CreateThread(null, stack_size, start, parameter, flags, ^n)
+    if thread == null then fail: os_error = GetLastError()
+
+    id = n
+}
+
+wait_for_single_object :: (thread: Thread_Handle, milliseconds: u32 = INFINITE -> Wait_Result) [os_error: Windows_Error] {
+    result := WaitForSingleObject(thread, milliseconds)
+    if result is {
+        case WAIT_FAILED: fail: os_error = GetLastError()
+        case WAIT_TIMEOUT: return .TIMEOUT
+        case WAIT_ABANDONED: return .ABANDONED
+        case: return .OBJECT_0
+    }
+}
+
+current_thread_id :: (-> u32) {
+    return GetCurrentThreadId()
+}
+
+////////////////////////////////
+// Processes
+
+create_pipe :: (size: i64 = 0 -> read: File_Handle, write: File_Handle) [os_error: Windows_Error] {
+    *attributes := SECURITY_ATTRIBUTES⟨DWORD'#size_of(SECURITY_ATTRIBUTES), null, TRUE⟩
+    *r: File_Handle
+    *w: File_Handle
+    bytes: DWORD = if size > 0 and size < 0xFFFF_FFFF then DWORD'size else 0
+    if !CreatePipe(^r, ^w, ^attributes, bytes)
+        fail: os_error = GetLastError()
+
+    read = r
+    write = w
+}
+
+set_handle_information :: (handle: File_Handle, mask: Handle_Flags, flags: Handle_Flags) [os_error: Windows_Error] {
+    if !SetHandleInformation(handle, mask, flags) then fail: os_error = GetLastError()
+}
+
+peek_named_pipe :: (pipe: File_Handle -> available: i64) [ended, os_error: Windows_Error] {
+    *total: DWORD
+    if !PeekNamedPipe(pipe, null, 0, null, ^total, null) {
+        code := GetLastError()
+        if code == .BROKEN_PIPE then fail: ended
+
+        fail: os_error = code
+    }
+
+    available = i64'total
+}
+
+create_process :: (command_line: string, input: File_Handle, output: File_Handle, errors: File_Handle, folder: string = "", flags: Process_Creation = ⟨⟩, environment: [] string = ⟨⟩, children_outside_package := false -> process: Process_Handle, thread: Thread_Handle) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(command_line) // (CreateProcessW may write to it)
+    *directory: LPCWSTR = null
+    if folder.count > 0 {
+        wide_folder := `scratch wide_text(folder)
+        directory = wide_folder.data
+    }
+
+    // (the environment block: each entry with a zero after it, then an
+    // empty one)
+    *block: ^void = null
+    *creation := flags
+    if environment.count > 0 {
+        *units: i64 = 1
+        for entry: environment { units += entry.utf16_count() + 1 }
+        *wide_block: [units] u16 in scratch
+        *at: i64 = 0
+        for entry: environment {
+            wide_entry := `scratch wide_text(entry)
+            for unit: wide_entry {
+                wide_block[at] = unit
+                at += 1
+            }
+        }
+
+        wide_block[at] = 0
+        block = ^void'^wide_block[0]
+        creation.CREATE_UNICODE_ENVIRONMENT = true
+    }
+
+    *startup: STARTUPINFOEXW
+    startup.StartupInfo.cb = DWORD'#size_of(STARTUPINFOW)
+    *inherit := FALSE
+    if input != null or output != null or errors != null {
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+        startup.StartupInfo.hStdInput = input
+        startup.StartupInfo.hStdOutput = output
+        startup.StartupInfo.hStdError = errors
+        inherit = TRUE
+    }
+
+    // (the handles it's given, each once: these alone, not every one here
+    // that can be given on, which another thread's child, or what started
+    // this program, may be waiting to see closed)
+    *given: [3] File_Handle
+    *given_count := 0
+    for handle, k: [] File_Handle⟦input, output, errors⟧ {
+        if handle == null or (k > 0 and handle == input) or (k > 1 and handle == output)
+            continue handle
+
+        if set_handle_information(handle, .INHERIT, .INHERIT) is { case os_error: _ }
+        given[given_count] = handle
+        given_count += 1
+    }
+
+    // (the desktop app policy: its children outside a package's environment)
+    *policy: DWORD = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE
+    attributes: u32 = u32'(given_count > 0) + u32'children_outside_package
+    *extended: DWORD = 0
+    if attributes > 0 {
+        *size: u64 = 0
+        _ := InitializeProcThreadAttributeList(null, attributes, 0, ^size)
+        *list: [i64'size] u8 in scratch
+        if !InitializeProcThreadAttributeList(^void'^list[0], attributes, 0, ^size)
+            fail: os_error = GetLastError()
+
+        startup.lpAttributeList = ^void'^list[0]
+        *listed := TRUE
+        if given_count > 0 then listed = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, ^void'^given[0], u64'(given_count * #size_of(File_Handle)), null, null)
+        if listed and children_outside_package then listed = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, ^void'^policy, #size_of(DWORD), null, null)
+        if !listed {
+            code := GetLastError()
+            DeleteProcThreadAttributeList(startup.lpAttributeList)
+            fail: os_error = code
+        }
+
+        startup.StartupInfo.cb = DWORD'#size_of(STARTUPINFOEXW)
+        extended = EXTENDED_STARTUPINFO_PRESENT
+    }
+
+    *information: PROCESS_INFORMATION
+    made := CreateProcessW(null, wide.data, null, null, inherit, DWORD'creation | extended, block, directory, ^startup.StartupInfo, ^information)
+    code := GetLastError()
+    if attributes > 0 then DeleteProcThreadAttributeList(startup.lpAttributeList)
+    if !made {
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+
+    process = information.hProcess
+    thread = information.hThread
+}
+
+module_file_name :: (-> path: string) [os_error: Windows_Error] {
+    path = ""
+    *room: DWORD = 260
+    loop {
+        *attempt := arena() // a buffer each time round, released as it ends
+        *buffer: [i64'room] u16 in attempt
+        got := GetModuleFileNameW(null, buffer.data, room)
+        if got == 0 then fail: os_error = GetLastError()
+
+        if got < room {
+            path = Unicode.to_utf8(buffer[:i64'got])
+            return
+        }
+
+        room *= 2 // cut short: more room
+    }
+}
+
+current_process_id :: (-> u32) {
+    return GetCurrentProcessId()
+}
+
+process_snapshot :: (-> processes: [] Process_Entry) [os_error: Windows_Error] {
+    processes = ⟨⟩
+    snapshot := CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == INVALID_HANDLE_VALUE then fail: os_error = GetLastError()
+
+    defer CloseHandle(^void'snapshot)
+    *list: [..] Process_Entry
+    *entry: PROCESSENTRY32W
+    entry.dwSize = DWORD'#size_of(PROCESSENTRY32W)
+    *more := Process32FirstW(snapshot, ^entry)
+    while more {
+        *length := 0
+        while length < 260 and entry.szExeFile[length] != 0 { length += 1 }
+        list.add(⟨entry.th32ProcessID, entry.th32ParentProcessID, Unicode.to_utf8(entry.szExeFile[:length])⟩)
+        more = Process32NextW(snapshot, ^entry)
+    }
+
+    processes = list
+}
+
+wait_for_single_object :: (process: Process_Handle, milliseconds: u32 = INFINITE -> Wait_Result) [os_error: Windows_Error] {
+    if result := wait_for_single_object(Thread_Handle'process, milliseconds) { return result }
+    else if os_error { fail: os_error }
+}
+
+open_process :: (id: u32, access: Process_Access -> process: Process_Handle) [os_error: Windows_Error] {
+    process = OpenProcess(DWORD'access, FALSE, id)
+    if process == null then fail: os_error = GetLastError()
+}
+
+process_times :: (process: Process_Handle -> times: Process_Times) [os_error: Windows_Error] {
+    *created: u64
+    *exited: u64
+    *kernel: u64
+    *user: u64
+    if !GetProcessTimes(process, ^created, ^exited, ^kernel, ^user)
+        fail: os_error = GetLastError()
+
+    times = ⟨kernel, user⟩
+}
+
+process_memory :: (process: Process_Handle -> memory: Process_Memory) [os_error: Windows_Error] {
+    *counters: PROCESS_MEMORY_COUNTERS_EX
+    counters.cb = DWORD'#size_of(PROCESS_MEMORY_COUNTERS_EX)
+    if !K32GetProcessMemoryInfo(process, ^counters, counters.cb)
+        fail: os_error = GetLastError()
+
+    memory = ⟨counters.WorkingSetSize, counters.PeakWorkingSetSize, counters.PrivateUsage⟩
+}
+
+terminate_process :: (process: Process_Handle, exit_code: u32 = 1) [os_error: Windows_Error] {
+    if !TerminateProcess(process, exit_code) then fail: os_error = GetLastError()
+}
+
+create_job_object :: (-> job: Job_Handle) [os_error: Windows_Error] {
+    job = CreateJobObjectW(null, null)
+    if job == null then fail: os_error = GetLastError()
+
+    *limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    if !SetInformationJobObject(job, JobObjectExtendedLimitInformation, ^limits, DWORD'#size_of(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) {
+        code := GetLastError()
+        CloseHandle(^void'job)
+        job = null
+        fail: os_error = code
+    }
+}
+
+assign_process_to_job_object :: (job: Job_Handle, process: Process_Handle) [os_error: Windows_Error] {
+    if !AssignProcessToJobObject(job, process) then fail: os_error = GetLastError()
+}
+
+terminate_job_object :: (job: Job_Handle, exit_code: u32 = 1) [os_error: Windows_Error] {
+    if !TerminateJobObject(job, exit_code) then fail: os_error = GetLastError()
+}
+
+resume_thread :: (thread: Thread_Handle) [os_error: Windows_Error] {
+    if ResumeThread(thread) == 0xFFFF_FFFF
+        fail: os_error = GetLastError()
+}
+
+exit_code_process :: (process: Process_Handle -> code: u32) [os_error: Windows_Error] {
+    *bits: DWORD
+    if !GetExitCodeProcess(process, ^bits)
+        fail: os_error = GetLastError()
+
+    code = bits
+}
+
+// Asked again with the room it says it needs, until it fits (in an arena
+// of its own, as `full_path_name`'s is).
+environment_variable :: (name: string -> value: string) [absent, os_error: Windows_Error] {
+    value = ""
+    *temp := arena()
+    wide := `temp wide_text(name)
+    *room: DWORD = 256
+    loop {
+        *attempt := arena() // a buffer each time round, released as it ends
+        *buffer: [i64'room] u16 in attempt
+        SetLastError(.SUCCESS)
+        got := GetEnvironmentVariableW(wide.data, buffer.data, room)
+        if got == 0 {
+            code := GetLastError()
+            if code == .ENVVAR_NOT_FOUND then fail: absent
+            if code != .SUCCESS then fail: os_error = code
+
+            return // set, and empty
+        }
+
+        if got < room {
+            value = Unicode.to_utf8(buffer[:i64'got])
+            return
+        }
+
+        room = got
+    }
+}
+
+set_environment_variable :: (name: string, value: string) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide_name := `scratch wide_text(name)
+    wide_value := `scratch wide_text(value)
+    if !SetEnvironmentVariableW(wide_name.data, wide_value.data) then fail: os_error = GetLastError()
+}
+
+remove_environment_variable :: (name: string) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide_name := `scratch wide_text(name)
+    if !SetEnvironmentVariableW(wide_name.data, null) {
+        code := GetLastError()
+        if code != .ENVVAR_NOT_FOUND then fail: os_error = code
+    }
+}
+
+set_display_auto_rotation_preferences :: (orientation: Orientation_Preference) [os_error: Windows_Error] {
+    if !SetDisplayAutoRotationPreferences(orientation) then fail: os_error = GetLastError()
+}
+
+environment_strings :: (-> entries: [] string) {
+    entries = ⟨⟩
+    block := GetEnvironmentStringsW()
+    if block == null then return
+
+    // (each NAME=value with a zero after it, an empty one ending them)
+    *count: i64 = 0
+    *at: i64 = 0
+    while (block ++ at)^ != 0 {
+        while (block ++ at)^ != 0 { at += 1 }
+        at += 1
+        count += 1
+    }
+
+    *made: [count] string in #arena
+    at = 0
+    for i: 0 < count {
+        *end := at
+        while (block ++ end)^ != 0 { end += 1 }
+        made[i] = Unicode.to_utf8(view_from(block ++ at, end - at))
+        at = end + 1
+    }
+
+    _ := FreeEnvironmentStringsW(block)
+    entries = made[:]
+}
+
+current_directory :: (-> path: string) [os_error: Windows_Error] {
+    path = ""
+    *room: DWORD = 260
+    loop {
+        *attempt := arena() // a buffer each time round, released as it ends
+        *buffer: [i64'room] u16 in attempt
+        got := GetCurrentDirectoryW(room, buffer.data)
+        if got == 0 then fail: os_error = GetLastError()
+
+        if got < room {
+            path = Unicode.to_utf8(buffer[:i64'got])
+            return
+        }
+
+        room = got
+    }
+}
+
+set_current_directory :: (path: string) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_path_of(path)
+    if !SetCurrentDirectoryW(wide.data) {
+        code := GetLastError()
+        if code == .FILE_NOT_FOUND or code == .PATH_NOT_FOUND
+            fail: absent
+
+        fail: os_error = code
+    }
+}
+
+query_performance_counter :: (-> i64) {
+    *count: LARGE_INTEGER
+    QueryPerformanceCounter(^count)
+
+    return count
+}
+
+query_performance_frequency :: (-> i64) {
+    *frequency: LARGE_INTEGER
+    QueryPerformanceFrequency(^frequency)
+
+    return frequency
+}
+
+sleep :: (milliseconds: u32) {
+    Sleep(milliseconds)
+}
+
+system_time_precise_as_file_time :: (-> u64) {
+    *ticks: u64
+    GetSystemTimePreciseAsFileTime(^ticks)
+
+    return ticks
+}
+
+system_time_to_tz_specific_local_time :: (utc: System_Time -> local: System_Time) [os_error: Windows_Error] {
+    *from := utc
+    *to: System_Time
+    if !SystemTimeToTzSpecificLocalTime(null, ^from, ^to)
+        fail: os_error = GetLastError()
+
+    local = to
+}
+
+tz_specific_local_time_to_system_time :: (local: System_Time -> utc: System_Time) [os_error: Windows_Error] {
+    *from := local
+    *to: System_Time
+    if !TzSpecificLocalTimeToSystemTime(null, ^from, ^to)
+        fail: os_error = GetLastError()
+
+    utc = to
+}
+
+////////////////////////////////
+// Keyboard layouts
+
+key_name_text :: (lparam: i32 -> name: string) [none] {
+    *buffer: [64] WCHAR
+    n := GetKeyNameTextW(lparam, ^buffer[0], INT'buffer.count)
+    if n <= 0 then fail: none
+
+    return Unicode.to_utf8(buffer[:n])
+}
+
+map_virtual_key :: (code: u32, map: Map_Virtual_Key -> u32) {
+    return MapVirtualKeyW(code, map)
+}
+
+key_is_down :: (virtual_key: i32 -> bool) {
+    return GetKeyState(virtual_key) < 0
+}
+
+virtual_key_scan :: (character: u16 -> virtual_key: u8, shift_state: u8) [none] {
+    scan := VkKeyScanW(character)
+    if scan == -1 then fail: none
+
+    virtual_key = u8'(scan & 0xFF)
+    shift_state = u8'((scan >> 8) & 0xFF)
+}
+
+to_unicode :: (virtual_key: u32, scancode: u32, key_state: [] u8, flags: To_Unicode_Flags = ⟨⟩ -> text: string, dead_key: bool) {
+    assert(key_state.count >= 256)
+    *buffer: [8] WCHAR
+    n := ToUnicode(virtual_key, scancode, key_state.data, ^buffer[0], INT'buffer.count, flags)
+    if n == 0
+        return "", false
+
+    // A dead key gives -1, with its character.
+    count := if n > 1 then i64'n else 1
+
+    return Unicode.to_utf8(buffer[:count]), n < 0
+}
+
+////////////////////////////////
+// Windows
+
+module_handle :: (-> Module_Handle) {
+    return GetModuleHandleW(null)
+}
+
+module_handle :: ($$name: string -> Module_Handle) [absent] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(name)
+    found := GetModuleHandleW(wide.data)
+    if found == null then fail: absent
+
+    return found
+}
+
+procedure_address :: (module: Module_Handle, $$name: string -> ^void) {
+    with scratch.rewind()
+
+    bytes := `scratch zero_ended(name)
+
+    return GetProcAddress(module, bytes.data)
+}
+
+register_class :: (window_class: Window_Class) [already_registered, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    name := `scratch wide_text(window_class.name)
+    *raw: WNDCLASSEXW
+    raw.cbSize = UINT'#size_of(WNDCLASSEXW)
+    raw.style = window_class.style
+    raw.lpfnWndProc = window_class.procedure
+    raw.cbClsExtra = window_class.class_extra
+    raw.cbWndExtra = window_class.window_extra
+    raw.hInstance = window_class.instance
+    raw.hIcon = window_class.icon
+    raw.hIconSm = window_class.small_icon
+    raw.hCursor = window_class.cursor
+    raw.hbrBackground = window_class.background
+    raw.lpszClassName = name.data
+    if RegisterClassExW(^raw) == 0 {
+        code := GetLastError()
+        if code == .CLASS_ALREADY_EXISTS then fail: already_registered
+
+        fail: os_error = code
+    }
+}
+
+create_window :: (ex_style: Window_Ex_Style, $$class_name: string, $$title: string, style: Window_Style, position: Wide.i32x2, size: Wide.i32x2, instance: Module_Handle, parameter: ^void, parent: Window_Handle = null -> window: Window_Handle) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide_class := `scratch wide_text(class_name)
+    wide_title := `scratch wide_text(title)
+    window = CreateWindowExW(ex_style, wide_class.data, wide_title.data, style, position[0], position[1], size[0], size[1], parent, null, instance, parameter)
+    if window == null then fail: os_error = GetLastError()
+}
+
+create_parameter :: (lparam: i64 -> ^void) {
+    create := ^CREATESTRUCTW'lparam
+    return create.lpCreateParams
+}
+
+destroy_window :: (window: Window_Handle) {
+    DestroyWindow(window)
+}
+
+default_window_procedure :: (window: Window_Handle, message: Message, wparam: u64, lparam: i64 -> i64) {
+    return DefWindowProcW(window, message, wparam, lparam)
+}
+
+send_message :: (window: Window_Handle, message: Message, wparam: u64 = 0, lparam: i64 = 0 -> i64) {
+    return SendMessageW(window, message, wparam, lparam)
+}
+
+post_message :: (window: Window_Handle, message: Message, wparam: u64 = 0, lparam: i64 = 0) [os_error: Windows_Error] {
+    if !PostMessageW(window, message, wparam, lparam) then fail: os_error = GetLastError()
+}
+
+peek_message :: (-> message: Queued_Message) [none] {
+    *next: Queued_Message
+    if !PeekMessageW(^next, null, 0, 0, PM_REMOVE)
+        fail: none
+
+    return next
+}
+
+key_waiting :: (-> bool) {
+    // (what's in the queue is the high word; what's new, the low)
+    return (GetQueueStatus(QS_KEY) >> 16) & QS_KEY != 0
+}
+
+translate_message :: (message: Queued_Message) {
+    *copy := message
+    TranslateMessage(^copy)
+}
+
+dispatch_message :: (message: Queued_Message) {
+    *copy := message
+    DispatchMessageW(^copy)
+}
+
+register_window_message :: ($$name: string -> Message) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(name)
+    number := RegisterWindowMessageW(wide.data)
+    if number == 0 then fail: os_error = GetLastError()
+
+    return Message'number
+}
+
+show_window :: (window: Window_Handle, command: Show_Command -> was_visible: bool) {
+    return bool'ShowWindow(window, command)
+}
+
+is_window_visible :: (window: Window_Handle -> bool) { return bool'IsWindowVisible(window) }
+is_zoomed :: (window: Window_Handle -> bool) { return bool'IsZoomed(window) }
+is_iconic :: (window: Window_Handle -> bool) { return bool'IsIconic(window) }
+
+set_window_text :: (window: Window_Handle, text: string) {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(text)
+    SetWindowTextW(window, wide.data)
+}
+
+set_window_position :: (window: Window_Handle, position: Wide.i32x2, size: Wide.i32x2, flags: Position_Flags, insert_after: Window_Handle = null) {
+    SetWindowPos(window, insert_after, position[0], position[1], size[0], size[1], flags)
+}
+
+window_rect :: (window: Window_Handle -> Rect) {
+    *rect: Rect
+    GetWindowRect(window, ^rect)
+
+    return rect
+}
+
+client_rect :: (window: Window_Handle -> Rect) {
+    *rect: Rect
+    GetClientRect(window, ^rect)
+
+    return rect
+}
+
+client_to_screen :: (window: Window_Handle, point: Wide.i32x2 -> Wide.i32x2) {
+    *p := POINT⟨point[0], point[1]⟩
+    ClientToScreen(window, ^p)
+
+    return ⟨p.x, p.y⟩
+}
+
+screen_to_client :: (window: Window_Handle, point: Wide.i32x2 -> Wide.i32x2) {
+    *p := POINT⟨point[0], point[1]⟩
+    ScreenToClient(window, ^p)
+
+    return ⟨p.x, p.y⟩
+}
+
+window_placement :: (window: Window_Handle -> placement: Window_Placement) [os_error: Windows_Error] {
+    // Window_Placement's length is its size already.
+    *p: Window_Placement
+    if !GetWindowPlacement(window, ^p)
+        fail: os_error = GetLastError()
+
+    return p
+}
+
+set_window_placement :: (window: Window_Handle, placement: Window_Placement) [os_error: Windows_Error] {
+    *p := placement
+    if !SetWindowPlacement(window, ^p)
+        fail: os_error = GetLastError()
+}
+
+// The low 32 bits of a GetWindowLongPtrW, which C's LONG gives sign-extended.
+low_bits :: (value: LONG_PTR -> u32) {
+    return u32''value
+}
+
+// Unchecked: Windows sets bits of its own that these may not name.
+window_style :: (window: Window_Handle -> Window_Style) {
+    return Window_Style''low_bits(GetWindowLongPtrW(window, GWL_STYLE))
+}
+
+set_window_style :: (window: Window_Handle, style: Window_Style) {
+    SetWindowLongPtrW(window, GWL_STYLE, LONG_PTR'u32'style)
+}
+
+window_ex_style :: (window: Window_Handle -> Window_Ex_Style) {
+    return Window_Ex_Style''low_bits(GetWindowLongPtrW(window, GWL_EXSTYLE))
+}
+
+set_window_ex_style :: (window: Window_Handle, style: Window_Ex_Style) {
+    SetWindowLongPtrW(window, GWL_EXSTYLE, LONG_PTR'u32'style)
+}
+
+window_user_data :: (window: Window_Handle -> ^void) {
+    return ^void'GetWindowLongPtrW(window, GWLP_USERDATA)
+}
+
+set_window_user_data :: (window: Window_Handle, data: ^void) {
+    SetWindowLongPtrW(window, GWLP_USERDATA, LONG_PTR'data)
+}
+
+set_layered_window_attributes :: (window: Window_Handle, key: u32, alpha: u8, flags: Layered_Flags) {
+    SetLayeredWindowAttributes(window, colorref_from_rgb(key), alpha, flags)
+}
+
+// MAKEINTRESOURCE: the id as a pointer.
+load_cursor :: (cursor: System_Cursor -> Cursor_Handle) {
+    return LoadCursorW(null, LPCWSTR'u64'cursor)
+}
+
+load_icon :: (icon: System_Icon -> Icon_Handle) {
+    return LoadIconW(null, LPCWSTR'u64'icon)
+}
+
+program_icon :: (-> Icon_Handle) [absent] {
+    // (MAKEINTRESOURCE(1): a number where a name's pointer goes)
+    icon := LoadIconW(GetModuleHandleW(null), LPCWSTR'u64'1)
+    if icon == null then fail: absent
+
+    return icon
+}
+
+set_capture :: (window: Window_Handle -> previous: Window_Handle) {
+    return SetCapture(window)
+}
+
+release_capture :: () {
+    ReleaseCapture()
+}
+
+cursor_position :: (-> Wide.i32x2) {
+    *p: POINT
+    GetCursorPos(^p)
+
+    return ⟨p.x, p.y⟩
+}
+
+set_cursor :: (cursor: Cursor_Handle -> previous: Cursor_Handle) {
+    return SetCursor(cursor)
+}
+
+track_mouse_leave :: (window: Window_Handle, non_client := false) {
+    flags := if non_client then TME_LEAVE | TME_NONCLIENT else TME_LEAVE
+    *track := TRACKMOUSEEVENT⟨DWORD'#size_of(TRACKMOUSEEVENT), flags, window, 0⟩
+    TrackMouseEvent(^track)
+}
+
+foreground_window :: (-> Window_Handle) {
+    return GetForegroundWindow()
+}
+
+allow_set_foreground_window :: (process_id: u32 = ANY_PROCESS) [os_error: Windows_Error] {
+    if !AllowSetForegroundWindow(process_id) then fail: os_error = GetLastError()
+}
+
+set_foreground_window :: (window: Window_Handle -> bool) {
+    return bool'SetForegroundWindow(window)
+}
+
+msg_wait_for_multiple_objects :: (events: [] Event_Handle, milliseconds: u32 = INFINITE -> index: i64) [timed_out, os_error: Windows_Error] {
+    assert(events.count < MAXIMUM_WAIT_OBJECTS, "at most 63 events, beside the messages")
+    result := MsgWaitForMultipleObjects(DWORD'events.count, events.data, FALSE, milliseconds, QS_ALLINPUT)
+    if result == WAIT_FAILED then fail: os_error = GetLastError()
+    if result == WAIT_TIMEOUT then fail: timed_out
+
+    if result >= WAIT_ABANDONED
+        return i64'(result - WAIT_ABANDONED)
+
+    return i64'(result - WAIT_OBJECT_0)
+}
+
+create_popup_menu :: (-> Menu_Handle) [os_error: Windows_Error] {
+    menu := CreatePopupMenu()
+    if menu == null then fail: os_error = GetLastError()
+
+    return menu
+}
+
+append_menu :: (menu: Menu_Handle, flags: Menu_Flags, id: u64, text: string) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    *item: LPCWSTR = null
+    if !flags.SEPARATOR {
+        wide := `scratch wide_text(text)
+        item = wide.data
+    }
+
+    if !AppendMenuW(menu, MF_STRING | UINT'flags, id, item)
+        fail: os_error = GetLastError()
+}
+
+append_submenu :: (menu: Menu_Handle, flags: Menu_Flags, submenu: Menu_Handle, text: string) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(text)
+    if !AppendMenuW(menu, MF_STRING | MF_POPUP | UINT'flags, u64'submenu, wide.data)
+        fail: os_error = GetLastError()
+}
+
+destroy_menu :: (menu: Menu_Handle) {
+    DestroyMenu(menu)
+}
+
+track_popup_menu :: (menu: Menu_Handle, at: Wide.i32x2, owner: Window_Handle -> chosen: u64) {
+    result := TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, at[0], at[1], 0, owner, null)
+    return u64'u32'i32'result
+}
+
+create_round_rect_region :: (rect: Rect, corner: Wide.i32x2 -> Region_Handle) [os_error: Windows_Error] {
+    region := CreateRoundRectRgn(rect.left, rect.top, rect.right, rect.bottom, corner[0], corner[1])
+    if region == null then fail: os_error = GetLastError()
+
+    return region
+}
+
+set_window_region :: (window: Window_Handle, region: Region_Handle, redraw: bool = true) {
+    SetWindowRgn(window, region, BOOL'redraw)
+}
+
+dwm_set_window_corner_preference :: (window: Window_Handle, preference: Corner_Preference) [unsupported] {
+    *value := u32'preference
+    if DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, ^value, 4) != 0
+        fail: unsupported
+}
+
+dwm_flush :: () {
+    DwmFlush()
+}
+
+bring_window_to_top :: (window: Window_Handle) {
+    BringWindowToTop(window)
+}
+
+ancestor :: (window: Window_Handle, kind: Ancestor_Kind -> Window_Handle) {
+    return GetAncestor(window, UINT'kind)
+}
+
+window_owner :: (window: Window_Handle -> Window_Handle) {
+    return GetWindow(window, GW_OWNER)
+}
+
+window_process_id :: (window: Window_Handle -> u32) {
+    *id: DWORD = 0
+    if GetWindowThreadProcessId(window, ^id) == 0
+        return 0
+
+    return id
+}
+
+// What EnumWindows adds each window to.
+Window_List :: struct {
+    windows: [..] Window_Handle
+}
+
+add_window :: (hwnd: HWND, lParam: LPARAM -> BOOL) #c {
+    list := ^Window_List'lParam
+    list.windows.add(hwnd)
+
+    return TRUE
+}
+
+top_level_windows :: (-> windows: [] Window_Handle) {
+    *list: Window_List
+    EnumWindows(add_window, LPARAM'^list)
+
+    return list.windows
+}
+
+system_metric :: (metric: System_Metric -> i32) {
+    return GetSystemMetrics(INT'metric)
+}
+
+keyboard_attached :: (-> bool) {
+    return system_metric(.CONVERTIBLESLATEMODE) != 0
+}
+
+create_icon :: (size: Wide.i32x2, pixels: [] u32 -> Icon_Handle) [os_error: Windows_Error] {
+    if size[0] <= 0 or size[1] <= 0 or pixels.count < i64'size[0] * i64'size[1]
+        fail: os_error = .INVALID_PARAMETER
+
+    if color, bits := create_dib_section(null, size) is os_error
+        fail: os_error
+
+    defer DeleteObject(^void'color)
+    copied := view_from(bits, i64'size[0] * i64'size[1])
+    for p, i: pixels[:copied.count] { copied[i] = p }
+
+    // The mask isn't used for a 32-bit icon with alpha, but must be there.
+    mask := CreateBitmap(size[0], size[1], 1, 1, null)
+    if mask == null then fail: os_error = GetLastError()
+
+    defer DeleteObject(^void'mask)
+    *info := ICONINFO⟨TRUE, 0, 0, mask, color⟩
+    icon := CreateIconIndirect(^info)
+    if icon == null then fail: os_error = GetLastError()
+
+    return icon
+}
+
+destroy_icon :: (icon: Icon_Handle) {
+    DestroyIcon(icon)
+}
+
+////////////////////////////////
+// Named pipes
+
+create_named_pipe :: (name: string, buffer_size: u32, first: bool = false -> pipe: File_Handle) [taken, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(name)
+    *open_mode := PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+    if first then open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE
+    pipe = CreateNamedPipeW(wide.data, open_mode, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, buffer_size, buffer_size, 0, null)
+    if pipe == INVALID_HANDLE_VALUE {
+        code := GetLastError()
+        if first and (code == .ACCESS_DENIED or code == .PIPE_BUSY)
+            fail: taken
+
+        fail: os_error = code
+    }
+}
+
+connect_named_pipe :: (pipe: File_Handle, overlapped: ^Overlapped -> connected: bool) [os_error: Windows_Error] {
+    connected = false
+    ResetEvent(overlapped.event)
+    if !ConnectNamedPipe(pipe, overlapped) {
+        code := GetLastError()
+        if code == .PIPE_CONNECTED then return true
+        if code != .IO_PENDING then fail: os_error = code
+    }
+}
+
+named_pipe_client_process_id :: (pipe: File_Handle -> u32) {
+    *id: DWORD = 0
+    if !GetNamedPipeClientProcessId(pipe, ^id)
+        return 0
+
+    return id
+}
+
+////////////////////////////////
+// The registry
+
+registry_dword :: (root: Registry_Key, path: string, name: string -> value: u32) [absent] {
+    value = 0
+    with scratch.rewind() {
+        wide_path := `scratch wide_text(path)
+        wide_name := `scratch wide_text(name)
+        *data: DWORD = 0
+        *size := DWORD'4
+        if RegGetValueW(root, wide_path.data, wide_name.data, RRF_RT_REG_DWORD, null, ^data, ^size) != 0
+            fail: absent
+
+        value = data
+    }
+}
+
+// (its size asked, then read, into an arena of its own, as
+// `environment_variable`'s is; with room to spare, for one that grows
+// between: absent if it outgrew that too)
+registry_text :: (root: Registry_Key, path: string, name: string -> text: string) [absent] {
+    text = ""
+    *temp := arena()
+    wide_path := `temp wide_text(path)
+    wide_name := `temp wide_text(name)
+    *size: DWORD = 0
+    if RegGetValueW(root, wide_path.data, wide_name.data, RRF_RT_REG_SZ, null, null, ^size) != 0
+        fail: absent
+
+    size += 1024
+    *units: [i64'size / 2 + 1] u16 in temp
+    if RegGetValueW(root, wide_path.data, wide_name.data, RRF_RT_REG_SZ, null, ^void'units.data, ^size) != 0
+        fail: absent
+
+    // (to its first 0: an expanded value's size can be more than its text)
+    *count: i64 = 0
+    while count < i64'size / 2 and units[count] != 0 { count += 1 }
+    text = Unicode.to_utf8(units[:count])
+}
+
+create_registry_key :: (root: Registry_Key, path: string -> key: Registry_Key) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(path)
+    *made: Registry_Key
+    result := RegCreateKeyExW(root, wide.data, 0, null, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, null, ^made, null)
+    if result != 0 then fail: os_error = Windows_Error'u32'result
+
+    key = made
+}
+
+close_registry_key :: (key: Registry_Key) {
+    RegCloseKey(key)
+}
+
+set_registry_dword :: (key: Registry_Key, name: string, value: u32) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(name)
+    *data := value
+    result := RegSetValueExW(key, wide.data, 0, REG_DWORD, ^u8'^data, 4)
+    if result != 0 then fail: os_error = Windows_Error'u32'result
+}
+
+delete_registry_key :: (root: Registry_Key, path: string) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(path)
+    result := RegDeleteKeyW(root, wide.data)
+    if result == 2 then fail: absent // ERROR_FILE_NOT_FOUND
+    if result != 0 then fail: os_error = Windows_Error'u32'result
+}
+
+delete_registry_tree :: (root: Registry_Key, path: string) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(path)
+    result := RegDeleteTreeW(root, wide.data)
+    if result == .FILE_NOT_FOUND then fail: absent
+    if result != .SUCCESS then fail: os_error = result
+}
+
+copy_registry_tree :: (root: Registry_Key, path: string, to: string) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide_path := `scratch wide_text(path)
+    wide_to := `scratch wide_text(to)
+    *made: Registry_Key
+    *disposition: DWORD = 0
+
+    // (all access, as it copies the key's security too)
+    created := RegCreateKeyExW(root, wide_to.data, 0, null, 0, KEY_ALL_ACCESS, null, ^made, ^disposition)
+    if created != 0 then fail: os_error = Windows_Error'u32'created
+
+    defer RegCloseKey(made)
+    if disposition != REG_CREATED_NEW_KEY then fail: os_error = .ALREADY_EXISTS
+
+    result := RegCopyTreeW(root, wide_path.data, made)
+    if result != .SUCCESS then RegDeleteTreeW(root, wide_to.data)
+    if result == .FILE_NOT_FOUND then fail: absent
+    if result != .SUCCESS then fail: os_error = result
+}
+
+RRF_RT_ANY : DWORD : 0x0000_FFFF
+RRF_NOEXPAND : DWORD : 0x1000_0000 // (what's stored, its %VARIABLES% too)
+
+registry_value :: (key: Registry_Key, name: string -> bytes: [] u8, type: Registry_Type) [absent, os_error: Windows_Error] {
+    bytes = ⟨⟩
+    type = .NONE
+    wide := `scratch wide_text(name)
+
+    // (its size asked, then read; asked again if it grew between)
+    for 1 <= 4 {
+        *size: DWORD = 0
+        *kind: DWORD = 0
+        first := RegGetValueW(key, null, wide.data, RRF_RT_ANY | RRF_NOEXPAND, ^kind, null, ^size)
+        if first == 2 then fail: absent // ERROR_FILE_NOT_FOUND
+        if first != 0 then fail: os_error = Windows_Error'u32'first
+
+        *data: [i64'size] u8 in #arena
+        result := RegGetValueW(key, null, wide.data, RRF_RT_ANY | RRF_NOEXPAND, ^kind, ^void'data.data, ^size)
+        if result == 234 then continue // ERROR_MORE_DATA
+        if result == 2 then fail: absent
+        if result != 0 then fail: os_error = Windows_Error'u32'result
+
+        bytes = data[:i64'size]
+        type = Registry_Type'kind
+
+        return
+    }
+
+    fail: os_error = .MORE_DATA
+}
+
+set_registry_value :: (key: Registry_Key, name: string, type: Registry_Type, bytes: [] u8) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(name)
+    result := RegSetValueExW(key, wide.data, 0, DWORD'type, bytes.data, DWORD'bytes.count)
+    if result != 0 then fail: os_error = Windows_Error'u32'result
+}
+
+set_registry_text :: (key: Registry_Key, name: string, text: string) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    units := `scratch wide_text(text)
+    if set_registry_value(key, name, .TEXT, [] u8''units) is os_error
+        fail: os_error
+}
+
+delete_registry_value :: (key: Registry_Key, name: string) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(name)
+    result := RegDeleteValueW(key, wide.data)
+    if result == .FILE_NOT_FOUND then fail: absent
+    if result != .SUCCESS then fail: os_error = result
+}
+
+////////////////////////////////
+// Credential Manager
+
+read_credential :: (target: string -> secret: [] u8) [absent, os_error: Windows_Error] {
+    secret = ⟨⟩
+    wide := `scratch wide_text(target)
+    *found: ^CREDENTIALW
+    if !CredReadW(wide.data, CRED_TYPE_GENERIC, 0, ^found) {
+        error := GetLastError()
+        if error == .NOT_FOUND then fail: absent
+
+        fail: os_error = error
+    }
+
+    defer CredFree(^void'found)
+    *copy: [i64'found.CredentialBlobSize] u8 in #arena
+    for k: 0 < copy.count { copy[k] = (found.CredentialBlob ++ k)^ }
+    secret = copy
+}
+
+write_credential :: (target: string, user: string, secret: [] u8) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    *made: CREDENTIALW
+    made.Type = CRED_TYPE_GENERIC
+    made.TargetName = (`scratch wide_text(target)).data
+    made.UserName = (`scratch wide_text(user)).data
+    made.CredentialBlobSize = u32'secret.count
+    made.CredentialBlob = secret.data
+    made.Persist = CRED_PERSIST_LOCAL_MACHINE
+    if !CredWriteW(^made, 0)
+        fail: os_error = GetLastError()
+}
+
+delete_credential :: (target: string) [absent, os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(target)
+    if CredDeleteW(wide.data, CRED_TYPE_GENERIC, 0) then return
+
+    error := GetLastError()
+    if error == .NOT_FOUND then fail: absent
+
+    fail: os_error = error
+}
+
+////////////////////////////////
+// The shell, sounds, and the user
+
+shell_open :: (target: string, window: Window_Handle = null) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    verb := `scratch wide_text("open")
+    wide := `scratch wide_text(target)
+    result := ShellExecuteW(window, verb.data, wide.data, null, null, SW_SHOWNORMAL)
+
+    // Its success values are above 32; below, an error, most of them
+    // Windows' own by its number, and a few of the shell's (SE_ERR_*).
+    said := u64'result
+    if said > 32 then return
+
+    fail: os_error = if said is {
+        case 0: .NOT_ENOUGH_MEMORY
+        case 26: .SHARING_VIOLATION // SE_ERR_SHARE
+        case 27, 28, 29, 30, 31: .NO_ASSOCIATION // SE_ERR_ASSOCINCOMPLETE, the DDE ones, and SE_ERR_NOASSOC
+        case 32: .MOD_NOT_FOUND // SE_ERR_DLLNOTFOUND
+        case: Windows_Error'u32'said
+    }
+}
+
+play_sound :: (wav: [] u8) {
+    PlaySoundW(wav.data, null, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)
+}
+
+last_input_tick :: (-> u32) {
+    *info := LASTINPUTINFO⟨UINT'#size_of(LASTINPUTINFO), 0⟩
+    if !GetLastInputInfo(^info)
+        return GetTickCount()
+
+    return info.dwTime
+}
+
+tick_count :: (-> u32) {
+    return GetTickCount()
+}
+
+attach_console :: (process_id: u32 -> bool) {
+    return bool'AttachConsole(process_id)
+}
+
+free_console :: () {
+    FreeConsole()
+}
+
+console_window :: (-> Window_Handle) {
+    return GetConsoleWindow()
+}
+
+////////////////////////////////
+// Monitors and DPI
+
+monitor_from_point :: (point: Wide.i32x2, fallback: Monitor_Default -> Monitor_Handle) {
+    return MonitorFromPoint(POINT⟨point[0], point[1]⟩, fallback)
+}
+
+monitor_from_window :: (window: Window_Handle, fallback: Monitor_Default -> Monitor_Handle) {
+    return MonitorFromWindow(window, fallback)
+}
+
+monitor_info :: (monitor: Monitor_Handle -> area: Rect, work_area: Rect, primary: bool) [os_error: Windows_Error] {
+    *info: MONITORINFO
+    info.cbSize = DWORD'#size_of(MONITORINFO)
+    if !GetMonitorInfoW(monitor, ^info)
+        fail: os_error = GetLastError()
+
+    return info.rcMonitor, info.rcWork, info.dwFlags & 1 != 0 // MONITORINFOF_PRIMARY
+}
+
+refresh_rate :: (monitor: Monitor_Handle -> hertz: i32) [os_error: Windows_Error] {
+    *info: MONITORINFOEXW
+    info.monitorInfo.cbSize = DWORD'#size_of(MONITORINFOEXW)
+    if !GetMonitorInfoW(monitor, ^info.monitorInfo)
+        fail: os_error = GetLastError()
+
+    *mode: Devmodew
+    mode.size = u16'#size_of(Devmodew)
+    if !EnumDisplaySettingsW(^info.szDevice[0], .CURRENT_SETTINGS, ^mode)
+        fail: os_error = GetLastError()
+
+    return i32'mode.display_frequency
+}
+
+// What EnumDisplayMonitors adds each monitor to.
+Monitor_List :: struct {
+    monitors: [..] Monitor_Handle
+}
+
+add_monitor :: (hMonitor: HMONITOR, hdc: HDC, lprcMonitor: LPRECT, dwData: LPARAM -> BOOL) #c {
+    list := ^Monitor_List'dwData
+    list.monitors.add(hMonitor)
+
+    return TRUE
+}
+
+display_monitors :: (-> monitors: [] Monitor_Handle) {
+    *list: Monitor_List
+    EnumDisplayMonitors(null, null, add_monitor, LPARAM'^list)
+
+    return list.monitors
+}
+
+dpi_for_window :: (window: Window_Handle -> u32) {
+    return GetDpiForWindow(window)
+}
+
+adjust_window_rect :: (client: Rect, style: Window_Style, ex_style: Window_Ex_Style, dpi: u32, menu: bool = false -> Rect) {
+    *rect := client
+    AdjustWindowRectExForDpi(^rect, style, BOOL'menu, ex_style, dpi)
+
+    return rect
+}
+
+set_process_dpi_awareness_context :: (context: Dpi_Awareness_Context) [os_error: Windows_Error] {
+    if !SetProcessDpiAwarenessContext(context) then fail: os_error = GetLastError()
+}
+
+set_thread_dpi_awareness_context :: (context: Dpi_Awareness_Context -> previous: Dpi_Awareness_Context) {
+    return SetThreadDpiAwarenessContext(context)
+}
+
+window_dpi_awareness_context :: (window: Window_Handle -> Dpi_Awareness_Context) {
+    return GetWindowDpiAwarenessContext(window)
+}
+
+////////////////////////////////
+// Drawing (GDI)
+
+create_solid_brush :: (color: u32 -> Brush_Handle) [os_error: Windows_Error] {
+    brush := CreateSolidBrush(colorref_from_rgb(color))
+    if brush == null then fail: os_error = GetLastError()
+
+    return brush
+}
+
+delete_object :: (brush: Brush_Handle) {
+    DeleteObject(^void'brush)
+}
+
+fill_rect :: (dc: Device_Context, rect: Rect, brush: Brush_Handle) {
+    *r := rect
+    FillRect(dc, ^r, brush)
+}
+
+device_context :: (window: Window_Handle -> Device_Context) {
+    return GetDC(window)
+}
+
+release_device_context :: (window: Window_Handle, dc: Device_Context) {
+    ReleaseDC(window, dc)
+}
+
+create_compatible_device_context :: (dc: Device_Context = null -> Device_Context) [os_error: Windows_Error] {
+    made := CreateCompatibleDC(dc)
+    if made == null then fail: os_error = GetLastError()
+
+    return made
+}
+
+delete_device_context :: (dc: Device_Context) {
+    DeleteDC(dc)
+}
+
+// The pixel format `choose_pixel_format` and `set_pixel_format` describe.
+opengl_pixel_format :: (color_bits: u8, depth_bits: u8, stencil_bits: u8 -> PIXELFORMATDESCRIPTOR) {
+    *pfd: PIXELFORMATDESCRIPTOR
+    pfd.nSize = WORD'#size_of(PIXELFORMATDESCRIPTOR)
+    pfd.nVersion = 1
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+    pfd.iPixelType = PFD_TYPE_RGBA
+    pfd.cColorBits = color_bits
+    pfd.cDepthBits = depth_bits
+    pfd.cStencilBits = stencil_bits
+    pfd.iLayerType = PFD_MAIN_PLANE
+
+    return pfd
+}
+
+choose_pixel_format :: (dc: Device_Context, color_bits: u8 = 32, depth_bits: u8 = 24, stencil_bits: u8 = 8 -> format: i32) [os_error: Windows_Error] {
+    *pfd := opengl_pixel_format(color_bits, depth_bits, stencil_bits)
+    format = ChoosePixelFormat(dc, ^pfd)
+    if format == 0 then fail: os_error = GetLastError()
+}
+
+set_pixel_format :: (dc: Device_Context, format: i32, color_bits: u8 = 32, depth_bits: u8 = 24, stencil_bits: u8 = 8) [os_error: Windows_Error] {
+    *pfd := opengl_pixel_format(color_bits, depth_bits, stencil_bits)
+    if !SetPixelFormat(dc, format, ^pfd)
+        fail: os_error = GetLastError()
+}
+
+pixel_format :: (dc: Device_Context -> format: i32) {
+    return GetPixelFormat(dc)
+}
+
+swap_buffers :: (dc: Device_Context) [os_error: Windows_Error] {
+    if !SwapBuffers(dc) then fail: os_error = GetLastError()
+}
+
+wgl_create_context :: (dc: Device_Context -> context: Gl_Context) [os_error: Windows_Error] {
+    context = wglCreateContext(dc)
+    if context == null then fail: os_error = GetLastError()
+}
+
+wgl_make_current :: (dc: Device_Context, context: Gl_Context) [os_error: Windows_Error] {
+    if !wglMakeCurrent(dc, context) then fail: os_error = GetLastError()
+}
+
+wgl_delete_context :: (context: Gl_Context) {
+    wglDeleteContext(context)
+}
+
+wgl_procedure_address :: ($$name: string -> ^void) {
+    with scratch.rewind()
+
+    bytes := `scratch zero_ended(name)
+
+    return wglGetProcAddress(bytes.data)
+}
+
+create_dib_section :: (dc: Device_Context, size: Wide.i32x2 -> bitmap: Bitmap_Handle, pixels: ^u32) [os_error: Windows_Error] {
+    bitmap = null
+    pixels = null
+    *info: BITMAPINFO
+    info.bmiHeader.biSize = DWORD'#size_of(BITMAPINFOHEADER)
+    info.bmiHeader.biWidth = size[0]
+    info.bmiHeader.biHeight = -size[1] // top row first
+    info.bmiHeader.biPlanes = 1
+    info.bmiHeader.biBitCount = 32
+    *bits: ^void
+    made := CreateDIBSection(dc, ^info, DIB_RGB_COLORS, ^bits, null, 0)
+    if made == null then fail: os_error = GetLastError()
+
+    bitmap = made
+    pixels = ^u32'bits
+}
+
+select_object :: (dc: Device_Context, bitmap: Bitmap_Handle -> Bitmap_Handle) {
+    return Bitmap_Handle'SelectObject(dc, ^void'bitmap)
+}
+
+select_object :: (dc: Device_Context, font: Font_Handle -> Font_Handle) {
+    return Font_Handle'SelectObject(dc, ^void'font)
+}
+
+delete_object :: (bitmap: Bitmap_Handle) {
+    DeleteObject(^void'bitmap)
+}
+
+delete_object :: (font: Font_Handle) {
+    DeleteObject(^void'font)
+}
+
+bit_blt :: (destination: Device_Context, at: Wide.i32x2, size: Wide.i32x2, source: Device_Context, from: Wide.i32x2 = ⟨0, 0⟩) {
+    BitBlt(destination, at[0], at[1], size[0], size[1], source, from[0], from[1], SRCCOPY)
+}
+
+gdi_flush :: () {
+    GdiFlush()
+}
+
+create_font :: (face: string, height: i32, weight: i32 = 400, italic: bool = false, escapement: i32 = 0 -> Font_Handle) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    name := `scratch wide_text(face)
+    slanted: DWORD = if italic then 1 else 0
+    font := CreateFontW(-height, 0, escapement, escapement, weight, slanted, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, name.data)
+    if font == null then fail: os_error = GetLastError()
+
+    return font
+}
+
+add_font_bytes :: (bytes: [] u8) [bad_font] {
+    *count: u32 = 0
+    added := AddFontMemResourceEx(^void'bytes.data, u32'bytes.count, null, ^count)
+    if added == null or count == 0
+        fail: bad_font
+}
+
+set_text_color :: (dc: Device_Context, color: u32) {
+    SetTextColor(dc, colorref_from_rgb(color))
+}
+
+set_transparent_background :: (dc: Device_Context) {
+    SetBkMode(dc, TRANSPARENT)
+}
+
+set_text_align_baseline :: (dc: Device_Context) {
+    SetTextAlign(dc, TA_BASELINE)
+}
+
+text_out :: (dc: Device_Context, at: Wide.i32x2, text: string) {
+    with scratch.rewind()
+
+    units := `scratch wide_text(text)
+    TextOutW(dc, at[0], at[1], units.data, INT'(units.count - 1))
+}
+
+text_extent :: (dc: Device_Context, text: string -> Wide.i32x2) {
+    with scratch.rewind()
+
+    units := `scratch wide_text(text)
+    *size: SIZE
+    GetTextExtentPoint32W(dc, units.data, INT'(units.count - 1), ^size)
+
+    return ⟨size.cx, size.cy⟩
+}
+
+text_metrics :: (dc: Device_Context -> Text_Metrics) {
+    *m: TEXTMETRICW
+    GetTextMetricsW(dc, ^m)
+
+    return ⟨m.tmHeight, m.tmAscent, m.tmDescent, m.tmInternalLeading, m.tmExternalLeading, m.tmAveCharWidth⟩
+}
+
+glyph_metrics :: (dc: Device_Context, code_point: u32 -> Glyph_Metrics) [os_error: Windows_Error] {
+    *m: GLYPHMETRICS
+    *identity: MAT2
+    identity.eM11.value = 1
+    identity.eM22.value = 1
+    if GetGlyphOutlineW(dc, code_point, GGO_METRICS, ^m, 0, null, ^identity) == GDI_ERROR
+        fail: os_error = GetLastError()
+
+    return ⟨⟨i32'm.gmBlackBoxX, i32'm.gmBlackBoxY⟩, ⟨m.gmptGlyphOrigin.x, m.gmptGlyphOrigin.y⟩, ⟨i32'm.gmCellIncX, i32'm.gmCellIncY⟩⟩
+}
+
+intersect_clip_rect :: (dc: Device_Context, rect: Rect) {
+    IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom)
+}
+
+reset_clip :: (dc: Device_Context) {
+    SelectClipRgn(dc, null)
+}
+
+////////////////////////////////
+// GDI+
+
+gdiplus_startup :: (-> token: u64) [gdiplus_error: Gdiplus_Status] {
+    token = 0
+    *input: GdiplusStartupInput
+    *t: UINT_PTR
+    status := GdiplusStartup(^t, ^input, null)
+    if status != .OK then fail: gdiplus_error = status
+
+    token = t
+}
+
+gdip_create_from_hdc :: (dc: Device_Context -> Gdiplus_Graphics) [gdiplus_error: Gdiplus_Status] {
+    *graphics: Gdiplus_Graphics
+    status := GdipCreateFromHDC(dc, ^graphics)
+    if status != .OK then fail: gdiplus_error = status
+
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias)
+    GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf)
+    GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic)
+
+    return graphics
+}
+
+gdip_delete_graphics :: (graphics: Gdiplus_Graphics) {
+    GdipDeleteGraphics(graphics)
+}
+
+gdip_flush :: (graphics: Gdiplus_Graphics) {
+    GdipFlush(graphics, FlushIntentionFlush)
+}
+
+gdip_graphics_clear :: (graphics: Gdiplus_Graphics, color: u32) {
+    GdipGraphicsClear(graphics, color)
+}
+
+gdip_create_solid_fill :: (color: u32 -> Gdiplus_Brush) [gdiplus_error: Gdiplus_Status] {
+    *brush: Gdiplus_Brush
+    status := GdipCreateSolidFill(color, ^brush)
+    if status != .OK then fail: gdiplus_error = status
+
+    return brush
+}
+
+gdip_delete_brush :: (brush: Gdiplus_Brush) {
+    GdipDeleteBrush(brush)
+}
+
+gdip_fill_rectangle :: (graphics: Gdiplus_Graphics, brush: Gdiplus_Brush, at: Wide.f32x2, size: Wide.f32x2) {
+    GdipFillRectangle(graphics, brush, at[0], at[1], size[0], size[1])
+}
+
+gdip_fill_ellipse :: (graphics: Gdiplus_Graphics, brush: Gdiplus_Brush, at: Wide.f32x2, size: Wide.f32x2) {
+    GdipFillEllipse(graphics, brush, at[0], at[1], size[0], size[1])
+}
+
+gdip_fill_polygon :: (graphics: Gdiplus_Graphics, brush: Gdiplus_Brush, points: [] Point_F) {
+    if points.count < 3 then return
+
+    GdipFillPolygon(graphics, brush, points.data, INT'points.count, FillModeAlternate)
+}
+
+gdip_create_pen :: (color: u32, width: f32 -> Gdiplus_Pen) [gdiplus_error: Gdiplus_Status] {
+    *pen: Gdiplus_Pen
+    status := GdipCreatePen1(color, width, UnitPixel, ^pen)
+    if status != .OK then fail: gdiplus_error = status
+
+    GdipSetPenStartCap(pen, LineCapRound)
+    GdipSetPenEndCap(pen, LineCapRound)
+
+    return pen
+}
+
+gdip_draw_line :: (graphics: Gdiplus_Graphics, pen: Gdiplus_Pen, from: Wide.f32x2, to: Wide.f32x2) {
+    GdipDrawLine(graphics, pen, from[0], from[1], to[0], to[1])
+}
+
+gdip_delete_pen :: (pen: Gdiplus_Pen) {
+    GdipDeletePen(pen)
+}
+
+gdip_create_path :: (-> Gdiplus_Path) [gdiplus_error: Gdiplus_Status] {
+    *path: Gdiplus_Path
+    status := GdipCreatePath(FillModeAlternate, ^path)
+    if status != .OK then fail: gdiplus_error = status
+
+    return path
+}
+
+gdip_add_path_arc :: (path: Gdiplus_Path, at: Wide.f32x2, size: Wide.f32x2, start_angle: f32, sweep_angle: f32) {
+    GdipAddPathArc(path, at[0], at[1], size[0], size[1], start_angle, sweep_angle)
+}
+
+gdip_close_path_figure :: (path: Gdiplus_Path) {
+    GdipClosePathFigure(path)
+}
+
+gdip_fill_path :: (graphics: Gdiplus_Graphics, brush: Gdiplus_Brush, path: Gdiplus_Path) {
+    GdipFillPath(graphics, brush, path)
+}
+
+gdip_delete_path :: (path: Gdiplus_Path) {
+    GdipDeletePath(path)
+}
+
+gdip_set_clip_rect :: (graphics: Gdiplus_Graphics, at: Wide.i32x2, size: Wide.i32x2) {
+    GdipSetClipRectI(graphics, at[0], at[1], size[0], size[1], CombineModeReplace)
+}
+
+gdip_reset_clip :: (graphics: Gdiplus_Graphics) {
+    GdipResetClip(graphics)
+}
+
+gdip_create_bitmap_from_bytes :: (bytes: [] u8 -> Gdiplus_Image) [gdiplus_error: Gdiplus_Status] {
+    if bytes.count == 0 or bytes.count > 0x7FFF_FFFF
+        fail: gdiplus_error = .INVALID_PARAMETER
+
+    stream := SHCreateMemStream(bytes.data, UINT'bytes.count)
+    if stream == null then fail: gdiplus_error = .OUT_OF_MEMORY
+
+    *bitmap: Gdiplus_Image
+    status := GdipCreateBitmapFromStream(stream, ^bitmap)
+
+    // The stream's ours to release (the bitmap keeps a reference of its own).
+    _ := release(Unknown'stream)
+    if status != .OK then fail: gdiplus_error = status
+
+    return bitmap
+}
+
+gdip_create_bitmap_from_pixels :: (size: Wide.i32x2, pixels: [] u32 -> Gdiplus_Image) [gdiplus_error: Gdiplus_Status] {
+    if size[0] <= 0 or size[1] <= 0 or pixels.count < i64'size[0] * i64'size[1]
+        fail: gdiplus_error = .INVALID_PARAMETER
+
+    *bitmap: Gdiplus_Image
+    status := GdipCreateBitmapFromScan0(size[0], size[1], 0, PixelFormat32bppARGB, null, ^bitmap)
+    if status != .OK then fail: gdiplus_error = status
+
+    if gdip_set_bitmap_pixels(bitmap, size, pixels) is gdiplus_error {
+        GdipDisposeImage(bitmap)
+        fail: gdiplus_error
+    }
+
+    return bitmap
+}
+
+gdip_set_bitmap_pixels :: (bitmap: Gdiplus_Image, size: Wide.i32x2, pixels: [] u32) [gdiplus_error: Gdiplus_Status] {
+    if size[0] <= 0 or size[1] <= 0 or pixels.count < i64'size[0] * i64'size[1]
+        fail: gdiplus_error = .INVALID_PARAMETER
+
+    *area := GpRect⟨0, 0, size[0], size[1]⟩
+    *data: BitmapData
+    locked := GdipBitmapLockBits(bitmap, ^area, ImageLockModeWrite, PixelFormat32bppARGB, ^data)
+    if locked != .OK then fail: gdiplus_error = locked
+
+    for y: 0 < i64'size[1] {
+        row := view_from(^u32'(^u8'data.Scan0 + y * i64'data.Stride), i64'size[0])
+        for x: 0 < i64'size[0] { row[x] = pixels[y * i64'size[0] + x] }
+    }
+
+    GdipBitmapUnlockBits(bitmap, ^data)
+}
+
+gdip_dispose_image :: (image: Gdiplus_Image) {
+    GdipDisposeImage(image)
+}
+
+gdip_create_bitmap :: (size: Wide.i32x2 -> Gdiplus_Image) [gdiplus_error: Gdiplus_Status] {
+    if size[0] <= 0 or size[1] <= 0
+        fail: gdiplus_error = .INVALID_PARAMETER
+
+    *bitmap: Gdiplus_Image
+    status := GdipCreateBitmapFromScan0(size[0], size[1], 0, PixelFormat32bppARGB, null, ^bitmap)
+    if status != .OK then fail: gdiplus_error = status
+
+    return bitmap
+}
+
+gdip_image_graphics :: (image: Gdiplus_Image -> Gdiplus_Graphics) [gdiplus_error: Gdiplus_Status] {
+    *graphics: Gdiplus_Graphics
+    status := GdipGetImageGraphicsContext(image, ^graphics)
+    if status != .OK then fail: gdiplus_error = status
+
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias)
+    GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf)
+    GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic)
+
+    return graphics
+}
+
+gdip_image_size :: (image: Gdiplus_Image -> Wide.i32x2) {
+    *width: UINT
+    *height: UINT
+    GdipGetImageWidth(image, ^width)
+    GdipGetImageHeight(image, ^height)
+
+    return ⟨i32'width, i32'height⟩
+}
+
+gdip_draw_image_rect :: (graphics: Gdiplus_Graphics, image: Gdiplus_Image, at: Wide.f32x2, size: Wide.f32x2) {
+    GdipDrawImageRect(graphics, image, at[0], at[1], size[0], size[1])
+}
+
+gdip_draw_image_points :: (graphics: Gdiplus_Graphics, image: Gdiplus_Image, corners: [3] Point_F) {
+    GdipDrawImagePoints(graphics, image, corners.data, 3)
+}
+
+// GDI+'s PNG encoder: {557CF406-1A04-11D3-9A73-0000F81EF32E}.
+PNG_ENCODER :: GUID⟨0x557C_F406, 0x1A04, 0x11D3, ⟦0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E⟧⟩
+
+gdip_save_png :: (size: Wide.i32x2, pixels: ^u32, path: string) [gdiplus_error: Gdiplus_Status] {
+    *bitmap: Gdiplus_Image
+    status := GdipCreateBitmapFromScan0(size[0], size[1], size[0] * 4, PixelFormat32bppRGB, ^u8'pixels, ^bitmap)
+    if status != .OK then fail: gdiplus_error = status
+
+    defer GdipDisposeImage(bitmap)
+    with scratch.rewind() {
+        name := `scratch wide_text(path)
+        *encoder := PNG_ENCODER
+        saved := GdipSaveImageToFile(bitmap, name.data, ^encoder, null)
+        if saved != .OK then fail: gdiplus_error = saved
+    }
+}
+
+////////////////////////////////
+// The tray
+
+shell_notify_icon :: (command: Notify_Icon_Command, data: Notify_Icon_Data) [os_error: Windows_Error] {
+    *raw: NOTIFYICONDATAW
+    raw.cbSize = DWORD'#size_of(NOTIFYICONDATAW)
+    raw.hWnd = data.window
+    raw.uID = data.id
+    raw.uFlags = data.flags
+    raw.uCallbackMessage = data.callback_message
+    raw.hIcon = data.icon
+    fill_wide(data.tip, raw.szTip)
+    fill_wide(data.info, raw.szInfo)
+    fill_wide(data.info_title, raw.szInfoTitle)
+    raw.dwInfoFlags = u32'data.info_icon
+    if !Shell_NotifyIconW(command, ^raw) {
+        // Shell_NotifyIconW doesn't always set an error: then the taskbar
+        // isn't there to take the icon.
+        *code := GetLastError()
+        if code == .SUCCESS then code = .NOT_READY
+        fail: os_error = code
+    }
+}
+
+////////////////////////////////
+// Errors
+
+error_message :: (code: Windows_Error -> message: string) {
+    *buffer: [512] WCHAR
+    n := FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, null, DWORD'code, 0, ^buffer[0], DWORD'buffer.count, null)
+    *count := i64'n
+    while count > 0 and (buffer[count - 1] == 13 or buffer[count - 1] == 10) { count -= 1 }
+    if count == 0 then return "no description of this error"
+
+    return Unicode.to_utf8(buffer[:count])
+}
+
+////////////////////////////////
+// Random bytes
+
+BCRYPT_USE_SYSTEM_PREFERRED_RNG : u32 : 0x2
+
+random_bytes :: (buffer: [] *u8) [nt_error: Nt_Status] {
+    // (a call takes at most 4 GB less one: a bigger buffer in pieces)
+    *done: i64 = 0
+    while done < buffer.count {
+        piece := if buffer.count - done > 0x7FFF_FFFF then 0x7FFF_FFFF else buffer.count - done
+        status := BCryptGenRandom(null, ^buffer[done], u32'piece, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        if status != .SUCCESS then fail: nt_error = status
+
+        done += piece
+    }
+}
+
+////////////////////////////////
+// Certificates
+
+trusted_roots :: (-> certificates: [] [] u8) [os_error: Windows_Error] {
+    store := CertOpenSystemStoreW(0, wide_text("ROOT").data)
+    if store == null then fail: os_error = GetLastError()
+
+    defer _ := CertCloseStore(store, 0)
+    *found: [..] [] u8
+    *context: ^CERT_CONTEXT = null
+    loop {
+        // (it releases the one before)
+        context = CertEnumCertificatesInStore(store, context)
+        if context == null then break
+
+        if !trusted_for_servers(context) then continue
+
+        *der: [i64'context.cbCertEncoded] u8 in #arena
+        for b, i: view_from(context.pbCertEncoded, i64'context.cbCertEncoded) { der[i] = b }
+        found.add(der)
+    }
+
+    return found
+}
+
+// serverAuth, the use a server's certificate needs.
+SERVER_AUTH :: "1.3.6.1.5.5.7.3.1"
+CRYPT_E_NOT_FOUND : u32 : 0x8009_2004
+
+// Whether a certificate's trusted to say who servers are: serverAuth among
+// its uses, or it has no list of them (which is any use; an empty list, with
+// no such error, is none).
+trusted_for_servers :: (context: ^CERT_CONTEXT -> bool) {
+    with scratch.rewind()
+
+    *size: u32 = 0
+    if !CertGetEnhancedKeyUsage(context, 0, null, ^size)
+        return false
+
+    *memory: [i64'size / 8 + 1] u64 in scratch
+    usage := ^CTL_USAGE''memory.data
+    if !CertGetEnhancedKeyUsage(context, 0, usage, ^size)
+        return false
+
+    if usage.cUsageIdentifier == 0
+        return u32'GetLastError() == CRYPT_E_NOT_FOUND
+
+    for k: 0 < i64'usage.cUsageIdentifier {
+        name := (usage.rgpszUsageIdentifier ++ k)^
+        *count: i64 = 0
+        while (name ++ count)^ != 0 { count += 1 }
+        if string'view_from(name, count) == SERVER_AUTH
+            return true
+    }
+
+    return false
+}
+
+////////////////////////////////
+// The clipboard
+
+// OpenClipboard, tried for a while (another program, a clipboard manager
+// say, may hold it for a moment).
+open_clipboard :: (owner: Window_Handle) [os_error: Windows_Error] {
+    *tries := 0
+    while !OpenClipboard(owner) {
+        tries += 1
+        if tries >= 10 then fail: os_error = GetLastError()
+
+        Sleep(10)
+    }
+}
+
+clipboard_text :: (owner: Window_Handle -> text: string) [absent, os_error: Windows_Error] {
+    text = ""
+    if !IsClipboardFormatAvailable(CF_UNICODETEXT) then fail: absent
+
+    if open_clipboard(owner) is os_error
+        fail: os_error
+
+    defer { _ := CloseClipboard() }
+    data := GetClipboardData(CF_UNICODETEXT)
+    if data == null then fail: absent
+
+    units := ^u16'GlobalLock(data)
+    if units == null then fail: os_error = GetLastError()
+
+    defer { _ := GlobalUnlock(data) }
+
+    // (to its ending 0, within its block)
+    most := i64'(GlobalSize(data) / 2)
+    *count: i64 = 0
+    while count < most and (units ++ count)^ != 0 { count += 1 }
+
+    // (copied out first, into an arena of its own: the caller's may be scratch)
+    *work := arena(reserve_size: u64'count * 2 + 4096)
+    *copy: [count] u16 in work
+    for i: 0 < count { copy[i] = (units ++ i)^ }
+    text = Unicode.to_utf8(copy)
+}
+
+set_clipboard_text :: (owner: Window_Handle, text: string) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide := `scratch wide_text(text)
+
+    // (the clipboard owns the memory once SetClipboardData takes it)
+    memory := GlobalAlloc(.GMEM_MOVEABLE, u64'wide.count * 2)
+    if memory == null then fail: os_error = GetLastError()
+
+    units := ^u16'GlobalLock(memory)
+    if units == null {
+        error := GetLastError()
+        _ := GlobalFree(memory)
+        fail: os_error = error
+    }
+
+    for u, i: wide { (units ++ i)^ = u }
+    _ := GlobalUnlock(memory)
+    if open_clipboard(owner) is os_error {
+        _ := GlobalFree(memory)
+        fail: os_error
+    }
+
+    defer { _ := CloseClipboard() }
+    if !EmptyClipboard() {
+        error := GetLastError()
+        _ := GlobalFree(memory)
+        fail: os_error = error
+    }
+
+    if SetClipboardData(CF_UNICODETEXT, memory) == null {
+        error := GetLastError()
+        _ := GlobalFree(memory)
+        fail: os_error = error
+    }
+}
+
+clipboard_format :: (name: string -> format: u32) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    format = RegisterClipboardFormatW(`scratch wide_text(name).data)
+    if format == 0 then fail: os_error = GetLastError()
+}
+
+clipboard_sequence :: (-> u32) {
+    return GetClipboardSequenceNumber()
+}
+
+clipboard_data :: (owner: Window_Handle, format: u32 -> bytes: [] u8) [absent, os_error: Windows_Error] {
+    bytes = ⟨⟩
+    if !IsClipboardFormatAvailable(format) then fail: absent
+
+    if open_clipboard(owner) is os_error
+        fail: os_error
+
+    defer { _ := CloseClipboard() }
+    data := GetClipboardData(format)
+    if data == null then fail: absent
+
+    held := ^u8'GlobalLock(data)
+    if held == null then fail: os_error = GetLastError()
+
+    defer { _ := GlobalUnlock(data) }
+    count := i64'GlobalSize(data)
+    *copy: [count] u8 in #arena
+    for i: 0 < count { copy[i] = (held ++ i)^ }
+    bytes = copy
+}
+
+set_clipboard_data :: (owner: Window_Handle, items: [] Clipboard_Item) [os_error: Windows_Error] {
+    if open_clipboard(owner) is os_error
+        fail: os_error
+
+    defer { _ := CloseClipboard() }
+    if !EmptyClipboard() then fail: os_error = GetLastError()
+
+    for item: items {
+        // (the clipboard owns the memory once SetClipboardData takes it)
+        size := if item.bytes.count > 0 then item.bytes.count else 1
+        memory := GlobalAlloc(.GMEM_MOVEABLE, u64'size)
+        if memory == null then fail: os_error = GetLastError()
+
+        held := ^u8'GlobalLock(memory)
+        if held == null {
+            error := GetLastError()
+            _ := GlobalFree(memory)
+            fail: os_error = error
+        }
+
+        for b, i: item.bytes { (held ++ i)^ = b }
+        _ := GlobalUnlock(memory)
+        if SetClipboardData(item.format, memory) == null {
+            error := GetLastError()
+            _ := GlobalFree(memory)
+            fail: os_error = error
+        }
+    }
+}
+
+////////////////////////////////
+// Fibers and timers
+
+convert_thread_to_fiber :: (-> fiber: Fiber_Handle) [os_error: Windows_Error] {
+    fiber = ConvertThreadToFiber(null)
+    if fiber == null then fail: os_error = GetLastError()
+}
+
+create_fiber :: (start: Fiber_Start, parameter: ^void, stack_size: u64 = 0 -> fiber: Fiber_Handle) [os_error: Windows_Error] {
+    // (CreateFiber's one size is what's committed at once, all of it)
+    fiber = CreateFiberEx(0, stack_size, 0, start, parameter)
+    if fiber == null then fail: os_error = GetLastError()
+}
+
+switch_to_fiber :: (fiber: Fiber_Handle) {
+    SwitchToFiber(fiber)
+}
+
+convert_fiber_to_thread :: () [os_error: Windows_Error] {
+    if !ConvertFiberToThread() then fail: os_error = GetLastError()
+}
+
+set_timer :: (window: Window_Handle, id: u64, milliseconds: u32) [os_error: Windows_Error] {
+    if SetTimer(window, id, milliseconds, null) == 0
+        fail: os_error = GetLastError()
+}
+
+kill_timer :: (window: Window_Handle, id: u64) {
+    _ := KillTimer(window, id)
+}
+
+////////////////////////////////
+// COM
+
+// IUnknown's ID: {00000000-0000-0000-C000-000000000046}.
+iid_of :: (object: Unknown -> Guid) {
+    return ⟨0, 0, 0, ⟦0xC0, 0, 0, 0, 0, 0, 0, 0x46⟧⟩
+}
+
+// The object's table of methods: IUnknown's three first in every one.
+com_methods :: (object: ^void -> ^[3] ^void) {
+    return (^^[3] ^void'object)^
+}
+
+query :: (object: $T, $U: Type -> other: U) [com_error: HRESULT] {
+    *iid := iid_of(U'null)
+    *out: ^void = null
+    query_interface := (^Com_Query_Interface'^com_methods(^void'object)^[0])^
+    hr := query_interface(^void'object, ^iid, ^out)
+    if hr < 0 then fail: com_error = hr
+
+    other = U'out
+}
+
+release :: (object: Unknown -> count: u32) {
+    release_it := (^Com_Release'^com_methods(object)^[2])^
+    count = release_it(object)
+}
+
+////////////////////////////////
+// The processors
+
+active_processor_count :: (-> count: u32) {
+    count = GetActiveProcessorCount(0xFFFF) // ALL_PROCESSOR_GROUPS
+    if count == 0 then count = 1
+}
+
+////////////////////////////////
+// An executable's resources
+
+begin_update_resource :: (path: string, delete_existing: bool = false -> update: Resource_Update) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide_path := `scratch wide_text(path)
+
+    // (null on failing)
+    update = Resource_Update'BeginUpdateResourceW(wide_path.data, BOOL'delete_existing)
+    if update == null then fail: os_error = GetLastError()
+}
+
+update_resource :: (update: Resource_Update, type: Resource_Type, id: u16, data: [] u8, language: u16 = 0) [os_error: Windows_Error] {
+    // (MAKEINTRESOURCE: a number where a name's pointer goes)
+    type_name := PWSTR'u64'type
+    id_name := PWSTR'u64'id
+    contents: ^void = if data.count > 0 then ^void'data.data else null
+    if !UpdateResourceW(HANDLE'update, type_name, id_name, language, contents, u32'data.count)
+        fail: os_error = GetLastError()
+}
+
+end_update_resource :: (update: Resource_Update, discard: bool = false) [os_error: Windows_Error] {
+    if !EndUpdateResourceW(HANDLE'update, BOOL'discard)
+        fail: os_error = GetLastError()
+}
+
+////////////////////////////////
+// Changes in a folder
+
+find_first_change_notification :: (folder: string, subtree: bool, changes: File_Notify_Change -> watch: Change_Handle) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    wide_folder := `scratch wide_text(folder)
+    made := FindFirstChangeNotificationW(wide_folder.data, BOOL'subtree, changes)
+
+    // (INVALID_HANDLE_VALUE on failing)
+    if File_Handle'made == INVALID_HANDLE_VALUE
+        fail: os_error = GetLastError()
+
+    watch = Change_Handle'made
+}
+
+find_next_change_notification :: (watch: Change_Handle) [os_error: Windows_Error] {
+    if !FindNextChangeNotification(HANDLE'watch)
+        fail: os_error = GetLastError()
+}
+
+find_close_change_notification :: (watch: Change_Handle) {
+    _ := FindCloseChangeNotification(HANDLE'watch)
+}
+
+read_directory_changes :: (folder: File_Handle, buffer: [] *u32, subtree: bool, changes: File_Notify_Change, overlapped: ^Overlapped) [os_error: Windows_Error] {
+    ResetEvent(overlapped.event)
+    if !ReadDirectoryChangesW(folder, buffer.data, u32'(buffer.count * 4), BOOL'subtree, changes, null, overlapped, null) {
+        code := GetLastError()
+        if code != .IO_PENDING then fail: os_error = code
+    }
+}
+
+directory_changes :: (buffer: [] u32, bytes: i64 -> changes: [] Directory_Change) {
+    // Each a FILE_NOTIFY_INFORMATION: how far on the next one is (0: none),
+    // its action, its name's bytes, then its name, in UTF-16.
+    *list: [..] Directory_Change
+    *at := 0
+    while at * 4 < bytes {
+        next := buffer[at]
+        units := [] u16''buffer[at + 3:]
+        list.add(⟨Unicode.to_utf8(units[:i64'buffer[at + 2] / 2]), File_Action'buffer[at + 1]⟩)
+        if next == 0 then break
+
+        at += i64'next / 4
+    }
+
+    changes = list
+}
+
+cancel_io :: (file: File_Handle, overlapped: ^Overlapped) {
+    _ := CancelIoEx(file, overlapped)
+}
+
+set_thread_execution_state :: (flags: Execution_State -> previous: Execution_State) {
+    previous = SetThreadExecutionState(flags)
+}
+
+////////////////////////////////
+// Raw input, and HID reports
+
+register_raw_input_devices :: (devices: [] Raw_Input_Device) [os_error: Windows_Error] {
+    if !RegisterRawInputDevices(^Raw_Input_Device'devices.data, u32'devices.count, u32'#size_of(Raw_Input_Device))
+        fail: os_error = GetLastError()
+}
+
+raw_input :: (input: Raw_Input_Handle -> header: Raw_Input_Header, data: [] u8) [os_error: Windows_Error] {
+    header = ⟨⟩
+    data = ⟨⟩
+    header_size := u32'#size_of(Raw_Input_Header)
+
+    // (its size first, then it)
+    *size: u32 = 0
+    if GetRawInputData(input, RID_INPUT, null, ^size, header_size) == 0xFFFF_FFFF
+        fail: os_error = GetLastError()
+
+    if size < header_size then return
+
+    *bytes: [size] u8 in #arena
+    *got := size
+    if GetRawInputData(input, RID_INPUT, ^void'bytes.data, ^got, header_size) == 0xFFFF_FFFF
+        fail: os_error = GetLastError()
+
+    header = (^Raw_Input_Header'bytes.data)^
+    end := if got > header_size then got else header_size
+    data = bytes[header_size:end]
+}
+
+hid_reports :: (data: [] u8 -> reports: [] [] u8) {
+    if data.count < 8 then return ⟨⟩
+
+    size := i64'(^u32'data.data)^
+    count := i64'(^u32'(data.data + 4))^
+    if size <= 0 or count <= 0
+        return ⟨⟩
+
+    fits := (data.count - 8) / size
+    kept := if count < fits then count else fits
+    *made: [kept] [] u8 in #arena
+    for *r, i: made { r = data[8 + i * size:8 + (i + 1) * size] }
+
+    return made
+}
+
+raw_input_preparsed_data :: (device: Raw_Device_Handle -> preparsed: [] u8) [os_error: Windows_Error] {
+    preparsed = ⟨⟩
+    *size: u32 = 0
+    if GetRawInputDeviceInfoW(device, RIDI_PREPARSEDDATA, null, ^size) == 0xFFFF_FFFF
+        fail: os_error = GetLastError()
+
+    if size == 0 then return
+
+    *bytes: [size] u8 in #arena
+    *got := size
+    if GetRawInputDeviceInfoW(device, RIDI_PREPARSEDDATA, ^void'bytes.data, ^got) == 0xFFFF_FFFF
+        fail: os_error = GetLastError()
+
+    preparsed = bytes
+}
+
+hid_caps :: (preparsed: [] u8 -> caps: Hid_Caps) [hid_error: Nt_Status] {
+    *made: Hid_Caps
+    status := HidP_GetCaps(^void'preparsed.data, ^made)
+    if i32'status != HIDP_STATUS_SUCCESS
+        fail: hid_error = status
+
+    caps = made
+}
+
+hid_value_caps :: (report_type: Hid_Report_Type, preparsed: [] u8 -> caps: [] Hid_Value_Caps) [hid_error: Nt_Status] {
+    caps = ⟨⟩
+    all := { if c := hid_caps(preparsed) { c }
+        else if hid_error { fail: hid_error } }
+
+    count := if report_type is {
+        case .INPUT: all.number_input_value_caps
+        case .OUTPUT: all.number_output_value_caps
+        case .FEATURE: all.number_feature_value_caps
+    }
+
+    if count == 0 then return
+
+    *made: [count] Hid_Value_Caps in #arena
+    *length := u16'count
+    status := HidP_GetValueCaps(report_type, ^Hid_Value_Caps'made.data, ^length, ^void'preparsed.data)
+    if i32'status != HIDP_STATUS_SUCCESS
+        fail: hid_error = status
+
+    caps = made[:length]
+}
+
+hid_usage_value :: (report_type: Hid_Report_Type, usage_page: u16, link_collection: u16, usage: u16, preparsed: [] u8, report: [] u8 -> value: u32) [hid_error: Nt_Status] {
+    *got: u32 = 0
+    status := HidP_GetUsageValue(report_type, usage_page, link_collection, usage, ^got, ^void'preparsed.data, ^u8'report.data, u32'report.count)
+    if i32'status != HIDP_STATUS_SUCCESS
+        fail: hid_error = status
+
+    value = got
+}
+
+hid_usages :: (report_type: Hid_Report_Type, usage_page: u16, link_collection: u16, preparsed: [] u8, report: [] u8 -> usages: [] u16) [hid_error: Nt_Status] {
+    *made: [32] u16 in #arena
+    *length: u32 = 32
+    status := HidP_GetUsages(report_type, usage_page, link_collection, ^u16'made.data, ^length, ^void'preparsed.data, ^u8'report.data, u32'report.count)
+    if i32'status != HIDP_STATUS_SUCCESS
+        fail: hid_error = status
+
+    kept := if length < 32 then i64'length else 32
+    usages = made[:kept]
+}
+
+////////////////////////////////
+// Added by tools/win32/win32.rain add: drafts, to check.
+
+pointer_info :: (id: u32 -> info: Pointer_Info) [os_error: Windows_Error] {
+    *info_out: Pointer_Info
+    if !GetPointerInfo(id, ^Pointer_Info'^info_out)
+        fail: os_error = GetLastError()
+
+    info = info_out
+}
+
+set_window_feedback :: (window: Window_Handle, feedback: Feedback_Type, enabled: bool -> applied: bool) {
+    *setting: BOOL = if enabled then 1 else 0
+    applied = bool'SetWindowFeedbackSetting(window, feedback, 0, u32'#size_of(BOOL), ^void'^setting)
+}
+
+create_menu :: (-> menu: Menu_Handle) [os_error: Windows_Error] {
+    menu = CreateMenu()
+    if menu == null then fail: os_error = GetLastError()
+}
+
+set_menu :: (window: Window_Handle, menu: Menu_Handle) [os_error: Windows_Error] {
+    if !SetMenu(window, menu) then fail: os_error = GetLastError()
+}
+
+draw_menu_bar :: (window: Window_Handle) [os_error: Windows_Error] {
+    if !DrawMenuBar(window) then fail: os_error = GetLastError()
+}
+
+////////////////////////////////
+// The file dialog
+
+// From Microsoft's metadata (tools/win32's show): the dialogs' classes,
+// their interfaces, and IShellItem's.
+CLSID_FILE_OPEN_DIALOG :: Guid⟨0xDC1C_5A9C, 0xE88A, 0x4DDE, ⟦0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7⟧⟩
+IID_FILE_OPEN_DIALOG :: Guid⟨0xD57C_7288, 0xD4AD, 0x4768, ⟦0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60⟧⟩
+CLSID_FILE_SAVE_DIALOG :: Guid⟨0xC0B4_E2F3, 0xBA21, 0x4773, ⟦0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B⟧⟩
+IID_FILE_SAVE_DIALOG :: Guid⟨0x84BC_CD23, 0x5FDE, 0x4CDB, ⟦0xAE, 0xA4, 0xAF, 0x64, 0xB8, 0x3D, 0x78, 0xAB⟧⟩
+IID_SHELL_ITEM :: Guid⟨0x4382_6D1E, 0xE718, 0x42EE, ⟦0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE⟧⟩
+
+// IFileDialog's options (FOS_*).
+FOS_OVERWRITEPROMPT :: u32'0x0002
+FOS_NOCHANGEDIR :: u32'0x0008
+FOS_PICKFOLDERS :: u32'0x0020
+FOS_FORCEFILESYSTEM :: u32'0x0040
+FOS_PATHMUSTEXIST :: u32'0x0800
+FOS_FILEMUSTEXIST :: u32'0x1000
+
+SIGDN_FILESYSPATH :: u32'0x8005_8000 // IShellItem's name as a path
+HRESULT_CANCELLED :: HRESULT'(0x8007_04C7 - 0x1_0000_0000) // HRESULT_FROM_WIN32(ERROR_CANCELLED): the dialog closed without a choice
+RPC_E_CHANGED_MODE :: HRESULT'(0x8001_0106 - 0x1_0000_0000) // CoInitializeEx: the thread's COM was begun multithreaded already
+COINIT_APARTMENTTHREADED :: u32'0x2
+COINIT_DISABLE_OLE1DDE :: u32'0x4
+COINIT_MULTITHREADED :: u32'0x0
+
+begin_com :: (apartment := false) [com_error: HRESULT] {
+    model := if apartment then COINIT_APARTMENTTHREADED else COINIT_MULTITHREADED
+    begun := CoInitializeEx(null, model | COINIT_DISABLE_OLE1DDE)
+    if begun < 0 and begun != RPC_E_CHANGED_MODE
+        fail: com_error = begun
+}
+
+free_com_memory :: (memory: ^void) { CoTaskMemFree(memory) }
+
+create_instance :: (class_id: Guid, $U: Type -> object: U) [com_error: HRESULT] {
+    *class := class_id
+    *iid := iid_of(U'null)
+    *out: ^void = null
+    hr := CoCreateInstance(^class, null, CLSCTX_INPROC_SERVER, ^iid, ^out)
+    if hr < 0 then fail: com_error = hr
+
+    object = U'out
+}
+
+CLSCTX_INPROC_SERVER :: u32'0x1
+
+create_memory_stream :: (bytes: [] u8 = ⟨⟩ -> stream: Stream) [com_error: HRESULT] {
+    stream = null
+    if bytes.count > 0xFFFF_FFFF then fail: com_error = E_INVALIDARG
+
+    made := SHCreateMemStream(if bytes.count == 0 then null else bytes.data, UINT'bytes.count)
+    if made == null then fail: com_error = E_OUTOFMEMORY
+
+    stream = Stream'made
+}
+
+// IStream's and ISequentialStream's methods at their places in its vtable.
+STREAM_READ :: 3
+STREAM_SEEK :: 5
+
+seek :: (stream: Stream, offset: i64, origin: Seek_Origin -> position: u64) [com_error: HRESULT] {
+    *moved_to: u64 = 0
+    call := (^Stream_Seek'com_method(stream, STREAM_SEEK))^
+    hr := call(stream, offset, u32'origin, ^moved_to)
+    if hr < 0 then fail: com_error = hr
+
+    position = moved_to
+}
+
+read_stream :: (stream: Stream, buffer: [] *u8 -> count: i64) [com_error: HRESULT] {
+    count = 0
+    if buffer.count > 0xFFFF_FFFF then fail: com_error = E_INVALIDARG
+
+    *got: u32 = 0
+    call := (^Sequential_Stream_Read'com_method(stream, STREAM_READ))^
+    hr := call(stream, ^void'buffer.data, u32'buffer.count, ^got)
+    if hr < 0 then fail: com_error = hr
+
+    count = i64'got
+}
+
+text_of :: (wide: ^u16 -> text: string) {
+    text = ""
+    if wide == null then return
+
+    *count: i64 = 0
+    while (wide ++ count)^ != 0 { count += 1 }
+    text = Unicode.to_utf8(view_from(wide, count))
+}
+
+// IFileDialog's methods (and IFileOpenDialog's and IFileSaveDialog's
+// alike, as far as they're used), at their places in its vtable.
+FILE_DIALOG_SHOW :: 3
+FILE_DIALOG_SET_FILE_TYPES :: 4
+FILE_DIALOG_SET_OPTIONS :: 9
+FILE_DIALOG_GET_OPTIONS :: 10
+FILE_DIALOG_SET_FOLDER :: 12
+FILE_DIALOG_SET_FILE_NAME :: 15
+FILE_DIALOG_SET_TITLE :: 17
+FILE_DIALOG_GET_RESULT :: 20
+FILE_DIALOG_SET_DEFAULT_EXTENSION :: 22
+SHELL_ITEM_GET_DISPLAY_NAME :: 5
+
+// Where a COM object's method at a place in its vtable is: cast to a
+// pointer to its signature, then read (as release reads Release).
+com_method :: (object: ^void, place: i64 -> ^^void) {
+    table := (^^[32] ^void'object)^
+    return ^table^[place]
+}
+
+choose_file :: (owner: Window_Handle, dialog: File_Dialog -> path: string) [cancelled, com_error: HRESULT] {
+    path = ""
+
+    // (its own arena for what it makes for itself: the caller's may be scratch)
+    *work := arena(reserve_size: 1024 * 1024)
+    begun := CoInitializeEx(null, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    if begun < 0 and begun != RPC_E_CHANGED_MODE
+        fail: com_error = begun
+
+    *class := if dialog.save then CLSID_FILE_SAVE_DIALOG else CLSID_FILE_OPEN_DIALOG
+    *interface := if dialog.save then IID_FILE_SAVE_DIALOG else IID_FILE_OPEN_DIALOG
+    *object: ^void = null
+    made := CoCreateInstance(^class, null, CLSCTX_INPROC_SERVER, ^interface, ^object)
+    if made < 0 then fail: com_error = made
+
+    defer { _ := release(Unknown'object) }
+
+    // Its options: a file system's path, the program's folder left as it
+    // was; a save asks before writing over a file, an open takes only one
+    // that's there; or a folder.
+    *options: u32 = 0
+    get_options := (^File_Dialog_Get_Options'com_method(object, FILE_DIALOG_GET_OPTIONS))^
+    if get_options(object, ^options) < 0 then options = 0
+    options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR
+    if dialog.choose_folder {
+        options |= FOS_PICKFOLDERS | FOS_PATHMUSTEXIST
+    }
+    else if dialog.save {
+        options |= FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST
+    }
+    else {
+        options |= FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST
+    }
+
+    set_options := (^File_Dialog_Set_Options'com_method(object, FILE_DIALOG_SET_OPTIONS))^
+    _ := set_options(object, options)
+    `work {
+        if dialog.filters.count > 0 and !dialog.choose_folder {
+            *specs: [dialog.filters.count] Comdlg_Filter_Spec in work
+            for f, i: dialog.filters { specs[i] = ⟨name: wide_text(f.name).data, spec: wide_text(f.patterns).data⟩ }
+            set_file_types := (^File_Dialog_Set_File_Types'com_method(object, FILE_DIALOG_SET_FILE_TYPES))^
+            _ := set_file_types(object, u32'specs.count, ^specs[0])
+        }
+
+        set_text :: (place: i64, text: string) {
+            with scratch.rewind()
+
+            if text == "" then return
+
+            call := (^File_Dialog_Set_Text'com_method(object, place))^
+            _ := call(object, (`scratch wide_text(text)).data)
+        }
+
+        set_text(FILE_DIALOG_SET_TITLE, dialog.title)
+        set_text(FILE_DIALOG_SET_FILE_NAME, dialog.file_name)
+        set_text(FILE_DIALOG_SET_DEFAULT_EXTENSION, dialog.default_extension)
+        if dialog.folder != "" {
+            *start: ^void = null
+            *shell_item := IID_SHELL_ITEM
+            if SHCreateItemFromParsingName(wide_text(dialog.folder).data, null, ^shell_item, ^start) >= 0 and start != null {
+                set_folder := (^File_Dialog_Set_Folder'com_method(object, FILE_DIALOG_SET_FOLDER))^
+                _ := set_folder(object, start)
+                _ := release(Unknown'start)
+            }
+        }
+    }
+
+    show := (^File_Dialog_Show'com_method(object, FILE_DIALOG_SHOW))^
+    shown := show(object, owner)
+    if shown == HRESULT_CANCELLED then fail: cancelled
+    if shown < 0 then fail: com_error = shown
+
+    // What was chosen, as a path.
+    *item: ^void = null
+    get_result := (^File_Dialog_Get_Result'com_method(object, FILE_DIALOG_GET_RESULT))^
+    got := get_result(object, ^item)
+    if got < 0 then fail: com_error = got
+
+    defer { _ := release(Unknown'item) }
+    *name: ^u16 = null
+    get_display_name := (^Shell_Item_Get_Display_Name'com_method(item, SHELL_ITEM_GET_DISPLAY_NAME))^
+    named := get_display_name(item, SIGDN_FILESYSPATH, ^name)
+    if named < 0 then fail: com_error = named
+
+    defer CoTaskMemFree(^void'name)
+    path = text_of(name)
+}
+
+file_types_changed :: () {
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null, null)
+}
+
+// The known folders' IDs (FOLDERID_*), by Known_Folder.
+KNOWN_FOLDER_IDS :: [Known_Folder] Guid⟦
+    DESKTOP: ⟨0xB4BF_CC3A, 0xDB2C, 0x424C, ⟦0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41⟧⟩,
+    START_MENU_PROGRAMS: ⟨0xA77F_5D77, 0x2E2B, 0x44C3, ⟦0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51⟧⟩,
+    USER_PROGRAMS: ⟨0x5CD7_AEE2, 0x2219, 0x4A67, ⟦0xB8, 0x5D, 0x6C, 0x9C, 0xE1, 0x56, 0x60, 0xCB⟧⟩,
+    LOCAL_APP_DATA: ⟨0xF1B3_2785, 0x6FBA, 0x4FCF, ⟦0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91⟧⟩,
+    ROAMING_APP_DATA: ⟨0x3EB6_85DB, 0x65F9, 0x4CF6, ⟦0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D⟧⟩,
+⟧
+
+known_folder :: (folder: Known_Folder -> path: string) [com_error: HRESULT] {
+    path = ""
+    *id := KNOWN_FOLDER_IDS[folder]
+    *name: ^u16 = null
+    found := SHGetKnownFolderPath(^id, KF_FLAG_CREATE, null, ^name)
+    if found < 0 then fail: com_error = found
+
+    defer CoTaskMemFree(^void'name)
+    path = text_of(name)
+}
+
+// The shell link's class, its IShellLinkW and the IPersistFile that saves it,
+// and their methods' places in their vtables.
+CLSID_SHELL_LINK :: Guid⟨0x0002_1401, 0x0000, 0x0000, ⟦0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46⟧⟩
+IID_SHELL_LINK_W :: Guid⟨0x0002_14F9, 0x0000, 0x0000, ⟦0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46⟧⟩
+IID_PERSIST_FILE :: Guid⟨0x0000_010B, 0x0000, 0x0000, ⟦0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46⟧⟩
+SHELL_LINK_SET_DESCRIPTION :: 7
+SHELL_LINK_SET_WORKING_DIRECTORY :: 9
+SHELL_LINK_SET_ARGUMENTS :: 11
+SHELL_LINK_SET_ICON_LOCATION :: 17
+SHELL_LINK_SET_PATH :: 20
+PERSIST_FILE_SAVE :: 6
+
+create_shortcut :: (link: string, target: string, arguments := "", folder := "", description := "", icon := "") [com_error: HRESULT] {
+    with scratch.rewind()
+
+    begun := CoInitializeEx(null, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    if begun < 0 and begun != RPC_E_CHANGED_MODE
+        fail: com_error = begun
+
+    *class := CLSID_SHELL_LINK
+    *interface := IID_SHELL_LINK_W
+    *object: ^void = null
+    made := CoCreateInstance(^class, null, CLSCTX_INPROC_SERVER, ^interface, ^object)
+    if made < 0 then fail: com_error = made
+
+    defer { _ := release(Unknown'object) }
+
+    // (each text the link's, at its method's place; none given, left as it is)
+    set_text :: (place: i64, text: string) [com_error: HRESULT] {
+        if text == "" then return
+
+        call := (^Shell_Link_Set_Text'com_method(object, place))^
+        set := call(object, (`scratch wide_text(text)).data)
+        if set < 0 then fail: com_error = set
+    }
+
+    if set_text(SHELL_LINK_SET_PATH, target) is com_error
+        fail: com_error
+
+    if set_text(SHELL_LINK_SET_ARGUMENTS, arguments) is com_error
+        fail: com_error
+
+    working := if folder != "" then folder else target_folder(target)
+    if set_text(SHELL_LINK_SET_WORKING_DIRECTORY, working) is com_error
+        fail: com_error
+
+    if set_text(SHELL_LINK_SET_DESCRIPTION, description) is com_error
+        fail: com_error
+
+    if icon != "" {
+        set_icon := (^Shell_Link_Set_Icon_Location'com_method(object, SHELL_LINK_SET_ICON_LOCATION))^
+        iconed := set_icon(object, (`scratch wide_text(icon)).data, 0)
+        if iconed < 0 then fail: com_error = iconed
+    }
+
+    // (saved by the same object's IPersistFile)
+    *persist_id := IID_PERSIST_FILE
+    *persist: ^void = null
+    query_interface := (^Com_Query_Interface'com_method(object, 0))^
+    asked := query_interface(object, ^persist_id, ^persist)
+    if asked < 0 then fail: com_error = asked
+
+    defer { _ := release(Unknown'persist) }
+    save := (^Persist_File_Save'com_method(persist, PERSIST_FILE_SAVE))^
+    saved := save(persist, (`scratch wide_text(link)).data, TRUE)
+    if saved < 0 then fail: com_error = saved
+}
+
+http_open :: (agent: string -> session: Http_Handle) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    session = WinHttpOpen((`scratch wide_text(agent)).data, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null, null, 0)
+    if session == null then fail: os_error = GetLastError()
+}
+
+http_connect :: (session: Http_Handle, host: string, port: u16 -> connection: Http_Handle) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    connection = WinHttpConnect(session, (`scratch wide_text(host)).data, port, 0)
+    if connection == null then fail: os_error = GetLastError()
+}
+
+http_open_request :: (connection: Http_Handle, verb: string, path: string, secure: bool, redirects := true -> request: Http_Handle) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    flags: u32 = if secure then WINHTTP_FLAG_SECURE else 0
+    request = WinHttpOpenRequest(connection, (`scratch wide_text(verb)).data, (`scratch wide_text(path)).data, null, null, null, flags)
+    if request == null then fail: os_error = GetLastError()
+
+    if !redirects {
+        *disabled := WINHTTP_DISABLE_REDIRECTS
+        if !WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, ^disabled, 4) {
+            code := GetLastError()
+            _ := WinHttpCloseHandle(request)
+            fail: os_error = code
+        }
+    }
+}
+
+http_send :: (request: Http_Handle, headers: [] string = ⟨⟩, body: [] u8 = ⟨⟩) [os_error: Windows_Error] {
+    with scratch.rewind()
+
+    // (the headers one block of UTF-16, each line ended by CR LF, all by a 0)
+    *lines: ^u16 = null
+    if headers.count > 0 {
+        *total: i64 = 1
+        for h: headers { total += h.utf16_count() + 2 }
+        *units: [total] u16 in scratch
+        *at: i64 = 0
+        for h: headers {
+            count := h.utf16_count()
+            h.write_utf16(units[at:at + count])
+            units[at + count] = 13
+            units[at + count + 1] = 10
+            at += count + 2
+        }
+
+        units[at] = 0
+        lines = units.data
+    }
+
+    all_headers: u32 = if lines != null then 0xFFFF_FFFF else 0 // (-1: up to its 0)
+    data: ^void = if body.count > 0 then ^void'body.data else null
+    if !WinHttpSendRequest(request, lines, all_headers, data, u32'body.count, u32'body.count, 0)
+        fail: os_error = GetLastError()
+
+    if !WinHttpReceiveResponse(request, null) then fail: os_error = GetLastError()
+}
+
+http_status :: (request: Http_Handle -> status: i32) [os_error: Windows_Error] {
+    *value: u32 = 0
+    *size: u32 = 4
+    if !WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null, ^value, ^size, null)
+        fail: os_error = GetLastError()
+
+    status = i32'value
+}
+
+http_content_length :: (request: Http_Handle -> length: i64) [absent, os_error: Windows_Error] {
+    *value: u64 = 0
+    *size: u32 = 8
+    if !WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64, null, ^value, ^size, null) {
+        code := GetLastError()
+        if code == .WINHTTP_HEADER_NOT_FOUND then fail: absent
+
+        fail: os_error = code
+    }
+
+    length = i64'value
+}
+
+http_location :: (request: Http_Handle -> location: string) [absent, os_error: Windows_Error] {
+    location = ""
+
+    // (asked first how many bytes it is, which fails with none to put it in)
+    *size: u32 = 0
+    if !WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, null, null, ^size, null) {
+        code := GetLastError()
+        if code == .WINHTTP_HEADER_NOT_FOUND then fail: absent
+        if code != .INSUFFICIENT_BUFFER then fail: os_error = code
+    }
+
+    *units: [i64'size / 2 + 1] u16 in scratch
+    if !WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, null, units.data, ^size, null)
+        fail: os_error = GetLastError()
+
+    location = Unicode.to_utf8(units[:i64'size / 2])
+}
+
+http_read :: (request: Http_Handle, buffer: [] *u8 -> count: i64) [os_error: Windows_Error] {
+    *read: u32 = 0
+    asked: u32 = if buffer.count > 0x7FFF_FFFF then 0x7FFF_FFFF else u32'buffer.count
+    if !WinHttpReadData(request, ^void'buffer.data, asked, ^read)
+        fail: os_error = GetLastError()
+
+    count = i64'read
+}
+
+http_close :: (handle: Http_Handle) {
+    if handle != null then _ := WinHttpCloseHandle(handle)
+}
+
+// The folder a path's file is in: what's before its last \ or / (and that too
+// for a drive's own folder, C:\, as C: is wherever that drive's current one
+// is); "" for a path with neither.
+target_folder :: (path: string -> folder: string) {
+    *end := path.count
+    while end > 0 and path[end - 1] != "\\" and path[end - 1] != "/" { end -= 1 }
+    if end == 0 then return ""
+
+    root := end == 1 or (end == 3 and path[1] == ":")
+
+    return path[:if root then end else end - 1]
+}
+
+// The input pane's runtime class, and its interfaces: IInputPaneInterop (the
+// class's factory, GetForWindow after IInspectable's three), IInputPane
+// (add_ and remove_Showing, add_ and remove_Hiding, then get_OccludedRect,
+// after IInspectable's) and IInputPane2 (TryShow and TryHide after them).
+INPUT_PANE_CLASS :: "Windows.UI.ViewManagement.InputPane"
+IID_INPUT_PANE_INTEROP :: Guid⟨0x75CF_2C57, 0x9195, 0x4931, ⟦0x83, 0x32, 0xF0, 0xB4, 0x09, 0xE9, 0x16, 0xAF⟧⟩
+IID_INPUT_PANE :: Guid⟨0x640A_DA70, 0x06F3, 0x4C87, ⟦0xA6, 0x78, 0x98, 0x29, 0xC9, 0x12, 0x7C, 0x28⟧⟩
+IID_INPUT_PANE_2 :: Guid⟨0x8A6B_3F26, 0x7090, 0x4793, ⟦0x94, 0x4C, 0xC3, 0xF2, 0xCD, 0xE2, 0x62, 0x76⟧⟩
+INPUT_PANE_INTEROP_GET_FOR_WINDOW :: 6
+INPUT_PANE_GET_OCCLUDED_RECT :: 10
+INPUT_PANE_TRY_SHOW :: 6
+INPUT_PANE_TRY_HIDE :: 7
+
+show_touch_keyboard :: (window: Window_Handle, show: bool -> showing: bool) [com_error: HRESULT] {
+    showing = false
+    *pane: ^void = null
+    if got := input_pane(window, IID_INPUT_PANE_2) is com_error
+        fail: com_error
+
+    pane = got
+    defer { _ := release(Unknown'pane) }
+    *answer: u8 = 0
+    place := if show then INPUT_PANE_TRY_SHOW else INPUT_PANE_TRY_HIDE
+    try := (^Input_Pane_Try'com_method(pane, place))^
+    tried := try(pane, ^answer)
+    if tried < 0 then fail: com_error = tried
+
+    showing = if show then answer != 0 else answer == 0
+}
+
+touch_keyboard_covers :: (window: Window_Handle -> covered: Touch_Keyboard_Rect) [com_error: HRESULT] {
+    covered = ⟨⟩
+    *pane: ^void = null
+    if got := input_pane(window, IID_INPUT_PANE) is com_error
+        fail: com_error
+
+    pane = got
+    defer { _ := release(Unknown'pane) }
+    get := (^Input_Pane_Get_Occluded_Rect'com_method(pane, INPUT_PANE_GET_OCCLUDED_RECT))^
+    asked := get(pane, ^covered)
+    if asked < 0 then fail: com_error = asked
+}
+
+// The window's InputPane, as the interface `iid` names (the caller's to
+// release), the thread's COM begun first if it isn't.
+input_pane :: (window: Window_Handle, iid: Guid -> pane: ^void) [com_error: HRESULT] {
+    with scratch.rewind()
+
+    pane = null
+    begun := CoInitializeEx(null, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    if begun < 0 and begun != RPC_E_CHANGED_MODE
+        fail: com_error = begun
+
+    name := wide_text(INPUT_PANE_CLASS)
+    *class: HSTRING = null
+    made := WindowsCreateString(name.data, u32'(name.count - 1), ^class)
+    if made < 0 then fail: com_error = made
+
+    defer { _ := WindowsDeleteString(class) }
+    *interop_iid := IID_INPUT_PANE_INTEROP
+    *interop: ^void = null
+    got := RoGetActivationFactory(class, ^interop_iid, ^interop)
+    if got < 0 then fail: com_error = got
+
+    defer { _ := release(Unknown'interop) }
+    *pane_iid := iid
+    *found_pane: ^void = null
+    get_for_window := (^Input_Pane_Interop_Get_For_Window'com_method(interop, INPUT_PANE_INTEROP_GET_FOR_WINDOW))^
+    found := get_for_window(interop, window, ^pane_iid, ^found_pane)
+    if found < 0 then fail: com_error = found
+
+    pane = found_pane
+}
+
+user_preferred_ui_languages :: (-> languages: [] string) [os_error: Windows_Error] {
+    languages = ⟨⟩
+    *count: u32
+    *length: u32
+
+    // The length first (in UTF-16 units, the list's last 0 too), then the list.
+    if !GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, ^count, null, ^length)
+        fail: os_error = GetLastError()
+
+    if length == 0 then return
+
+    *units: [length] u16 in scratch
+    if !GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, ^count, ^units[0], ^length)
+        fail: os_error = GetLastError()
+
+    *found: [..] string
+    *start: i64 = 0
+    for u, i: units {
+        if u == 0 {
+            if i > start then found.add(Unicode.to_utf8(units[start:i]))
+            start = i + 1
+        }
+    }
+
+    languages = found
+}
+
+user_default_locale_name :: (-> name: string) [os_error: Windows_Error] {
+    *units: [LOCALE_NAME_MAX_LENGTH] u16
+    length := GetUserDefaultLocaleName(^units[0], LOCALE_NAME_MAX_LENGTH)
+    if length == 0 then fail: os_error = GetLastError()
+
+    name = Unicode.to_utf8(units[:length - 1])
+}
+
+window_from_point :: (at: Wide.i32x2 -> Window_Handle) {
+    return WindowFromPoint(⟨at[0], at[1]⟩)
+}
+
+message_from_touch_or_pen :: (-> bool) {
+    return (u64'GetMessageExtraInfo() & 0xFFFF_FF00) == MI_WP_SIGNATURE
+}
+
+display_rotation :: (-> degrees: i32, width: i32, height: i32) [os_error: Windows_Error] {
+    degrees = 0
+    width = 0
+    height = 0
+    *mode: Devmodew
+    mode.size = u16'#size_of(Devmodew)
+
+    // (the primary display's: no device named)
+    if !EnumDisplaySettingsW(null, .CURRENT_SETTINGS, ^mode)
+        fail: os_error = GetLastError()
+
+    turn := u32'mode.display_orientation
+    degrees = i32'(turn * 90)
+    width = i32'mode.pels_width
+    height = i32'mode.pels_height
+}
+
+create_file_mapping :: (file: File_Handle, protect: Page_Protection = .READONLY -> mapping: File_Handle) [os_error: Windows_Error] {
+    // (the whole file, unnamed, its handle not inherited)
+    mapping = CreateFileMappingW(file, null, protect, 0, 0, null)
+    if mapping == null then fail: os_error = GetLastError()
+}
+
+map_view_of_file :: (mapping: File_Handle, access: File_Map = .READ, offset: i64 = 0, size: i64 = 0 -> address: ^void) [os_error: Windows_Error] {
+    view := MapViewOfFile(mapping, access, u32'(u64'offset >> 32), u32'(u64'offset & 0xFFFF_FFFF), u64'size)
+    address = view.value
+    if address == null then fail: os_error = GetLastError()
+}
+
+unmap_view_of_file :: (address: ^void) [os_error: Windows_Error] {
+    if !UnmapViewOfFile(⟨address⟩)
+        fail: os_error = GetLastError()
+}
+
+start_winsock :: () [os_error: Windows_Error] {
+    *data: WSADATA
+    started := WSAStartup(0x0202, ^data)
+
+    // (WSAStartup gives its error, rather than setting WSAGetLastError's)
+    if started != 0 then fail: os_error = Windows_Error'u32'started
+}
+
+socket_addresses :: (host: string, port: u16 -> addresses: [] Socket_Address) [absent, os_error: Windows_Error] {
+    addresses = ⟨⟩
+
+    // (the temporaries in an arena of its own: the result is made after them,
+    // and the caller's arena may be scratch)
+    *work := arena()
+    *hints: ADDRINFOW
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = SOCK_STREAM
+    hints.ai_protocol = IPPROTO_TCP
+    *first: ^ADDRINFOW = null
+
+    // (GetAddrInfoW gives its error too)
+    found := GetAddrInfoW((`work wide_text(host)).data, (`work wide_text("«port»")).data, ^hints, ^first)
+    if found != 0 {
+        code := Windows_Error'u32'found
+        if code == .WSAHOST_NOT_FOUND or code == .WSANO_DATA
+            fail: absent
+
+        fail: os_error = code
+    }
+
+    defer FreeAddrInfoW(first)
+    *found_addresses: [..] Socket_Address in work
+    *at := first
+    while at != null {
+        entry := at^
+        if entry.ai_addr != null and entry.ai_addrlen <= 28 {
+            *address: Socket_Address
+            address.size = i32'entry.ai_addrlen
+            address.family = entry.ai_family
+            from := view_from(entry.ai_addr, i64'entry.ai_addrlen)
+            for b, i: from { address.bytes[i] = b }
+            `work found_addresses.add(address)
+        }
+
+        at = entry.ai_next
+    }
+
+    if found_addresses.count == 0 then fail: absent
+
+    *kept: [found_addresses.count] Socket_Address in #arena
+    for a, i: found_addresses { kept[i] = a }
+    addresses = kept
+}
+
+connect_socket :: (address: Socket_Address, milliseconds: i32 = 0 -> connected: Socket) [os_error: Windows_Error] {
+    connected = INVALID_SOCKET
+    made := socket(address.family, SOCK_STREAM, IPPROTO_TCP)
+    if made == INVALID_SOCKET then fail: os_error = WSAGetLastError()
+
+    // (a socket that doesn't wait, for a connect that's waited for here)
+    *waits: u32 = 1
+    if milliseconds > 0 then _ := ioctlsocket(made, FIONBIO, ^waits)
+    *bytes := address.bytes
+    *code := Windows_Error.SUCCESS
+    if connect(made, ^bytes[0], address.size) == SOCKET_ERROR then code = WSAGetLastError()
+    if code == .WSAEWOULDBLOCK {
+        code = .WSAETIMEDOUT
+        *entry: WSAPOLLFD = ⟨fd: made, events: POLLWRNORM⟩
+        if WSAPoll(^entry, 1, milliseconds) > 0 {
+            // (how it went)
+            *result: u32 = 0
+            *size: i32 = 4
+            code = if getsockopt(made, SOL_SOCKET, SO_ERROR, ^u8'^result, ^size) == SOCKET_ERROR then WSAGetLastError() else Windows_Error'result
+        }
+    }
+
+    if code != .SUCCESS {
+        _ := closesocket(made)
+        fail: os_error = code
+    }
+
+    waits = 0
+    if milliseconds > 0 then _ := ioctlsocket(made, FIONBIO, ^waits)
+
+    *on: i32 = 1
+    _ := setsockopt(made, IPPROTO_TCP, TCP_NODELAY, ^u8'^on, 4)
+    connected = made
+}
+
+set_socket_timeout :: (handle: Socket, milliseconds: i32) {
+    *most := milliseconds
+    _ := setsockopt(handle, SOL_SOCKET, SO_RCVTIMEO, ^u8'^most, 4)
+    _ := setsockopt(handle, SOL_SOCKET, SO_SNDTIMEO, ^u8'^most, 4)
+}
+
+listen_socket :: (address: Socket_Address -> listening: Socket, port: u16) [taken, os_error: Windows_Error] {
+    listening = INVALID_SOCKET
+    port = 0
+    made := socket(address.family, SOCK_STREAM, IPPROTO_TCP)
+    if made == INVALID_SOCKET then fail: os_error = WSAGetLastError()
+
+    *on: i32 = 1
+    _ := setsockopt(made, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, ^u8'^on, 4)
+    *bytes := address.bytes
+    if bind(made, ^bytes[0], address.size) == SOCKET_ERROR or listen(made, SOMAXCONN) == SOCKET_ERROR {
+        code := WSAGetLastError()
+        _ := closesocket(made)
+
+        // (listening on every address, then on one of them, is refused as
+        // WSAEACCES)
+        if code == .WSAEADDRINUSE or (code == .WSAEACCES and (address.bytes[2] != 0 or address.bytes[3] != 0))
+            fail: taken
+
+        fail: os_error = code
+    }
+
+    // (the port, in the network's order, after the family in either kind)
+    *bound: [28] u8
+    *size: i32 = 28
+    if getsockname(made, ^bound[0], ^size) == SOCKET_ERROR {
+        code := WSAGetLastError()
+        _ := closesocket(made)
+        fail: os_error = code
+    }
+
+    port = (u16'bound[2] << 8) | u16'bound[3]
+    listening = made
+}
+
+accept_socket :: (listening: Socket -> connected: Socket) [os_error: Windows_Error] {
+    connected = INVALID_SOCKET
+    made := accept(listening, null, null)
+    if made == INVALID_SOCKET then fail: os_error = WSAGetLastError()
+
+    *on: i32 = 1
+    _ := setsockopt(made, IPPROTO_TCP, TCP_NODELAY, ^u8'^on, 4)
+    connected = made
+}
+
+send_socket :: (to: Socket, bytes: [] u8 -> count: i64) [os_error: Windows_Error] {
+    count = 0
+    asked: i32 = if bytes.count > 0x4000_0000 then 0x4000_0000 else i32'bytes.count
+    sent := send(to, bytes.data, asked, 0)
+    if sent == SOCKET_ERROR then fail: os_error = WSAGetLastError()
+
+    count = i64'sent
+}
+
+receive_socket :: (from: Socket, buffer: [] *u8 -> count: i64) [os_error: Windows_Error] {
+    count = 0
+    asked: i32 = if buffer.count > 0x4000_0000 then 0x4000_0000 else i32'buffer.count
+    got := recv(from, buffer.data, asked, 0)
+    if got == SOCKET_ERROR then fail: os_error = WSAGetLastError()
+
+    count = i64'got
+}
+
+wait_socket :: (from: Socket, milliseconds: i32 -> ready: bool) [os_error: Windows_Error] {
+    ready = false
+    *entry: WSAPOLLFD = ⟨fd: from, events: POLLRDNORM⟩
+    count := WSAPoll(^entry, 1, milliseconds)
+    if count == SOCKET_ERROR then fail: os_error = WSAGetLastError()
+
+    ready = count > 0
+}
+
+close_socket :: (handle: Socket) {
+    if handle != INVALID_SOCKET then _ := closesocket(handle)
+}
+
+update_layered_window :: (window: Window_Handle, position: Wide.i32x2, size: Wide.i32x2, source: Device_Context, opacity: u8 = 255) [os_error: Windows_Error] {
+    *at := POINT⟨position[0], position[1]⟩
+    *extent := SIZE⟨size[0], size[1]⟩
+    *from: POINT
+    *blend := BLENDFUNCTION⟨BlendOp: AC_SRC_OVER, SourceConstantAlpha: opacity, AlphaFormat: AC_SRC_ALPHA⟩
+    if !UpdateLayeredWindow(window, null, ^at, ^extent, source, ^from, 0, ^blend, ULW_ALPHA)
+        fail: os_error = GetLastError()
+}

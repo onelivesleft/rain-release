@@ -1,0 +1,820 @@
+// KataGo: the Go engine's neural networks, read and evaluated in 'rain
+// (a port of lightvector's KataGo, 1.18), so a program plays and analyses
+// Go on every system rain builds for, the web too.
+//
+//     if network := KataGo.load_network(File.read_file("kata1-b18c384nbt.bin.gz")) { ... }
+//     else if bad_network { echo(bad_network) }
+//
+// A network is the file KataGo's training publishes (katagotraining.org):
+// a .bin.gz, .bin, .txt.gz or .txt, of any model version KataGo 1.18 reads
+// (3 to 17): residual, global pooling, nested bottleneck and transformer
+// blocks (attention with RoPE, SwiGLU feed-forward), and the SGF metadata
+// encoder of the human-style networks. Networks aren't in the repository:
+// `rain -run tools/katago/katago.rain` downloads the small ones the tests
+// use, and the strong ones, into modules/KataGo/networks/.
+//
+// The declarations in its module block are the interface.
+
+
+KataGo :: module {
+    #import Go
+    #import Random
+    #import Table
+    #import Time
+
+    // The newest model version read, KataGo 1.18's.
+    LATEST_VERSION :: 17
+
+    // The SGF metadata a human-style network takes (its encoder's inputs).
+    METADATA_INPUTS :: 192
+
+    // What a layer's outputs are put through.
+    Activation :: enum u8 { IDENTITY; RELU; MISH; SILU }
+
+    // A convolution: its weights are [size_y][size_x][inputs][outputs].
+    Convolution :: struct {
+        name: string
+        size_y: i64
+        size_x: i64
+        inputs: i64
+        outputs: i64
+        dilation_y: i64
+        dilation_x: i64
+        packed: [] f32 // the weights 16 outputs together, as the CPU's multiply reads them
+    }
+
+    // A batch norm, its mean, variance, scale and bias merged: x * scale +
+    // bias, a channel each.
+    Norm :: struct {
+        name: string
+        channels: i64
+        scale: [] f32
+        bias: [] f32
+    }
+
+    // A matrix multiplying a vector: its weights [inputs][outputs].
+    Matrix :: struct {
+        name: string
+        inputs: i64
+        outputs: i64
+        packed: [] f32 // the weights 16 outputs together, as the CPU's multiply reads them
+    }
+
+    // A value added to each channel.
+    Bias :: struct {
+        name: string
+        channels: i64
+        weights: [] f32
+    }
+
+    // The trunk's last norm, where it's an RMS norm: x / rms * gamma + beta,
+    // the rms of each place's channels (or, `spatial`, of every place's).
+    RMS_Norm :: struct {
+        name: string
+        channels: i64
+        epsilon: f32
+        spatial: bool
+        gamma: [] f32
+        beta: [] f32
+    }
+
+    // A transformer block's norm: x / rms * weight, each place's channels.
+    Transformer_Norm :: struct {
+        name: string
+        channels: i64
+        epsilon: f32
+        weight: [] f32
+    }
+
+    // Two convolutions, each after a norm and an activation, added to the
+    // trunk.
+    Ordinary_Block :: struct {
+        name: string
+        pre_norm: Norm
+        pre_activation: Activation
+        convolution: Convolution
+        mid_norm: Norm
+        mid_activation: Activation
+        final_convolution: Convolution
+    }
+
+    // An ordinary block whose first convolution's output is biased by what
+    // a second, pooled over the board, gives.
+    Pooling_Block :: struct {
+        name: string
+        pre_norm: Norm
+        pre_activation: Activation
+        convolution: Convolution
+        pool_convolution: Convolution
+        pool_norm: Norm
+        pool_activation: Activation
+        pool_to_bias: Matrix
+        mid_norm: Norm
+        mid_activation: Activation
+        final_convolution: Convolution
+    }
+
+    // Blocks of fewer channels between two 1x1 convolutions.
+    Nested_Block :: struct {
+        name: string
+        pre_norm: Norm
+        pre_activation: Activation
+        pre_convolution: Convolution
+        blocks: [] Block
+        post_norm: Norm
+        post_activation: Activation
+        post_convolution: Convolution
+    }
+
+    // How an attention block's queries and keys are turned by their places
+    // (RoPE): not at all, by frequencies the network learned, or by fixed
+    // ones from a theta.
+    Rope :: enum u8 { NONE; LEARNED; FIXED }
+
+    // Self-attention over the board's places, its keys and values shared by
+    // groups of heads, its queries and keys turned by RoPE.
+    Attention_Block :: struct {
+        name: string
+        heads: i64
+        key_value_heads: i64
+        query_head_size: i64
+        value_head_size: i64
+        norm: Transformer_Norm
+        query: Matrix
+        key: Matrix
+        value: Matrix
+        out: Matrix
+        rope: Rope
+        rope_frequencies: [] f32 // LEARNED's: [key_value_heads][pairs][x, y]
+        rope_theta: f32 // FIXED's
+    }
+
+    // Each place's channels through a layer of `hidden`, gated (SwiGLU).
+    Feed_Forward_Block :: struct {
+        name: string
+        channels: i64
+        hidden: i64
+        swiglu: bool
+        norm: Transformer_Norm
+        linear1: Matrix
+        gate: Matrix
+        linear2: Matrix
+    }
+
+    // A block of the trunk (or of a nested block), each added to what it's
+    // given.
+    Block :: union {
+        ordinary: Ordinary_Block
+        pooling: Pooling_Block
+        nested: Nested_Block
+        attention: Attention_Block
+        feed_forward: Feed_Forward_Block
+    }
+
+    // A human-style network's encoder of the SGF metadata (ranks, date,
+    // time controls) into a bias for the trunk.
+    Metadata_Encoder :: struct {
+        name: string
+        inputs: i64
+        first: Matrix
+        first_bias: Bias
+        first_activation: Activation
+        second: Matrix
+        second_bias: Bias
+        second_activation: Activation
+        third: Matrix
+    }
+
+    // The network's body: the inputs made `channels` a place (the global
+    // ones and the metadata added to each), its blocks, then a last norm and
+    // activation, which the heads read.
+    Trunk :: struct {
+        name: string
+        channels: i64
+        mid_channels: i64
+        regular_channels: i64
+        pool_channels: i64
+        initial_convolution: Convolution
+        initial_global: Matrix
+        metadata: Metadata_Encoder // its inputs 0 where there's none
+        blocks: [] Block
+        tip_rms: bool // whether its last norm is `tip_rms_norm`, not `tip_norm`
+        tip_norm: Norm
+        tip_rms_norm: RMS_Norm
+        tip_activation: Activation
+    }
+
+    // What gives each move's logit and passing's: a convolution of the trunk
+    // biased by the board's pooled channels, a channel an output.
+    Policy_Head :: struct {
+        name: string
+        outputs: i64 // channels: the policy, then the optimistic one, ...
+        p1_convolution: Convolution
+        g1_convolution: Convolution
+        g1_norm: Norm
+        g1_activation: Activation
+        pool_to_bias: Matrix
+        p1_norm: Norm
+        p1_activation: Activation
+        p2_convolution: Convolution
+        pool_to_pass: Matrix
+        pass_bias: Bias // these three from version 15
+        pass_activation: Activation
+        pool_to_pass2: Matrix
+    }
+
+    // What gives the win, loss and no result, the score's outputs (from the
+    // trunk pooled over the board), and each place's ownership.
+    Value_Head :: struct {
+        name: string
+        v1_convolution: Convolution
+        v1_norm: Norm
+        v1_activation: Activation
+        v2: Matrix
+        v2_bias: Bias
+        v2_activation: Activation
+        v3: Matrix // win, loss and no result
+        v3_bias: Bias
+        score: Matrix // score mean, its stdev, lead, time left, short-term errors
+        score_bias: Bias
+        ownership: Convolution
+    }
+
+    // What the outputs are multiplied by (a version 13 network on gives its
+    // own).
+    Post_Process :: struct {
+        temporal_difference_score: f64 = 20
+        score_mean: f64 = 20
+        score_stdev: f64 = 20
+        lead: f64 = 20
+        variance_time: f64 = 40
+        short_term_value_error: f64 = 0.25
+        short_term_score_error: f64 = 30
+    }
+
+    // A network as `load_network` reads it: the inputs it takes (by its
+    // version), its layers, and how many threads (or which GPU) evaluate it.
+    Network :: struct {
+        name: string
+        version: i64
+        spatial_inputs: i64
+        global_inputs: i64
+        metadata_inputs: i64
+        metadata_version: i64
+        pass_alive_as_if_suicide: bool // its pass-alive inputs as if suicide were legal
+        territory_excludes_atari: bool // territory scoring's next to atari isn't territory
+        post_process: Post_Process
+        trunk: Trunk
+        policy: Policy_Head
+        value: Value_Head
+        // how many threads an evaluation's larger layers are split among
+        // (`System.processor_count()`, say)
+        threads: i64 = 1
+        gpu: Handle(Gpu) // its GPU, on the thread `use_gpu` gave it one (⟨⟩: the CPU)
+    }
+
+    // The network a file holds (gzipped or not, its floats binary or text),
+    // in the current arena. It fails with `bad_network`, saying why, for a
+    // file that isn't a network, or is one of a version not read.
+    load_network :: (file: [] u8 -> network: Network) [bad_network: string] #pure
+
+    // The network's evaluations on the GPU from now on, Compute's backend's,
+    // which a program chooses (#import Compute(BACKEND: .GPU), the system's
+    // own, or a preset's Compute.BACKEND: .VULKAN): the same outputs as the
+    // CPU's, to about a float's precision, in a twelfth of the time or less.
+    // It fails with unsupported where there's none (BACKEND .NONE, the
+    // default; a browser without WebGPU), or `failed`, saying why. The
+    // device and its kernels are the thread's, made by its first use_gpu and
+    // shared by each network it's given; a network's weights are kept in an
+    // arena of the thread's own, for its life. So its evaluations are that
+    // thread's (any thread's, a program's own as well as the main one). Where
+    // the GPU fails (a buffer
+    // it can't make, outputs it can't read), that evaluation and every one
+    // after it are the CPU's.
+    use_gpu :: (network: *Network) [unsupported, failed: string]
+
+    // What a network is given: the places of a grid `x_size` by `y_size`,
+    // the board at its top left (all of it, or a smaller board's, the rest
+    // off the board: spatial input 0 is 1 on the board and 0 off it), and
+    // the position's global features.
+    Inputs :: struct {
+        x_size: i64
+        y_size: i64
+        spatial: [] f32 // [y][x][network.spatial_inputs]
+        global: [] f32 // network.global_inputs
+        metadata: [] f32 // a human-style network's network.metadata_inputs, its SGF metadata; empty for any other
+    }
+
+    // How a position's inputs are made beyond its board and history
+    // (KataGo's MiscNNInputParams).
+    Input_Options :: struct {
+        draw_equivalent_wins_for_white: f64 = 0.5 // what a draw's worth to white, 0 to 1
+        // at the search's root: a pass that would end the game is shown as
+        // if it won't (its history hidden)
+        conservative_pass: bool
+        // a pass that would end the game, losing, is shown as if it won't
+        // (version 6 on)
+        passing_hacks: bool
+        // how many times over the player's playouts outnumber the
+        // opponent's, as a power of 2, for handicap games (version 7 on)
+        playout_doubling_advantage: f64
+        max_history: i64 = 1000 // the most moves before this shown (version 6 on)
+        symmetry: i64 // how the board's turned for the network, 0 to 7 (see `evaluate_raw`)
+        // how far the policy's the optimistic one, 0 to 1 (version 12 on)
+        policy_optimism: f64
+        policy_temperature: f64 = 1 // the policy's logits divided by it
+    }
+
+    // A position as a network sees it, from white's view, as KataGo's
+    // evaluator gives it (NNOutput).
+    Output :: struct {
+        white_win: f32
+        white_loss: f32
+        white_no_result: f32 // 0 but for simple ko or territory scoring
+        white_score_mean: f32
+        white_score_mean_square: f32
+        white_lead: f32 // the points white leads by (its score mean before version 8)
+        // the variance of the rest of the game's value, and the short-term
+        // errors of the value and the score (-1 before version 9)
+        variance_time_left: f32
+        short_term_win_loss_error: f32
+        short_term_score_error: f32
+        // each move's probability, [y][x] of the grid then pass's, -1 where
+        // it's illegal (off the board too)
+        policy: [] f32
+        white_ownership: [] f32 // [y][x], -1 black's to 1 white's, 0 off the board
+        policy_optimism: f32
+        x_size: i64
+        y_size: i64
+    }
+
+    // A game's time control, as an SGF's TM and OT give it (UNKNOWN where
+    // the record doesn't say).
+    Time_Control :: enum u8 {
+        UNKNOWN
+        NONE
+        ABSOLUTE
+        SIMPLE
+        BYO_YOMI
+        CANADIAN
+        FISCHER
+    }
+
+    // Where a game was played (OTHER where it isn't known).
+    Metadata_Source :: enum u8 {
+        OTHER
+        OGS
+        KGS
+        FOX
+        TYGEM
+        GOGOD
+        GO4GO
+    }
+
+    // Who's playing a game, when, at what time control and where, as a
+    // human-style network takes it (KataGo's SGFMetadata): its moves are
+    // those of such players.
+    Metadata :: struct {
+        initialized: bool // false: no metadata (what a human-style network can't take)
+        black_inverse_rank: i64 // 9d's 1, 8d's 2, ... 1d's 9, 1k's 10, ... 20k's 29
+        white_inverse_rank: i64
+        black_unranked: bool // KGS's "-"
+        white_unranked: bool
+        black_rank_unknown: bool // no rank in the record
+        white_rank_unknown: bool
+        black_human: bool
+        white_human: bool
+        game_unrated: bool
+        ratedness_unknown: bool
+        time_control: Time_Control
+        main_time_seconds: f64
+        period_time_seconds: f64
+        byo_yomi_periods: i64
+        canadian_moves: i64
+        date: Time.Date
+        source: Metadata_Source
+    }
+
+    // A profile by KataGo's name for it (humanSLProfile's): "rank_5k" (9d
+    // to 20k, KGS's ranks after AlphaZero), "rank_5k_1d" (black's rank,
+    // then white's), "preaz_5k" (before AlphaZero, 2016), "proyear_1990"
+    // (professionals of a year, 1800 to 2023); "" for none. It fails with
+    // `bad_profile`, saying why, for a name that isn't one of those.
+    profile :: (name: string -> m: Metadata) [bad_profile: string] #pure
+
+    // The metadata's inputs for `player` to move on a board of
+    // `board_area` places (`METADATA_INPUTS` of them, into `out`).
+    fill_metadata :: (m: Metadata, player: Go.Player, board_area: i64, out: [] *f32) #pure
+
+    // A position evaluated on the CPU, `player` to move, in the current
+    // arena: its inputs, the network's outputs for them, made white's
+    // probabilities and scores. A human-style network needs `metadata`
+    // (a `profile`), whose players' moves its policy gives.
+    evaluate :: (network: Network, b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options = ⟨⟩, x_size: i64 = 0, y_size: i64 = 0, metadata: Metadata = ⟨⟩ -> output: Output)
+
+    // A network's raw outputs for a position made its `Output`, as
+    // `evaluate` does: for outputs from elsewhere (a GPU's).
+    finish_output :: (network: Network, b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options, x_size: i64, y_size: i64, raw: Raw_Output -> output: Output) #pure
+
+    // The inputs a model version takes, KataGo's (3 to 7: 7 for versions 8
+    // on), and how many spatial and global features each has.
+    inputs_version :: (model_version: i64 -> i64) #pure
+    spatial_features :: (version: i64 -> i64) #pure
+    global_features :: (version: i64 -> i64) #pure
+
+    // Where a place of a board `x_size` wide is on a grid `grid_x` wide, the
+    // board at its top left: its index in what's [y][x], a network's inputs,
+    // its policy, and ownership.
+    grid_index :: (place: Go.Place, x_size: i64, grid_x: i64 -> i64) #pure
+
+    // A position's inputs for `network`, `player` to move: the board at the
+    // top left of a grid `x_size` by `y_size` (the board's size unless
+    // given), its pass-alive areas worked out as the network was trained.
+    // In the current arena.
+    fill_inputs :: (network: Network, b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options = ⟨⟩, x_size: i64 = 0, y_size: i64 = 0 -> inputs: Inputs) #pure
+
+    // An inputs version's features into `spatial` ([y][x][feature], `grid_x`
+    // places a row) and `global`, as `modes` works out pass-alive areas.
+    fill_features :: (version: i64, b: Go.Board, h: Go.History, player: Go.Player, modes: Go.History_Modes, options: Input_Options, grid_x: i64, spatial: [] *f32, global: [] *f32) #pure
+
+    // What a network gives, as it gives it: logits and numbers from the
+    // view of the player to move, before KataGo's evaluator makes them
+    // probabilities from white's view.
+    Raw_Output :: struct {
+        policy: [] f32 // a logit each place [y][x], then pass's
+        value: [3] f32 // win, loss and no result's logits
+        // score mean, its mean square, lead, time left's variance, the
+        // short-term value and score errors (each as a version 9 network
+        // gives it; an older one's lead is its mean, and what it lacks 0)
+        score: [6] f32
+        ownership: [] f32 // [y][x]
+    }
+
+    // A network's outputs for `inputs`, on the CPU, in the current arena:
+    // the inputs turned by `symmetry` (0 to 7: bit 0 flips y, bit 1 x, bit 2
+    // transposes a square grid) and the outputs turned back, and the policy
+    // mixed with the optimistic one by `optimism` (0 to 1), for a network
+    // that has one (version 12 on).
+    evaluate_raw :: (network: Network, inputs: Inputs, symmetry: i64 = 0, optimism: f32 = 0 -> output: Raw_Output)
+
+    // Several positions' outputs at once, each as `evaluate_raw` gives it
+    // (its symmetry and optimism `symmetries`' and `optimisms`'), in the
+    // current arena: each inputs of one grid's size. On the GPU they're
+    // evaluated together, in one pass (8 of b18c384's 19 x 19 positions in
+    // about 4.6 times one's time, 16 in 9 times); on the CPU, each in turn.
+    evaluate_raw_batch :: (network: Network, inputs: [] Inputs, symmetries: [] i64, optimisms: [] f32 -> outputs: [] Raw_Output)
+
+    ////////////////////////////////
+    // The search
+
+    // How a search looks and chooses (KataGo's SearchParams): its defaults
+    // are those KataGo's engines take where their config doesn't say. Each
+    // field is named as KataGo's config names it, in snake_case, but where
+    // its note gives the config's name. The least and most notes are what a
+    // program should take from its user: past them a search isn't one (or
+    // divides by 0).
+    Search_Settings :: struct {
+        max_visits: i64 = 500 ⌈least: 1, most: 0x4_0000_0000_0000⌋ // the root's visits a search stops at
+        seconds: f64 = 0 ⌈least: 0, most: 1e20⌋ // the most a search takes (0 for no limit)
+        // the leaves a search gathers to evaluate together, each playout
+        // after the first steered from the others' by virtual losses on
+        // the nodes they passed (KataGo's search threads' way): 0 for 8
+        // where the network's on the GPU (where they cost little more than
+        // one), else 1
+        batch_size: i64 = 0 ⌈least: 0, most: 1024⌋
+        // the utility of a win (or loss), no result, and the score (as an
+        // arctangent of it, about 0, and about the root's expected score)
+        win_loss_utility_factor: f64 = 1 ⌈least: 0, most: 1⌋
+        no_result_utility_for_white: f64 = 0 ⌈least: -1, most: 1⌋
+        static_score_utility_factor: f64 = 0.1 ⌈least: 0, most: 1⌋
+        dynamic_score_utility_factor: f64 = 0.3 ⌈least: 0, most: 1⌋
+        dynamic_score_center_zero_weight: f64 = 0.2 ⌈least: 0, most: 1⌋
+        dynamic_score_center_scale: f64 = 0.75 ⌈least: 0.2, most: 5⌋
+        draw_equivalent_wins_for_white: f64 = 0.5 ⌈least: 0, most: 1⌋
+        // PUCT's exploration, growing with the visits, scaled by the
+        // utility's spread
+        cpuct_exploration: f64 = 1 ⌈least: 0, most: 10⌋
+        cpuct_exploration_log: f64 = 0.45 ⌈least: 0, most: 10⌋
+        cpuct_exploration_base: f64 = 500 ⌈least: 10, most: 100_000⌋
+        cpuct_utility_stdev_prior: f64 = 0.4 ⌈least: 0.0001, most: 10⌋
+        cpuct_utility_stdev_prior_weight: f64 = 2 ⌈least: 0, most: 100⌋
+        cpuct_utility_stdev_scale: f64 = 0.85 ⌈least: 0, most: 1⌋
+        // first play urgency: what a move not yet visited is taken to be worth
+        fpu_reduction_max: f64 = 0.2 ⌈least: 0, most: 2⌋
+        root_fpu_reduction_max: f64 = 0.1 ⌈least: 0, most: 2⌋
+        fpu_loss_proportion: f64 = 0 ⌈config: "fpu_loss_prop", least: 0, most: 1⌋
+        root_fpu_loss_proportion: f64 = 0 ⌈config: "root_fpu_loss_prop", least: 0, most: 1⌋
+        fpu_parent_weight_by_visited_policy: bool = true
+        fpu_parent_weight_by_visited_policy_power: f64 = 2 ⌈config: "fpu_parent_weight_by_visited_policy_pow", least: 0, most: 5⌋
+        fpu_parent_weight: f64 = 0 ⌈least: 0, most: 1⌋
+        // how far the policy is the optimistic one (version 12 on)
+        policy_optimism: f64 = 1 ⌈least: 0, most: 1⌋
+        root_policy_optimism: f64 = 0.2 ⌈least: 0, most: 1⌋
+        policy_temperature: f64 = 1 ⌈config: "nn_policy_temperature", least: 0.01, most: 100⌋
+        root_policy_temperature: f64 = 1 ⌈least: 0.01, most: 100⌋
+        root_policy_temperature_early: f64 = 1 ⌈least: 0.01, most: 100⌋
+        // children weighted by how likely they are to be better than their
+        // average; those that look like noise pruned
+        value_weight_exponent: f64 = 0.25 ⌈least: 0, most: 1⌋
+        use_noise_pruning: bool = true
+        noise_prune_utility_scale: f64 = 0.15 ⌈least: 0.001, most: 10⌋
+        noise_pruning_cap: f64 = 1e50 ⌈least: 0, most: 1e50⌋
+        // evaluations weighted by how sure the network is of them (version 9
+        // on)
+        use_uncertainty: bool = true
+        uncertainty_coefficient: f64 = 0.25 ⌈config: "uncertainty_coeff", least: 0.0001, most: 1⌋
+        uncertainty_exponent: f64 = 1 ⌈least: 0, most: 2⌋
+        uncertainty_max_weight: f64 = 8 ⌈least: 1, most: 100⌋
+        random_symmetries: bool = true // each evaluation's symmetry at random (0 without)
+        root_symmetries_to_sample: i64 = 1 ⌈least: 1, most: 8⌋ // the root's evaluation averaged over this many
+        // the move played: drawn from the children's weights sharpened by a
+        // temperature (falling from the early one, halving each halflife of
+        // turns on 19x19), those below
+        // `chosen_move_temperature_only_below_probability` of the total alone
+        // where that's less than 1
+        chosen_move_temperature: f64 = 0.1 ⌈least: 0, most: 5⌋
+        chosen_move_temperature_early: f64 = 0.5 ⌈least: 0, most: 5⌋
+        chosen_move_temperature_halflife: f64 = 19 ⌈least: 0.1, most: 100_000⌋
+        chosen_move_temperature_only_below_probability: f64 = 1 ⌈config: "chosen_move_temperature_only_below_prob", least: 0, most: 1⌋
+        chosen_move_subtract: f64 = 0 ⌈least: 0, most: 1e10⌋
+        chosen_move_prune: f64 = 1 ⌈least: 0, most: 1e10⌋
+        use_lcb_for_selection: bool = true
+        lcb_stdevs: f64 = 5 ⌈least: 1, most: 12⌋
+        min_visit_proportion_for_lcb: f64 = 0.15 ⌈config: "min_visit_prop_for_lcb", least: 0, most: 1⌋
+        use_non_buggy_lcb: bool = true
+        // the game's end: filling one's own sure points (or the opponent's)
+        // discouraged, passing early under territory scoring, ...
+        root_ending_bonus_points: f64 = 0.5 ⌈least: -1, most: 1⌋
+        root_prune_useless_moves: bool = true
+        conservative_pass: bool = true // the opponent isn't assumed to pass after the root's pass
+        fill_dame_before_pass: bool = true
+        passing_hacks: bool = true
+        more_passing_hacks: bool = true
+        wide_root_noise: f64 = 0 ⌈least: 0, most: 5⌋ // the root's moves explored more widely (analysis's 0.04)
+        ignore_pre_root_history: bool = false
+        tree_ownership: bool = false // every node's ownership kept, for `tree_ownership`
+        // the human-style network: explored by at the root, and blended into
+        // the move chosen
+        human_sl_root_explore_probability_weightless: f64 = 0 ⌈config: "human_sl_root_explore_prob_weightless", least: 0, most: 1⌋
+        human_sl_root_explore_probability_weightful: f64 = 0 ⌈config: "human_sl_root_explore_prob_weightful", least: 0, most: 1⌋
+        human_sl_cpuct_exploration: f64 = 1 ⌈least: 0, most: 1000⌋
+        human_sl_cpuct_permanent: f64 = 0 ⌈least: 0, most: 1000⌋
+        human_sl_chosen_move_proportion: f64 = 0 ⌈config: "human_sl_chosen_move_prop", least: 0, most: 1⌋
+        human_sl_chosen_move_ignore_pass: bool = false
+        human_sl_chosen_move_pikl_lambda: f64 = 1e9 ⌈least: 0.000001, most: 1e9⌋
+    }
+
+    // KataGo's GTP engine's (`Search_Settings`' own), its analysis engine's
+    // (wide root noise, no dame filled first), and
+    // gtp_human5k_example.cfg's (with a human-style network and a profile,
+    // play like its players: 40 visits decide whether to pass, and the
+    // human-style policy, sampled, the move).
+    default_settings :: (-> p: Search_Settings) #pure
+    analysis_settings :: (-> p: Search_Settings) #pure
+    human_settings :: (-> p: Search_Settings) #pure
+
+    // What a node's visits average, white's.
+    Node_Values :: struct {
+        win_loss: f64 // -1 to 1
+        no_result: f64
+        score_mean: f64
+        score_mean_square: f64
+        lead: f64
+        utility: f64
+        utility_square: f64
+    }
+
+    // A node's index in `Search.nodes`, an edge's in `Search.edges` and an
+    // evaluation's in `Search.evaluations`, each with its own none.
+    Node_Index :: i64 #base_operators()
+    Edge_Index :: i64 #base_operators()
+    Evaluation_Index :: i64 #base_operators()
+    NO_NODE :: Node_Index'-1
+    NO_EDGE :: Edge_Index'-1
+    NO_EVALUATION :: Evaluation_Index'-1
+
+    // A node of a search's tree.
+    Search_Node :: struct {
+        visits: i64
+        values: Node_Values
+        weight_sum: f64
+        weight_square_sum: f64
+        evaluation := NO_EVALUATION // until it's evaluated
+        first_edge := NO_EDGE // its children's, in the order they were made
+        last_edge := NO_EDGE
+        edge_count: i64
+        next_player: Go.Player
+        force_non_terminal: bool // a finished game's position searched on
+        // the playouts of the batch being gathered that passed it, each
+        // making it look a loss to its parent's player while they wait
+        virtual_losses: i64
+    }
+
+    // A move from a node to its child.
+    Search_Edge :: struct {
+        child: Node_Index
+        visits: i64
+        place: Go.Place
+        next := NO_EDGE // the node's next child's edge
+    }
+
+    // A node's evaluation: the network's `Output`, its policy and ownership
+    // in `Search.policies` and `Search.ownerships` (NO_OWNERSHIP where it's
+    // not kept).
+    Stored_Evaluation :: struct {
+        white_win: f32
+        white_loss: f32
+        white_no_result: f32
+        white_score_mean: f32
+        white_score_mean_square: f32
+        white_lead: f32
+        short_term_win_loss_error: f32
+        short_term_score_error: f32
+        policy_at: i64
+        ownership_at := NO_OWNERSHIP
+    }
+
+    NO_OWNERSHIP :: -1
+
+    // A search from a position: `new_search`, then `set_position`, `run`
+    // and `chosen_move` or `analyse`.
+    Search :: struct {
+        settings: Search_Settings
+        network: Network
+        human_network: Network // version 0 if there's none
+        human_profile: Metadata
+        random: Random.Generator
+        board: Go.Board
+        history: Go.History
+        player: Go.Player
+        sqrt_area: f64
+        memory: Arena // the tree's arrays'
+        nodes: [..] Search_Node
+        edges: [..] Search_Edge
+        evaluations: [..] Stored_Evaluation
+        policies: [..] f32
+        ownerships: [..] f32
+        score_table: [..] f64 = ⟨max_count: 842 * 421⟩
+        // the evaluations by `evaluation_hash`, KataGo's NN cache's way: a
+        // transposition with another history shares one
+        cache: Table(Go.Hash, Evaluation_Index)
+        root := NO_NODE
+        first_root_evaluation := NO_EVALUATION
+        human_evaluation := NO_EVALUATION // the root's by the human-style network
+        recent_score_center: f64
+        root_safe_area: [Go.MAX_PLACES] Go.Color
+        visits_at_start: i64
+        playouts: i64 // counted, all searches since `set_position`
+        // the moves each player avoids: where `avoiding` is, a move at a
+        // place isn't searched within `avoid_until` moves of the root
+        // (KataGo's avoidMoveUntilByLoc)
+        avoid_until: [Go.Player] [Go.MAX_PLACES] i32
+        avoiding: [Go.Player] bool
+        // the root's moves searched more, and the share of its playouts
+        // they're given (KataGo's root focus)
+        focus: [..] Focus_Move
+        focus_probability: f64
+    }
+
+    // A move a search is focused on, and its weight among them.
+    Focus_Move :: struct {
+        place: Go.Place
+        weight: f64
+    }
+
+    // A search with `network` (and `human_network` with its profile, for
+    // play at a rank), its random numbers from `seed` (the system's if 0). A
+    // human-style network given as `network` needs the profile too.
+    new_search :: (network: Network, settings: Search_Settings = ⟨⟩, human_network: Network = ⟨⟩, human_profile: Metadata = ⟨⟩, seed: u64 = 0 -> s: Search)
+
+    // Its memory given back.
+    destroy_search :: (s: *Search)
+
+    // What a position's evaluation is cached by, KataGo's NNInputs::getHash:
+    // the stones, the player, the ko, the rules, and the options that change
+    // what the network's given (but its moves before only as none or some).
+    evaluation_hash :: (b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options -> Go.Hash) #pure
+
+    // Searches from `player` to move in `b` after `h`: the tree cleared,
+    // with no moves avoided and no focus. Where it isn't `player`'s turn
+    // by `h`, `h`'s moves and what its ko and superko ban are forgotten.
+    set_position :: (s: *Search, b: Go.Board, h: Go.History, player: Go.Player)
+
+    // `player`'s moves at `places` (pass among them, PASS) not searched
+    // until `until_depth` moves past the root: 1 avoids them at the root
+    // alone, 3 at the root and `player`'s next move (the analysis engine's
+    // avoidMoves, GTP's avoid). It adds to what's avoided, and clears the
+    // tree.
+    avoid_moves :: (s: *Search, player: Go.Player, places: [] Go.Place, until_depth: i64)
+
+    // `player`'s moves at `places` the only ones searched until
+    // `until_depth` moves past the root (allowMoves, GTP's allow): every
+    // other place's, and pass unless it's among them, avoided. It replaces
+    // what `player` avoided, and clears the tree.
+    allow_moves :: (s: *Search, player: Go.Player, places: [] Go.Place, until_depth: i64)
+
+    // The root's playouts, `probability`'s share of them (at most 0.99),
+    // given to `moves` (in proportion to `weights`, 1 each where it's
+    // empty), each as a weightless visit that counts toward no limit: they're
+    // searched deeper without changing the root's values (the analysis
+    // engine's focusMoves and set_focus, GTP's focus). A move that's illegal
+    // or avoided gets none. No moves, or a probability of 0, ends the focus.
+    // It keeps the tree, so it may be called between runs.
+    set_focus :: (s: *Search, moves: [] Go.Place, weights: [] f64, probability: f64)
+
+    // Searches until the root has `Search_Settings.max_visits` (or
+    // `Search_Settings.seconds` have passed): again, the tree goes on
+    // growing.
+    run :: (s: *Search)
+
+    // The move to play, as KataGo's engines choose it. It fails with
+    // `absent` before a search, or where there's no move to choose.
+    chosen_move :: (s: *Search -> Go.Place) [absent]
+
+    // Values the search found, white's: its win, loss and no result's
+    // chances, its score's mean and spread, the points white leads by.
+    Search_Values :: struct {
+        win: f64
+        loss: f64
+        no_result: f64
+        win_loss: f64
+        score_mean: f64
+        score_stdev: f64
+        lead: f64
+        utility: f64
+        weight: f64
+        visits: i64
+    }
+
+    // The root's values, as its visits have averaged them.
+    root_values :: (s: Search -> v: Search_Values)
+
+    // As the analysis engine's rootInfo gives them: the children weighed as
+    // the move's chosen.
+    pruned_root_values :: (s: *Search -> v: Search_Values)
+
+    // The root's evaluation by the network alone.
+    raw_root_values :: (s: Search -> v: Search_Values)
+
+    // A move the search looked at, its values white's (as the analysis
+    // engine reports them: `win_loss`'s winrate is (1 + win_loss) / 2).
+    Move_Analysis :: struct {
+        place: Go.Place
+        visits: i64 // its edge's
+        child_visits: i64
+        weight: f64
+        effective_samples: f64
+        win_loss: f64
+        no_result: f64
+        score_mean: f64
+        score_stdev: f64
+        lead: f64
+        utility: f64
+        lcb: f64 // of the utility
+        radius: f64
+        prior: f64
+        human_prior: f64 // -1 without a human-style network
+        play_selection_value: f64
+        order: i64
+        line: [] Go.Place // the line it leads, it first
+        line_visits: [] i64 // the visits of each position of the line (0 past the tree)
+        line_edge_visits: [] i64 // the visits of each move of it
+        node := NO_NODE // its child's (none for one not visited)
+    }
+
+    // The root's moves, in the order to play them: at least `min_moves`
+    // (the policy's best unvisited ones after the visited), each with its
+    // line of up to `line_depth` moves, which with `up_to_phase_end` stops
+    // before a pass that would end the phase (as KataGo's analysis shows
+    // it, where the encore isn't played). In the current arena.
+    analyse :: (s: *Search, min_moves: i64 = 0, line_depth: i64 = 15, up_to_phase_end := true -> moves: [] Move_Analysis)
+
+    // Each place's ownership, -1 black's to 1 white's, [y][x], as the tree's
+    // evaluations give it, and its standard deviation (every node's with
+    // `Search_Settings.tree_ownership`, else the root's alone), from the root
+    // down, or from `node` down (a move's, `Move_Analysis.node`). In the
+    // current arena.
+    tree_ownership :: (s: Search -> ownership: [] f64, stdev: [] f64)
+    tree_ownership :: (s: Search, node: Node_Index -> ownership: [] f64, stdev: [] f64)
+}
+
+
+#import Array
+#import Bytes
+#import Compute
+#import Deflate
+#import Math
+#import Shader
+#import String
+#import Wide
+
+KATAGO_LICENSE :: #data "KATAGO_LICENSE.txt"
+KATAGO_NOTICE :: Notice⟨name: "KataGo", text: string'KATAGO_LICENSE[:]⟩
+
+#include "evaluate.rain"
+#include "gpu.rain"
+#include "inputs.rain"
+#include "metadata.rain"
+#include "network.rain"
+#include "output.rain"
+#include "search.rain"

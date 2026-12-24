@@ -1,0 +1,211 @@
+// Audio on Windows: WASAPI's shared stream on the default output device, fed
+// by the mixer's thread as the device asks (an event each period, about 10
+// ms), 32-bit float stereo at the device's mix rate, which Windows converts
+// to the device's own channels. If the device goes (unplugged), the thread
+// opens the default one again, every half second till there is one; and if
+// another's made the default, as often looked for, it opens that.
+
+// How far ahead of the device the stream is buffered (100 ns): 20 ms, of
+// which a period's (about 10) is fed at each event.
+BUFFER_DURATION :: 200_000
+
+start_mixer :: () { mixer_thread = thread(device_thread()) }
+
+// How often it looks whether another device is the default now (ms): a stream
+// stays on the device it was opened on.
+DEFAULT_LOOK :: 500
+
+// The device's output: the enumerator, the device, its audio client, the
+// render client its frames are written through, the event that says it
+// wants more, its buffer's frames, and its rate.
+Output :: struct {
+    enumerator: Core_Audio.Mm_Device_Enumerator
+    device: Core_Audio.Mm_Device
+    client: Core_Audio.Audio_Client
+    render: Core_Audio.Audio_Render_Client
+    event: OS_Windows.Event_Handle
+    buffer_frames: u32
+    rate: i32
+}
+
+// The mixer's thread: the device opened (or why not, to `start`), then fed
+// at each of its events, the program's calls taken first, till quit.
+device_thread :: () {
+    if OS_Windows.begin_com() is com_error {
+        started.send_waiting(⟨error: com_error⟩)
+        return
+    }
+
+    *memory := arena()
+    *mixer: Mixer in memory
+    *out: Output = ⟨⟩
+    if open_output(out) is com_error {
+        close_output(out)
+        started.send_waiting(⟨unsupported: com_error == Core_Audio.AUDCLNT_E_UNSUPPORTED_FORMAT, error: com_error⟩)
+
+        return
+    }
+
+    mixer.rate = out.rate
+    started.send_waiting(⟨ok: true, rate: out.rate⟩)
+    *open := true
+    *looked := Time.instant()
+    loop {
+        // (what it read of the places last time let go of, so the versions
+        // since can be freed)
+        scratch.reset()
+        if open {
+            if _ := OS_Windows.wait_for_multiple_objects([1] OS_Windows.Event_Handle⟦out.event⟧, 200) is { case timed_out, os_error: _ }
+        }
+        else {
+            OS_Windows.sleep(REOPEN_WAIT)
+        }
+
+        if take_calls(mixer) then break
+
+        if open and Time.since(looked) >= Time.milliseconds(DEFAULT_LOOK) {
+            looked = Time.instant()
+            if another_is_default(out) {
+                close_output(out)
+                open = false
+            }
+        }
+
+        if !open {
+            // (the device gone: the default one opened again, at its rate)
+            if open_output(out) is com_error {
+                close_output(out)
+                continue
+            }
+
+            mixer.rate = out.rate
+            open = true
+        }
+
+        if feed(out, mixer) is com_error {
+            close_output(out)
+            open = false
+        }
+    }
+
+    close_output(out)
+}
+
+// The default output device opened and started: its client initialized for
+// 32-bit float stereo at its mix rate (Windows converting to its channels),
+// woken by an event.
+open_output :: (out: *Output) [com_error: Audio_Error] {
+    out = ⟨⟩
+    if enumerator := Core_Audio.create_device_enumerator() is com_error
+        fail: com_error
+
+    out.enumerator = enumerator
+    if device := Core_Audio.default_render_device(out.enumerator) is com_error
+        fail: com_error
+
+    out.device = device
+    if client := Core_Audio.activate_audio_client(out.device) is com_error
+        fail: com_error
+
+    out.client = client
+    if mix_format := out.client.get_mix_format() is com_error
+        fail: com_error
+
+    out.rate = i32'mix_format.samples_per_sec
+    OS_Windows.free_com_memory(^void'mix_format)
+
+    per_second := u32'out.rate
+    format := Core_Audio.Waveformatex⟨format_tag: Core_Audio.FORMAT_IEEE_FLOAT, channels: 2, samples_per_sec: per_second, avg_bytes_per_sec: per_second * 8, block_align: 8, bits_per_sample: 32, size: 0⟩
+    flags := Core_Audio.STREAMFLAGS_EVENTCALLBACK | Core_Audio.STREAMFLAGS_AUTOCONVERTPCM | Core_Audio.STREAMFLAGS_SRC_DEFAULT_QUALITY
+    if out.client.initialize(.SHARED, flags, BUFFER_DURATION, 0, format, ⟨⟩) is com_error
+        fail: com_error
+
+    if event := OS_Windows.create_event(manual_reset: false) is os_error
+        fail: com_error = Audio_Error'os_error
+
+    out.event = event
+    if out.client.set_event_handle(^void'out.event) is com_error
+        fail: com_error
+
+    if frames := out.client.get_buffer_size() is com_error
+        fail: com_error
+
+    out.buffer_frames = frames
+    if writer := Core_Audio.render_client_of(out.client) is com_error
+        fail: com_error
+
+    out.render = writer
+    if out.client.start() is com_error
+        fail: com_error
+}
+
+// Whether the default output device is another than the one that's open (no,
+// where there's none, or Windows can't say).
+another_is_default :: (out: Output -> bool) {
+    if now := Core_Audio.default_render_device(out.enumerator) is com_error
+        return false
+
+    defer _ := now.release()
+    if its := now.get_id() is com_error
+        return false
+
+    defer OS_Windows.free_com_memory(its)
+    if own := out.device.get_id() is com_error
+        return false
+
+    defer OS_Windows.free_com_memory(own)
+
+    // (each text, to its 0)
+    *at := 0
+    while (its + at)^ == (own + at)^ {
+        if (its + at)^ == 0
+            return false
+
+        at += 1
+    }
+
+    return true
+}
+
+// What of the output was opened, stopped and let go.
+close_output :: (out: *Output) {
+    if out.client != null {
+        if out.client.stop() is { case com_error: _ }
+    }
+
+    if out.render != null then _ := out.render.release()
+    if out.client != null then _ := out.client.release()
+    if out.device != null then _ := out.device.release()
+    if out.enumerator != null then _ := out.enumerator.release()
+    if out.event != null then OS_Windows.close_handle(out.event)
+    out = ⟨⟩
+}
+
+// The device open is the default one, till the user makes another so (where
+// there's one at all).
+knows_the_default_device :: () #test {
+    if OS_Windows.begin_com() is com_error
+        return
+
+    *out: Output = ⟨⟩
+    if open_output(out) is not com_error then assert(!another_is_default(out), "the default device just opened isn't the default")
+    close_output(out)
+}
+
+// As much of the device's buffer as it's played, mixed again.
+feed :: (out: *Output, mixer: *Mixer) [com_error: Audio_Error] {
+    *padding: u32 = 0
+    if queued := out.client.get_current_padding() is com_error
+        fail: com_error
+
+    padding = queued
+    frames := out.buffer_frames - padding
+    if frames == 0 then return
+
+    if data := out.render.get_buffer(frames) is com_error
+        fail: com_error
+
+    mix(mixer, view_from(^f32'data, i64'frames * 2))
+    if out.render.release_buffer(frames, 0) is com_error
+        fail: com_error
+}

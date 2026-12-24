@@ -1,0 +1,242 @@
+// Zip: reading zip archives (as .zip, NuGet's .nupkg, .docx and .jar files
+// are), each entry on its own: the archive's directory, at its end, says
+// where each is, so reading one reads nothing of the others.
+//
+//     if archive := File.read_file("package.nupkg") {
+//         if entry := Zip.find_entry(archive, "lib/Windows.Win32.winmd") {
+//             if bytes := Zip.read_entry(archive, entry) { ... }
+//         }
+//     }
+//
+// Entries stored as they are and deflated ones are read, each checked
+// against its CRC-32; archives of more than 4 GB or 65,535 entries (zip64's
+// records) too. Writing archives, and encrypted entries, aren't yet.
+//
+// The declarations in its module block are the interface.
+
+
+Zip :: module {
+    // An entry in an archive's directory.
+    Zip_Entry :: struct {
+        name: string // its path in the archive, / between folders (as the archive has it: UTF-8 for most)
+        size: u64 // its bytes, as it's read
+        compressed_size: u64 // ...and as it's held
+        crc: u32 // the CRC-32 of its bytes
+        method: u16 // how it's held: 0 stored, 8 deflated (`read_entry` reads those two)
+        encrypted: bool
+        is_folder: bool // a folder's entry (its name ends in /), with no bytes
+        local_offset: u64 // where its local header starts
+    }
+
+    // The archive's entries, from its directory, in the current arena (their
+    // names too). It fails with `bad_zip` for bytes that aren't a zip archive
+    // (no directory at the end), or a directory that's cut short.
+    entries :: (archive: [] u8 -> list: [] Zip_Entry) [bad_zip]
+
+    // The entry of that name (as the archive spells it: a/b.txt), from the
+    // directory; `absent` if there's none.
+    find_entry :: (archive: [] u8, name: string -> entry: Zip_Entry) [absent, bad_zip]
+
+    // An `entry`'s `bytes`, inflated if they're deflated, in the current arena.
+    // It fails with `bad_zip` if they're cut short, don't inflate, or don't
+    // match the entry's size or CRC-32, and `unsupported` for an encrypted one
+    // or a method other than stored and deflated, with the method.
+    read_entry :: (archive: [] u8, entry: Zip_Entry -> bytes: [] u8) [bad_zip, unsupported: u16]
+}
+
+
+#import Bytes
+#import Deflate
+#import String
+
+END_OF_DIRECTORY : u32 : 0x0605_4B50
+ZIP64_END_LOCATOR : u32 : 0x0706_4B50
+ZIP64_END_OF_DIRECTORY : u32 : 0x0606_4B50
+DIRECTORY_ENTRY : u32 : 0x0201_4B50
+LOCAL_HEADER : u32 : 0x0403_4B50
+ZIP64_EXTRA : u16 : 0x0001
+
+// Where the directory is, and how many entries it has: from the end of
+// central directory record (found from the end, before any comment), or
+// zip64's, which a record full of 0xFF..s points to.
+directory_of :: (archive: [] u8 -> at: i64, count: i64) [bad_zip] {
+    at = 0
+    count = 0
+    if archive.count < 22 then fail: bad_zip
+
+    // (the record whose comment ends the archive, as a comment can hold the
+    // record's own first bytes; or, past one that says less, whatever
+    // follows it)
+    lowest := if archive.count - 22 - 65535 > 0 then archive.count - 22 - 65535 else 0
+    *end := -1
+    for k: archive.count - 22 >= lowest {
+        if Bytes.load_u32_le(archive, k) != END_OF_DIRECTORY
+            continue k
+
+        past := k + 22 + i64'Bytes.load_u16_le(archive, k + 20)
+        if past == archive.count {
+            end = k
+            break k
+        }
+
+        if past < archive.count and end < 0 then end = k
+    }
+
+    if end < 0 then fail: bad_zip
+
+    *entry_count := u64'Bytes.load_u16_le(archive, end + 10)
+    *offset := u64'Bytes.load_u32_le(archive, end + 16)
+    if (entry_count == 0xFFFF or offset == 0xFFFF_FFFF) and end >= 20 and Bytes.load_u32_le(archive, end - 20) == ZIP64_END_LOCATOR {
+        record := Bytes.load_u64_le(archive, end - 20 + 8)
+        if archive.count < 56 or record > u64'archive.count - 56 or Bytes.load_u32_le(archive, i64'record) != ZIP64_END_OF_DIRECTORY
+            fail: bad_zip
+
+        entry_count = Bytes.load_u64_le(archive, i64'record + 32)
+        offset = Bytes.load_u64_le(archive, i64'record + 48)
+    }
+
+    if offset > u64'archive.count or entry_count > u64'archive.count / 46
+        fail: bad_zip
+
+    at = i64'offset
+    count = i64'entry_count
+}
+
+// The directory's entry at p, its name a view of the archive's bytes, and
+// where the next starts.
+directory_entry :: (archive: [] u8, p: i64 -> e: Zip_Entry, next: i64) [bad_zip] {
+    e = ⟨⟩
+    next = 0
+    if p + 46 > archive.count or Bytes.load_u32_le(archive, p) != DIRECTORY_ENTRY
+        fail: bad_zip
+
+    flags := Bytes.load_u16_le(archive, p + 8)
+    name_length := i64'Bytes.load_u16_le(archive, p + 28)
+    extra_length := i64'Bytes.load_u16_le(archive, p + 30)
+    comment_length := i64'Bytes.load_u16_le(archive, p + 32)
+    if p + 46 + name_length + extra_length + comment_length > archive.count
+        fail: bad_zip
+
+    e.method = Bytes.load_u16_le(archive, p + 10)
+    e.crc = Bytes.load_u32_le(archive, p + 16)
+    e.compressed_size = u64'Bytes.load_u32_le(archive, p + 20)
+    e.size = u64'Bytes.load_u32_le(archive, p + 24)
+    e.local_offset = u64'Bytes.load_u32_le(archive, p + 42)
+    e.encrypted = flags & 1 != 0
+    e.name = string'archive[p + 46:p + 46 + name_length]
+    e.is_folder = name_length > 0 and e.name[name_length - 1] == "/"
+
+    // zip64's extra field: the 64-bit values of those that are all 0xFF..,
+    // in this order.
+    *x := p + 46 + name_length
+    x_end := x + extra_length
+    while x + 4 <= x_end {
+        id := Bytes.load_u16_le(archive, x)
+        length := i64'Bytes.load_u16_le(archive, x + 2)
+        if x + 4 + length > x_end
+            fail: bad_zip
+
+        if id == ZIP64_EXTRA {
+            *v := x + 4
+            if e.size == 0xFFFF_FFFF and v + 8 <= x + 4 + length {
+                e.size = Bytes.load_u64_le(archive, v)
+                v += 8
+            }
+
+            if e.compressed_size == 0xFFFF_FFFF and v + 8 <= x + 4 + length {
+                e.compressed_size = Bytes.load_u64_le(archive, v)
+                v += 8
+            }
+
+            if e.local_offset == 0xFFFF_FFFF and v + 8 <= x + 4 + length {
+                e.local_offset = Bytes.load_u64_le(archive, v)
+            }
+        }
+
+        x += 4 + length
+    }
+
+    next = p + 46 + name_length + extra_length + comment_length
+}
+
+entries :: (archive: [] u8 -> list: [] Zip_Entry) [bad_zip] {
+    list = ⟨⟩
+    if at, count := directory_of(archive) is bad_zip
+        fail: bad_zip
+
+    *found: [..] Zip_Entry = ⟨max_count: count + 1⟩
+    *p := at
+    for 1 <= count {
+        if e, next := directory_entry(archive, p) is bad_zip
+            fail: bad_zip
+
+        *kept := e
+        kept.name = String.copy(e.name)
+        found.add(kept)
+        p = next
+    }
+
+    list = found
+}
+
+find_entry :: (archive: [] u8, name: string -> entry: Zip_Entry) [absent, bad_zip] {
+    entry = ⟨⟩
+    if at, count := directory_of(archive) is bad_zip
+        fail: bad_zip
+
+    *p := at
+    for 1 <= count {
+        if e, next := directory_entry(archive, p) is bad_zip
+            fail: bad_zip
+
+        if e.name == name {
+            entry = e
+            entry.name = String.copy(e.name)
+
+            return
+        }
+
+        p = next
+    }
+
+    fail: absent
+}
+
+read_entry :: (archive: [] u8, entry: Zip_Entry -> bytes: [] u8) [bad_zip, unsupported: u16] {
+    bytes = ⟨⟩
+    if entry.encrypted then fail: unsupported = entry.method
+
+    if entry.method != 0 and entry.method != 8
+        fail: unsupported = entry.method
+
+    // The local header's name and extra field can differ in length from the
+    // directory's, so its own say where the data starts.
+    at := entry.local_offset
+    if archive.count < 30 or at > u64'archive.count - 30 or Bytes.load_u32_le(archive, i64'at) != LOCAL_HEADER
+        fail: bad_zip
+
+    start := at + 30 + u64'Bytes.load_u16_le(archive, i64'at + 26) + u64'Bytes.load_u16_le(archive, i64'at + 28)
+    if start > u64'archive.count or entry.compressed_size > u64'archive.count - start
+        fail: bad_zip
+
+    // (no more than it says is inflated: a few bytes can be made to inflate
+    // to thousands times as many)
+    if entry.size > u64'Deflate.ANY_SIZE
+        fail: bad_zip
+
+    held := archive[i64'start:i64'(start + entry.compressed_size)]
+    out := if entry.method == 0 {
+        [] u8'String.copy(string'held)
+    }
+    else {
+        if inflated := Deflate.inflate(held, most: i64'entry.size) is bad_data
+            fail: bad_zip
+
+        inflated
+    }
+
+    if u64'out.count != entry.size or Deflate.crc32(out) != entry.crc
+        fail: bad_zip
+
+    bytes = out
+}

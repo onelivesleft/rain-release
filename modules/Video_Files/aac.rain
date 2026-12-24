@@ -1,0 +1,780 @@
+// AAC (ISO/IEC 14496-3, its Low Complexity profile) written: sound in frames
+// of 1024 samples a channel, each overlapping the next, its frequencies
+// quantized as coarsely as the ear won't notice, or coarser where the bitrate
+// asks for it, and written by whichever of AAC's codebooks takes least. A
+// sudden sound is coded in short blocks, so what's wrong with it isn't heard
+// before it. Video_Files.rain #includes it.
+
+#include "aac_tables.rain"
+#include "aac_transform.rain"
+
+MOST_CHANNELS :: 6
+
+// How many samples a frame looks at: its own two blocks, and half of the next
+// (whether it'll have a sudden sound in it).
+AAC_HELD :: 2560
+
+// A frame's blocks (window_sequence): one long one; one before short ones; 8
+// short ones; and one after them.
+Blocks :: enum { LONG; BEFORE_SHORT; SHORT; AFTER_SHORT }
+
+// The most bands a frame has: a short block's 14, in as many groups as blocks.
+MOST_BANDS :: 112
+
+// How a channel's frequencies are put in bands. Short blocks are in groups of
+// some alike, and a group's band has each of its blocks', one after another.
+Layout :: struct {
+    blocks: Blocks
+    groups: [8] i64 // how many blocks each has
+    group_count: i64
+    in_group: i64 // how many bands of each are coded
+    count: i64 // of all of them
+    starts: [MOST_BANDS + 1] i64 // where each is in the frequencies as they're coded
+}
+
+// A channel's frame, coded.
+Coded_Channel :: struct {
+    lines: [1024] f32 // its frequencies, in the order they're coded
+    powers: [1024] f32 // each one's size, to the power 3/4
+    energies: [MOST_BANDS] f32
+    roots: [MOST_BANDS] f32 // the square roots of a band's sizes, summed
+    largest: [MOST_BANDS] f32 // of its `powers`
+    allowed: [MOST_BANDS] f32 // how much may be wrong with a band, unheard
+    audible: [MOST_BANDS] bool
+    gains: [MOST_BANDS] i64
+    books: [MOST_BANDS] u8
+    levels: [1024] i32
+}
+
+// What's the same for every frame: what each band needs of the ear.
+Hearing :: struct {
+    quiet: [MOST_BANDS] f32 // the least a frequency of it can be and be heard
+    up: [MOST_BANDS] f32 // how much of the band below's hides it
+    down: [MOST_BANDS] f32 // and of the band above's
+}
+
+Aac :: struct {
+    sample_rate: i64
+    channels: i64
+    bitrate: i64
+    highest: i64 // the frequency it stops at, in Hz
+    held: [MOST_CHANNELS] [AAC_HELD] f32
+    count: i64 // how many of each channel's are held
+    blocks: Blocks // the last frame's
+    sudden: i64 = -1 // where in this one's a sudden sound is, in eighths (-1: nowhere)
+    loudness: [MOST_CHANNELS] f32 // of the highest frequencies, lately
+    before: [MOST_CHANNELS] [MOST_BANDS] f32 // what the last frame allowed each band, if it was long
+    long: Hearing
+    short: Hearing
+    saved: f64 // the bits given less than the bitrate's, so far
+    coarser: i64 // the last frame's
+    frames: i64
+}
+
+aac_encoder :: (sample_rate: i64, channels: i64, bitrate: i64 -> a: Aac) {
+    a = ⟨sample_rate: sample_rate, channels: channels, bitrate: bitrate, count: AAC_FRAME⟩ // (the first frame's first half is silence)
+
+    // (a low bitrate does better with fewer frequencies than with all of them
+    // badly)
+    each := bitrate / channels
+    a.highest = if each >= 80_000 then 20_000 else if each >= 60_000 then 17_000 else if each >= 44_000 then 15_500 else if each >= 30_000 then 13_000 else 9_000
+    a.long = hearing_of(LONG_BANDS, 1024, sample_rate)
+    a.short = hearing_of(SHORT_BANDS, 128, sample_rate)
+}
+
+// What the ear makes of each band: the quietest it hears (Terhardt's curve,
+// its least the noise 16-bit samples have anyway), and how near its
+// neighbours are in barks, by which they hide it.
+hearing_of :: (bands: [] i64, lines: i64, sample_rate: i64 -> h: Hearing) #pure {
+    h = ⟨⟩
+
+    barks :: (line: f64 -> f64) {
+        f := line * f64'sample_rate / 2 / f64'lines
+
+        return 13 * Math.atan(0.00076 * f) + 3.5 * Math.atan((f / 7500) * (f / 7500))
+    }
+
+    for b: 0 < bands.count - 1 {
+        f := Math.max(f64'(bands[b] + bands[b + 1]) / 2 * f64'sample_rate / 2 / f64'lines / 1000, 0.05)
+        level := 3.64 * Math.pow(f, -0.8) - 6.5 * Math.exp(-0.6 * (f - 3.3) * (f - 3.3)) + 0.001 * Math.pow(f, 4.0)
+        h.quiet[b] = f32'(f64'lines * 2 / 12 * Math.pow(10.0, Math.clamp(level + 5, 0, 60) / 10))
+        if b > 0 {
+            apart := barks(f64'(bands[b] + bands[b + 1]) / 2) - barks(f64'(bands[b - 1] + bands[b]) / 2)
+            h.up[b] = f32'Math.pow(10.0, -1.5 * apart)
+            h.down[b - 1] = f32'Math.pow(10.0, -3 * apart)
+        }
+    }
+}
+
+// Samples given (interleaved by channel, -1 to 1), and each frame they finish
+// coded, into `out`, its size added to `sizes`; or with `last`, what's left
+// of them, silence after it.
+add_samples :: (a: *Aac, samples: [] f32, last: bool, out: *[..] u8, sizes: *[..] i64) {
+    frames := samples.count / a.channels
+    *at := 0
+    loop {
+        taken := Math.min(frames - at, AAC_HELD - a.count)
+        for c: 0 < a.channels {
+            for k: 0 < taken {
+                s := samples[(at + k) * a.channels + c]
+                a.held[c][a.count + k] = if s != s then 0 else Math.clamp(s, -1, 1) * 32768
+            }
+        }
+
+        at += taken
+        a.count += taken
+        if a.count < AAC_HELD then break
+
+        before := out.count
+        code_frame(a, out)
+        sizes.add(out.count - before)
+        for c: 0 < a.channels {
+            for k: 0 < AAC_HELD - AAC_FRAME { a.held[c][k] = a.held[c][k + AAC_FRAME] }
+        }
+
+        a.count -= AAC_FRAME
+    }
+
+    if !last then return
+
+    // (a frame is needed for each whose second block has any of the sound)
+    while a.count > 0 {
+        for c: 0 < a.channels {
+            for k: a.count < AAC_HELD { a.held[c][k] = 0 }
+        }
+
+        before := out.count
+        code_frame(a, out)
+        sizes.add(out.count - before)
+        for c: 0 < a.channels {
+            for k: 0 < AAC_HELD - AAC_FRAME { a.held[c][k] = a.held[c][k + AAC_FRAME] }
+        }
+
+        a.count = Math.max(a.count - AAC_FRAME, 0)
+    }
+}
+
+// A part of a frame: one channel, or two coded together.
+Element :: struct {
+    kind: i64 // 0: one; 1: two; 3: the one of low frequencies alone
+    tag: i64
+    first: i64
+    second: i64 = -1
+}
+
+ONE :: 0
+TWO :: 1
+LOW :: 3
+
+// The elements for each count of channels, in AAC's order, from a WAV's: for
+// 6, the centre, the front two, the back two, and the low frequencies'.
+elements_of :: (channels: i64 -> elements: [4] Element, count: i64) #pure {
+    if channels is {
+        case 1:
+            elements = ⟦⟨ONE, 0, 0⟩, ⟨⟩, ⟨⟩, ⟨⟩⟧
+            count = 1
+        case 2:
+            elements = ⟦⟨TWO, 0, 0, 1⟩, ⟨⟩, ⟨⟩, ⟨⟩⟧
+            count = 1
+        case:
+            elements = ⟦⟨ONE, 0, 2⟩, ⟨TWO, 0, 0, 1⟩, ⟨TWO, 1, 4, 5⟩, ⟨LOW, 0, 3⟩⟧
+            count = 4
+    }
+}
+
+////////////////////////////////
+// A frame
+
+code_frame :: (a: *Aac, out: *[..] u8) {
+    *work := arena()
+
+    // whether the next frame starts with a sudden sound, and so what this one
+    // is
+    next := sudden_sound(a)
+    blocks: Blocks = if a.sudden >= 0 or (next >= 0 and a.blocks == .SHORT) then .SHORT else if next >= 0 then .BEFORE_SHORT else if a.blocks == .SHORT then .AFTER_SHORT else .LONG
+    layout := layout_of(a, blocks, a.sudden)
+    low_layout := low_layout_of()
+    elements, element_count := elements_of(a.channels)
+    *coded: [a.channels] Coded_Channel in work
+    for c: 0 < a.channels {
+        low := is_low(a, c)
+        coded[c].lines = frequencies(a.held[c], if low then .LONG else blocks, layout)
+        measure(coded[c], if low then low_layout else layout)
+        hear(a, c, coded[c], if low then low_layout else layout)
+    }
+
+    // two channels as their sum and difference, where that's less to say
+    *together: [MOST_CHANNELS] [MOST_BANDS] bool
+    for e: elements[:element_count] {
+        if e.kind == TWO then combine(coded[e.first], coded[e.second], layout, together[e.first])
+    }
+
+    // how much coarser than the ear would like, for the bits there are
+    average := f64'(a.bitrate * AAC_FRAME) / f64'a.sample_rate
+    most := f64'(6144 * a.channels - 64)
+    budget := i64'Math.min(average + Math.clamp(a.saved / 4, -average / 2, average), most)
+
+    bits_at :: (coarser: i64 -> bits: i64) {
+        bits = 16
+        for c: 0 < a.channels { bits += quantize_channel(coded[c], if is_low(a, c) then low_layout else layout, coarser) + 160 }
+    }
+
+    *low := FINEST_HEARING
+    *high := COARSEST_HEARING
+    while low < high {
+        middle := (low + high) >> 1
+        if bits_at(middle) <= budget then high = middle else low = middle + 1
+    }
+
+    _ := bits_at(high)
+
+    *bytes: [1024 * a.channels] u8 in work
+    *w := bit_writer(bytes)
+    for e: elements[:element_count] {
+        w.put_bits(u32'e.kind, 3)
+        w.put_bits(u32'e.tag, 4)
+        if e.kind == TWO {
+            w.put_bits(1, 1) // common_window
+            put_layout(w, layout)
+            put_together(w, layout, together[e.first])
+            put_channel(w, coded[e.first], layout, true)
+            put_channel(w, coded[e.second], layout, true)
+        }
+        else {
+            put_channel(w, coded[e.first], if e.kind == LOW then low_layout else layout, false)
+        }
+    }
+
+    finish_frame(w)
+    out.append(w.written())
+    a.saved = Math.clamp(a.saved + average - f64'(w.at * 8), -8 * average, 4 * average)
+    a.coarser = high
+    a.blocks = blocks
+    a.sudden = next
+    a.frames += 1
+}
+
+// A frame's end, and 0s to a whole byte (not one more: Windows takes no frame
+// with a byte to spare).
+finish_frame :: (w: *Bytes.Bit_Writer) {
+    w.put_bits(7, 3)
+    w.align_to_byte()
+}
+
+is_low :: (a: Aac, channel: i64 -> bool) #pure {
+    return a.channels == 6 and channel == 3
+}
+
+// How much finer or coarser than the ear's a frame can be quantized, in
+// quarters of doublings of what's wrong with it.
+FINEST_HEARING :: -40
+COARSEST_HEARING :: 120
+
+// Where in the next frame's middle its highest frequencies are suddenly
+// louder, by which of 8 parts, or -1.
+sudden_sound :: (a: *Aac -> part: i64) {
+    part = -1
+    for c: 0 < a.channels {
+        if is_low(a, c) then continue
+
+        for k: 0 < 8 {
+            from := 1536 + k * 128
+            *energy: f32 = 0
+            for i: from < from + 128 {
+                high := a.held[c][i] - 0.95 * a.held[c][i - 1]
+                d := high - 0.5 * (a.held[c][i - 1] - 0.95 * a.held[c][i - 2])
+                energy += d * d
+            }
+
+            if energy > 10 * a.loudness[c] and energy > 128 * 400 and (part < 0 or k < part) then part = k
+            a.loudness[c] = 0.7 * a.loudness[c] + 0.3 * energy
+        }
+    }
+}
+
+layout_of :: (a: Aac, blocks: Blocks, sudden: i64 -> l: Layout) {
+    l = ⟨blocks: blocks⟩
+    if blocks != .SHORT {
+        l.groups[0] = 1
+        l.group_count = 1
+        while l.in_group < 49 and LONG_BANDS[l.in_group] * a.sample_rate / 2 / 1024 < a.highest { l.in_group += 1 }
+        l.count = l.in_group
+        for b: 0 <= l.count { l.starts[b] = LONG_BANDS[b] }
+
+        return
+    }
+
+    // (those before the sudden sound apart from those with it, and those after)
+    while l.in_group < 14 and SHORT_BANDS[l.in_group] * a.sample_rate / 2 / 128 < a.highest { l.in_group += 1 }
+    first := Math.clamp(sudden, 0, 6)
+    *cuts := [4] i64⟦0, first, first + 2, 8⟧
+    for k: 0 < 3 {
+        if cuts[k + 1] > cuts[k] {
+            l.groups[l.group_count] = cuts[k + 1] - cuts[k]
+            l.group_count += 1
+        }
+    }
+
+    *at := 0
+    for g: 0 < l.group_count {
+        for b: 0 < l.in_group {
+            l.starts[l.count] = at
+            at += (SHORT_BANDS[b + 1] - SHORT_BANDS[b]) * l.groups[g]
+            l.count += 1
+        }
+
+        l.starts[l.count] = at
+    }
+}
+
+// The low frequencies' channel: always one long block, up to about 280 Hz.
+low_layout_of :: (-> l: Layout) {
+    l = ⟨blocks: .LONG, group_count: 1, in_group: 3, count: 3⟩
+    l.groups[0] = 1
+    for b: 0 <= 3 { l.starts[b] = LONG_BANDS[b] }
+}
+
+// A block's frequencies in the order they're coded (the bands above those
+// that are, left out).
+frequencies :: (held: [AAC_HELD] f32, blocks: Blocks, layout: Layout -> lines: [1024] f32) {
+    lines = ⟦⟧
+    if blocks != .SHORT {
+        *windowed: [2048] f32
+        for k: 0 < 1024 {
+            windowed[k] = held[k] * (if blocks == .AFTER_SHORT then (if k < 448 then 0 else if k < 576 then SHORT_WINDOW[k - 448] else 1) else LONG_WINDOW[k])
+            windowed[1024 + k] = held[1024 + k] * (if blocks == .BEFORE_SHORT then (if k < 448 then 1 else if k < 576 then SHORT_WINDOW[575 - k] else 0) else LONG_WINDOW[1023 - k])
+        }
+
+        transform(512, windowed, LONG_TURNS, LONG_STEPS, lines)
+
+        return
+    }
+
+    *each: [8] [128] f32
+    for b: 0 < 8 {
+        *windowed: [256] f32
+        for k: 0 < 128 {
+            windowed[k] = held[448 + b * 128 + k] * SHORT_WINDOW[k]
+            windowed[128 + k] = held[576 + b * 128 + k] * SHORT_WINDOW[127 - k]
+        }
+
+        transform(64, windowed, SHORT_TURNS, SHORT_STEPS, each[b])
+    }
+
+    *at := 0
+    *first := 0
+    for g: 0 < layout.group_count {
+        for b: 0 < layout.in_group {
+            for k: 0 < layout.groups[g] {
+                for line: SHORT_BANDS[b] < SHORT_BANDS[b + 1] {
+                    lines[at] = each[first + k][line]
+                    at += 1
+                }
+            }
+        }
+
+        first += layout.groups[g]
+    }
+}
+
+// What's worked out of a channel's frequencies once, for every quantizer tried.
+measure :: (coded: *Coded_Channel, layout: Layout) {
+    for b: 0 < layout.count {
+        *energy: f32 = 0
+        *roots: f32 = 0
+        *largest: f32 = 0
+        for k: layout.starts[b] < layout.starts[b + 1] {
+            size := Math.abs(coded.lines[k])
+            root := Math.sqrt(size)
+            power := Math.sqrt(size * root)
+            coded.powers[k] = power
+            energy += size * size
+            roots += root
+            if power > largest then largest = power
+        }
+
+        coded.energies[b] = energy
+        coded.roots[b] = roots
+        coded.largest[b] = largest
+    }
+}
+
+// How much may be wrong with each band and not be heard: some 29 dB under it,
+// more if a band beside it hides it, or if it's too quiet to hear; and no
+// more than twice what the frame before allowed, as what's wrong starts a
+// little before what hides it.
+hear :: (a: *Aac, channel: i64, coded: *Coded_Channel, layout: Layout) {
+    h := if layout.blocks == .SHORT then a.short else a.long
+    *allowed: [MOST_BANDS] f32
+    for b: 0 < layout.count { allowed[b] = coded.energies[b] * 0.00126 }
+    for g: 0 < layout.group_count {
+        from := g * layout.in_group
+        for b: 1 < layout.in_group { allowed[from + b] = Math.max(allowed[from + b], allowed[from + b - 1] * h.up[b]) }
+        *b := layout.in_group - 2
+        while b >= 0 {
+            allowed[from + b] = Math.max(allowed[from + b], allowed[from + b + 1] * h.down[b])
+            b -= 1
+        }
+    }
+
+    long := layout.blocks != .SHORT
+    for b: 0 < layout.count {
+        quiet := h.quiet[b % layout.in_group] * f32'(layout.starts[b + 1] - layout.starts[b])
+        coded.audible[b] = coded.energies[b] > Math.max(allowed[b], quiet)
+        *most := allowed[b]
+        if long and a.before[channel][b] > 0 then most = Math.min(most, 2 * a.before[channel][b])
+        coded.allowed[b] = Math.max(most, quiet)
+        a.before[channel][b] = if long then allowed[b] else 0
+    }
+}
+
+// Two channels' bands made their sum and difference, each where that's less
+// to say: `together` says which.
+combine :: (left: *Coded_Channel, right: *Coded_Channel, layout: Layout, together: *[MOST_BANDS] bool) {
+    for b: 0 < layout.count {
+        from := layout.starts[b]
+        to := layout.starts[b + 1]
+        *sum: f32 = 0
+        *apart_sum: f32 = 0
+        for k: from < to {
+            s := (left.lines[k] + right.lines[k]) / 2
+            d := (left.lines[k] - right.lines[k]) / 2
+            sum += s * s
+            apart_sum += d * d
+        }
+
+        // (about the bits each takes: by how far each is over what's allowed)
+        allowed := Math.min(left.allowed[b], right.allowed[b])
+        over :: (energy: f32, most: f32 -> f32) { return Math.max(energy / most, 1) }
+        apart := over(left.energies[b], left.allowed[b]) * over(right.energies[b], right.allowed[b])
+        if over(sum, allowed / 2) * over(apart_sum, allowed / 2) >= apart
+            continue
+
+        together[b] = true
+        for k: from < to {
+            s := (left.lines[k] + right.lines[k]) / 2
+            right.lines[k] = (left.lines[k] - right.lines[k]) / 2
+            left.lines[k] = s
+        }
+
+        left.allowed[b] = allowed / 2
+        right.allowed[b] = allowed / 2
+        either := left.audible[b] or right.audible[b]
+        left.audible[b] = either and sum > 0
+        right.audible[b] = either and apart_sum > 0
+    }
+
+    measure(left, layout)
+    measure(right, layout)
+}
+
+////////////////////////////////
+// Quantized and written
+
+// A channel's levels at so much coarser than what's unheard, and the books
+// they're written by; how many bits that takes.
+quantize_channel :: (coded: *Coded_Channel, layout: Layout, coarser: i64 -> bits: i64) {
+    more := f32'Math.pow(2.0, f64'coarser / 4)
+
+    // (a gain is the finest whose steps leave no more wrong than may be: what
+    // quantizing adds is about 4/27 of the sizes' roots times the step to 3/2)
+    *highest: i64 = -1000
+    for b: 0 < layout.count {
+        coded.gains[b] = -1000
+        if !coded.audible[b] or coded.energies[b] <= 0
+            continue
+
+        // (a band that may be all wrong is left out)
+        if coded.allowed[b] * more >= coded.energies[b]
+            continue
+
+        wrong := Math.min(coded.allowed[b] * more, coded.energies[b] / 2)
+        fit := 100 + i64'Math.floor(8.0 / 3 * Math.log2(f64'(6.75 * wrong / coded.roots[b])))
+
+        // (none so fine that a level's past the most there can be)
+        least := 100 + i64'Math.ceil(16.0 / 3 * Math.log2(f64'coded.largest[b] / (f64'LARGEST_LEVEL - 1)))
+        coded.gains[b] = Math.clamp(Math.max(fit, least), 0, 255)
+        highest = Math.max(highest, coded.gains[b])
+    }
+
+    *levels_there := false
+    for b: 0 < layout.count {
+        from := layout.starts[b]
+        to := layout.starts[b + 1]
+        if coded.gains[b] < 0 {
+            for k: from < to { coded.levels[k] = 0 }
+            coded.largest[b] = coded.largest[b]
+            continue
+        }
+
+        coded.gains[b] = Math.max(coded.gains[b], highest - 60) // (two bands' are within 60)
+        scale := f32'Math.pow(2.0, -3.0 / 16 * f64'(coded.gains[b] - 100))
+        *any := false
+        for k: from < to {
+            size := i32'(coded.powers[k] * scale + 0.4054)
+            coded.levels[k] = if coded.lines[k] < 0 then -size else size
+            if size > 0 then any = true
+        }
+
+        if any then levels_there = true else coded.gains[b] = -1000
+    }
+
+    if !levels_there {
+        coded.books = ⟦⟧
+        return section_bits(layout, coded.books)
+    }
+
+    bits = choose_books(coded, layout)
+
+    // (a band of no levels that's written by a book says it's as loud as the
+    // one before)
+    *last: i64 = -1
+    for b: 0 < layout.count {
+        if coded.books[b] == 0 then continue
+
+        if coded.gains[b] < 0 then coded.gains[b] = if last >= 0 then last else first_gain(coded, b)
+        if last >= 0 then bits += i64'GAIN_LENGTHS[coded.gains[b] - last + 60]
+        if last < 0 then bits += 1
+        last = coded.gains[b]
+    }
+}
+
+// The first gain there is from band `b` on.
+first_gain :: (coded: Coded_Channel, b: i64 -> i64) {
+    for k: b < MOST_BANDS {
+        if coded.gains[k] >= 0
+            return coded.gains[k]
+    }
+
+    return 100
+}
+
+// How many bits saying a run of bands takes one book takes.
+run_bits :: (layout: Layout, length: i64 -> i64) #pure {
+    return if layout.blocks == .SHORT then 4 + 3 * (length / 7 + 1) else 4 + 5 * (length / 31 + 1)
+}
+
+section_bits :: (layout: Layout, books: [MOST_BANDS] u8 -> bits: i64) {
+    bits = 0
+    for g: 0 < layout.group_count {
+        *b := g * layout.in_group
+        end := b + layout.in_group
+        while b < end {
+            length := same_book(books, b, end)
+            bits += run_bits(layout, length)
+            b += length
+        }
+    }
+}
+
+// How many bands from `b` on have one book.
+same_book :: (books: [MOST_BANDS] u8, b: i64, end: i64 -> length: i64) {
+    length = 1
+    while b + length < end and books[b + length] == books[b] { length += 1 }
+}
+
+NEVER :: 1 << 30
+
+// The book for each band that takes the fewest bits in all, what it takes to
+// say them too: the least to each band with each book, from the least to the
+// one before it.
+choose_books :: (coded: *Coded_Channel, layout: Layout -> bits: i64) {
+    bits = 0
+    for g: 0 < layout.group_count {
+        first := g * layout.in_group
+        *least: [12] i64
+        *from: [49] [12] u8 // which book the band before had
+        for b: 0 < layout.in_group {
+            cost := book_bits(coded.levels[layout.starts[first + b]:layout.starts[first + b + 1]])
+            *best: i64 = 0
+            for book: 1 < 12 {
+                if least[book] < least[best] then best = book
+            }
+
+            base := if b == 0 then 0 else least[best]
+            *next: [12] i64
+            for book: 0 < 12 {
+                // (going on costs nothing to say, but a long run's length now
+                // and then)
+                stay := if b == 0 then NEVER else least[book]
+                change := base + (if layout.blocks == .SHORT then 7 else 9)
+                next[book] = Math.min(Math.min(stay, change) + cost[book], NEVER)
+                from[b][book] = u8'(if stay <= change then book else best)
+            }
+
+            least = next
+        }
+
+        *book: i64 = 0
+        for k: 1 < 12 {
+            if least[k] < least[book] then book = k
+        }
+
+        bits += least[book]
+        *b := layout.in_group - 1
+        while b >= 0 {
+            coded.books[first + b] = u8'book
+            book = i64'from[b][book]
+            b -= 1
+        }
+    }
+}
+
+// How many bits each book takes for a band's levels (`NEVER` for one that
+// can't say them).
+book_bits :: (levels: [] i32 -> bits: [12] i64) {
+    *largest: i32 = 0
+    for v: levels { largest = Math.max(largest, Math.abs(v)) }
+    bits[0] = if largest == 0 then 0 else NEVER
+    for k: 1 < 12 {
+        book := BOOKS[k]
+        if i64'largest > book.most and k != LAST_BOOK {
+            bits[k] = NEVER
+            continue
+        }
+
+        // (one whose levels go much further than these never takes fewest)
+        if k < LAST_BOOK and k > 4 and i64'largest * 4 < book.most {
+            bits[k] = NEVER
+            continue
+        }
+
+        *total: i64 = 0
+        *at := 0
+        while at < levels.count {
+            total += i64'book.lengths[code_of(book, levels, at)]
+            at += book.together
+        }
+
+        bits[k] = total
+    }
+
+    *signs: i64 = 0
+    *past: i64 = 0
+    for v: levels {
+        size := Math.abs(v)
+        if size > 0 then signs += 1
+        if size >= 16 then past += 2 * (bit_length(u32'size) - 5) + 5
+    }
+
+    for k: 1 < 12 {
+        if !BOOKS[k].signed and bits[k] < NEVER then bits[k] += signs
+    }
+
+    bits[LAST_BOOK] += past
+}
+
+// Which of a book's codes the levels at `at` are.
+code_of :: (book: Book, levels: [] i32, at: i64 -> code: i64) {
+    code = 0
+    values := if book.signed then 2 * book.most + 1 else book.most + 1
+    for k: 0 < book.together {
+        v := i64'levels[at + k]
+        code = code * values + (if book.signed then v + book.most else Math.min(Math.abs(v), book.most))
+    }
+}
+
+// What a block is and how it's grouped (ics_info).
+put_layout :: (w: *Bytes.Bit_Writer, layout: Layout) {
+    w.put_bits(0, 1)
+    w.put_bits(u32'i64'layout.blocks, 2)
+    w.put_bits(0, 1) // window_shape: a sine's
+    if layout.blocks != .SHORT {
+        w.put_bits(u32'layout.in_group, 6)
+        w.put_bits(0, 1) // predictor_data_present
+
+        return
+    }
+
+    w.put_bits(u32'layout.in_group, 4)
+    for g: 0 < layout.group_count {
+        if g > 0 then w.put_bits(0, 1)
+        for 1 < layout.groups[g] { w.put_bits(1, 1) } // (each block after a group's first is with the one before)
+    }
+}
+
+put_together :: (w: *Bytes.Bit_Writer, layout: Layout, together: [MOST_BANDS] bool) {
+    *count := 0
+    for b: 0 < layout.count { if together[b] then count += 1 }
+    if count == 0 or count == layout.count {
+        w.put_bits(if count == 0 then 0 else 2, 2)
+        return
+    }
+
+    w.put_bits(1, 2)
+    for b: 0 < layout.count { w.put_bits(if together[b] then 1 else 0, 1) }
+}
+
+put_channel :: (w: *Bytes.Bit_Writer, coded: Coded_Channel, layout: Layout, common: bool) {
+    *gain: i64 = -1
+    for b: 0 < layout.count {
+        if gain < 0 and coded.books[b] != 0 then gain = coded.gains[b]
+    }
+
+    w.put_bits(u32'Math.max(gain, 0), 8)
+    if !common then put_layout(w, layout)
+
+    // which book each run of bands is by
+    length_bits := if layout.blocks == .SHORT then 3 else 5
+    longest := (1 << length_bits) - 1
+    for g: 0 < layout.group_count {
+        *b := g * layout.in_group
+        end := b + layout.in_group
+        while b < end {
+            *length := same_book(coded.books, b, end)
+            b += length
+            w.put_bits(u32'coded.books[b - 1], 4)
+            while length >= longest {
+                w.put_bits(u32'longest, length_bits)
+                length -= longest
+            }
+
+            w.put_bits(u32'length, length_bits)
+        }
+    }
+
+    // how loud each band is, from the last
+    for b: 0 < layout.count {
+        if coded.books[b] == 0 then continue
+
+        k := coded.gains[b] - gain + 60
+        w.put_bits(GAIN_CODES[k], i64'GAIN_LENGTHS[k])
+        gain = coded.gains[b]
+    }
+
+    w.put_bits(0b000, 3) // no pulses, noise shaping in time, or gain control
+    for b: 0 < layout.count {
+        if coded.books[b] == 0 then continue
+
+        put_band(w, BOOKS[coded.books[b]], coded.levels[layout.starts[b]:layout.starts[b + 1]])
+    }
+}
+
+put_band :: (w: *Bytes.Bit_Writer, book: Book, levels: [] i32) {
+    *at := 0
+    while at < levels.count {
+        code := code_of(book, levels, at)
+        w.put_bits(u32'book.codes[code], i64'book.lengths[code])
+        if !book.signed {
+            for v: levels[at:][:book.together] {
+                if v != 0 then w.put_bits(if v < 0 then 1 else 0, 1)
+            }
+        }
+
+        // (a level of the last book's past 15: as many 1s as its length is
+        // past 4 bits, a 0, and its bits but the highest)
+        if book.most == 16 {
+            for v: levels[at:][:2] {
+                size := u32'Math.abs(v)
+                if size < 16 then continue v
+
+                length := bit_length(size) - 1
+                w.put_bits((u32'1 << u32'(length - 4)) - 1, length - 4)
+                w.put_bits(0, 1)
+                w.put_bits(size & ((u32'1 << u32'length) - 1), length)
+            }
+        }
+
+        at += book.together
+    }
+}

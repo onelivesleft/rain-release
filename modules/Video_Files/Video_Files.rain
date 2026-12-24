@@ -1,0 +1,255 @@
+// Video_Files: video files made in 'rain, with no encoder of the system's: an
+// MP4 of H.264 video (the Constrained Baseline profile, which every player
+// reads) and AAC sound, from frames of pixels and samples, the same on every
+// system. It's to Video as Image_Files is to Draw: bytes out of pixels, and
+// nothing read or written; Video writes a file with it where the system has
+// no encoder of its own (Linux and the web, and Android for now).
+//
+//     with *writer := Video_Files.create_writer(⟨size: ⟨640, 360⟩, frame_rate: 30⟩) {
+//         for frame: frames { file.append(writer.add_frame(frame)) }
+//         last, first := writer.finish()
+//         ...
+//     }
+//     else if unsupported { ... }
+//
+// What it gives is the file's bytes, in order, a piece at a time, so a long
+// video isn't held in memory; `finish` gives the last of them, and the first
+// few again, which go over those at the file's start. `encode_mp4` gives a
+// short one whole.
+//
+// A frame is coded in slices, by a thread each, and waits for them.
+//
+// H.264 and AAC are covered by patents in some places still (H.264's, in the
+// United States, until 2031 by the lists there are): a program that ships an
+// encoder may need a licence where a program that uses the system's doesn't.
+//
+// The declarations in its module block are the interface.
+
+
+Video_Files :: module {
+    #import Wide
+
+    // A video's sound: `channels` of it (1, 2 or 6; 0 for a video with no
+    // sound), at `sample_rate` frames a second (44100 or 48000), encoded to
+    // about `bitrate` bits a second.
+    Audio_Settings :: struct {
+        sample_rate: i32 = 48000
+        channels: i32 = 0
+        bitrate: i64 = 192_000
+    }
+
+    // What's made: frames of `size` (an even width and height), `frame_rate` a
+    // second, encoded to about `bitrate` bits a second (0: about 0.1 bits a
+    // pixel a frame), and its sound. `threaded` says whether a frame's slices
+    // are coded at once, each by a thread of its own: the bytes are the same.
+    Settings :: struct {
+        size: Wide.i32x2
+        frame_rate: i32 = 60
+        bitrate: i64 = 0
+        audio: Audio_Settings = ⟨⟩
+        threaded: bool = true
+    }
+
+    // A video being made: how many frames it has, and how many samples of each
+    // channel.
+    Writer :: struct #sealed {
+        settings: Settings
+        frames: i64
+        audio_frames: i64
+        given: i64 // how many of the file's bytes have been given
+        video: H264
+        sound: [] *Aac // the one, if it has sound
+        video_track: Track
+        sound_track: Track
+        last_sound: bool // the last piece given was sound
+        memory: Arena // what all of it is in
+    }
+
+    // A writer of a video, and (about 12 bytes a pixel of) memory of its own,
+    // which `release_writer` gives back, or the end of a with's block. It
+    // fails with `unsupported` where the settings aren't ones it makes: an odd
+    // size, or one past 8192 a side; a frame rate under 1 or past H.264's
+    // highest for the size; sound of another rate or channels, or a bitrate of
+    // it under 8 thousand a channel or over 256 thousand.
+    create_writer :: (settings: Settings -> writer: Writer) [unsupported]
+    create_writer :: #with (settings: Settings -> writer: Writer) [unsupported]
+    release_writer :: (writer: *Writer)
+
+    // The next frame: its pixels, 0xAARRGGBB (alpha unused), its top row first
+    // (a buffer of another count is an assert). It gives the file's next
+    // bytes, in the current arena.
+    add_frame :: (writer: *Writer, pixels: [] u32 -> bytes: [] u8)
+
+    // The next of the sound's samples: f32s from -1 to 1, interleaved by
+    // channel (a WAV's order), as many whole frames as it holds (what's past
+    // the range is clipped, and what's no number is silence). It gives the
+    // file's next bytes, in the current arena: none until there's a piece of
+    // sound, 1024 frames, and a little more. Give each frame's sound beside
+    // it, so a player finds them together.
+    add_sound :: (writer: *Writer, samples: [] f32 -> bytes: [] u8)
+
+    // The file's last bytes, in the current arena, and its first again, to go
+    // over those at its start, which now say how big what's coded is. A video
+    // with no frames is a file no player takes.
+    finish :: (writer: *Writer -> last: [] u8, first: [FIRST_BYTES] u8)
+
+    FIRST_BYTES :: 48
+
+    // A short video whole, in the current arena: an MP4's bytes.
+    encode_mp4 :: (settings: Settings, frames: [] [] u32, samples: [] f32 = ⟦⟧ -> mp4: [] u8) [unsupported]
+}
+
+
+#import Bytes
+#import Math
+#import x64
+
+#include "aac.rain"
+#include "h264.rain"
+#include "mp4.rain"
+
+MOST_ACROSS :: 8192
+
+create_writer :: (settings: Settings -> writer: Writer) [unsupported] {
+    size := settings.size
+    if size.x < 2 or size.y < 2 or size.x > MOST_ACROSS or size.y > MOST_ACROSS or size.x % 2 != 0 or size.y % 2 != 0
+        fail: unsupported
+
+    if settings.frame_rate < 1 or settings.frame_rate > 100_000
+        fail: unsupported
+
+    audio := settings.audio
+    if audio.channels != 0 and audio.channels != 1 and audio.channels != 2 and audio.channels != 6
+        fail: unsupported
+
+    if audio.channels > 0 and ((audio.sample_rate != 44100 and audio.sample_rate != 48000) or audio.bitrate < 8000 * i64'audio.channels or audio.bitrate > 256_000 * i64'audio.channels)
+        fail: unsupported
+
+    frame_rate := i64'settings.frame_rate
+    bitrate := if settings.bitrate > 0 then settings.bitrate else Math.max(i64'size.x * i64'size.y * frame_rate / 10, 100_000)
+    writer = ⟨settings: settings, video_track: empty_track(), sound_track: empty_track()⟩
+    writer.memory = arena()
+    if made := `writer.memory h264_encoder(size, frame_rate, bitrate, settings.threaded) is absent {
+        release_writer(writer)
+        fail: unsupported
+    }
+
+    writer.video = made
+    if audio.channels == 0 then return
+
+    *sound: [1] Aac in writer.memory
+    sound[0] = aac_encoder(i64'audio.sample_rate, i64'audio.channels, audio.bitrate)
+    writer.sound = sound
+}
+
+create_writer :: #with (settings: Settings -> writer: Writer) [unsupported] {
+    if made := create_writer(settings) is unsupported
+        fail: unsupported
+
+    writer = made
+    defer release_writer(writer)
+}
+
+release_writer :: (writer: *Writer) {
+    *memory := writer.memory // (released as this ends)
+    writer = ⟨⟩
+    memory.reset()
+}
+
+add_frame :: (writer: *Writer, pixels: [] u32 -> bytes: [] u8) {
+    size := writer.settings.size
+    assert(pixels.count == i64'size.x * i64'size.y, "a frame of «size» is «i64'size.x * i64'size.y» pixels, not «pixels.count»")
+    *work := arena()
+    units, key := `work encode_picture(writer.video, pixels)
+    *out: [..] u8 = ⟨max_count: units.count + 64⟩
+    give_start(writer, out)
+    if key then `writer.memory writer.video_track.keys.add(u32'(writer.frames + 1))
+    give_piece(writer, writer.video_track, out, units, false)
+    writer.frames += 1
+    bytes = out
+}
+
+add_sound :: (writer: *Writer, samples: [] f32 -> bytes: [] u8) {
+    channels := i64'writer.settings.audio.channels
+    assert(channels > 0 or samples.count == 0, "this video has no sound: its settings' audio.channels is 0")
+    assert(channels == 0 or samples.count % channels == 0, "«samples.count» samples isn't a whole number of frames of «channels» channels")
+    *out: [..] u8
+    if channels > 0 {
+        give_sound(writer, samples, false, out)
+        writer.audio_frames += samples.count / channels
+    }
+
+    bytes = out
+}
+
+// The pieces of sound that samples finish, given; with `last`, all that's left.
+give_sound :: (writer: *Writer, samples: [] f32, last: bool, out: *[..] u8) {
+    *work := arena()
+    *coded: [..] u8
+    *sizes: [..] i64
+    `work add_samples(writer.sound[0], samples, last, coded, sizes)
+    if sizes.count == 0 then return
+
+    give_start(writer, out)
+    *at := 0
+    for size: sizes {
+        give_piece(writer, writer.sound_track, out, coded[at:][:size], true)
+        at += size
+    }
+}
+
+// The file's start, before its first piece.
+give_start :: (writer: *Writer, out: *[..] u8) {
+    if writer.given > 0 then return
+
+    out.append(mp4_start(0)[:])
+    writer.given = FIRST_BYTES
+}
+
+// A piece of a track given.
+give_piece :: (writer: *Writer, track: *Track, out: *[..] u8, piece: [] u8, is_sound: bool) {
+    `writer.memory add_piece(track, writer.given, piece.count, writer.last_sound == is_sound)
+    out.append(piece)
+    writer.given += piece.count
+    writer.last_sound = is_sound
+}
+
+finish :: (writer: *Writer -> last: [] u8, first: [FIRST_BYTES] u8) {
+    *work := arena()
+    *out: [..] u8
+    give_start(writer, out)
+    if writer.sound.count > 0 then give_sound(writer, ⟦⟧, true, out)
+    first = mp4_start(writer.given - FIRST_BYTES)
+    audio := writer.settings.audio
+    e := ^writer.video
+    movie := Movie⟨size: writer.settings.size, frame_rate: i64'writer.settings.frame_rate, sequence: `work sequence_parameters(e^), picture: `work picture_parameters(), level: e.level.number, sample_rate: if audio.channels > 0 then i64'audio.sample_rate else 0, channels: i64'audio.channels, sound_bitrate: audio.bitrate, sound_frames: writer.audio_frames⟩
+    out.append(`work mp4_end(movie, writer.video_track, writer.sound_track))
+    last = out
+}
+
+encode_mp4 :: (settings: Settings, frames: [] [] u32, samples: [] f32 = ⟦⟧ -> mp4: [] u8) [unsupported] {
+    *work := arena()
+    *out: [..] u8
+    with *writer := create_writer(settings) {
+        // (each frame's sound beside it)
+        channels := i64'settings.audio.channels
+        rate := i64'settings.frame_rate
+        *at := 0
+        for frame, n: frames {
+            out.append(`work writer.add_frame(frame))
+            to := Math.min((n + 1) * i64'settings.audio.sample_rate / rate * channels, samples.count)
+            out.append(`work writer.add_sound(samples[at:to]))
+            at = to
+        }
+
+        out.append(`work writer.add_sound(samples[at:]))
+        last, first := `work writer.finish()
+        out.append(last)
+        _ := overwrite(out, 0, first[:])
+    }
+    else if unsupported {
+        fail: unsupported
+    }
+
+    mp4 = out
+}

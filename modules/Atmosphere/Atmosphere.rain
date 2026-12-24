@@ -1,0 +1,812 @@
+// Atmosphere: physically based sky, aerial perspective and volumetric clouds
+// following Sébastien Hillaire's EGSR 2020 technique (Unreal Engine 5's
+// Sky Atmosphere & Volumetric Clouds).
+//
+// All scattering, phase, optical-depth and volumetric cloud functions are
+// pure f32 math that runs identically on the CPU and inside `'rain` shaders
+// across every Shader.Target. Four compact runtime LUTs support dynamic
+// time-of-day from sea level to orbital altitude:
+//   1. Transmittance LUT      (256 x 64)   optical depth through Rayleigh/Mie/Ozone
+//   2. Multi-Scattering LUT   (32 x 32)    isotropic infinite-order bounce factor
+//   3. Sky-View LUT           (192 x 108)  horizon-warped full sky dome radiance
+//   4. Aerial Perspective LUT (32x32x32)   frustum-aligned in-scattering + transmittance
+//
+// The passes building the last three read the transmittance LUT (and the
+// multi-scattering LUT) at each step, as Hillaire's do; the procedures that
+// work the same out directly (`integrate_transmittance`,
+// `evaluate_multi_scattering`, `evaluate_sky`) are the CPU's reference.
+// Positions are planet-centred, in kilometres; a direction's zenith is its
+// position's own (normalized from the planet's centre).
+//
+// The declarations in its module block are the interface.
+
+
+Atmosphere :: module {
+    #import Math
+    #import Render_Graph
+    #import Scene_GPU
+    #import Shader
+
+    ////////////////////////////////
+    // Sizes and descriptions
+
+    // Recommended runtime LUT resolutions (Hillaire EGSR 2020).
+    TRANSMITTANCE_WIDTH :: 256
+    TRANSMITTANCE_HEIGHT :: 64
+    MULTI_SCATTER_SIZE :: 32
+    SKY_VIEW_WIDTH :: 192
+    SKY_VIEW_HEIGHT :: 108
+    AERIAL_SIZE :: 32
+
+    // Physical atmosphere parameters in kilometers (aligned for std140/std430
+    // GPU uniform upload as well as direct CPU evaluation).
+    Atmosphere_Desc :: struct {
+        rayleigh_scattering: Math.Vector3(f32) // km^-1 at sea level
+        rayleigh_scale_height: f32 // km
+        mie_scattering: Math.Vector3(f32) // km^-1 at sea level
+        mie_scale_height: f32 // km
+        mie_extinction: Math.Vector3(f32) // km^-1 (scattering + absorption)
+        mie_anisotropy: f32 // Cornette-Shanks g in (-1, 1) (mie_phase's)
+        ozone_absorption: Math.Vector3(f32) // km^-1 peak absorption
+        ozone_center_km: f32 // km altitude of peak ozone density
+        ground_albedo: Math.Vector3(f32) // diffuse surface reflectance
+        ozone_width_km: f32 // km half-width of tent profile
+        sun_irradiance: Math.Vector3(f32) // top-of-atmosphere solar irradiance
+        bottom_radius_km: f32 // planet surface radius (km)
+        sun_angular_radius: f32 // radians (~0.004675 for Earth sun)
+        top_radius_km: f32 // atmosphere outer radius (km)
+        _: [2] u32
+    }
+
+    // Earth's atmosphere (Hillaire EGSR 2020, table 1).
+    EARTH :: Atmosphere_Desc⟨
+        rayleigh_scattering: ⟨5.802e-3, 13.558e-3, 33.1e-3⟩,
+        rayleigh_scale_height: 8.0,
+        mie_scattering: ⟨3.996e-3, 3.996e-3, 3.996e-3⟩,
+        mie_scale_height: 1.2,
+        mie_extinction: ⟨4.440e-3, 4.440e-3, 4.440e-3⟩,
+        mie_anisotropy: 0.8,
+        ozone_absorption: ⟨0.650e-3, 1.881e-3, 0.085e-3⟩,
+        ozone_center_km: 25.0,
+        ground_albedo: ⟨0.3, 0.3, 0.3⟩,
+        ozone_width_km: 15.0,
+        sun_irradiance: ⟨1.474, 1.8504, 1.91198⟩,
+        bottom_radius_km: 6360.0,
+        sun_angular_radius: 0.004675,
+        top_radius_km: 6460.0,
+    ⟩
+
+    // Participating medium properties sampled at one altitude.
+    Medium_Sample :: struct {
+        rayleigh_scattering: Math.Vector3(f32)
+        mie_scattering: Math.Vector3(f32)
+        extinction: Math.Vector3(f32) // total Rayleigh + Mie + Ozone extinction
+    }
+
+    // Volumetric cloud layer parameters (all distances in kilometers): its
+    // defaults are a cumulus and stratocumulus layer, `Cloud_Desc⟨⟩`.
+    Cloud_Desc :: struct {
+        bottom_km: f32 = 1.5
+        top_km: f32 = 4.5
+        coverage: f32 = 0.52 // 0 = clear sky, 1 = overcast
+        density_scale: f32 = 0.08 // km^-1 peak cloud extinction multiplier
+        wind_offset: Math.Vector3(f32) // km translation for animated drift
+        detail_erode: f32 = 0.35 // high-frequency cellular erosion weight
+        forward_g: f32 = 0.78 // forward Henyey-Greenstein lobe
+        backward_g: f32 = -0.28 // silver-lining back-scatter lobe
+        lobe_blend: f32 = 0.72 // weight of forward vs backward lobe
+        powder_strength: f32 = 0.65 // Beer-Powder edge darkening weight
+        multi_scatter_octaves: i32 = 4 // Wrenninge/Hillaire multi-scatter octaves
+        shape_scale: f32 = 0.18 // base 3D noise frequency (km^-1)
+    }
+
+    // The uniforms of the four LUT passes (std140): the atmosphere, the
+    // camera's view (whose pixels' rays the aerial perspective LUT's froxels
+    // follow, by Scene_GPU.pixel_ray, rows from the top) and its
+    // planet-centred position in km, the sun's direction (unit, toward it),
+    // and the steps each march takes.
+    Lut_Uniforms :: struct {
+        atmosphere: Atmosphere_Desc
+        view: Scene_GPU.View_Uniforms
+        sun_dir: Math.Vector3(f32)
+        aerial_max_dist_km: f32
+        camera_pos_km: Math.Vector3(f32)
+        transmittance_steps: i32
+        scatter_steps: i32
+        _: [3] i32
+    }
+
+    // Compiled compute pipelines for the 4 Hillaire LUT passes.
+    Lut_Pipelines :: struct {
+        transmittance: Render_Graph.Pipeline
+        multi_scatter: Render_Graph.Pipeline
+        sky_view: Render_Graph.Pipeline
+        aerial: Render_Graph.Pipeline
+    }
+
+    // Render_Graph handles for the 4 LUT textures produced by `add_lut_passes`.
+    Lut_Handles :: struct {
+        transmittance: Render_Graph.Texture_Handle
+        multi_scatter: Render_Graph.Texture_Handle
+        sky_view: Render_Graph.Texture_Handle
+        aerial: Render_Graph.Texture_Handle
+    }
+
+    ////////////////////////////////
+    // Cameras
+
+    // `Lut_Uniforms` for a camera `altitude_km` above the planet's north pole
+    // (+y up), looking along `forward` with `up` above it, of vertical field
+    // of view `fov_y` (radians) and `aspect` (width / height), with the sun
+    // along unit `sun_dir`.
+    make_lut_uniforms :: (atm: Atmosphere_Desc, sun_dir: Math.Vector3(f32), altitude_km: f32 = 0.1, forward: Math.Vector3(f32) = ⟨0, 0, -1⟩, up: Math.Vector3(f32) = ⟨0, 1, 0⟩, fov_y: f32 = 1.0472, aspect: f32 = 1.7778, aerial_max_dist_km: f32 = 32.0 -> Lut_Uniforms) #pure
+
+    // `Lut_Uniforms` for a renderer's `view` (its projection and its view
+    // matrix; the rest isn't read), the camera at `camera_pos_km`, planet-
+    // centred and in the same orientation as the view's world.
+    make_lut_uniforms :: (atm: Atmosphere_Desc, sun_dir: Math.Vector3(f32), view: Scene_GPU.View_Uniforms, camera_pos_km: Math.Vector3(f32), aerial_max_dist_km: f32 = 32.0 -> Lut_Uniforms) #pure
+
+    ////////////////////////////////
+    // Geometry and the medium
+
+    // Where the ray from `origin` along unit `dir` enters and leaves the
+    // sphere of `radius` centred at the origin (`t_near` negative where it
+    // starts inside). Fails with `absent` where it misses. A shader can't
+    // test a fail state: it uses `ray_sphere_span`.
+    ray_sphere_intersect :: (origin: Math.Vector3(f32), dir: Math.Vector3(f32), radius: f32 -> t_near: f32, t_far: f32) [absent] #pure
+
+    // `ray_sphere_intersect`'s span without its test, for a shader: the ray
+    // meets the sphere where `t_near <= t_far` (a miss gives 1, -1).
+    ray_sphere_span :: (origin: Math.Vector3(f32), dir: Math.Vector3(f32), radius: f32 -> t_near: f32, t_far: f32) #pure
+
+    // Distance along a ray from `(r, cos_theta)` to the atmosphere outer
+    // boundary.
+    distance_to_top_atmosphere :: (atm: Atmosphere_Desc, r: f32, cos_theta: f32 -> f32) #pure
+
+    // Whether the ray from radius `r`, at `cos_theta` from the zenith there,
+    // meets the ground: whether it's below the horizon (from below the
+    // ground, whether it's below the horizontal). Every march's one test of
+    // the ground.
+    meets_ground :: (atm: Atmosphere_Desc, r: f32, cos_theta: f32 -> bool) #pure
+
+    // Rayleigh, Mie and ozone extinction at `altitude_km` above the surface.
+    sample_medium :: (atm: Atmosphere_Desc, altitude_km: f32 -> Medium_Sample) #pure
+
+    // A step of `dt` through a medium of constant `extinction`: its
+    // `transmittance`, and the integral of the transmittance over it
+    // (Hillaire 2020, eq. 7; `dt` where there's no extinction), which a
+    // constant source is multiplied by.
+    step_through :: (extinction: Math.Vector3(f32), dt: f32 -> transmittance: Math.Vector3(f32), integral: Math.Vector3(f32)) #pure
+
+    ////////////////////////////////
+    // Phase functions (each integrates to 1 over the sphere)
+
+    // Rayleigh's phase function.
+    rayleigh_phase :: (cos_theta: f32 -> f32) #pure
+
+    // Cornette and Shanks' phase function of asymmetry `g` (Henyey and
+    // Greenstein's with a Rayleigh-like 1 + cos² term): the atmosphere's
+    // aerosols' (Mie scattering), as Hillaire 2020 has it.
+    mie_phase :: (cos_theta: f32, g: f32 -> f32) #pure
+
+    // Henyey and Greenstein's phase function of asymmetry `g`, (1 - g²) /
+    // (4π (1 + g² - 2g cos θ)^1.5): a volume's (Volumes'), and each of a
+    // cloud's lobes.
+    henyey_greenstein :: (cos_theta: f32, g: f32 -> f32) #pure
+
+    // Two Henyey-Greenstein lobes, a forward one and a backward one, mixed by
+    // `blend` (the forward one's weight): a cloud's silver lining.
+    dual_lobe_phase :: (cos_theta: f32, g_forward: f32, g_backward: f32, blend: f32 -> f32) #pure
+
+    ////////////////////////////////
+    // The LUTs' mappings
+
+    // Hillaire's horizon-aware mapping between `(r, cos_theta)` and [0, 1]^2
+    // UV.
+    transmittance_uv_from_rmu :: (atm: Atmosphere_Desc, r: f32, cos_theta: f32 -> Math.Vector2(f32)) #pure
+    rmu_from_transmittance_uv :: (atm: Atmosphere_Desc, uv: Math.Vector2(f32) -> r: f32, cos_theta: f32) #pure
+
+    // Hillaire's horizon-aware mapping between a sky direction and the
+    // sky-view LUT's UV, for a camera at `camera_km` (planet-centred), about
+    // its zenith: u the azimuth, v from the zenith (row 0, the LUT's top) to
+    // the horizon (0.5), the true one, below the horizontal by the camera's
+    // altitude, then to the nadir (1), each half warped so the rows crowd
+    // toward the horizon (the limb's, from high up).
+    sky_view_uv_from_dir :: (atm: Atmosphere_Desc, dir: Math.Vector3(f32), camera_km: Math.Vector3(f32) -> Math.Vector2(f32)) #pure
+    dir_from_sky_view_uv :: (atm: Atmosphere_Desc, uv: Math.Vector2(f32), camera_km: Math.Vector3(f32) -> Math.Vector3(f32)) #pure
+
+    // The mapping for a camera on the ground (its horizon the horizontal),
+    // about the zenith `up` (unit: the camera's position normalized from the
+    // planet's centre; the north pole's, +y, unless given).
+    sky_view_uv_from_dir :: (dir: Math.Vector3(f32), up: Math.Vector3(f32) = ⟨0, 1, 0⟩ -> Math.Vector2(f32)) #pure
+    dir_from_sky_view_uv :: (uv: Math.Vector2(f32), up: Math.Vector3(f32) = ⟨0, 1, 0⟩ -> Math.Vector3(f32)) #pure
+
+    ////////////////////////////////
+    // Light, worked out directly (the CPU's reference)
+
+    // Direct numerical integration of optical transmittance along a ray from
+    // `(r, cos_theta)` to the top of the atmosphere (0 where it meets the
+    // ground).
+    integrate_transmittance :: (atm: Atmosphere_Desc, r: f32, cos_theta: f32, steps: i32 = 40 -> Math.Vector3(f32)) #pure
+
+    // The light scattered toward `origin_km` along `dir` over `[0, t_max]`,
+    // and the transmittance of that segment: the sun's single scattering,
+    // and with `multi_scattering` its multiple scattering too
+    // (`evaluate_multi_scattering` at each step, Hillaire 2020, eq. 11).
+    integrate_scattering :: (atm: Atmosphere_Desc, origin_km: Math.Vector3(f32), dir: Math.Vector3(f32), sun_dir: Math.Vector3(f32), t_max: f32, steps: i32 = 32, multi_scattering: bool = false -> inscatter: Math.Vector3(f32), transmittance: Math.Vector3(f32)) #pure
+
+    // Hillaire's isotropic infinite-order multiple scattering Ψ_ms at `(r,
+    // sun_cos)`, per unit of the sun's illuminance (what the multi-scattering
+    // LUT holds).
+    evaluate_multi_scattering :: (atm: Atmosphere_Desc, r: f32, sun_cos: f32, dir_samples: i32 = 16, march_steps: i32 = 16 -> Math.Vector3(f32)) #pure
+
+    // The sky's radiance toward a camera at `origin_km` (ground to space)
+    // along `dir`, and the view ray's transmittance: its single scattering,
+    // its multiple scattering where `multi_scattering` (slow: the CPU's
+    // reference for the LUTs'), the sun's disk where `include_sun_disk` and
+    // the ray sees it, and below the horizon, the planet's ground, lit by the
+    // sun.
+    evaluate_sky :: (atm: Atmosphere_Desc, origin_km: Math.Vector3(f32), dir: Math.Vector3(f32), sun_dir: Math.Vector3(f32), include_sun_disk: bool = true, steps: i32 = 32, multi_scattering: bool = false -> radiance: Math.Vector3(f32), transmittance: Math.Vector3(f32)) #pure
+
+    // The radiance of the sun's disk: its irradiance over the disk's solid
+    // angle, 2π (1 - cos(sun_angular_radius)).
+    sun_radiance :: (atm: Atmosphere_Desc -> Math.Vector3(f32)) #pure
+
+    ////////////////////////////////
+    // Light read from the LUTs (usable in a shader's stage)
+
+    // The transmittance from `(r, cos_theta)` to the top of the atmosphere,
+    // read from a transmittance LUT (the transmittance of `add_lut_passes`'
+    // handles, its sampler linear and clamped): 0 where the ray meets the
+    // ground.
+    transmittance_from_lut :: (atm: Atmosphere_Desc, lut: Shader.Texture_2D(f32), lut_sampler: Shader.Sampler, r: f32, cos_theta: f32 -> Math.Vector3(f32)) #pure
+
+    // Ψ_ms at `(r, sun_cos)` read from a multi-scattering LUT.
+    multi_scattering_from_lut :: (atm: Atmosphere_Desc, lut: Shader.Texture_2D(f32), lut_sampler: Shader.Sampler, r: f32, sun_cos: f32 -> Math.Vector3(f32)) #pure
+
+    // `integrate_scattering` with its multiple scattering, each step's sun
+    // light and multiple scattering read from the two LUTs (the same march,
+    // its light from the LUTs).
+    integrate_scattering_luts :: (
+        atm: Atmosphere_Desc,
+        transmittance_lut: Shader.Texture_2D(f32),
+        transmittance_sampler: Shader.Sampler,
+        multi_scatter_lut: Shader.Texture_2D(f32),
+        multi_scatter_sampler: Shader.Sampler,
+        origin_km: Math.Vector3(f32),
+        dir: Math.Vector3(f32),
+        sun_dir: Math.Vector3(f32),
+        t_max: f32,
+        steps: i32 = 32,
+        -> inscatter: Math.Vector3(f32), transmittance: Math.Vector3(f32)) #pure
+
+    // `evaluate_multi_scattering`, its sun light read from the transmittance
+    // LUT (the same march, its light from the LUT).
+    multi_scattering_lut :: (atm: Atmosphere_Desc, transmittance_lut: Shader.Texture_2D(f32), transmittance_sampler: Shader.Sampler, r: f32, sun_cos: f32, dir_samples: i32 = 16, march_steps: i32 = 16 -> Math.Vector3(f32)) #pure
+
+    ////////////////////////////////
+    // Volumetric clouds (shader-compatible pure f32)
+
+    // A cloud's density at `world_km` (planet-surface relative: y is the
+    // altitude in km): value noise (Patterns.noise3) and Worley's cells
+    // (Patterns.cells3), shaped by the layer's height and coverage.
+    sample_cloud_density :: (clouds: Cloud_Desc, world_km: Math.Vector3(f32) -> f32) #pure
+
+    // Raymarch the volumetric cloud layer (a flat slab, from `clouds.bottom_km`
+    // to `clouds.top_km` in y) along `dir` from `origin_km` (surface-relative
+    // km) with dual-lobe scattering, Beer-Powder and multi-scatter octaves: the
+    // sun's light through the air to the layer's middle (its irradiance there),
+    // and the sky's (its zenith's radiance there, by `evaluate_sky`, single
+    // scattering) as the ambient light.
+    raymarch_clouds :: (atm: Atmosphere_Desc, clouds: Cloud_Desc, origin_km: Math.Vector3(f32), dir: Math.Vector3(f32), sun_dir: Math.Vector3(f32), max_dist_km: f32 = 40.0, steps: i32 = 32, light_steps: i32 = 6 -> radiance: Math.Vector3(f32), transmittance: f32) #pure
+
+    // Transmittance shadow cast by the cloud layer onto a ground/world point.
+    cloud_shadow :: (clouds: Cloud_Desc, world_km: Math.Vector3(f32), sun_dir: Math.Vector3(f32), steps: i32 = 8 -> f32) #pure
+
+    ////////////////////////////////
+    // The LUT passes
+
+    // The 4 LUT compute pipelines on `device`, destroyed by
+    // `destroy_lut_pipelines` (none made where one fails), or by the `with`
+    // form as its block ends.
+    create_lut_pipelines :: (device: *Render_Graph.Device -> pipelines: Lut_Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_lut_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Lut_Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+
+    // Destroy the 4 LUT compute pipelines on `device`.
+    destroy_lut_pipelines :: (device: *Render_Graph.Device, pipelines: *Lut_Pipelines)
+
+    // Schedule all 4 Hillaire LUT passes (Transmittance -> Multi-Scattering ->
+    // Sky-View + Aerial Perspective) into `g` with automatic dependencies: the
+    // last three read the transmittance LUT, and the sky-view and aerial passes
+    // the multi-scattering LUT. The sky-view LUT's directions are
+    // `dir_from_sky_view_uv`'s of the camera's position (its row 0 the camera's
+    // zenith, its middle row its horizon, the rows below it the planet's
+    // ground, lit by the sun, through the air); each aerial perspective
+    // froxel's alpha is the average of its transmittance. They're ASYNC_COMPUTE
+    // passes, as Unreal's sky atmosphere LUTs can be: needing nothing a frame's
+    // graphics queue makes, they run on the async queue (where the device has
+    // one) beside its work, from the frame's start.
+    add_lut_passes :: (g: *Render_Graph.Graph, pipelines: Lut_Pipelines, uniforms: Lut_Uniforms, transmittance_width: i32 = TRANSMITTANCE_WIDTH, transmittance_height: i32 = TRANSMITTANCE_HEIGHT, multi_scatter_size: i32 = MULTI_SCATTER_SIZE, sky_width: i32 = SKY_VIEW_WIDTH, sky_height: i32 = SKY_VIEW_HEIGHT, aerial_size: i32 = AERIAL_SIZE -> Lut_Handles)
+}
+
+
+#import Patterns
+
+#include "clouds.rain"
+#include "passes.rain"
+
+V2 :: #alias Math.Vector2(f32)
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+
+////////////////////////////////
+// Cameras
+
+make_lut_uniforms :: (atm: Atmosphere_Desc, sun_dir: Math.Vector3(f32), altitude_km: f32 = 0.1, forward: Math.Vector3(f32) = ⟨0, 0, -1⟩, up: Math.Vector3(f32) = ⟨0, 1, 0⟩, fov_y: f32 = 1.0472, aspect: f32 = 1.7778, aerial_max_dist_km: f32 = 32.0 -> Lut_Uniforms) #pure {
+    view := Scene_GPU.make_camera_view(Math.look_at(V3⟨0, 0, 0⟩, Math.normalize(forward), up), Math.perspective(fov_y, aspect, f32'0.1, f32'100.0))
+    camera := V3⟨0, atm.bottom_radius_km + altitude_km, 0⟩
+
+    return make_lut_uniforms(atm, sun_dir, view, camera, aerial_max_dist_km: aerial_max_dist_km)
+}
+
+make_lut_uniforms :: (atm: Atmosphere_Desc, sun_dir: Math.Vector3(f32), view: Scene_GPU.View_Uniforms, camera_pos_km: Math.Vector3(f32), aerial_max_dist_km: f32 = 32.0 -> Lut_Uniforms) #pure {
+    return ⟨
+        atmosphere: atm,
+        view: view,
+        sun_dir: Math.normalize(sun_dir),
+        aerial_max_dist_km: aerial_max_dist_km,
+        camera_pos_km: camera_pos_km,
+        transmittance_steps: 40,
+        scatter_steps: 24,
+    ⟩
+}
+
+////////////////////////////////
+// Geometry and the medium
+
+ray_sphere_intersect :: (origin: V3, dir: V3, radius: f32 -> t_near: f32, t_far: f32) [absent] #pure {
+    t_near, t_far = ray_sphere_span(origin, dir, radius)
+    if t_near > t_far then fail: absent
+}
+
+ray_sphere_span :: (origin: V3, dir: V3, radius: f32 -> t_near: f32, t_far: f32) #pure {
+    b := Math.dot(origin, dir)
+    c := Math.dot(origin, origin) - radius * radius
+    disc := b * b - c
+    if disc < 0
+        return 1, -1
+
+    s := Math.sqrt(disc)
+
+    return -b - s, -b + s
+}
+
+distance_to_top_atmosphere :: (atm: Atmosphere_Desc, r: f32, cos_theta: f32 -> f32) #pure {
+    disc := r * r * (cos_theta * cos_theta - 1.0) + atm.top_radius_km * atm.top_radius_km
+    return Math.max(f32'0.0, -r * cos_theta + Math.sqrt(Math.max(f32'0.0, disc)))
+}
+
+meets_ground :: (atm: Atmosphere_Desc, r: f32, cos_theta: f32 -> bool) #pure {
+    if r <= atm.bottom_radius_km
+        return cos_theta < 0
+
+    ratio := atm.bottom_radius_km / r
+
+    return cos_theta < -Math.sqrt(Math.max(1 - ratio * ratio, 0))
+}
+
+sample_medium :: (atm: Atmosphere_Desc, altitude_km: f32 -> Medium_Sample) #pure {
+    h := Math.max(f32'0.0, altitude_km)
+    rayleigh_density := Math.exp(-h / atm.rayleigh_scale_height)
+    mie_density := Math.exp(-h / atm.mie_scale_height)
+    ozone_density := Math.max(f32'0.0, 1.0 - Math.abs(h - atm.ozone_center_km) / atm.ozone_width_km)
+
+    r_scat := atm.rayleigh_scattering * rayleigh_density
+    m_scat := atm.mie_scattering * mie_density
+    m_ext := atm.mie_extinction * mie_density
+    o_ext := atm.ozone_absorption * ozone_density
+
+    return ⟨
+        rayleigh_scattering: r_scat,
+        mie_scattering: m_scat,
+        extinction: r_scat + m_ext + o_ext,
+    ⟩
+}
+
+step_through :: (extinction: V3, dt: f32 -> transmittance: V3, integral: V3) #pure {
+    transmittance = Math.exp(-extinction * dt)
+
+    // Divided by no less than the threshold, so a clear lane (whose
+    // integral is dt) divides by no 0.
+    thick := Math.greater_than(extinction, V3⟨1e-6, 1e-6, 1e-6⟩)
+    integral = Math.select(thick, (1 - transmittance) / Math.max(extinction, 1e-6), V3⟨dt, dt, dt⟩)
+}
+
+// Whether the ray from `origin` along unit `dir` meets the ground, by
+// `meets_ground`, and how far along it it does (0 from below the ground).
+ground_hit :: (atm: Atmosphere_Desc, origin: V3, dir: V3 -> hit: bool, distance: f32) #pure {
+    r := Math.length(origin)
+    b := Math.dot(origin, dir)
+    hit = meets_ground(atm, r, b / Math.max(r, 1e-4))
+    disc := b * b - (r * r - atm.bottom_radius_km * atm.bottom_radius_km)
+    distance = if hit then Math.max(-b - Math.sqrt(Math.max(disc, 0)), 0) else 0
+}
+
+// Where a view ray from `origin_km` along unit `dir` is in the atmosphere:
+// from `start`, for `length` km, to the ground (`hit_ground`) or out of the
+// top. A ray that misses the atmosphere has a length of 0.
+view_segment :: (atm: Atmosphere_Desc, origin_km: V3, dir: V3 -> start: V3, length: f32, hit_ground: bool) #pure {
+    t_near, t_far := ray_sphere_span(origin_km, dir, atm.top_radius_km)
+    if t_far <= 0 {
+        start = origin_km
+        length = 0
+        hit_ground = false
+
+        return
+    }
+
+    t_start := Math.max(f32'0.0, t_near)
+    start = origin_km + dir * t_start
+    hit, ground := ground_hit(atm, start, dir)
+    hit_ground = hit
+    length = if hit then ground else t_far - t_start
+}
+
+////////////////////////////////
+// Phase functions
+
+rayleigh_phase :: (cos_theta: f32 -> f32) #pure {
+    return (3.0 / (16.0 * f32'Math.PI)) * (1.0 + cos_theta * cos_theta)
+}
+
+mie_phase :: (cos_theta: f32, g: f32 -> f32) #pure {
+    g2 := g * g
+    denom := 1.0 + g2 - 2.0 * g * cos_theta
+    num := 3.0 * (1.0 - g2) * (1.0 + cos_theta * cos_theta)
+    den := 8.0 * f32'Math.PI * (2.0 + g2) * Math.pow(Math.max(f32'1e-4, denom), 1.5)
+
+    return num / den
+}
+
+henyey_greenstein :: (cos_theta: f32, g: f32 -> f32) #pure {
+    g2 := g * g
+    denom := Math.max(f32'1e-4, 1.0 + g2 - 2.0 * g * cos_theta)
+
+    return (1.0 - g2) / (4.0 * f32'Math.PI * denom * Math.sqrt(denom))
+}
+
+dual_lobe_phase :: (cos_theta: f32, g_forward: f32, g_backward: f32, blend: f32 -> f32) #pure {
+    forward := henyey_greenstein(cos_theta, g_forward)
+    backward := henyey_greenstein(cos_theta, g_backward)
+
+    return Math.mix(backward, forward, blend)
+}
+
+////////////////////////////////
+// The LUTs' mappings
+
+transmittance_uv_from_rmu :: (atm: Atmosphere_Desc, r: f32, cos_theta: f32 -> V2) #pure {
+    rb := atm.bottom_radius_km
+    rt := atm.top_radius_km
+    h_max := Math.sqrt(Math.max(f32'0.0, rt * rt - rb * rb))
+    rho := Math.sqrt(Math.max(f32'0.0, r * r - rb * rb))
+    d_min := rt - r
+    d_max := rho + h_max
+    d := distance_to_top_atmosphere(atm, r, cos_theta)
+    u := Math.clamp((d - d_min) / Math.max(f32'1e-4, d_max - d_min), 0.0, 1.0)
+    v := Math.clamp(rho / Math.max(f32'1e-4, h_max), 0.0, 1.0)
+
+    return ⟨u, v⟩
+}
+
+rmu_from_transmittance_uv :: (atm: Atmosphere_Desc, uv: V2 -> r: f32, cos_theta: f32) #pure {
+    rb := atm.bottom_radius_km
+    rt := atm.top_radius_km
+    h_max := Math.sqrt(Math.max(f32'0.0, rt * rt - rb * rb))
+    rho := Math.clamp(uv.y, 0.0, 1.0) * h_max
+    r = Math.sqrt(rho * rho + rb * rb)
+    d_min := rt - r
+    d_max := rho + h_max
+    d := d_min + Math.clamp(uv.x, 0.0, 1.0) * (d_max - d_min)
+    cos_theta = if d <= 1e-4 then 1.0 else Math.clamp((h_max * h_max - rho * rho - d * d) / (2.0 * r * d), -1.0, 1.0)
+}
+
+// The horizontal axes of the frame whose y is `up`: a direction's x and z
+// about it. At the north pole (up +y) they're the world's own x and z.
+horizon_axes :: (up: V3 -> x_axis: V3, z_axis: V3) #pure {
+    tangent, bitangent := Math.tangent_basis(Math.normalize(up))
+    x_axis = tangent
+    z_axis = -bitangent
+}
+
+// The angle between the nadir and the horizon, seen from radius `r`
+// (Hillaire's β): π/2, the horizon the horizontal, on or below the ground,
+// and toward 0 far above it.
+nadir_to_horizon :: (atm: Atmosphere_Desc, r: f32 -> f32) #pure {
+    rb := atm.bottom_radius_km
+    return Math.acos(Math.clamp(Math.sqrt(Math.max(r * r - rb * rb, 0)) / Math.max(r, rb), 0, 1))
+}
+
+// A direction's UV about the zenith `up`, the horizon `beta` from the
+// nadir (`nadir_to_horizon`'s).
+sky_view_uv :: (dir: V3, up: V3, beta: f32 -> V2) #pure {
+    zenith := Math.normalize(up)
+    x_axis, z_axis := horizon_axes(zenith)
+    world := Math.normalize(dir)
+    azimuth := Math.atan2(Math.dot(world, z_axis), Math.dot(world, x_axis))
+    u := (azimuth + f32'Math.PI) / f32'Math.TAU
+
+    // From the zenith down: to the horizon in the top half,
+    // the square root's warp crowding its rows toward the horizon, then to
+    // the nadir in the bottom half, crowded the same way.
+    angle := Math.acos(Math.clamp(Math.dot(world, zenith), -1.0, 1.0))
+    to_horizon := f32'Math.PI - beta
+    v := if angle < to_horizon then 0.5 * (1 - Math.sqrt(Math.max(1 - angle / to_horizon, 0))) else 0.5 + 0.5 * Math.sqrt(Math.clamp((angle - to_horizon) / Math.max(beta, 1e-6), 0, 1))
+
+    return ⟨Math.clamp(u, 0.0, 1.0), Math.clamp(v, 0.0, 1.0)⟩
+}
+
+// The direction `sky_view_uv` maps to `uv`.
+sky_view_dir :: (uv: V2, up: V3, beta: f32 -> V3) #pure {
+    azimuth := uv.x * f32'Math.TAU - f32'Math.PI
+    to_horizon := f32'Math.PI - beta
+    v := Math.clamp(uv.y, 0, 1)
+    *angle := f32'0
+    if v < 0.5 {
+        above := 1 - 2 * v
+        angle = to_horizon * (1 - above * above)
+    }
+    else {
+        below := 2 * v - 1
+        angle = to_horizon + beta * below * below
+    }
+
+    zenith := Math.normalize(up)
+    x_axis, z_axis := horizon_axes(zenith)
+    across := Math.sin(angle)
+
+    return x_axis * (across * Math.cos(azimuth)) + zenith * Math.cos(angle) + z_axis * (across * Math.sin(azimuth))
+}
+
+sky_view_uv_from_dir :: (atm: Atmosphere_Desc, dir: V3, camera_km: V3 -> V2) #pure {
+    return sky_view_uv(dir, camera_km, nadir_to_horizon(atm, Math.length(camera_km)))
+}
+
+dir_from_sky_view_uv :: (atm: Atmosphere_Desc, uv: V2, camera_km: V3 -> V3) #pure {
+    return sky_view_dir(uv, camera_km, nadir_to_horizon(atm, Math.length(camera_km)))
+}
+
+sky_view_uv_from_dir :: (dir: V3, up: V3 = ⟨0, 1, 0⟩ -> V2) #pure {
+    return sky_view_uv(dir, up, f32'Math.PI * 0.5)
+}
+
+dir_from_sky_view_uv :: (uv: V2, up: V3 = ⟨0, 1, 0⟩ -> V3) #pure {
+    return sky_view_dir(uv, up, f32'Math.PI * 0.5)
+}
+
+////////////////////////////////
+// Light, worked out directly
+
+integrate_transmittance :: (atm: Atmosphere_Desc, r: f32, cos_theta: f32, steps: i32 = 40 -> V3) #pure {
+    // A ray that meets the ground sees no sun.
+    if meets_ground(atm, r, cos_theta) then return ⟨0, 0, 0⟩
+
+    origin := V3⟨0, r, 0⟩
+    sin_theta := Math.sqrt(Math.max(f32'0.0, 1.0 - cos_theta * cos_theta))
+    dir := V3⟨sin_theta, cos_theta, 0⟩
+    t_max := distance_to_top_atmosphere(atm, r, cos_theta)
+    if t_max <= 0 then return ⟨1, 1, 1⟩
+
+    dt := t_max / f32'steps
+    *optical_depth := V3⟨0, 0, 0⟩
+    for i: 0 < steps {
+        p := origin + dir * ((f32'i + 0.5) * dt)
+        optical_depth += sample_medium(atm, Math.length(p) - atm.bottom_radius_km).extinction * dt
+    }
+
+    return Math.exp(-optical_depth)
+}
+
+// The light a medium sends along a view ray per unit length, per unit of
+// throughput: the sun's (reaching it through `sun_transmittance`, scattered
+// by each medium's phase), and its multiple scattering (`multiple`, per unit
+// of the sun's illuminance, isotropic) by the whole scattering coefficient,
+// each times the sun's irradiance (Hillaire 2020, eq. 11).
+scattered_light :: (atm: Atmosphere_Desc, m: Medium_Sample, sun_transmittance: V3, multiple: V3, phase_rayleigh: f32, phase_mie: f32 -> V3) #pure {
+    single := (m.rayleigh_scattering * phase_rayleigh + m.mie_scattering * phase_mie) * sun_transmittance
+    return atm.sun_irradiance * (single + multiple * (m.rayleigh_scattering + m.mie_scattering))
+}
+
+// The steps the direct marches integrate the sun's transmittance in: the
+// view march's, and the multiple-scattering march's.
+SCATTER_SUN_STEPS :: 16
+MULTI_SUN_STEPS :: 10
+
+// The sun's transmittance at `(r, cos_theta)`: where a march's sun light
+// comes from, integrated in `direct_steps` steps where there are any (the
+// CPU's reference), else read from the transmittance LUT (`lut`, by
+// `lut_sampler`), as the LUT passes read it.
+transmittance_to_sun :: (atm: Atmosphere_Desc, lut: Shader.Texture_2D(f32), lut_sampler: Shader.Sampler, direct_steps: i32, r: f32, cos_theta: f32 -> V3) #pure {
+    if direct_steps > 0
+        return integrate_transmittance(atm, r, cos_theta, direct_steps)
+
+    return transmittance_from_lut(atm, lut, lut_sampler, r, cos_theta)
+}
+
+// The view march, `integrate_scattering`'s and `integrate_scattering_luts`':
+// its sun light from `transmittance_to_sun` (direct where `direct_steps`),
+// and with `multi_scattering` its multiple scattering, worked out directly
+// (`march_multi_scattering`) where it's direct, else read from the
+// multi-scattering LUT.
+march_scattering :: (
+    atm: Atmosphere_Desc,
+    transmittance_lut: Shader.Texture_2D(f32),
+    transmittance_sampler: Shader.Sampler,
+    multi_scatter_lut: Shader.Texture_2D(f32),
+    multi_scatter_sampler: Shader.Sampler,
+    direct_steps: i32,
+    multi_scattering: bool,
+    origin_km: V3,
+    dir: V3,
+    sun_dir: V3,
+    t_max: f32,
+    steps: i32,
+    -> inscatter: V3, transmittance: V3) #pure {
+    inscatter = ⟨0, 0, 0⟩
+    transmittance = ⟨1, 1, 1⟩
+    if t_max <= 0 then return
+
+    cos_theta := Math.dot(dir, sun_dir)
+    phase_rayleigh := rayleigh_phase(cos_theta)
+    phase_mie := mie_phase(cos_theta, atm.mie_anisotropy)
+    dt := t_max / f32'steps
+    for i: 0 < steps {
+        p := origin_km + dir * ((f32'i + 0.5) * dt)
+        r := Math.length(p)
+
+        // The sun's angle from this step's own zenith.
+        sun_cos := Math.dot(p, sun_dir) / Math.max(f32'1e-4, r)
+        m := sample_medium(atm, r - atm.bottom_radius_km)
+        sun := transmittance_to_sun(atm, transmittance_lut, transmittance_sampler, direct_steps, r, sun_cos)
+        *multiple := V3⟨0, 0, 0⟩
+        if multi_scattering {
+            multiple = if direct_steps > 0 then march_multi_scattering(atm, transmittance_lut, transmittance_sampler, MULTI_SUN_STEPS, r, sun_cos, 16, 16) else multi_scattering_from_lut(atm, multi_scatter_lut, multi_scatter_sampler, r, sun_cos)
+        }
+
+        step, integral := step_through(m.extinction, dt)
+        inscatter += transmittance * scattered_light(atm, m, sun, multiple, phase_rayleigh, phase_mie) * integral
+        transmittance *= step
+    }
+}
+
+integrate_scattering :: (atm: Atmosphere_Desc, origin_km: V3, dir: V3, sun_dir: V3, t_max: f32, steps: i32 = 32, multi_scattering: bool = false -> inscatter: V3, transmittance: V3) #pure {
+    inscatter, transmittance = march_scattering(atm, ⟨⟩, ⟨⟩, ⟨⟩, ⟨⟩, SCATTER_SUN_STEPS, multi_scattering, origin_km, dir, sun_dir, t_max, steps)
+}
+
+// The `index`-th of `count` directions spread evenly over the sphere (a
+// golden-angle spiral).
+sphere_direction :: (index: i32, count: i32 -> V3) #pure {
+    y := 1.0 - 2.0 * (f32'index + 0.5) / f32'count
+    radius := Math.sqrt(Math.max(f32'0.0, 1.0 - y * y))
+    phi := f32'2.39996323 * f32'index
+
+    return ⟨radius * Math.cos(phi), y, radius * Math.sin(phi)⟩
+}
+
+// Where the ray from `origin` along `dir` that a multiple-scattering march
+// follows ends: the ground (`hit_ground`, by `ground_hit`) or the top of the
+// atmosphere.
+march_end :: (atm: Atmosphere_Desc, origin: V3, dir: V3 -> t_end: f32, hit_ground: bool) #pure {
+    hit, ground := ground_hit(atm, origin, dir)
+    _, top_far := ray_sphere_span(origin, dir, atm.top_radius_km)
+    hit_ground = hit
+    t_end = if hit then ground else top_far
+}
+
+// What the planet's ground at `at` (planet-centred) reflects of the sun, per
+// unit of its irradiance: a Lambertian surface of the ground's albedo, its
+// light through the air (`transmittance_to_sun`, direct where
+// `direct_steps`).
+ground_light :: (atm: Atmosphere_Desc, transmittance_lut: Shader.Texture_2D(f32), transmittance_sampler: Shader.Sampler, direct_steps: i32, at: V3, sun_dir: V3 -> V3) #pure {
+    n_dot_l := Math.max(Math.dot(Math.normalize(at), sun_dir), 0)
+    return atm.ground_albedo / f32'Math.PI * n_dot_l * transmittance_to_sun(atm, transmittance_lut, transmittance_sampler, direct_steps, atm.bottom_radius_km, n_dot_l)
+}
+
+evaluate_multi_scattering :: (atm: Atmosphere_Desc, r: f32, sun_cos: f32, dir_samples: i32 = 16, march_steps: i32 = 16 -> V3) #pure {
+    return march_multi_scattering(atm, ⟨⟩, ⟨⟩, MULTI_SUN_STEPS, r, sun_cos, dir_samples, march_steps)
+}
+
+// The multiple-scattering march, `evaluate_multi_scattering`'s and
+// `multi_scattering_lut`'s: its sun light from `transmittance_to_sun` (direct
+// where `direct_steps`).
+march_multi_scattering :: (atm: Atmosphere_Desc, transmittance_lut: Shader.Texture_2D(f32), transmittance_sampler: Shader.Sampler, direct_steps: i32, r: f32, sun_cos: f32, dir_samples: i32, march_steps: i32 -> V3) #pure {
+    origin := V3⟨0, r, 0⟩
+    sun_dir := V3⟨Math.sqrt(Math.max(f32'0.0, 1.0 - sun_cos * sun_cos)), sun_cos, 0⟩
+    iso_phase := f32'1.0 / (4.0 * f32'Math.PI)
+    inv_n := 1.0 / f32'dir_samples
+    *l_2nd := V3⟨0, 0, 0⟩
+    *f_ms := V3⟨0, 0, 0⟩
+    for s: 0 < dir_samples {
+        dir := sphere_direction(i32's, dir_samples)
+        t_end, hit_ground := march_end(atm, origin, dir)
+        if t_end <= 0 then continue s
+
+        dt := t_end / f32'march_steps
+        *trans := V3⟨1, 1, 1⟩
+        *l_dir := V3⟨0, 0, 0⟩
+        *f_dir := V3⟨0, 0, 0⟩
+        for k: 0 < march_steps {
+            p := origin + dir * ((f32'k + 0.5) * dt)
+            pr := Math.length(p)
+            m := sample_medium(atm, pr - atm.bottom_radius_km)
+            scattering := m.rayleigh_scattering + m.mie_scattering
+            step, integral := step_through(m.extinction, dt)
+            sun := transmittance_to_sun(atm, transmittance_lut, transmittance_sampler, direct_steps, pr, Math.dot(p, sun_dir) / Math.max(f32'1e-4, pr))
+            l_dir += trans * sun * scattering * iso_phase * integral
+            f_dir += trans * scattering * integral
+            trans *= step
+        }
+
+        if hit_ground then l_dir += trans * ground_light(atm, transmittance_lut, transmittance_sampler, direct_steps, origin + dir * t_end, sun_dir)
+
+        l_2nd += l_dir * inv_n
+        f_ms += f_dir * inv_n
+    }
+
+    // The geometric series of every order: L_2nd / (1 - f_ms).
+    return l_2nd / Math.max(1 - f_ms, 0.05)
+}
+
+evaluate_sky :: (atm: Atmosphere_Desc, origin_km: V3, dir: V3, sun_dir: V3, include_sun_disk: bool = true, steps: i32 = 32, multi_scattering: bool = false -> radiance: V3, transmittance: V3) #pure {
+    d := Math.normalize(dir)
+    s := Math.normalize(sun_dir)
+    start, length, hit_ground := view_segment(atm, origin_km, d)
+    inscatter, through := integrate_scattering(atm, start, d, s, length, steps: steps, multi_scattering: multi_scattering)
+    sees_sun := include_sun_disk and !hit_ground and Math.dot(d, s) >= Math.cos(atm.sun_angular_radius)
+    radiance = if sees_sun then inscatter + through * sun_radiance(atm) else inscatter
+    if hit_ground then radiance += through * atm.sun_irradiance * ground_light(atm, ⟨⟩, ⟨⟩, SCATTER_SUN_STEPS, start + d * length, s)
+    transmittance = through
+}
+
+sun_radiance :: (atm: Atmosphere_Desc -> V3) #pure {
+    // 1 - cos a as 2 sin²(a / 2), which keeps its digits for a small a.
+    half_sine := Math.sin(atm.sun_angular_radius * 0.5)
+    solid_angle := f32'Math.TAU * 2.0 * half_sine * half_sine
+
+    return atm.sun_irradiance / Math.max(solid_angle, 1e-12)
+}
+
+////////////////////////////////
+// Light read from the LUTs
+
+transmittance_from_lut :: (atm: Atmosphere_Desc, lut: Shader.Texture_2D(f32), lut_sampler: Shader.Sampler, r: f32, cos_theta: f32 -> V3) #pure {
+    if meets_ground(atm, r, cos_theta) then return ⟨0, 0, 0⟩
+
+    return Shader.sample_level(lut, lut_sampler, transmittance_uv_from_rmu(atm, r, cos_theta), 0).xyz
+}
+
+multi_scattering_from_lut :: (atm: Atmosphere_Desc, lut: Shader.Texture_2D(f32), lut_sampler: Shader.Sampler, r: f32, sun_cos: f32 -> V3) #pure {
+    height := Math.clamp((r - atm.bottom_radius_km) / Math.max(f32'1e-3, atm.top_radius_km - atm.bottom_radius_km), 0.0, 1.0)
+    uv := V2⟨Math.clamp(sun_cos * 0.5 + 0.5, 0.0, 1.0), height⟩
+
+    return Shader.sample_level(lut, lut_sampler, uv, 0).xyz
+}
+
+integrate_scattering_luts :: (
+    atm: Atmosphere_Desc,
+    transmittance_lut: Shader.Texture_2D(f32),
+    transmittance_sampler: Shader.Sampler,
+    multi_scatter_lut: Shader.Texture_2D(f32),
+    multi_scatter_sampler: Shader.Sampler,
+    origin_km: V3,
+    dir: V3,
+    sun_dir: V3,
+    t_max: f32,
+    steps: i32 = 32,
+    -> inscatter: V3, transmittance: V3) #pure {
+    inscatter, transmittance = march_scattering(atm, transmittance_lut, transmittance_sampler, multi_scatter_lut, multi_scatter_sampler, 0, true, origin_km, dir, sun_dir, t_max, steps)
+}
+
+multi_scattering_lut :: (atm: Atmosphere_Desc, transmittance_lut: Shader.Texture_2D(f32), transmittance_sampler: Shader.Sampler, r: f32, sun_cos: f32, dir_samples: i32 = 16, march_steps: i32 = 16 -> V3) #pure {
+    return march_multi_scattering(atm, transmittance_lut, transmittance_sampler, 0, r, sun_cos, dir_samples, march_steps)
+}

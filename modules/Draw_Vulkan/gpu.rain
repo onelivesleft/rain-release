@@ -1,0 +1,1583 @@
+// The GPU's side: Draw_Vulkan's device, its textures, the batch drawn, and
+// each window's swap chain (what Draw_Batch's renderer.rain asks of a
+// renderer).
+//
+// A few submissions are in flight at once, so the CPU makes the next frame
+// while the GPU draws this one: a flush's draws and a present's copy each
+// take the next of `SLOTS` slots, each its own command buffer, fence,
+// semaphore for a swap chain's image, buffers (vertices, frames, cells and
+// edges) and descriptor pool, and wait only for that slot's last
+// submission. One queue runs them in order, and each command buffer begins
+// with a barrier after everything submitted before it (its first scope is
+// every command submitted to the queue earlier), so what one draws into a
+// canvas is seen by the next that draws there, draws from it or copies it to
+// a window. Nothing still in flight is changed or destroyed: a texture
+// freed, or a swap chain made again, waits for the GPU first, and the
+// atlas's staging buffer is written again only once the copy from it is
+// done. An upload, a read back and a new canvas's clear wait for the GPU to
+// be idle, in a command buffer of their own (once).
+
+TARGET :: Shader.Target.SPIRV
+MAX_DRAWS :: 1024 // a flush's draws (each its descriptor set): one more flushes first
+
+// (4096: a big life total's digits, turned for each player round a table,
+// filled 2048's in about 130 glyphs, and it began again over and over,
+// every glyph made and copied in again, each copy waiting on the GPU)
+ATLAS :: 4096
+
+////////////////////////////////
+// The device
+
+start_failed: bool
+instance_api: Vulkan.Instance_Dispatch
+api: Vulkan.Device_Dispatch
+instance: Vulkan.Instance
+messenger: Vulkan.Debug_Utils_Messenger_EXT
+physical: Vulkan.Physical_Device
+device: Vulkan.Device
+queue: Vulkan.Queue
+family: u32
+memory_properties: Vulkan.Physical_Device_Memory_Properties
+uniform_alignment: u64
+pool: Vulkan.Command_Pool
+commands: Vulkan.Command_Buffer // the one being recorded: a slot's, or once
+once: Vulkan.Command_Buffer // what's submitted and waited for at once (an upload, a read back)
+set_layout: Vulkan.Descriptor_Set_Layout
+pipeline_layout: Vulkan.Pipeline_Layout
+pipeline: Vulkan.Pipeline
+grid_set_layout: Vulkan.Descriptor_Set_Layout // `draw_cells`' grid's
+grid_pipeline_layout: Vulkan.Pipeline_Layout
+grid_pipeline: Vulkan.Pipeline
+nearest: Vulkan.Sampler // a canvas's and the atlas's texels as they are
+linear: Vulkan.Sampler // an image's, scaled bilinearly
+
+FOREVER :: 0xFFFF_FFFF_FFFF_FFFF
+SLOTS :: 4 // submissions in flight at most: a frame's flush and present take two
+CANVAS_FORMAT :: Vulkan.Format.B8G8R8A8_UNORM // a pixel a u32 0xAARRGGBB, as the swap chain's and Image_Files' are
+
+// The shaders (Draw_Batch's: SPIR-V made from them while compiling).
+// (the patterned variant made the first time a patterned gradient's drawn:
+// it holds every pattern's code, which some drivers take a second to
+// compile, Intel's, and most programs never draw one)
+BATCH :: Shaders.Batch(.SPIRV)
+BATCH_PATTERNED :: Shaders.Batch.patterned(.SPIRV)
+GRID :: Shaders.Grid(.SPIRV)
+
+// The device, the pipeline and the atlas, made the first time anything is:
+// `UNSUPPORTED` without a Vulkan 1.3 driver (and every time after, once it's
+// failed). No `window` is needed: a swap chain is made at its first present.
+start :: (window: Window_Handle = ⟨⟩) [os_error: Draw_Error] {
+    if started then return
+    if start_failed then fail: os_error = UNSUPPORTED
+
+    if open_device() is failed or vk_error {
+        start_failed = true
+        fail: os_error = UNSUPPORTED
+    }
+
+    started = true
+}
+
+open_device :: () [failed: string, vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    globals := Vulkan.load_global()
+    if globals.vkCreateInstance == null then fail: failed = "no Vulkan loader"
+
+    application: Vulkan.Application_Info = ⟨api_version: Vulkan.API_VERSION_1_3⟩
+
+    // In a debug build, validated where the layer's installed: its errors
+    // asserts.
+    validating := #program.mode == .DEBUG and globals.has_validation_layer()
+    *extensions: [..] string
+    `scratch {
+        for e: Vulkan.SURFACE_EXTENSIONS { extensions.add(e) }
+        for e: Vulkan.INSTANCE_EXTENSIONS { extensions.add(e) } // (MoltenVK's portability on macOS)
+        if validating then extensions.add(Vulkan.EXT_DEBUG_UTILS_EXTENSION_NAME)
+    }
+
+    layers := [1] string⟦Vulkan.VALIDATION_LAYER⟧
+    layer_count := if validating then 1 else 0
+    info := `scratch Vulkan.make_instance_create_info(flags: Vulkan.INSTANCE_FLAGS, application_info: ^application, enabled_extension_names: extensions[:], enabled_layer_names: layers[:layer_count])
+    if made := globals.create_instance(info) is vk_error
+        fail: vk_error
+
+    instance = made
+    instance_api = Vulkan.load_instance(instance)
+    if validating {
+        if made_messenger := instance_api.validation_messenger() is vk_error
+            fail: vk_error
+
+        messenger = made_messenger
+    }
+
+    if choose_device() is failed then fail: failed else if vk_error then fail: vk_error
+
+    instance_api.get_physical_device_memory_properties(physical, memory_properties)
+    *properties: Vulkan.Physical_Device_Properties
+    instance_api.get_physical_device_properties(physical, properties)
+    uniform_alignment = Math.max(u64'properties.limits.min_uniform_buffer_offset_alignment, 16)
+    priorities := [1] f32⟦1⟧
+    queues := [1] Vulkan.Device_Queue_Create_Info⟦Vulkan.make_device_queue_create_info(queue_family_index: family, queue_priorities: priorities)⟧
+    dynamic: Vulkan.Physical_Device_Dynamic_Rendering_Features = ⟨dynamic_rendering: Vulkan.TRUE⟩
+    *device_extensions: [..] string
+    `scratch {
+        device_extensions.add(Vulkan.KHR_SWAPCHAIN_EXTENSION_NAME)
+        for e: Vulkan.DEVICE_EXTENSIONS { device_extensions.add(e) }
+    }
+
+    device_info := `scratch Vulkan.make_device_create_info(next: ^dynamic, queue_create_infos: queues, enabled_extension_names: device_extensions[:])
+    if made_device := instance_api.create_device(physical, device_info) is vk_error
+        fail: vk_error
+
+    device = made_device
+    api = Vulkan.load_device(instance, device)
+    queue = api.get_device_queue(family, 0)
+
+    // (the GPU's work timed where its queue writes timestamps: not if the
+    // pool can't be made, nor on macOS, where MoltenVK's timestamps are its
+    // command buffers' and every mark in one reads the same: Draw's
+    // TIMES_GPU says so)
+    tick = f64'properties.limits.timestamp_period
+    times_here := #program.os == .WINDOWS or #program.os == .ANDROID
+    if times_here and timestamp_bits > 0 and tick > 0 {
+        if made_queries := api.create_query_pool(⟨query_type: .TIMESTAMP, query_count: u32'(Draw_Renderer.GPU_FRAMES * Draw_Renderer.GPU_MARKS)⟩) is not vk_error {
+            queries = made_queries
+            timed = true
+        }
+    }
+
+    if made_pool := api.create_command_pool(⟨flags: .RESET_COMMAND_BUFFER, queue_family_index: family⟩) is vk_error
+        fail: vk_error
+
+    pool = made_pool
+    *buffers: [SLOTS + 1] Vulkan.Command_Buffer
+    if api.allocate_command_buffers(⟨command_pool: pool, level: .PRIMARY, command_buffer_count: SLOTS + 1⟩, buffers) is vk_error
+        fail: vk_error
+
+    once = buffers[SLOTS]
+    if make_pipeline() is vk_error
+        fail: vk_error
+
+    for *s, k: slots {
+        s.commands = buffers[k]
+        if fence := api.create_fence(⟨⟩) is vk_error
+            fail: vk_error
+
+        s.done = fence
+        if semaphore := api.create_semaphore(⟨⟩) is vk_error
+            fail: vk_error
+
+        s.acquired = semaphore
+        if descriptors := make_descriptor_pool() is vk_error
+            fail: vk_error
+
+        s.descriptor_pool = descriptors
+    }
+
+    sampler_info: Vulkan.Sampler_Create_Info = ⟨mag_filter: .NEAREST, min_filter: .NEAREST, mipmap_mode: .NEAREST, address_mode_u: .CLAMP_TO_EDGE, address_mode_v: .CLAMP_TO_EDGE, address_mode_w: .CLAMP_TO_EDGE, max_lod: 0⟩
+    if made_nearest := api.create_sampler(sampler_info) is vk_error
+        fail: vk_error
+
+    nearest = made_nearest
+    *linear_info := sampler_info
+    linear_info.mag_filter = .LINEAR
+    linear_info.min_filter = .LINEAR
+    if made_linear := api.create_sampler(linear_info) is vk_error
+        fail: vk_error
+
+    linear = made_linear
+    if made_atlas := make_texture(⟨ATLAS, ATLAS⟩, .R8_UNORM, Vulkan.Image_Usage_Flags.SAMPLED | .TRANSFER_DST) is vk_error
+        fail: vk_error
+
+    atlas = made_atlas
+
+    // (cleared, then for the shader to read)
+    if begin_commands(once) is vk_error
+        fail: vk_error
+
+    transition(atlas.image, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
+    *black: Vulkan.Clear_Color_Value = ⟨float32: ⟦0, 0, 0, 0⟧⟩
+    api.cmd_clear_color_image(commands, atlas.image, .TRANSFER_DST_OPTIMAL, ^black, ⟦⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩⟧)
+    transition(atlas.image, .TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+    if submit_and_wait() is vk_error
+        fail: vk_error
+
+    if staging := host_buffer(.TRANSFER_SRC, ATLAS * ATLAS) is vk_error
+        fail: vk_error
+
+    atlas_staging = staging
+}
+
+// The first Vulkan 1.3 device with dynamic rendering and a graphics queue
+// (which presents too, on every system Vulkan's on that has a window).
+choose_device :: () [failed: string, vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    loop {
+        if count, _ := instance_api.enumerate_physical_devices(⟨⟩) is vk_error
+            fail: vk_error
+
+        *devices: [count] Vulkan.Physical_Device in scratch
+        if written, status := instance_api.enumerate_physical_devices(devices) is vk_error
+            fail: vk_error
+
+        if status == .INCOMPLETE then continue
+
+        for candidate: devices[:written] {
+            *properties: Vulkan.Physical_Device_Properties
+            instance_api.get_physical_device_properties(candidate, properties)
+            if properties.api_version < Vulkan.API_VERSION_1_3 then continue candidate
+
+            *dynamic: Vulkan.Physical_Device_Dynamic_Rendering_Features
+            *features: Vulkan.Physical_Device_Features2 = ⟨next: ^dynamic⟩
+            instance_api.get_physical_device_features2(candidate, features)
+            if !dynamic.dynamic_rendering then continue candidate
+
+            family_count := instance_api.get_physical_device_queue_family_properties(candidate, ⟨⟩)
+            *families: [family_count] Vulkan.Queue_Family_Properties in scratch
+            family_written := instance_api.get_physical_device_queue_family_properties(candidate, families)
+            for f, index: families[:family_written] {
+                if f.queue_count == 0 or !f.queue_flags.GRAPHICS
+                    continue f
+
+                physical = candidate
+                family = u32'index
+                timestamp_bits = f.timestamp_valid_bits
+
+                return
+            }
+        }
+
+        fail: failed = "no Vulkan 1.3 device with dynamic rendering and a graphics queue"
+    }
+}
+
+Pipeline :: #alias Made_Pipeline
+
+// A program's shader's pipeline: the one a thread of its own is compiling
+// (`shader_ready`'s), waited for, or made here.
+pipeline_of :: (code: Shader.Code -> made: Made_Pipeline) [failed: string] {
+    made = ⟨⟩
+    if waiting := compiling_slot(code) is not absent {
+        result := take_compiled(waiting)
+        if result.ok {
+            made = result.made
+            return
+        }
+    }
+
+    if built := make_pipeline_of(code) is vk_error
+        fail: failed = "a pipeline"
+
+    made = built
+}
+
+// The batch's pipeline and the grid's.
+make_pipeline :: () [vk_error: Vulkan.Result] {
+    if made := make_pipeline_of(BATCH.code) is vk_error
+        fail: vk_error
+
+    set_layout = made.set_layout
+    pipeline_layout = made.layout
+    pipeline = made.pipeline
+    if made_grid := make_pipeline_of(GRID.code) is vk_error
+        fail: vk_error
+
+    grid_set_layout = made_grid.set_layout
+    grid_pipeline_layout = made_grid.layout
+    grid_pipeline = made_grid.pipeline
+}
+
+// A pool a flush's sets come from (a slot's: a set for each of its draws).
+make_descriptor_pool :: (-> Vulkan.Descriptor_Pool) [vk_error: Vulkan.Result] {
+    sizes := [4] Vulkan.Descriptor_Pool_Size⟦⟨.UNIFORM_BUFFER, MAX_DRAWS⟩, ⟨.SAMPLED_IMAGE, 2 * MAX_DRAWS⟩, ⟨.SAMPLER, MAX_DRAWS⟩, ⟨.STORAGE_BUFFER, MAX_DRAWS⟩⟧ // (a grid samples two)
+    if made := api.create_descriptor_pool(Vulkan.make_descriptor_pool_create_info(max_sets: MAX_DRAWS, pool_sizes: sizes)) is vk_error
+        fail: vk_error
+
+    return made
+}
+
+Made_Pipeline :: struct {
+    set_layout: Vulkan.Descriptor_Set_Layout
+    layout: Vulkan.Pipeline_Layout
+    pipeline: Vulkan.Pipeline
+}
+
+// A shader's pipeline (its vertices Batch_Vertex's, drawn over the canvas
+// premultiplied), with its set's layout.
+make_pipeline_of :: (code: Shader.Code -> made: Made_Pipeline) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    path := `scratch pipeline_cache_path(code)
+    if built := make_pipeline_with(api, code, path) is vk_error
+        fail: vk_error
+
+    made = built
+}
+
+// ...made with the device's commands given, and its cache's file ("" for
+// none): on any thread (`compile_program`'s).
+make_pipeline_with :: (vk: Vulkan.Device_Dispatch, code: Shader.Code, path: string -> made: Made_Pipeline) [vk_error: Vulkan.Result] {
+    made = ⟨⟩
+    with scratch.rewind() {
+        bindings := Vulkan.descriptor_bindings_for(code)
+        if made_layout := vk.create_descriptor_set_layout(Vulkan.make_descriptor_set_layout_create_info(bindings: bindings.bindings[:bindings.count])) is vk_error
+            fail: vk_error
+
+        made.set_layout = made_layout
+        set_layouts := [1] Vulkan.Descriptor_Set_Layout⟦made.set_layout⟧
+        if made_pipeline_layout := vk.create_pipeline_layout(Vulkan.make_pipeline_layout_create_info(set_layouts: set_layouts)) is vk_error
+            fail: vk_error
+
+        made.layout = made_pipeline_layout
+        if vertex, fragment := vk.create_shader_modules(code) is vk_error
+            fail: vk_error
+
+        defer vk.destroy_shader_module(vertex)
+        defer vk.destroy_shader_module(fragment)
+
+        // (the stages' names are copied with C's 0, in scratch; the arrays
+        // below are pointed at where they are, so they're locals that last past
+        // the call)
+        stages := [2] Vulkan.Pipeline_Shader_Stage_Create_Info⟦
+            `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .VERTEX, module: vertex, name: "main"),
+            `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .FRAGMENT, module: fragment, name: "main"),
+        ⟧
+        #assert(#size_of(Shaders.Batch_Vertex) == FLOATS * 4, "a Batch_Vertex is the batch's FLOATS floats")
+        vertex_input := Vulkan.vertex_input_for(code)
+        input_bindings := [1] Vulkan.Vertex_Input_Binding_Description⟦vertex_input.binding⟧
+        inputs := Vulkan.make_pipeline_vertex_input_state_create_info(vertex_binding_descriptions: input_bindings, vertex_attribute_descriptions: vertex_input.attributes[:vertex_input.attribute_count])
+        assembly: Vulkan.Pipeline_Input_Assembly_State_Create_Info = ⟨topology: .TRIANGLE_LIST⟩
+        viewport: Vulkan.Pipeline_Viewport_State_Create_Info = ⟨viewport_count: 1, scissor_count: 1⟩
+        raster: Vulkan.Pipeline_Rasterization_State_Create_Info = ⟨polygon_mode: .FILL, line_width: 1⟩
+        samples: Vulkan.Pipeline_Multisample_State_Create_Info = ⟨rasterization_samples: .VALUE_1⟩
+
+        // Premultiplied colour over the canvas, its alpha (1) left alone.
+        attachments := [1] Vulkan.Pipeline_Color_Blend_Attachment_State⟦⟨blend_enable: Vulkan.TRUE, src_color_blend_factor: .ONE, dst_color_blend_factor: .ONE_MINUS_SRC_ALPHA, color_blend_op: .ADD, src_alpha_blend_factor: .ZERO, dst_alpha_blend_factor: .ONE, alpha_blend_op: .ADD, color_write_mask: .R | .G | .B | .A⟩⟧
+        blend := Vulkan.make_pipeline_color_blend_state_create_info(attachments: attachments)
+        dynamic_states := [2] Vulkan.Dynamic_State⟦.VIEWPORT, .SCISSOR⟧
+        dynamic := Vulkan.make_pipeline_dynamic_state_create_info(dynamic_states: dynamic_states)
+        color_formats := [1] Vulkan.Format⟦CANVAS_FORMAT⟧
+
+        // (whether the driver found it in the pipeline cache, or compiled it)
+        *feedback: Vulkan.Pipeline_Creation_Feedback
+        *feedback_info := Vulkan.Pipeline_Creation_Feedback_Create_Info⟨pipeline_creation_feedback: ^feedback⟩
+        rendering := Vulkan.make_pipeline_rendering_create_info(next: ^feedback_info, color_attachment_formats: color_formats)
+        info := Vulkan.make_graphics_pipeline_create_info(next: ^rendering, stages: stages, vertex_input_state: ^inputs, input_assembly_state: ^assembly, viewport_state: ^viewport, rasterization_state: ^raster, multisample_state: ^samples, color_blend_state: ^blend, dynamic_state: ^dynamic, layout: made.layout)
+        *pipelines: [1] Vulkan.Pipeline
+
+        // (its own cache, from its own file)
+        cache := load_pipeline_cache(vk, path)
+        defer if cache != null then vk.destroy_pipeline_cache(cache)
+        if _ := vk.create_graphics_pipelines(cache, ⟦info⟧, pipelines: pipelines) is vk_error
+            fail: vk_error
+
+        made.pipeline = pipelines[0]
+
+        // (saved only when the driver compiled it: saved after a run that
+        // found it, some drivers' (Intel's) give back what the next run can't
+        // use, so every other run compiled it again)
+        if !feedback.flags.VALID or !feedback.flags.APPLICATION_PIPELINE_CACHE_HIT then save_pipeline_cache(vk, cache, path)
+    }
+}
+
+// The driver's compiled pipelines are kept between runs, as its own shader
+// caches keep them where it has one: a shader's pipeline can take the
+// driver seconds to compile (a big fragment stage, on some GPUs), and a run
+// after the first takes it from here. Each shader's is a file of its own,
+// named by its code's hash, in the program's folder in the user's cache
+// folder (Windows' %LOCALAPPDATA%\<program>\vulkan_pipelines\, Linux's
+// ~/.cache/<program>/..., or XDG_CACHE_HOME's), so a shader changed is a
+// new file and the old one is let go: the newest PIPELINE_FILES are kept.
+// (One file for them all, made from what it held, kept every pipeline ever
+// compiled: Raza's had reached 70 MB, against 260 KB made afresh.) The
+// driver checks what it's given is its own, for this device, and ignores
+// it if not.
+PIPELINE_FILES :: 32
+
+// The folder the files are in ("" where there's no cache folder).
+pipeline_cache_folder :: (-> folder: string) {
+    folder = ""
+    if cache := `scratch System.cache_folder() is not absent then folder = "«cache»/vulkan_pipelines"
+}
+
+// A shader's file: its stages' hash, in hex ("" where there's no cache
+// folder).
+pipeline_cache_path :: (code: Shader.Code -> path: string) {
+    folder := `scratch pipeline_cache_folder()
+    path = ""
+    if folder == "" then return
+
+    fragment := Hash.meow(code.fragment)
+    key := Hash.meow(code.vertex) ~ ((fragment << 1) | (fragment >> 127))
+    path = "«folder»/«key, ⟨base: 16, width: 32, pad: "0"⟩».bin"
+}
+
+// A pipeline cache, from the file where there's one (none: an empty cache;
+// none made, null: the pipeline's made without one).
+load_pipeline_cache :: (vk: Vulkan.Device_Dispatch, path: string -> Vulkan.Pipeline_Cache) {
+    with scratch.rewind()
+
+    *initial: [] u8 = ⟨⟩
+    if path != "" {
+        if contents := `scratch File.read_file(path) is not absent or os_error then initial = [] u8'contents
+    }
+
+    if made := vk.create_pipeline_cache(Vulkan.make_pipeline_cache_create_info(initial_data: initial)) is vk_error
+        return null
+
+    return made
+}
+
+// A pipeline the driver compiled, its cache written to its file; then the
+// folder's oldest files let go past the newest PIPELINE_FILES (each file's
+// written as its shader's first compiled, so an old one is a shader since
+// changed, or one not drawn for a long while, compiled again if it's drawn).
+save_pipeline_cache :: (vk: Vulkan.Device_Dispatch, cache: Vulkan.Pipeline_Cache, path: string) {
+    with scratch.rewind()
+
+    if cache == null or path == ""
+        return
+
+    if size, _ := vk.get_pipeline_cache_data(cache, ⟨⟩) is vk_error
+        return
+
+    *data: [i64'size] u8 in scratch
+    if written, status := vk.get_pipeline_cache_data(cache, data) is vk_error
+        return
+
+    if status != .SUCCESS then return
+
+    folder := File.folder_of(path)
+    `scratch {
+        if File.create_folder(folder) is os_error
+            return
+
+        if File.write_file(path, string'data[:i64'written]) is absent or os_error
+            return
+
+        // (the one file all were kept in before, let go)
+        if File.delete_file("«File.folder_of(folder)»/vulkan_pipelines.bin") is { case absent, os_error: _ }
+        if entries := File.files_in(folder) is {
+            case absent, os_error: _
+        }
+        else {
+            *files: [..] File.Entry
+            for e: entries {
+                if !e.is_folder and e.name.ends_with(".bin") then files.add(e)
+            }
+
+            // (the oldest let go, one at a time, till PIPELINE_FILES are left)
+            while files.count > PIPELINE_FILES {
+                *oldest: i64 = 0
+                for e, i: files {
+                    if e.modified < files[oldest].modified then oldest = i
+                }
+
+                if File.delete_file(files[oldest].path) is { case absent, os_error: _ }
+                files[oldest] = files[files.count - 1]
+                files.pop()
+            }
+        }
+    }
+}
+
+////////////////////////////////
+// Memory, buffers and images
+
+// A buffer the CPU writes and reads, mapped.
+Host_Buffer :: struct {
+    buffer: Vulkan.Buffer
+    memory: Vulkan.Device_Memory
+    mapped: ^u8
+    size: i64
+}
+
+// With read_back, memory the CPU reads quickly (cached, where the device has
+// it: what's written and not cached, the usual host memory, is very slow to
+// read, a few hundred ms for a big canvas). Vulkan's bound buffer, mapped.
+host_buffer :: (usage: Vulkan.Buffer_Usage_Flags, size: i64, read_back := false -> made: Host_Buffer) [vk_error: Vulkan.Result] {
+    made = ⟨size: Math.max(size, 16)⟩
+    info: Vulkan.Buffer_Create_Info = ⟨size: u64'made.size, usage: usage, sharing_mode: .EXCLUSIVE⟩
+
+    // (coherent either way, so what the device wrote is seen without an
+    // invalidate; cached first, for reading back, where there's such)
+    plain := Vulkan.Memory_Property_Flags.HOST_VISIBLE | .HOST_COHERENT
+    *bound: Vulkan.Bound_Buffer
+    if read_back {
+        if cached := api.create_bound_buffer(memory_properties, info, plain | .HOST_CACHED) is vk_error {
+            if vk_error != .ERROR_OUT_OF_DEVICE_MEMORY then fail: vk_error
+        }
+        else {
+            bound = cached
+        }
+    }
+
+    if bound.buffer == null {
+        if any := api.create_bound_buffer(memory_properties, info, plain) is vk_error
+            fail: vk_error
+
+        bound = any
+    }
+
+    made.buffer = bound.buffer
+    made.memory = bound.memory
+    if mapped := api.map_memory(made.memory, 0, u64'made.size, ⟨⟩) is vk_error { free_buffer(made); fail: vk_error }
+    made.mapped = ^u8'mapped
+}
+
+free_buffer :: (b: *Host_Buffer) {
+    if b.buffer != null then api.destroy_buffer(b.buffer)
+    if b.memory != null then api.free_memory(b.memory)
+    b = ⟨⟩
+}
+
+// A host buffer at least size bytes, made again if it isn't: twice as large
+// as it was, at least (64 KB at least).
+ensure_size :: (b: *Host_Buffer, usage: Vulkan.Buffer_Usage_Flags, size: i64) [vk_error: Vulkan.Result] {
+    if b.buffer != null and b.size >= size
+        return
+
+    had := b.size
+    free_buffer(b)
+    if made := host_buffer(usage, grown_size(had, size)) is vk_error
+        fail: vk_error
+
+    b = made
+}
+
+// What a buffer of `had` bytes grows to, to hold `size`: twice as large, at
+// least, and 64 KB at least.
+grown_size :: (had: i64, size: i64 -> i64) {
+    return Math.max(size, Math.max(2 * had, 64 * 1024))
+}
+
+// A buffer a little too small doubles, rather than growing to just what's
+// wanted each time.
+buffers_grow_by_doubling :: () #test {
+    assert(grown_size(1024 * 1024, 1024 * 1024 + 1) == 2 * 1024 * 1024)
+    assert(grown_size(0, 100) == 64 * 1024)
+    assert(grown_size(1024 * 1024, 8 * 1024 * 1024) == 8 * 1024 * 1024)
+}
+
+operator? :: (t: Gpu_Texture -> bool) { return t.image != null }
+operator== :: (a: Gpu_Texture, b: Gpu_Texture -> bool) { return a.image == b.image }
+
+// An image on the device, of one level and layer, and its view, for the
+// shader to read.
+make_texture :: (size: Wide.i32x2, format: Vulkan.Format, usage: Vulkan.Image_Usage_Flags -> made: Gpu_Texture) [vk_error: Vulkan.Result] {
+    made = ⟨size: size, layout: .SHADER_READ_ONLY_OPTIMAL⟩
+    info: Vulkan.Image_Create_Info = ⟨image_type: .VALUE_2D, format: format, extent: ⟨u32'size[0], u32'size[1], 1⟩, mip_levels: 1, array_layers: 1, samples: .VALUE_1, tiling: .OPTIMAL, usage: usage, sharing_mode: .EXCLUSIVE, initial_layout: .UNDEFINED⟩
+    if image := api.create_image(info) is vk_error
+        fail: vk_error
+
+    made.image = image
+    if memory := api.bound_memory(memory_properties, image, .DEVICE_LOCAL) is vk_error {
+        free_texture(made)
+        fail: vk_error
+    }
+
+    made.memory = memory
+    view_info: Vulkan.Image_View_Create_Info = ⟨image: image, view_type: .VALUE_2D, format: format, subresource_range: ⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩⟩
+    if view := api.create_image_view(view_info) is vk_error { free_texture(made); fail: vk_error }
+    made.view = view
+}
+
+// A texture let go: destroyed once what's been submitted, which may draw
+// from it or into it, is done (retired: nothing waits for the GPU here).
+free_texture :: (t: *Gpu_Texture) {
+    if t.image != null or t.view != null or t.memory != null {
+        `global { retired.add(⟨texture: t, after: submitted⟩) }
+    }
+
+    t = ⟨⟩
+}
+
+// What's let go but may still be used by what's in flight: each destroyed
+// once the submissions up to `after` are done (each submission begins with a
+// barrier on everything before it, begin_commands', so one done means every
+// one before it is). A resize, a canvas destroyed, a texture replaced or an
+// upload's staging, without waiting for the GPU as each did: every one of
+// those waited for it to go idle, the window's frame stalled.
+Retired :: struct {
+    texture: Gpu_Texture
+    staging: Host_Buffer
+    swapchain: Vulkan.Swapchain_KHR
+    semaphores: [MAX_IMAGES] Vulkan.Semaphore
+    after: u64
+}
+
+retired: [..] Retired
+submitted: u64 // submissions made (the slots' and once's)
+completed: u64 // ...and how many are known done
+
+// The retired whose submissions are done, destroyed.
+reclaim :: () {
+    for r: retired {
+        if r.after > completed then continue
+
+        t := r.texture
+        if t.view != null then api.destroy_image_view(t.view)
+        if t.image != null then api.destroy_image(t.image)
+        if t.memory != null then api.free_memory(t.memory)
+        *staging := r.staging
+        free_buffer(staging)
+        for s: r.semaphores { if s != null then api.destroy_semaphore(s) }
+        if r.swapchain != null then api.destroy_swapchain_khr(r.swapchain)
+        remove r
+    }
+}
+
+// A texture of pixels (or a mask's bytes), uploaded, for the shader to read:
+// or none if it can't be made.
+texture_of :: (size: Wide.i32x2, texels: Texels, bytes: [] u8 -> Gpu_Texture) {
+    format: Vulkan.Format = if texels == .PIXELS then CANVAS_FORMAT else .R8_UNORM
+    if made := make_texture(size, format, Vulkan.Image_Usage_Flags.SAMPLED | .TRANSFER_DST) {
+        *t := made
+        if upload(t, bytes) is vk_error {
+            free_texture(t)
+            return ⟨⟩
+        }
+
+        return t
+    }
+    else if vk_error {
+        return ⟨⟩
+    }
+}
+
+// An image's pixels, changed for the draws after it.
+update_texture :: (t: Gpu_Texture, bytes: [] u8) {
+    if upload(t, bytes) is { case vk_error: _ } // (it keeps those it had)
+}
+
+// The bytes copied into the texture: in a slot's submission, not waited for
+// (what draws from it is submitted after, and waits for it), its staging
+// retired with it.
+upload :: (t: Gpu_Texture, bytes: [] u8) [vk_error: Vulkan.Result] {
+    if staging := host_buffer(.TRANSFER_SRC, bytes.count) is vk_error
+        fail: vk_error
+
+    *s := staging
+
+    // (copied eight bytes at a time: a byte at a time, a 2016-square image's
+    // 16 MB took a debug build over 100 ms, a frame's work many times over)
+    if bytes.count > 0 then copy_bytes(s.mapped, bytes.data, u64'bytes.count)
+    if k := take_slot() is vk_error {
+        free_buffer(s)
+        fail: vk_error
+    }
+
+    if begin_commands(slots[k].commands) is vk_error {
+        free_buffer(s)
+        fail: vk_error
+    }
+
+    transition(t.image, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
+    copy: Vulkan.Buffer_Image_Copy = ⟨image_subresource: ⟨aspect_mask: .COLOR, layer_count: 1⟩, image_extent: ⟨u32't.size[0], u32't.size[1], 1⟩⟩
+    api.cmd_copy_buffer_to_image(commands, s.buffer, t.image, .TRANSFER_DST_OPTIMAL, ⟦copy⟧)
+    transition(t.image, .TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+    if submit_slot(slots[k]) is vk_error {
+        free_buffer(s)
+        fail: vk_error
+    }
+
+    `global { retired.add(⟨staging: s, after: submitted⟩) }
+}
+
+////////////////////////////////
+// Commands
+
+// A submission slot: what one flush or present uses until the GPU's done
+// with it.
+Slot :: struct {
+    commands: Vulkan.Command_Buffer
+    done: Vulkan.Fence // signalled as its last submission ends
+    pending: bool // ...which hasn't been waited for (the fence unsignalled only when it's false)
+    acquired: Vulkan.Semaphore // a present's swap chain image, acquired
+    serial: u64 // its last submission's place among them all (submitted's)
+    descriptor_pool: Vulkan.Descriptor_Pool
+    vertices: Host_Buffer
+    uniforms: Host_Buffer
+    cells_buffer: Host_Buffer
+    edges_buffer: Host_Buffer
+}
+
+slots: [SLOTS] Slot
+next_slot: i64
+
+// The next slot, its last submission done (waited for, if it's still pending).
+take_slot :: (-> i64) [vk_error: Vulkan.Result] {
+    k := next_slot
+    next_slot = (k + 1) % SLOTS
+    if finish(slots[k]) is vk_error
+        fail: vk_error
+
+    if atlas_copied_by == k then atlas_copied_by = -1
+
+    return k
+}
+
+// The slot's submission, if one's pending, waited for, and its fence reset
+// for the next.
+finish :: (s: *Slot) [vk_error: Vulkan.Result] {
+    if !s.pending then return
+
+    fences := [1] Vulkan.Fence⟦s.done⟧
+    if _ := api.wait_for_fences(fences, true, FOREVER) is vk_error
+        fail: vk_error
+
+    if api.reset_fences(fences) is vk_error
+        fail: vk_error
+
+    s.pending = false
+
+    // (it, and every submission before it, done: what they used destroyed)
+    completed = Math.max(completed, s.serial)
+    reclaim()
+}
+
+// The slot's commands submitted, after the waits (each at its stage), the
+// signals signalled and its fence as they end: nothing waits for them here.
+submit_slot :: (s: *Slot, waits: [] Vulkan.Semaphore = ⟨⟩, stages: [] Vulkan.Pipeline_Stage_Flags = ⟨⟩, signals: [] Vulkan.Semaphore = ⟨⟩) [vk_error: Vulkan.Result] {
+    if api.end_command_buffer(s.commands) is vk_error
+        fail: vk_error
+
+    buffers := [1] Vulkan.Command_Buffer⟦s.commands⟧
+    submit := Vulkan.make_submit_info(wait_semaphores_value: waits, wait_dst_stage_mask: stages, command_buffers: buffers, signal_semaphores: signals)
+    if api.queue_submit(queue, ⟦submit⟧, s.done) is vk_error
+        fail: vk_error
+
+    s.pending = true
+    submitted += 1
+    s.serial = submitted
+}
+
+// A command buffer (a slot's, whose submission is done, or once) begun again
+// and recorded into, after what was submitted before (its writes seen by
+// what's recorded now).
+begin_commands :: (buffer: Vulkan.Command_Buffer) [vk_error: Vulkan.Result] {
+    commands = buffer
+    if api.reset_command_buffer(commands, ⟨⟩) is vk_error
+        fail: vk_error
+
+    if api.begin_command_buffer(commands, ⟨flags: .ONE_TIME_SUBMIT⟩) is vk_error
+        fail: vk_error
+
+    everything()
+}
+
+// once's commands submitted and waited for, the GPU then idle (so once is
+// never in flight when it's begun again).
+submit_and_wait :: () [vk_error: Vulkan.Result] {
+    if api.end_command_buffer(commands) is vk_error
+        fail: vk_error
+
+    buffers := [1] Vulkan.Command_Buffer⟦commands⟧
+    if api.queue_submit(queue, ⟦Vulkan.make_submit_info(command_buffers: buffers)⟧, null) is vk_error
+        fail: vk_error
+
+    submitted += 1
+    if api.queue_wait_idle(queue) is vk_error
+        fail: vk_error
+
+    completed = submitted
+    reclaim()
+}
+
+// Every write before seen by everything after.
+everything :: () {
+    barrier: Vulkan.Memory_Barrier = ⟨src_access_mask: .MEMORY_WRITE, dst_access_mask: .MEMORY_READ | .MEMORY_WRITE⟩
+    api.cmd_pipeline_barrier(commands, .ALL_COMMANDS, .ALL_COMMANDS, ⟨⟩, ⟦barrier⟧, ⟨⟩, ⟨⟩)
+}
+
+// An image from one layout to another, after everything before it.
+transition :: (image: Vulkan.Image, from: Vulkan.Image_Layout, to: Vulkan.Image_Layout) {
+    barrier: Vulkan.Image_Memory_Barrier = ⟨src_access_mask: .MEMORY_WRITE, dst_access_mask: .MEMORY_READ | .MEMORY_WRITE, old_layout: from, new_layout: to, src_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED, dst_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED, image: image, subresource_range: ⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩⟩
+    api.cmd_pipeline_barrier(commands, .ALL_COMMANDS, .ALL_COMMANDS, ⟨⟩, ⟨⟩, ⟨⟩, ⟦barrier⟧)
+}
+
+// A canvas's texture, drawn into and sampled, and black: or none if it can't
+// be made.
+make_canvas_texture :: (size: Wide.i32x2 -> Gpu_Texture) {
+    if made := make_canvas_image(size) is vk_error
+        return ⟨⟩
+
+    return made
+}
+
+// A canvas's image, made, in the GENERAL layout it's kept in (drawn into,
+// sampled, copied), and black: in a slot's submission, not waited for (what
+// draws into it is submitted after).
+make_canvas_image :: (size: Wide.i32x2 -> made: Gpu_Texture) [vk_error: Vulkan.Result] {
+    usage := Vulkan.Image_Usage_Flags.COLOR_ATTACHMENT | .SAMPLED | .TRANSFER_SRC | .TRANSFER_DST
+    if image := make_texture(size, CANVAS_FORMAT, usage) is vk_error
+        fail: vk_error
+
+    made = image
+    made.layout = .GENERAL
+    if k := take_slot() is vk_error { free_texture(made); fail: vk_error }
+    if begin_commands(slots[k].commands) is vk_error { free_texture(made); fail: vk_error }
+    transition(made.image, .UNDEFINED, .GENERAL)
+    *black: Vulkan.Clear_Color_Value = ⟨float32: ⟦0, 0, 0, 1⟧⟩
+    api.cmd_clear_color_image(commands, made.image, .GENERAL, ^black, ⟦⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩⟧)
+    if submit_slot(slots[k]) is vk_error { free_texture(made); fail: vk_error }
+}
+
+// A canvas's texture's `pixels` (0xAARRGGBB, its top row first), read back,
+// in the current arena, through memory the CPU reads quickly.
+read_texture :: (texture: Gpu_Texture -> pixels: [] u32) [os_error: Draw_Error] {
+    pixels = ⟨⟩
+    count := i64'texture.size[0] * i64'texture.size[1]
+    if made := host_buffer(.TRANSFER_DST, count * 4, read_back: true) is vk_error
+        fail: os_error = UNSUPPORTED
+
+    *readback := made
+    defer free_buffer(readback)
+    if begin_commands(once) is vk_error
+        fail: os_error = UNSUPPORTED
+
+    copy: Vulkan.Buffer_Image_Copy = ⟨image_subresource: ⟨aspect_mask: .COLOR, layer_count: 1⟩, image_extent: ⟨u32'texture.size[0], u32'texture.size[1], 1⟩⟩
+    api.cmd_copy_image_to_buffer(commands, texture.image, .GENERAL, readback.buffer, ⟦copy⟧)
+    if submit_and_wait() is vk_error
+        fail: os_error = UNSUPPORTED
+
+    *read: [count] u32 in #arena
+    copy_bytes(^u8'read.data, readback.mapped, u64'(count * 4))
+    pixels = read
+}
+
+////////////////////////////////
+// The atlas's new glyphs: each waits in `atlas_staging` until the next flush
+// copies it in
+
+atlas_staging: Host_Buffer
+atlas_staged: i64 // the bytes in it, waiting
+atlas_copies: [..] Vulkan.Buffer_Image_Copy
+picture_copies: [..] Vulkan.Buffer_Image_Copy // ...and those into `pictures`
+atlas_copied_by: i64 = -1 // the slot whose submission copies from `atlas_staging`, if it may be in flight (-1: none)
+
+// A glyph's mask (its bytes) put in the atlas, for the draws after it: after
+// what's waiting in `atlas_staging`, at a multiple of 4, as a copy's offset
+// must be.
+write_atlas :: (at: Wide.i32x2, size: Wide.i32x2, coverage: [] u8) {
+    copy := staged_copy(at, size, coverage)
+    `global atlas_copies.add(copy)
+}
+
+// A glyph's in colour (its pixels) put in `pictures`, likewise.
+write_pictures :: (at: Wide.i32x2, size: Wide.i32x2, pixels: [] u32) {
+    copy := staged_copy(at, size, [] u8''pixels)
+    `global picture_copies.add(copy)
+}
+
+// Texels put in `atlas_staging`, to be copied to a place in a texture.
+staged_copy :: (at: Wide.i32x2, size: Wide.i32x2, texels: [] u8 -> copy: Vulkan.Buffer_Image_Copy) {
+    if atlas_staged + texels.count + 4 > atlas_staging.size then flush()
+
+    // (the staging buffer written only once a submitted copy from it is done:
+    // glyphs are new only now and then, so this rarely waits)
+    if atlas_copied_by >= 0 {
+        if finish(slots[atlas_copied_by]) is { case vk_error: _ }
+        atlas_copied_by = -1
+    }
+
+    copy_bytes(atlas_staging.mapped ++ atlas_staged, texels.data, u64'texels.count)
+    copy = ⟨buffer_offset: u64'atlas_staged, image_subresource: ⟨aspect_mask: .COLOR, layer_count: 1⟩, image_offset: ⟨at[0], at[1], 0⟩, image_extent: ⟨u32'size[0], u32'size[1], 1⟩⟩
+    atlas_staged = (atlas_staged + texels.count + 3) & ~3
+}
+
+////////////////////////////////
+// The batch, drawn
+
+// The batch's patterned variant's pipeline, made the first time a draw has a
+// patterned gradient (its sets' layout the batch's own, alike).
+patterned_pipeline: Made_Pipeline
+patterned_made: bool
+
+// What's waiting, drawn: the atlas's new glyphs copied in, the vertices and
+// each draw's frame sent once, then each draw in order (a barrier between,
+// so a canvas drawn into is drawn from after), in the next slot, not
+// waited for. (What was waiting isn't drawn if it fails.)
+draw_batch :: () {
+    if batch.count == 0 and atlas_copies.count == 0 and picture_copies.count == 0
+        return
+
+    if k := take_slot() is not vk_error {
+        if draw_waiting(slots[k]) is not vk_error {
+            if atlas_copies.count > 0 or picture_copies.count > 0 then atlas_copied_by = k
+        }
+    }
+
+    atlas_copies.clear()
+    picture_copies.clear()
+    atlas_staged = 0
+}
+
+draw_waiting :: (s: *Slot) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    // (only draws with something to draw)
+    *drawn: [..] i64
+    `scratch {
+        for d, i: draws {
+            if end_of(i) > d.first then drawn.add(i)
+        }
+    }
+
+    // (each draw's frame at a multiple of the alignment, room for any kind:
+    // the batch's, a grid's, a program's params)
+    *largest := u64'Math.max(#size_of(Batch_Frame), #size_of(Grid_Frame))
+    for i: drawn { largest = Math.max(largest, u64'draws[i].params_size) }
+    stride := (largest + uniform_alignment - 1) / uniform_alignment * uniform_alignment
+    cells_size := Math.max(grid_cells.count * #size_of(Grid_Cell), 16)
+    edges_size := Math.max(polygon_edges.count * #size_of(V4), 16)
+    `global {
+        // (the slot's own: what its last submission used, done)
+        if ensure_size(s.vertices, .VERTEX_BUFFER, Math.max(batch.count * 4, 1)) is vk_error
+            fail: vk_error
+
+        if ensure_size(s.uniforms, .UNIFORM_BUFFER, Math.max(drawn.count, 1) * i64'stride) is vk_error
+            fail: vk_error
+
+        if ensure_size(s.cells_buffer, .STORAGE_BUFFER, cells_size) is vk_error
+            fail: vk_error
+
+        if ensure_size(s.edges_buffer, .STORAGE_BUFFER, edges_size) is vk_error
+            fail: vk_error
+    }
+
+    vertices := s.vertices
+    uniforms := s.uniforms
+    cells_buffer := s.cells_buffer
+    edges_buffer := s.edges_buffer
+    floats := ^f32'vertices.mapped
+    for f, k: batch { (floats ++ k)^ = f }
+    placed_cells := ^Grid_Cell'cells_buffer.mapped
+    for c, k: grid_cells { (placed_cells ++ k)^ = c }
+    placed_edges := ^V4'edges_buffer.mapped
+    for e, k: polygon_edges { (placed_edges ++ k)^ = e }
+
+    // Each draw's descriptor set: its frame (at its place in uniforms), what it
+    // samples, and how.
+    descriptor_pool := s.descriptor_pool
+    if api.reset_descriptor_pool(descriptor_pool, ⟨⟩) is vk_error
+        fail: vk_error
+
+    n := drawn.count
+    *sets: [Math.max(n, 1)] Vulkan.Descriptor_Set in scratch
+    if n > 0 {
+        *layouts: [n] Vulkan.Descriptor_Set_Layout in scratch
+        for i, j: drawn {
+            d := draws[i]
+            layouts[j] = if d.program >= 0 then programs[d.program].made.set_layout else if d.grid then grid_set_layout else set_layout
+        }
+
+        if api.allocate_descriptor_sets(Vulkan.make_descriptor_set_allocate_info(descriptor_pool: descriptor_pool, set_layouts: layouts), sets[:n]) is vk_error
+            fail: vk_error
+
+        *buffer_infos: [n] Vulkan.Descriptor_Buffer_Info in scratch
+        *image_infos: [n] Vulkan.Descriptor_Image_Info in scratch
+        *sampler_infos: [n] Vulkan.Descriptor_Image_Info in scratch
+        *storage_infos: [n] Vulkan.Descriptor_Buffer_Info in scratch
+        *picture_infos: [n] Vulkan.Descriptor_Image_Info in scratch
+
+        // (a grid's set has four, and so a batch's: its frame, what it samples,
+        // how, and the polygons' edges)
+        *writes: [4 * n] Vulkan.Write_Descriptor_Set in scratch
+        *written: i64 = 0
+        for i, j: drawn {
+            d := draws[i]
+            offset := u64'j * stride
+
+            // (one descriptor of this draw's set, at a binding: a buffer's or
+            // an image's)
+            write :: (binding: u32, kind: Vulkan.Descriptor_Type, buffer: ^Vulkan.Descriptor_Buffer_Info = null, image: ^Vulkan.Descriptor_Image_Info = null) {
+                writes[written] = ⟨dst_set: sets[j], dst_binding: binding, descriptor_count: 1, descriptor_type: kind, buffer_info: buffer, image_info: image⟩
+                written += 1
+            }
+
+            if d.program >= 0 {
+                // its params and optional sampled image
+                if d.params_size > 0 {
+                    for b: 0 < d.params_size { (^u8'(uniforms.mapped ++ (i64'offset + b)))^ = program_params[d.params_at + b] }
+                    buffer_infos[j] = ⟨uniforms.buffer, offset, u64'd.params_size⟩
+                    write(u32'd.params_slot, .UNIFORM_BUFFER, buffer: ^buffer_infos[j])
+                }
+
+                if d.texture_slot >= 0 {
+                    image_infos[j] = ⟨image_view: d.source.texture.view, image_layout: d.source.texture.layout⟩
+                    sampler_infos[j] = ⟨sampler: linear⟩
+                    write(u32'd.texture_slot, .SAMPLED_IMAGE, image: ^image_infos[j])
+                    write(u32'd.sampler_slot, .SAMPLER, image: ^sampler_infos[j])
+                }
+
+                continue
+            }
+
+            if d.grid {
+                // its frame, the atlas's tiles and the cells
+                frame := d.grid_frame
+                (^Grid_Frame'(uniforms.mapped ++ i64'offset))^ = frame
+                buffer_infos[j] = ⟨uniforms.buffer, offset, u64'#size_of(Grid_Frame)⟩
+                image_infos[j] = ⟨image_view: atlas.view, image_layout: .SHADER_READ_ONLY_OPTIMAL⟩
+                storage_infos[j] = ⟨cells_buffer.buffer, 0, u64'cells_size⟩
+                write(u32'GRID.bindings.frame.slot, .UNIFORM_BUFFER, buffer: ^buffer_infos[j])
+                write(u32'GRID.bindings.tiles.slot, .SAMPLED_IMAGE, image: ^image_infos[j])
+                write(u32'GRID.bindings.cells.slot, .STORAGE_BUFFER, buffer: ^storage_infos[j])
+                picture_infos[j] = ⟨image_view: pictures_or_atlas().view, image_layout: .SHADER_READ_ONLY_OPTIMAL⟩
+                write(u32'GRID.bindings.pictures.slot, .SAMPLED_IMAGE, image: ^picture_infos[j])
+                continue
+            }
+
+            (^Batch_Frame'(uniforms.mapped ++ i64'offset))^ = ⟨⟨f32'd.size[0], f32'd.size[1]⟩⟩
+            buffer_infos[j] = ⟨uniforms.buffer, offset, u64'#size_of(Batch_Frame)⟩
+            source := sampled(d)
+            image_infos[j] = ⟨image_view: source.texture.view, image_layout: source.texture.layout⟩
+            sampler_infos[j] = ⟨sampler: if source.linear then linear else nearest⟩
+            storage_infos[j] = ⟨edges_buffer.buffer, 0, u64'edges_size⟩
+            write(u32'BATCH.bindings.frame.slot, .UNIFORM_BUFFER, buffer: ^buffer_infos[j])
+            write(u32'BATCH.bindings.canvas_texture.slot, .SAMPLED_IMAGE, image: ^image_infos[j])
+            write(u32'BATCH.bindings.filter.slot, .SAMPLER, image: ^sampler_infos[j])
+            write(u32'BATCH.bindings.edges.slot, .STORAGE_BUFFER, buffer: ^storage_infos[j])
+        }
+
+        api.update_descriptor_sets(writes[:written], ⟨⟩)
+    }
+
+    if begin_commands(s.commands) is vk_error
+        fail: vk_error
+
+    // the atlas's new glyphs
+    if atlas_copies.count > 0 {
+        transition(atlas.image, .SHADER_READ_ONLY_OPTIMAL, .TRANSFER_DST_OPTIMAL)
+        api.cmd_copy_buffer_to_image(commands, atlas_staging.buffer, atlas.image, .TRANSFER_DST_OPTIMAL, atlas_copies[:])
+        transition(atlas.image, .TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+    }
+
+    if picture_copies.count > 0 {
+        transition(pictures.image, .SHADER_READ_ONLY_OPTIMAL, .TRANSFER_DST_OPTIMAL)
+        api.cmd_copy_buffer_to_image(commands, atlas_staging.buffer, pictures.image, .TRANSFER_DST_OPTIMAL, picture_copies[:])
+        transition(pictures.image, .TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+    }
+
+    // each draw, those into one canvas in a row in one rendering (draws in
+    // one are drawn in order, each over the last); it ends, with a barrier
+    // after it, before a draw into another canvas or one that samples this
+    // one, and at the end: so any other canvas a draw samples was drawn
+    // before the last barrier, and nothing drawn into a canvas overtakes a
+    // draw still reading it. (A pass ended for each draw that samples one,
+    // whatever was drawn since, was 38 of Raza's 48 a frame.)
+    *open: Vulkan.Image = null
+    for i, j: drawn {
+        d := draws[i]
+        if Frame_Capture.API then Frame_Capture.batch_sending(i)
+        samples_open := d.source.texture and d.source.texture.image == open
+        if open != null and (d.target.image != open or samples_open) {
+            api.cmd_end_rendering(commands)
+            time_mark(.DRAWS, "", ⟨0, 0⟩, true)
+            everything()
+            open = null
+        }
+
+        if open == null {
+            colors := [1] Vulkan.Rendering_Attachment_Info⟦⟨image_view: d.target.view, image_layout: .GENERAL, load_op: .LOAD, store_op: .STORE⟩⟧
+            rendering := Vulkan.make_rendering_info(render_area: ⟨extent: ⟨u32'd.size[0], u32'd.size[1]⟩⟩, layer_count: 1, color_attachments: colors)
+            time_mark(.DRAWS, d.label, d.size, false)
+            api.cmd_begin_rendering(commands, rendering)
+            api.cmd_bind_vertex_buffers(commands, 0, ⟦vertices.buffer⟧, ⟦0⟧)
+            api.cmd_set_viewport(commands, 0, ⟦⟨width: f32'd.size[0], height: f32'd.size[1], max_depth: 1⟩⟧)
+            open = d.target.image
+        }
+
+        if d.patterned and !patterned_made {
+            if made := make_pipeline_of(BATCH_PATTERNED.code) is vk_error
+                fail: vk_error
+
+            patterned_pipeline = made
+            patterned_made = true
+        }
+
+        *its_pipeline := if d.program >= 0 then programs[d.program].made.pipeline else if d.grid then grid_pipeline else pipeline
+        *its_layout := if d.program >= 0 then programs[d.program].made.layout else if d.grid then grid_pipeline_layout else pipeline_layout
+        if d.patterned and d.program < 0 and !d.grid {
+            its_pipeline = patterned_pipeline.pipeline
+            its_layout = patterned_pipeline.layout
+        }
+
+        api.cmd_bind_pipeline(commands, .GRAPHICS, its_pipeline)
+        api.cmd_bind_descriptor_sets(commands, .GRAPHICS, its_layout, 0, sets[j:j + 1], ⟨⟩)
+        api.cmd_set_scissor(commands, 0, ⟦⟨offset: ⟨d.clip_at[0], d.clip_at[1]⟩, extent: ⟨u32'd.clip_size[0], u32'd.clip_size[1]⟩⟩⟧)
+        if d.program >= 0 then time_mark(.SHADER, programs[d.program].name, d.clip_size, false)
+        api.cmd_draw(commands, u32'(end_of(i) - d.first), 1, u32'd.first, 0)
+        if d.program >= 0 then time_mark(.SHADER, "", ⟨0, 0⟩, true)
+    }
+
+    if Frame_Capture.API then Frame_Capture.batch_sending(-1)
+    if open != null {
+        api.cmd_end_rendering(commands)
+        time_mark(.DRAWS, "", ⟨0, 0⟩, true)
+        everything()
+    }
+
+    if submit_slot(s) is vk_error
+        fail: vk_error
+}
+
+////////////////////////////////
+// Programs' shaders made on threads of their own (Draw's shader_ready)
+
+// Those being made: each its stages' text and its thread, which says on
+// `compiled` (with its place here) as it's done.
+Compiling :: struct {
+    vertex: ^u8
+    fragment: ^u8
+    name: string
+    worker: Thread(-> Compiled)
+    busy: bool
+}
+
+Compiled :: struct {
+    made: Made_Pipeline
+    ok: bool
+}
+
+MAX_COMPILING :: 8
+PATH_MOST :: 1024
+compiling: [MAX_COMPILING] Compiling
+compiled: Channel(i64) = ⟨max_count: MAX_COMPILING * 2⟩
+
+// Where a shader's being made in `compiling`.
+compiling_slot :: (code: Shader.Code -> slot: i64) [absent] {
+    slot = 0
+    for i: 0 < MAX_COMPILING {
+        c := ^compiling[i]
+        if c.busy and c.vertex == code.vertex.data and c.fragment == code.fragment.data {
+            slot = i
+            return
+        }
+    }
+
+    fail: absent
+}
+
+shader_ready :: (code: Shader.Code -> bool) {
+    with scratch.rewind()
+
+    if !started then return true // (nothing's drawn yet: the first draw makes it)
+
+    // (those done since, taken)
+    loop {
+        if _, slot := compiled.receive() is empty
+            break
+
+        finish_compiling(slot)
+    }
+
+    if program_index(code) >= 0
+        return true
+
+    if _ := compiling_slot(code) is not absent
+        return false
+
+    for *c, i: compiling {
+        if c.busy then continue
+
+        *path: String.Array_String(PATH_MOST)
+        path.set(`scratch pipeline_cache_path(code))
+        c.vertex = code.vertex.data
+        c.fragment = code.fragment.data
+        c.name = code.name
+        c.worker = thread(compile_program(api, code, path, i))
+        c.busy = true
+
+        return false
+    }
+
+    // (MAX_COMPILING at once already: its turn comes)
+    return false
+}
+
+// A shader's pipeline made on a thread of its own, which says so on
+// `compiled` as it's done.
+compile_program :: (device_api: Vulkan.Device_Dispatch, code: Shader.Code, path: String.Array_String(PATH_MOST), slot: i64 -> Compiled) {
+    *result: Compiled = ⟨⟩
+    if made := make_pipeline_with(device_api, code, path.as_string()) is { case vk_error: _ } else { result = ⟨made, true⟩ }
+    compiled.send_waiting(slot)
+
+    return result
+}
+
+// A shader's thread joined (waited for, if it's still compiling), and what it
+// made.
+take_compiled :: (slot: i64 -> Compiled) {
+    c := ^compiling[slot]
+    c.busy = false
+
+    return c.worker.join()
+}
+
+// ...kept with the others (one that failed is made again as it's drawn).
+finish_compiling :: (slot: i64) {
+    c := ^compiling[slot]
+    if !c.busy then return
+
+    result := take_compiled(slot)
+    if result.ok then `global programs.add(⟨c.vertex, c.fragment, result.made, c.name⟩)
+}
+
+////////////////////////////////
+// Windows: each its surface and swap chain, made at its first present and
+// again when its size changes
+
+MAX_IMAGES :: 8
+
+Swap_Chain :: struct {
+    window: Window_Handle
+    surface: Vulkan.Surface_KHR
+    handle: Vulkan.Swapchain_KHR
+    extent: Vulkan.Extent_2D
+    vsync: bool
+    images: [MAX_IMAGES] Vulkan.Image
+    count: u32
+    presented: [MAX_IMAGES] Vulkan.Semaphore // presenting waits on these, by the image acquired
+    format: Vulkan.Surface_Format_KHR // the surface's, asked once (a remake's 6 ms, on Intel's)...
+    unpaced_mode: Vulkan.Present_Mode_KHR // ...and its present mode without vsync (IMMEDIATE's, MAILBOX's or FIFO)
+    asked: bool
+    last_present: u64 // the last present's submission (submitted's), 0 for none
+}
+
+chains: [..] Swap_Chain
+
+// The window's chain (its place in chains), its surface made the first time.
+chain_of :: (window: Window_Handle -> i64) [failed: string, vk_error: Vulkan.Result] {
+    for c, i: chains { if c.window == window then return i }
+    #if #program.os == .ANDROID {
+        // (An app's one window: a surface that isn't this one is gone, Android
+        // having taken it while the app was hidden. Its chain is let go, the
+        // device idle first, so what's retired goes too, before its surface.)
+        if chains.count > 0 {
+            if api.device_wait_idle() is { case vk_error: _ }
+            completed = submitted
+            reclaim()
+            for *c: chains {
+                if c.handle != null then api.destroy_swapchain_khr(c.handle)
+                release_images(c)
+                instance_api.destroy_surface_khr(c.surface)
+            }
+
+            chains.clear()
+        }
+    }
+
+    if surface := instance_api.create_window_surface(window) is vk_error
+        fail: vk_error
+
+    if supported := instance_api.get_physical_device_surface_support_khr(physical, family, surface) is vk_error {
+        instance_api.destroy_surface_khr(surface)
+        fail: vk_error
+    }
+    else if !supported {
+        instance_api.destroy_surface_khr(surface)
+        fail: failed = "the device's queue can't present to the window"
+    }
+
+    `global { chains.add(⟨window: window, surface: surface⟩) }
+
+    return chains.count - 1
+}
+
+// The chain's swap chain made (again) for the surface's size now: false if
+// that's nothing (a window minimised).
+make_swap_chain :: (c: *Swap_Chain, vsync: bool -> bool) [failed: string, vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    *caps: Vulkan.Surface_Capabilities_KHR
+    if instance_api.get_physical_device_surface_capabilities_khr(physical, c.surface, caps) is vk_error
+        fail: vk_error
+
+    extent := caps.current_extent
+    if extent.width == 0 or extent.height == 0 or extent.width == 0xFFFF_FFFF
+        return false
+
+    // (an Android screen turned: its surface's extent the window's, as the
+    // canvas is, and the turn its current transform, for a program that turns
+    // its own picture; made upright, for the compositor to turn as it shows
+    // it, where it can)
+    transform: Vulkan.Surface_Transform_Flag_Bits_KHR = if caps.supported_transforms.IDENTITY then .IDENTITY else caps.current_transform
+    if c.handle != null and extent == c.extent and vsync == c.vsync
+        return true
+
+    if !caps.supported_usage_flags.TRANSFER_DST then fail: failed = "the window's swap chain can't be copied into"
+
+    // (its format and present modes the surface's, asked the first time)
+    if !c.asked {
+        loop {
+            if count, _ := instance_api.get_physical_device_surface_formats_khr(physical, c.surface, ⟨⟩) is vk_error
+                fail: vk_error
+
+            if count == 0 then fail: failed = "the window's surface has no formats"
+
+            *formats: [count] Vulkan.Surface_Format_KHR in scratch
+            if written, status := instance_api.get_physical_device_surface_formats_khr(physical, c.surface, formats) is vk_error
+                fail: vk_error
+
+            if status == .INCOMPLETE then continue
+
+            c.format = formats[0]
+            for candidate: formats[:written] {
+                if candidate.format == CANVAS_FORMAT { c.format = candidate; break candidate }
+            }
+
+            break
+        }
+
+        c.unpaced_mode = .FIFO
+        if mode_count, _ := instance_api.get_physical_device_surface_present_modes_khr(physical, c.surface, ⟨⟩) is vk_error
+            fail: vk_error
+
+        *modes: [mode_count] Vulkan.Present_Mode_KHR in scratch
+        if written, _ := instance_api.get_physical_device_surface_present_modes_khr(physical, c.surface, modes) is vk_error
+            fail: vk_error
+
+        for m: modes[:written] {
+            if m == .IMMEDIATE { c.unpaced_mode = m; break }
+            if m == .MAILBOX then c.unpaced_mode = m
+        }
+
+        c.asked = true
+    }
+
+    format := c.format
+
+    // Waiting for the refresh, or not, as asked (FIFO is always there).
+    mode: Vulkan.Present_Mode_KHR = if vsync then .FIFO else c.unpaced_mode
+    *count := caps.min_image_count + 1
+    if caps.max_image_count != 0 then count = Math.min(count, caps.max_image_count)
+    count = Math.min(count, MAX_IMAGES)
+    *alpha: Vulkan.Composite_Alpha_Flag_Bits_KHR = ⟨⟩
+    for bit: [] Vulkan.Composite_Alpha_Flag_Bits_KHR⟦.OPAQUE, .PRE_MULTIPLIED, .POST_MULTIPLIED, .INHERIT⟧ {
+        if caps.supported_composite_alpha & bit { alpha = bit; break }
+    }
+
+    old := c.handle
+    info: Vulkan.Swapchain_Create_Info_KHR = ⟨surface: c.surface, min_image_count: count, image_format: format.format, image_color_space: format.color_space, image_extent: extent, image_array_layers: 1, image_usage: .TRANSFER_DST, image_sharing_mode: .EXCLUSIVE, pre_transform: transform, composite_alpha: alpha, present_mode: mode, clipped: Vulkan.TRUE, old_swapchain: old⟩
+    if handle := api.create_swapchain_khr(info) is vk_error
+        fail: vk_error
+
+    // (the old one, and the semaphores its presents wait on, retired, not
+    // waited for: destroyed once what copies to its images is done, and
+    // SLOTS submissions after that, its presents long since taken; a resize
+    // waited for the device to go idle)
+    if old != null {
+        `global { retired.add(⟨swapchain: old, semaphores: c.presented, after: submitted + SLOTS⟩) }
+        c.presented = ⟨⟩
+    }
+
+    release_images(c)
+    c.handle = handle
+    c.extent = extent
+    c.vsync = vsync
+    if image_count, _ := api.get_swapchain_images_khr(handle, ⟨⟩) is vk_error
+        fail: vk_error
+
+    if image_count > MAX_IMAGES then fail: failed = "the swap chain has more images than there's room for"
+
+    if written, _ := api.get_swapchain_images_khr(handle, c.images[:image_count]) is vk_error
+        fail: vk_error
+
+    c.count = written
+    for k: 0 < i64'written {
+        if semaphore := api.create_semaphore(⟨⟩) is vk_error
+            fail: vk_error
+
+        c.presented[k] = semaphore
+    }
+
+    return true
+}
+
+release_images :: (c: *Swap_Chain) {
+    for *s: c.presented {
+        if s != null then api.destroy_semaphore(s)
+        s = null
+    }
+
+    c.count = 0
+}
+
+// What's drawn, shown: a window that can't be presented to isn't.
+present_canvas :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2, size: Wide.i32x2, vsync: bool) {
+    if window == null then return
+
+    if show_canvas(canvas, window, at, size, vsync) is { case failed, vk_error: _ }
+    end_timed_frame()
+}
+
+// The canvas (size of it, from its top-left) copied to at in the window,
+// and shown: its swap chain made again if the window's size changed. The
+// copy's the next slot's, not waited for; with vsync, acquiring an image
+// waits while every one is queued to be shown, which paces the frames.
+show_canvas :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2, size: Wide.i32x2, vsync: bool) [failed: string, vk_error: Vulkan.Result] {
+    *i: i64 = 0
+    if found := chain_of(window) is failed { fail: failed }
+    else if vk_error { fail: vk_error }
+
+    i = found
+    for 1 <= 2 {
+        *made := false
+        if m := make_swap_chain(chains[i], vsync) is failed { fail: failed }
+        else if vk_error { fail: vk_error }
+
+        made = m
+        if !made then return
+
+        c := chains[i]
+
+        // With vsync, the window's last present done first (its copy, which
+        // waited for its image to be free): one present in flight, so each
+        // frame starts as one image comes free, a refresh apart, not two
+        // together (Intel's, with three images, gave frame starts 33 ms
+        // then 0 ms apart, at 60 frames a second).
+        if vsync and c.last_present > completed {
+            for *s: slots {
+                if s.pending and s.serial == c.last_present {
+                    if finish(s) is vk_error
+                        fail: vk_error
+                }
+            }
+        }
+
+        // (the slot's semaphore is free: what last waited on it is done)
+        if k := take_slot() is vk_error
+            fail: vk_error
+
+        acquired := slots[k].acquired
+        if image, _ := api.acquire_next_image_khr(c.handle, FOREVER, acquired, null) {
+            if begin_commands(slots[k].commands) is vk_error
+                fail: vk_error
+
+            target := c.images[image]
+            time_mark(.PRESENT, canvas.label, ⟨i32'c.extent.width, i32'c.extent.height⟩, false)
+            transition(target, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
+            *black: Vulkan.Clear_Color_Value = ⟨float32: ⟦0, 0, 0, 1⟧⟩
+            api.cmd_clear_color_image(commands, target, .TRANSFER_DST_OPTIMAL, ^black, ⟦⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩⟧)
+            width := Math.min(size[0], i32'c.extent.width - at[0])
+            height := Math.min(size[1], i32'c.extent.height - at[1])
+            if width > 0 and height > 0 {
+                transition(target, .TRANSFER_DST_OPTIMAL, .TRANSFER_DST_OPTIMAL) // (the canvas over the clear)
+                layers: Vulkan.Image_Subresource_Layers = ⟨aspect_mask: .COLOR, layer_count: 1⟩
+                region: Vulkan.Image_Blit = ⟨src_subresource: layers, src_offsets: ⟦⟨0, 0, 0⟩, ⟨width, height, 1⟩⟧, dst_subresource: layers, dst_offsets: ⟦⟨at[0], at[1], 0⟩, ⟨at[0] + width, at[1] + height, 1⟩⟧⟩
+                api.cmd_blit_image(commands, canvas.native.texture.image, .GENERAL, target, .TRANSFER_DST_OPTIMAL, ⟦region⟧, .NEAREST)
+            }
+
+            transition(target, .TRANSFER_DST_OPTIMAL, .PRESENT_SRC_KHR)
+            time_mark(.PRESENT, "", ⟨0, 0⟩, true)
+            waits := [1] Vulkan.Semaphore⟦acquired⟧
+            stages := [1] Vulkan.Pipeline_Stage_Flags⟦.TRANSFER⟧
+            signals := [1] Vulkan.Semaphore⟦c.presented[image]⟧
+            if submit_slot(slots[k], waits: waits, stages: stages, signals: signals) is vk_error
+                fail: vk_error
+
+            chains[i].last_present = slots[k].serial
+            handles := [1] Vulkan.Swapchain_KHR⟦c.handle⟧
+            indices := [1] u32⟦image⟧
+            showing := Vulkan.make_present_info_khr(wait_semaphores_value: signals, swapchains: handles, image_indices: indices)
+            *out_of_date := false
+            if _ := api.queue_present_khr(queue, showing) is vk_error {
+                if vk_error != .ERROR_OUT_OF_DATE_KHR then fail: vk_error
+
+                out_of_date = true
+            }
+
+            if out_of_date then chains[i].extent = ⟨⟩ // (made again at the next present)
+
+            return
+        }
+        else if vk_error {
+            if vk_error != .ERROR_OUT_OF_DATE_KHR then fail: vk_error
+
+            chains[i].extent = ⟨⟩ // (out of date: made again, and acquired again)
+        }
+    }
+}
+
+////////////////////////////////
+// Timing the GPU's work (Draw's gpu_frame)
+
+timing: Draw_Renderer.Gpu_Timing
+timed: bool // the queue writes timestamps, into `queries`
+timestamp_bits: u32 // ...this many of each valid (0: it can't)
+tick: f64 // a timestamp's tick, in nanoseconds
+queries: Vulkan.Query_Pool // the frames' marks' timestamps, Draw_Renderer.GPU_MARKS a frame
+
+// A span's start (or its end) marked in what's being recorded: a timestamp
+// written as everything before it in the queue is done. A frame's queries
+// are reset before its first mark (a run of draws' start, or a present's,
+// outside any rendering, as a reset must be).
+time_mark :: (work: Draw_Renderer.Gpu_Work, label: string, size: Wide.i32x2, ends: bool) {
+    if !timed then return
+
+    if timing.needs_reset {
+        frame := timing.recording % Draw_Renderer.GPU_FRAMES
+        api.cmd_reset_query_pool(commands, queries, u32'(frame * Draw_Renderer.GPU_MARKS), u32'Draw_Renderer.GPU_MARKS)
+        timing.needs_reset = false
+    }
+
+    k := Draw_Renderer.gpu_mark(timing, ⟨work, label, size, ends⟩)
+    if k >= 0 then api.cmd_write_timestamp(commands, .BOTTOM_OF_PIPE, queries, u32'k)
+}
+
+// The frame presented: the next begun, and those the GPU's finished read
+// back, the oldest first, with no wait (one not finished yet is read at a
+// later present).
+end_timed_frame :: () {
+    with scratch.rewind()
+
+    if !timed then return
+
+    _ := Draw_Renderer.gpu_end_frame(timing)
+    mask: u64 = if timestamp_bits >= 64 then FOREVER else (u64'1 << u64'timestamp_bits) - 1
+    loop {
+        if frame := Draw_Renderer.gpu_oldest_waiting(timing) is absent
+            return
+
+        count := timing.counts[frame]
+
+        // (each a value and whether it's there)
+        *data: [count * 2] u64 in scratch
+        *ready := false
+        if status := api.get_query_pool_results(queries, u32'(frame * Draw_Renderer.GPU_MARKS), u32'count, view_from(^u8'data.data, count * 16), 16, .VALUE_64 | .WITH_AVAILABILITY) is vk_error {
+            Draw_Renderer.gpu_finished(timing, frame, ⟨⟩) // (let go)
+            continue
+        }
+
+        ready = status != .NOT_READY
+
+        for k: 0 < count {
+            if data[k * 2 + 1] == 0 then ready = false
+        }
+
+        if !ready then return
+
+        // (each from the first, so a counter that wraps between is no matter;
+        // one before the first, past half the counter's range on, is 0, as
+        // the other drawers' are, not a time no i64 holds)
+        *times: [count] i64 in scratch
+        for k: 0 < count {
+            ticks := Wide.sub_wrapping(data[k * 2], data[0]) & mask
+            times[k] = if ticks > mask >> 1 then 0 else i64'(f64'ticks * tick)
+        }
+
+        Draw_Renderer.gpu_finished(timing, frame, times)
+    }
+}
+
+gpu_frame :: (-> frame: Draw_Renderer.Gpu_Frame) {
+    frame = Draw_Renderer.gpu_last_frame(timing)
+}
+
+gpu_frames :: (-> frames: [] Draw_Renderer.Gpu_Frame) {
+    frames = Draw_Renderer.gpu_frames(timing)
+}

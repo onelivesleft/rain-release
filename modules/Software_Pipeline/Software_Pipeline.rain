@@ -1,0 +1,1274 @@
+// Software_Pipeline: a shader written in 'rain drawn on the CPU (DESIGN.md's
+// Shaders; TODO 72's 1201), as a GPU draws it, so a shader's image can be
+// tested with no GPU, and compared with one's.
+//
+// Its code is the shader's for the CPU, Name(.CPU) (a Shader.Cpu_Code, made
+// in the shader's own module). draw takes triangles of vertices three at a
+// time, as GL's draw_arrays(.TRIANGLES) does: each vertex through the
+// vertex stage; each triangle clipped where it's nearer than depth 0,
+// rasterized by the pixels whose centres it covers (an edge's pixels by
+// the top-left rule, so two triangles that share an edge share none), and
+// what the vertex stage gave the fragment stage interpolated across it,
+// perspective-correctly (an integer's flat, the triangle's first vertex's,
+// as Direct3D's, Vulkan's and GL's are with rain's code; a #no_perspective
+// field's across the screen);
+// each pixel's depth tested and written when the target has a depth, its
+// fragment stage run (Shader.fragment_position its pixel), and its colour
+// written or blended. Its targets lie as GL's read_pixels gives a window's
+// framebuffer: RGBA8, a row at a time from the bottom (a texture's, GL's
+// upright one, Direct3D's and Vulkan's, are from the top: compare a row
+// with its mirror), so an image drawn here and one read from a GPU compare
+// byte for byte (within what GPUs differ by). Clip space is rain's: depth
+// 0 to 1, y up.
+//
+// Pixels are shaded in 2x2 blocks, as a GPU's are, so Shader.ddx and ddy
+// work: a shader that takes them is shaded twice a block, the first time
+// to see what each pixel gives them. The target is drawn in bands of rows,
+// each on a thread of its own (a thread group's, each given its band's
+// slice of the target), every band drawing every triangle in order: so a
+// pixel is the same however many threads draw.
+
+
+Software_Pipeline :: module {
+    #import Math
+    #import Shader
+
+    // What's drawn into: width x height pixels, RGBA8 (bytes R, G, B, A:
+    // 0xAABBGGRR), a row at a time from the bottom, and a depth a pixel (0
+    // near, 1 far) if depth isn't empty, tested (less) and written. Where
+    // `srgb`, its R, G and B are sRGB's (an .RGBA8_SRGB texture's, as a GPU's
+    // sRGB target): a fragment's colour encoded as it's written, and what's
+    // there decoded as it's blended over. Where it's `upright`, its rows are
+    // from the top instead, as Direct3D and Vulkan draw into a texture.
+    Target :: struct {
+        width: i32
+        height: i32
+        colour: [] *u32
+        depth: [] *f32
+        srgb: bool
+        upright: bool
+    }
+
+    // How a fragment's colour meets what's there.
+    Blend :: enum {
+        REPLACE // written as the fragment stage gives it
+        OVER // premultiplied, over what's there: src + dst (1 - src's alpha)
+    }
+
+    // A shader's resources, by its code's bindings' slots: what a stage's
+    // Uniforms, textures and samplers are given.
+    Resources :: #alias Shader.Cpu_Resources
+
+    // The uniforms at the `slot`: the `value`'s bytes, pointed at (so the value
+    // lasts as long as draws use it).
+    set_uniforms :: (resources: *Resources, slot: i32, value: ^$T)
+    set_push_constants :: (resources: *Resources, value: ^$T)
+
+    // Each of these at a resource's slot in a shader's code
+    // (code.bindings.frame, TODO 72's 1206), which takes only what it binds:
+    // a Uniforms' struct, Push_Constants' struct, a texture, a sampler, a
+    // storage buffer's elements, an image.
+    set_uniforms :: (resources: *Resources, slot: Shader.Slot($T), value: ^T)
+    set_push_constants :: (resources: *Resources, slot: Shader.Slot($T), value: ^T)
+    set_texture :: (resources: *Resources, slot: Shader.Slot($T), texture: Shader.Cpu_Texture)
+    set_texture :: (resources: *Resources, slot: Shader.Slot($T), pixels: [] u32, width: i32, height: i32, linear := true, repeat := false)
+    set_sampler :: (resources: *Resources, slot: Shader.Slot(Shader.Sampler), sampler: Shader.Sampler)
+    set_sampler :: (resources: *Resources, slot: Shader.Slot(Shader.Comparison_Sampler), sampler: Shader.Comparison_Sampler)
+    set_storage :: (resources: *Resources, slot: Shader.Slot($S), items: [] *$T)
+    set_image :: (resources: *Resources, slot: Shader.Slot($T), image: Shader.Cpu_Image)
+    set_acceleration_structure :: (resources: *Resources, slot: Shader.Slot(Shader.Acceleration_Structure), accel: Shader.Cpu_Acceleration_Structure)
+    set_acceleration_structure :: (resources: *Resources, slot: i32, accel: Shader.Cpu_Acceleration_Structure)
+
+    // The `texture` at the `slot`, its texels as a Shader.Cpu_Texture holds
+    // them (its bytes pointed at, so they last as long as draws use them).
+    set_texture :: (resources: *Resources, slot: i32, texture: Shader.Cpu_Texture)
+
+    // A bindless table of textures at the `slot` (pointed at).
+    set_texture_table :: (resources: *Resources, slot: i32, textures: [] Shader.Cpu_Texture)
+
+    // A texture of `width` x `height` pixels (RGBA8, a row at a time from the
+    // bottom) at the `slot`, and a sampler there too, linear or nearest,
+    // repeating or clamped to its edges (the CPU's code's sampler's slot is
+    // its texture's, as GLSL's is).
+    set_texture :: (resources: *Resources, slot: i32, pixels: [] u32, width: i32, height: i32, linear := true, repeat := false)
+
+    // The `sampler` at the `slot`.
+    set_sampler :: (resources: *Resources, slot: i32, sampler: Shader.Sampler)
+    set_sampler :: (resources: *Resources, slot: i32, sampler: Shader.Comparison_Sampler)
+
+    // RGBA8 `pixels`, `width` x `height` a row at a time from the bottom, as a
+    // texture's texels (pointed at).
+    rgba8 :: (pixels: [] u32, width: i32, height: i32 -> Shader.Cpu_Texture)
+
+    // A storage buffer's elements at the `slot` (pointed at: a stage's
+    // *Storage writes them, as the GPU's writes its buffer's), and an image.
+    set_storage :: (resources: *Resources, slot: i32, items: [] *$T)
+    set_image :: (resources: *Resources, slot: i32, image: Shader.Cpu_Image)
+
+    // The `vertices` drawn as triangles, three at a time, into the `target`, on
+    // so many threads (0: one a processor, System.processor_count's; 1: the
+    // caller's alone), `instances` times over (Shader.instance_index() each's).
+    draw :: (target: *Target, code: Shader.Cpu_Code, resources: ^Resources, vertices: [] $V, blend := Blend.REPLACE, threads := 0, instances := 1)
+
+    // The same, of vertices given as bytes, each `stride` bytes (the shader's
+    // vertex's size, code.stride), as a vertex buffer holds them: what a
+    // graph's pass, whose vertex type it doesn't know, draws. `vertices` holds
+    // a whole number of them, part of a buffer's where first_vertex says from
+    // which (what Shader.vertex_index() counts from, as a GPU's draw has it;
+    // Shader.instance_index() from first_instance).
+    draw_bytes :: (target: *Target, code: Shader.Cpu_Code, resources: ^Resources, vertices: [] u8, stride: i64, blend := Blend.REPLACE, threads := 0, instances := 1, first_vertex := 0, first_instance := 0)
+
+    // A compute shader's `code` run for each invocation of `groups` workgroups
+    // each way (as a GPU's dispatch: glDispatchCompute's, Direct3D's
+    // Dispatch, vkCmdDispatch), Shader.global_id(), local_id() and
+    // group_id() each's; a workgroup's invocations one after another (so
+    // none waits on another: TODO 72's 1259 leaves out barriers), the
+    // workgroups shared among so many threads (0: one a processor; 1: the
+    // caller's alone). A shader with shared memory or barriers (TODO 72's
+    // 1264-1268) runs its workgroups' invocations side by side, meeting at
+    // each Shader.barrier() and at the workgroup's end, its shared memory
+    // zeroed for each workgroup: on Windows, Linux, Android and macOS each
+    // invocation a fiber, the workgroups shared among the threads, each
+    // running a workgroup's fibers in turn from one barrier to the next; on
+    // the web (which can't switch stacks) a workgroup at a time, each
+    // invocation on a thread of its own (far slower: each meeting wakes them
+    // all). Invocations of one workgroup coming to different barriers is a
+    // fault.
+    dispatch :: (code: Shader.Cpu_Code, resources: ^Resources, groups: [3] i32, threads := 0)
+
+    // Runs a mesh shader's workgroups and rasterises every emitted triangle
+    // through its fragment stage into `target` (CPU software fallback for P7).
+    draw_mesh_tasks :: (target: *Target, code: Shader.Cpu_Code, resources: ^Resources, groups: [3] i32, blend: Blend = .REPLACE, threads := 0)
+
+    // The `colour` packed as a target holds it (0 to 1 a channel: RGBA8;
+    // R, G and B encoded as sRGB's for an `srgb` target).
+    pack :: (colour: Math.Vector4(f32), srgb := false -> u32) #pure
+}
+
+
+#import Atomics
+#import Color
+#import System
+
+#if #program.os == .WINDOWS {
+    #import OS_Windows
+}
+#elseif LINUX_KERNEL {
+    #import OS_Linux
+}
+#elseif #program.os == .MACOS {
+    #import OS_MacOS
+}
+
+V4 :: #alias Math.Vector4(f32)
+
+set_uniforms :: (resources: *Resources, slot: i32, value: ^$T) {
+    resources.uniforms[slot] = value
+}
+
+set_push_constants :: (resources: *Resources, value: ^$T) {
+    resources.push_constants = value
+}
+
+set_texture :: (resources: *Resources, slot: i32, texture: Shader.Cpu_Texture) {
+    resources.textures[slot] = texture
+}
+
+set_texture_table :: (resources: *Resources, slot: i32, textures: [] Shader.Cpu_Texture) {
+    resources.texture_tables[slot] = textures
+}
+
+set_texture :: (resources: *Resources, slot: i32, pixels: [] u32, width: i32, height: i32, linear := true, repeat := false) {
+    resources.textures[slot] = rgba8(pixels, width, height)
+    filter := if linear then Shader.Filter.LINEAR else Shader.Filter.NEAREST
+    wrap := if repeat then Shader.Wrap.REPEAT else Shader.Wrap.CLAMP
+    resources.samplers[slot] = ⟨sampler: ⟨mag_filter: filter, min_filter: filter, mip_filter: filter, wrap_u: wrap, wrap_v: wrap, wrap_w: wrap⟩⟩
+}
+
+set_sampler :: (resources: *Resources, slot: i32, sampler: Shader.Sampler) {
+    resources.samplers[slot] = ⟨sampler: sampler⟩
+}
+
+set_sampler :: (resources: *Resources, slot: i32, sampler: Shader.Comparison_Sampler) {
+    resources.samplers[slot] = sampler
+}
+
+set_storage :: (resources: *Resources, slot: i32, items: [] *$T) {
+    resources.storage[slot] = [] *u8''items
+}
+
+set_image :: (resources: *Resources, slot: i32, image: Shader.Cpu_Image) {
+    resources.images[slot] = image
+}
+
+set_acceleration_structure :: (resources: *Resources, slot: i32, accel: Shader.Cpu_Acceleration_Structure) {
+    resources.acceleration_structures[slot] = accel
+}
+
+set_acceleration_structure :: (resources: *Resources, slot: Shader.Slot(Shader.Acceleration_Structure), accel: Shader.Cpu_Acceleration_Structure) {
+    assert(slot.binding.kind == .ACCELERATION_STRUCTURE, "an acceleration structure's slot")
+    set_acceleration_structure(resources, slot.slot, accel)
+}
+
+set_uniforms :: (resources: *Resources, slot: Shader.Slot($T), value: ^T) {
+    set_uniforms(resources, slot.slot, value)
+}
+
+set_push_constants :: (resources: *Resources, slot: Shader.Slot($T), value: ^T) {
+    assert(slot.binding.kind == .PUSH_CONSTANTS, "a push constants slot")
+    set_push_constants(resources, value)
+}
+
+set_texture :: (resources: *Resources, slot: Shader.Slot($T), texture: Shader.Cpu_Texture) {
+    assert(slot.binding.kind == .TEXTURE, "a texture's slot")
+    set_texture(resources, slot.slot, texture)
+}
+
+set_texture :: (resources: *Resources, slot: Shader.Slot($T), pixels: [] u32, width: i32, height: i32, linear := true, repeat := false) {
+    assert(slot.binding.kind == .TEXTURE, "a texture's slot")
+    set_texture(resources, slot.slot, pixels, width, height, linear: linear, repeat: repeat)
+}
+
+set_sampler :: (resources: *Resources, slot: Shader.Slot(Shader.Sampler), sampler: Shader.Sampler) {
+    set_sampler(resources, slot.slot, sampler)
+}
+
+set_sampler :: (resources: *Resources, slot: Shader.Slot(Shader.Comparison_Sampler), sampler: Shader.Comparison_Sampler) {
+    set_sampler(resources, slot.slot, sampler)
+}
+
+set_storage :: (resources: *Resources, slot: Shader.Slot($S), items: [] *$T) {
+    assert(slot.binding.kind == .STORAGE, "a storage buffer's slot")
+    set_storage(resources, slot.slot, items)
+}
+
+set_image :: (resources: *Resources, slot: Shader.Slot($T), image: Shader.Cpu_Image) {
+    assert(slot.binding.kind == .IMAGE, "an image's slot")
+    set_image(resources, slot.slot, image)
+}
+
+rgba8 :: (pixels: [] u32, width: i32, height: i32 -> Shader.Cpu_Texture) {
+    return ⟨format: .RGBA8, width: width, height: height, bytes: [] u8''pixels⟩
+}
+
+// Whether a fragment stage's own choice of level could choose: a texture
+// with levels to choose from, or a sampler whose filter magnified isn't
+// the one made smaller.
+levels_chosen :: (resources: ^Resources -> bool) {
+    for t: resources.textures { if t.levels > 1 then return true }
+    for s: resources.samplers { if s.sampler.mag_filter != s.sampler.min_filter then return true }
+
+    return false
+}
+
+// (a channel that's no number is 0, as a GPU writes it; an sRGB one
+// encoded by Color's transfer)
+pack :: (colour: Math.Vector4(f32), srgb := false -> u32) {
+    clamped := Math.min(Math.max(V4⟨0, 0, 0, 0⟩, colour), 1)
+    c := if srgb then V4⟨Color.srgb_of(clamped.x), Color.srgb_of(clamped.y), Color.srgb_of(clamped.z), clamped.w⟩ else clamped
+    r := u32'(c.x * 255 + 0.5)
+    g := u32'(c.y * 255 + 0.5)
+    b := u32'(c.z * 255 + 0.5)
+    a := u32'(c.w * 255 + 0.5)
+
+    return r | (g << 8) | (b << 16) | (a << 24)
+}
+
+// What `pack` packed, as numbers again (an sRGB target's decoded).
+unpack :: (bits: u32, srgb: bool -> V4) {
+    c := V4⟨f32'(bits & 0xFF) / 255, f32'((bits >> 8) & 0xFF) / 255, f32'((bits >> 16) & 0xFF) / 255, f32'(bits >> 24) / 255⟩
+    if !srgb then return c
+
+    return ⟨Color.linear_of(c.x), Color.linear_of(c.y), Color.linear_of(c.z), c.w⟩
+}
+
+// A triangle's corner, or a clipped one's: its clip position and what the
+// vertex stage gave.
+Corner :: struct {
+    clip: Shader.Clip_Position
+    between: [Shader.MAX_VARYINGS] f32
+}
+
+// Rows from..to (from even, so a 2x2 block's rows are one band's) of a
+// target width x height (its colour sRGB's where `srgb`, its rows from the
+// top where `upright`): what a band's thread draws, into its slices.
+Band :: struct {
+    width: i32
+    height: i32
+    from: i32
+    to: i32
+    srgb: bool
+    upright: bool
+}
+
+BATCH :: 512 // triangles whose vertices are run before their bands are drawn (their corners 221 KB of stack)
+
+draw :: (target: *Target, code: Shader.Cpu_Code, resources: ^Resources, vertices: [] $V, blend := Blend.REPLACE, threads := 0, instances := 1) {
+    assert(i64'#size_of(V) == code.stride, "the vertices are «#size_of(V)» bytes each, but the shader's vertex is «code.stride»")
+    draw_vertices(target, code, resources, [] u8''vertices, #size_of(V), blend, threads, instances, 0, 0)
+}
+
+draw_bytes :: (target: *Target, code: Shader.Cpu_Code, resources: ^Resources, vertices: [] u8, stride: i64, blend := Blend.REPLACE, threads := 0, instances := 1, first_vertex := 0, first_instance := 0) {
+    assert(stride == code.stride, "the vertices are «stride» bytes each, but the shader's vertex is «code.stride»")
+    assert(stride > 0 and vertices.count % stride == 0, "«vertices.count» bytes aren't a whole number of «stride»-byte vertices")
+    draw_vertices(target, code, resources, vertices, stride, blend, threads, instances, first_vertex, first_instance)
+}
+
+// What draw and draw_bytes do: each vertex `stride` bytes of `vertices`, the
+// first of them and the first instance numbered as the stage is told.
+draw_vertices :: (target: *Target, code: Shader.Cpu_Code, resources: ^Resources, vertices: [] u8, stride: i64, blend: Blend, threads: i64, instances: i64, first_vertex: i64, first_instance: i64) {
+    assert(target.colour.count >= i64'target.width * i64'target.height, "the target's colour has room for «target.colour.count» pixels, not its «target.width» x «target.height»")
+    assert(target.depth.count == 0 or target.depth.count >= i64'target.width * i64'target.height, "the target's depth has room for «target.depth.count» pixels, not its «target.width» x «target.height»")
+
+    // (shaded twice a block where its level is the stage's to choose, as
+    // where it takes ddx)
+    *run := code
+    if code.chooses_levels and levels_chosen(resources) then run.derivatives = true
+
+    // bands of an even number of rows, one a thread
+    *count := if threads > 0 then threads else System.processor_count()
+    count = Math.clamp(count, 1, Math.clamp(i64'target.height / 2, 1, MAX_GROUP_THREADS))
+    *rows := i32'((i64'target.height + count - 1) / count)
+    rows += rows % 2
+    *corners: [BATCH * 3] Corner
+    triangles := vertices.count / stride / 3
+
+    // (each instance the vertices again, Shader.instance_index its own)
+    for instance: 0 < instances {
+        *first: i64 = 0
+        while first < triangles {
+            batch := Math.min(triangles - first, BATCH)
+            for i: 0 < batch * 3 {
+                index := first * 3 + i
+                Shader.cpu_vertex_index = i32'(first_vertex + index)
+                Shader.cpu_instance_index = i32'(first_instance + instance)
+                code.vertex(^vertices[index * stride], resources, corners[i].clip, ^corners[i].between)
+            }
+
+            made := corners[:batch * 3]
+            if count == 1 {
+                band(target.colour, target.depth, ⟨target.width, target.height, 0, target.height, target.srgb, target.upright⟩, run, resources, made, blend)
+            }
+            else {
+                *workers: Thread_Group
+                with thread_group(workers) {
+                    *from: i32 = 0
+                    while from < target.height {
+                        to := Math.min(from + rows, target.height)
+                        at := i64'from * i64'target.width
+                        end := i64'to * i64'target.width
+                        depth := if target.depth.count > 0 then target.depth[at:end] else target.depth
+                        workers.start(band(target.colour[at:end], depth, ⟨target.width, target.height, from, to, target.srgb, target.upright⟩, run, resources, made, blend))
+                        from = to
+                    }
+                }
+            }
+
+            first += batch
+        }
+    }
+}
+
+dispatch :: (code: Shader.Cpu_Code, resources: ^Resources, groups: [3] i32, threads := 0) {
+    assert(code.compute != null, "the code isn't a compute shader's: draw a vertex and fragment shader's")
+    total := i64'groups[0] * i64'groups[1] * i64'groups[2]
+    if total <= 0 then return
+
+    *count := if threads > 0 then threads else System.processor_count()
+    count = Math.clamp(count, 1, Math.min(total, MAX_GROUP_THREADS))
+    if code.barriers or code.shared_count > 0 {
+        #if #program.os == .WINDOWS or POSIX {
+            if on_fibers(code, resources, groups, count) then return
+        }
+
+        side_by_side(code, resources, groups)
+
+        return
+    }
+
+    if count == 1 {
+        workgroups(code, resources, groups, 0, total)
+        return
+    }
+
+    per := (total + count - 1) / count
+    *workers: Thread_Group
+    with thread_group(workers) {
+        *from: i64 = 0
+        while from < total {
+            to := Math.min(from + per, total)
+            workers.start(workgroups(code, resources, groups, from, to))
+            from = to
+        }
+    }
+}
+
+// Where a workgroup's invocations meet (at a barrier, or at its end): how
+// many have come (of count), the generation each wait is of, and whether
+// two of them came to different places (each's tag, its workgroup and
+// which of its barriers, the last to come comparing them).
+Meeting :: struct {
+    arrived: i64
+    generation: i64
+    count: i64
+    failed: i64
+    tags: [1024] i64
+}
+
+// Each invocation's thread's: which meeting it's at, how many barriers its
+// workgroup's run has come to, and the workgroup.
+meeting_at: ^Meeting #thread_local
+invocation_at: i64 #thread_local
+barriers_passed: i64 #thread_local
+group_at: i64 #thread_local
+
+// Every invocation of the workgroup waits until all have come, asleep on
+// the generation (spinning, hundreds of threads on a few processors would
+// hold up the last to come); tagged where it is, so ones that came to
+// different places are a failure (all let go, and from then on none waits).
+meet :: (m: ^Meeting, tag: i64) {
+    if Atomics.load(^m.failed) != 0
+        return
+
+    generation := Atomics.load(^m.generation)
+    Atomics.store(^m.tags[invocation_at], tag)
+    if Atomics.add(^m.arrived, 1) == m.count - 1 {
+        for i: 0 < m.count { if Atomics.load(^m.tags[i]) != tag then Atomics.store(^m.failed, 1) }
+        Atomics.store(^m.arrived, 0)
+        Atomics.add(^m.generation, 1)
+        wake_address(^m.generation, true)
+
+        return
+    }
+
+    while Atomics.load(^m.generation) == generation {
+        if Atomics.load(^m.failed) != 0
+            return
+
+        wait_on_address(^m.generation, generation, -1)
+    }
+}
+
+// What Shader.barrier() calls on an invocation's thread.
+barrier_met :: (data: ^void) {
+    barriers_passed += 1
+    meet(^Meeting'data, group_at * 4096 + barriers_passed)
+}
+
+// The shader's workgroups one at a time, each invocation on a thread of
+// its own (up to four groups of 256 threads), its shared memory zeroed
+// before each.
+side_by_side :: (code: Shader.Cpu_Code, resources: ^Resources, groups: [3] i32) {
+    size := i64'code.workgroup[0] * i64'code.workgroup[1] * i64'code.workgroup[2]
+    assert(size <= 1024, "a workgroup on the CPU has at most 1024 invocations, not «size»")
+    *memory: [Shader.MAX_SHARED * Shader.MAX_SHARED_BYTES] u8
+    *held := resources^
+    *at: i64 = 0
+    for k: 0 < code.shared_count {
+        bytes := code.shared_sizes[k]
+        held.shared[k] = memory[at:at + bytes]
+        at += (bytes + 15) / 16 * 16
+    }
+
+    *meeting: Meeting = ⟨count: size⟩
+    {
+        *first: Thread_Group
+        *second: Thread_Group
+        *third: Thread_Group
+        *fourth: Thread_Group
+        with thread_group(first) {
+            with thread_group(second)
+            with thread_group(third)
+            with thread_group(fourth)
+
+            for i: 0 < size {
+                if i < 256 {
+                    first.start(invocation(code, ^held, ^meeting, groups, i, ^memory[0], at))
+                }
+                else if i < 512 {
+                    second.start(invocation(code, ^held, ^meeting, groups, i, ^memory[0], at))
+                }
+                else if i < 768 {
+                    third.start(invocation(code, ^held, ^meeting, groups, i, ^memory[0], at))
+                }
+                else {
+                    fourth.start(invocation(code, ^held, ^meeting, groups, i, ^memory[0], at))
+                }
+            }
+        }
+    }
+
+    if meeting.failed != 0 {
+        unreachable "a compute shader's workgroup's invocations came to different Shader.barrier()s: every invocation comes to a workgroup's barriers"
+    }
+}
+
+// One invocation of each workgroup in turn (its place in the workgroup
+// index), meeting the others at its barriers and its end; the first
+// zeroes the shared memory for the next.
+invocation :: (code: Shader.Cpu_Code, resources: ^Resources, meeting: ^Meeting, groups: [3] i32, index: i64, memory: ^u8, bytes: i64) {
+    size := code.workgroup
+    lx := u32'(index % i64'size[0])
+    ly := u32'((index / i64'size[0]) % i64'size[1])
+    lz := u32'(index / (i64'size[0] * i64'size[1]))
+    meeting_at = meeting
+    invocation_at = index
+    Shader.cpu_barrier = barrier_met
+    Shader.cpu_barrier_data = ^void'meeting
+    total := i64'groups[0] * i64'groups[1] * i64'groups[2]
+    for n: 0 < total {
+        if Atomics.load(^meeting.failed) != 0
+            break
+
+        gx := u32'(n % i64'groups[0])
+        gy := u32'((n / i64'groups[0]) % i64'groups[1])
+        gz := u32'(n / (i64'groups[0] * i64'groups[1]))
+        group_at = n
+        barriers_passed = 0
+        Shader.cpu_group_id = ⟨gx, gy, gz⟩
+        Shader.cpu_local_id = ⟨lx, ly, lz⟩
+        Shader.cpu_global_id = ⟨gx * u32'size[0] + lx, gy * u32'size[1] + ly, gz * u32'size[2] + lz⟩
+        code.compute(resources)
+        meet(meeting, n * 4096 + 4095) // (the workgroup's end)
+        if index == 0 {
+            for k: 0 < bytes { (memory ++ k)^ = 0 } // (zeroed for the next)
+        }
+
+        meet(meeting, n * 4096 + 4094)
+    }
+
+    Shader.cpu_barrier = null
+}
+
+// Fibers: Windows' own, Linux's and Android's OS_Linux's (rain's own switch,
+// in the Linux runtime text), macOS's OS_MacOS's (ucontext's); the system's
+// pieces below the rest. (The web has no switching of stacks: there it's
+// threads.)
+#if #program.os == .WINDOWS or POSIX {
+    // Where a fibered invocation stopped: its workgroup's end (else the
+    // barrier it's passed so many of).
+    FIBER_FINISHED :: -1
+
+    // A fiber an invocation runs on, kept for the next dispatch (making one
+    // costs far more than a workgroup's run): the thread whose workgroups it
+    // runs now, and its invocation's place in them.
+    Fiber_Slot :: struct {
+        fiber: System_Fiber
+        worker: ^Fiber_Worker
+        index: i64
+    }
+
+    // The fibers a thread's dispatches run on (each dispatch's threads given
+    // so many each: a fiber runs on any thread, one at a time), never moved,
+    // as each points at its own (and a POSIX fiber is in it).
+    fiber_slots: [..] Fiber_Slot #thread_local
+
+    // A thread's workgroups on fibers: the shader, its resources (their
+    // shared memory the thread's own), the thread's own fiber and its
+    // invocations', each's local id, where each stopped and how many
+    // barriers it's passed in this workgroup, and which is running.
+    Fiber_Worker :: struct {
+        code: Shader.Cpu_Code
+        resources: Resources
+        scheduler: System_Fiber
+        slots: ^Fiber_Slot
+        size: i64
+        local_ids: [1024] Math.Vector3(u32)
+        stopped: [1024] i64
+        passed: [1024] i64
+        running: i64
+    }
+
+    // The workgroups shared among `count` threads, each invocation of a
+    // workgroup a fiber, run in turn by its thread from one barrier to the
+    // next (a switch, not a wait, a meeting): false if no fibers could be
+    // had, so none ran.
+    on_fibers :: (code: Shader.Cpu_Code, resources: ^Resources, groups: [3] i32, count: i64 -> bool) {
+        size := i64'code.workgroup[0] * i64'code.workgroup[1] * i64'code.workgroup[2]
+        assert(size <= 1024, "a workgroup on the CPU has at most 1024 invocations, not «size»")
+        while fiber_slots.count < count * size {
+            `global fiber_slots.add(⟨⟩)
+            if !make_slot_fiber(^fiber_slots[# - 1]) {
+                fiber_slots.pop()
+                break
+            }
+        }
+
+        threads := Math.min(count, fiber_slots.count / size)
+        if threads == 0 then return false
+
+        *next: i64 = 0
+        *failed: i64 = 0
+        *ran: i64 = 0
+        {
+            *workers: Thread_Group
+            with thread_group(workers) {
+                for t: 0 < threads { workers.start(fibered_workgroups(code, resources, groups, ^fiber_slots[t * size], size, ^next, ^failed, ^ran)) }
+            }
+        }
+
+        if failed != 0 {
+            fiber_slots = ⟨⟩ // (its fibers stopped partway: never run again)
+            unreachable "a compute shader's workgroup's invocations came to different Shader.barrier()s: every invocation comes to a workgroup's barriers"
+        }
+
+        return ran != 0
+    }
+
+    // A thread's share of the workgroups, each taken from `next` in turn
+    // (none if it can't be made a fiber), each invocation run on the fiber
+    // of its slot, `size` of them from `slots`.
+    fibered_workgroups :: (code: Shader.Cpu_Code, resources: ^Resources, groups: [3] i32, slots: ^Fiber_Slot, size: i64, next: ^i64, failed: ^i64, ran: ^i64) {
+        *memory: [Shader.MAX_SHARED * Shader.MAX_SHARED_BYTES] u8
+        *worker: Fiber_Worker = ⟨code: code, resources: resources^, slots: slots, size: size⟩
+        *bytes: i64 = 0
+        for k: 0 < code.shared_count {
+            held := code.shared_sizes[k]
+            worker.resources.shared[k] = memory[bytes:bytes + held]
+            bytes += (held + 15) / 16 * 16
+        }
+
+        for i: 0 < size {
+            slot := slots ++ i
+            slot.worker = ^worker
+            slot.index = i
+            x := i % i64'code.workgroup[0]
+            y := (i / i64'code.workgroup[0]) % i64'code.workgroup[1]
+            z := i / (i64'code.workgroup[0] * i64'code.workgroup[1])
+            worker.local_ids[i] = ⟨u32'x, u32'y, u32'z⟩
+        }
+
+        if !become_scheduler(^worker)
+            return
+
+        Atomics.add(ran, 1)
+        Shader.cpu_barrier = fiber_barrier
+        Shader.cpu_barrier_data = ^void'^worker
+        total := i64'groups[0] * i64'groups[1] * i64'groups[2]
+        loop {
+            n := Atomics.add(next, 1)
+            if n >= total or Atomics.load(failed) != 0
+                break
+
+            if !fibered_workgroup(^worker, groups, n) {
+                Atomics.store(failed, 1)
+                break
+            }
+
+            for k: 0 < bytes { memory[k] = 0 } // (zeroed for the next)
+        }
+
+        Shader.cpu_barrier = null
+        stop_scheduling()
+    }
+
+    // Workgroup `n`'s invocations, each fiber run in turn to its next barrier
+    // (its ids set first), until all have finished: false if they came to
+    // different barriers.
+    fibered_workgroup :: (worker: ^Fiber_Worker, groups: [3] i32, n: i64 -> bool) {
+        size := worker.size
+        width := u32'worker.code.workgroup[0]
+        height := u32'worker.code.workgroup[1]
+        depth := u32'worker.code.workgroup[2]
+        group: Math.Vector3(u32) = ⟨u32'(n % i64'groups[0]), u32'((n / i64'groups[0]) % i64'groups[1]), u32'(n / (i64'groups[0] * i64'groups[1]))⟩
+        corner: Math.Vector3(u32) = ⟨group.x * width, group.y * height, group.z * depth⟩
+        Shader.cpu_group_id = group
+        for i: 0 < size { worker.passed[i] = 0 }
+        loop {
+            for i: 0 < size {
+                worker.running = i
+                local := worker.local_ids[i]
+                Shader.cpu_local_id = local
+                Shader.cpu_global_id = corner + local
+                to_invocation(worker, worker.slots ++ i)
+            }
+
+            stop := worker.stopped[0]
+            for i: 1 < size {
+                if worker.stopped[i] != stop then return false
+            }
+
+            if stop == FIBER_FINISHED then return true
+        }
+    }
+
+    // An invocation's fiber's life: the stage run for each workgroup a
+    // thread switches to it for (the thread its slot names then), back to
+    // the thread at each barrier and at its end.
+    invocations :: (slot: ^Fiber_Slot) {
+        loop {
+            worker := slot.worker
+            worker.code.compute(^worker.resources)
+            worker.stopped[slot.index] = FIBER_FINISHED
+            to_scheduler(worker, slot)
+        }
+    }
+
+    // What Shader.barrier() calls on a fiber: where it stopped noted, then
+    // back to its thread, which runs the others to here too.
+    fiber_barrier :: (data: ^void) {
+        worker := ^Fiber_Worker'data
+        i := worker.running
+        worker.passed[i] += 1
+        worker.stopped[i] = worker.passed[i]
+        to_scheduler(worker, worker.slots ++ i)
+    }
+
+    // Each system's: a slot's fiber made (false if it can't be), the thread
+    // made the scheduler of its fibers (false if it can't be) and done
+    // with them, and the switches to an invocation and back.
+    #if #program.os == .WINDOWS {
+        System_Fiber :: #alias OS_Windows.Fiber_Handle
+
+        make_slot_fiber :: (slot: ^Fiber_Slot -> bool) {
+            if fiber := OS_Windows.create_fiber(fiber_invocation, ^void'slot) is os_error
+                return false
+
+            slot.fiber = fiber
+
+            return true
+        }
+
+        become_scheduler :: (worker: ^Fiber_Worker -> bool) {
+            if scheduler := OS_Windows.convert_thread_to_fiber() is os_error
+                return false
+
+            worker.scheduler = scheduler
+
+            return true
+        }
+
+        stop_scheduling :: () {
+            if OS_Windows.convert_fiber_to_thread() is os_error then unreachable "the thread was made a fiber"
+        }
+
+        to_invocation :: (worker: ^Fiber_Worker, slot: ^Fiber_Slot) {
+            OS_Windows.switch_to_fiber(slot.fiber)
+        }
+
+        to_scheduler :: (worker: ^Fiber_Worker, slot: ^Fiber_Slot) {
+            OS_Windows.switch_to_fiber(worker.scheduler)
+        }
+
+        // A fiber's start: its slot its parameter.
+        fiber_invocation :: (parameter: ^void) #c {
+            invocations(^Fiber_Slot'parameter)
+        }
+    }
+    #elseif LINUX_KERNEL {
+        System_Fiber :: #alias OS_Linux.Fiber
+
+        make_slot_fiber :: (slot: ^Fiber_Slot -> bool) {
+            if OS_Linux.make_fiber(^slot.fiber, fiber_invocation, FIBER_STACK) is os_error
+                return false
+
+            return true
+        }
+
+        to_invocation :: (worker: ^Fiber_Worker, slot: ^Fiber_Slot) {
+            OS_Linux.switch_fiber(^worker.scheduler, ^slot.fiber)
+        }
+
+        to_scheduler :: (worker: ^Fiber_Worker, slot: ^Fiber_Slot) {
+            OS_Linux.switch_fiber(^slot.fiber, ^worker.scheduler)
+        }
+    }
+    #elseif #program.os == .MACOS {
+        System_Fiber :: #alias OS_MacOS.Fiber
+
+        make_slot_fiber :: (slot: ^Fiber_Slot -> bool) {
+            if OS_MacOS.make_fiber(^slot.fiber, fiber_invocation, FIBER_STACK) is os_error
+                return false
+
+            return true
+        }
+
+        to_invocation :: (worker: ^Fiber_Worker, slot: ^Fiber_Slot) {
+            OS_MacOS.switch_fiber(^worker.scheduler, ^slot.fiber)
+        }
+
+        to_scheduler :: (worker: ^Fiber_Worker, slot: ^Fiber_Slot) {
+            OS_MacOS.switch_fiber(^slot.fiber, ^worker.scheduler)
+        }
+    }
+
+    // A POSIX fiber's: the thread's own stack is a fiber already (its
+    // place kept in the worker as it switches away), and a fiber's start
+    // takes no parameter, so its first run finds its slot by the thread's
+    // worker, which is switching to it.
+    #if POSIX {
+        FIBER_STACK :: 1024 * 1024 // (as Windows' threads' and fibers')
+
+        scheduling: ^Fiber_Worker #thread_local
+
+        become_scheduler :: (worker: ^Fiber_Worker -> bool) {
+            scheduling = worker
+            return true
+        }
+
+        stop_scheduling :: () {
+            scheduling = null
+        }
+
+        fiber_invocation :: () #c {
+            worker := scheduling
+            invocations(worker.slots ++ worker.running)
+        }
+    }
+}
+
+// The workgroups numbered `from` up to `to` (x fastest, then y, then z), each
+// invocation of each in turn, its ids set.
+workgroups :: (code: Shader.Cpu_Code, resources: ^Resources, groups: [3] i32, from: i64, to: i64) {
+    size := code.workgroup
+    for n: from < to {
+        gx := u32'(n % i64'groups[0])
+        gy := u32'((n / i64'groups[0]) % i64'groups[1])
+        gz := u32'(n / (i64'groups[0] * i64'groups[1]))
+        Shader.cpu_group_id = ⟨gx, gy, gz⟩
+        for z: 0 < size[2] {
+            for y: 0 < size[1] {
+                for x: 0 < size[0] {
+                    Shader.cpu_local_id = ⟨u32'x, u32'y, u32'z⟩
+                    Shader.cpu_global_id = ⟨gx * u32'size[0] + u32'x, gy * u32'size[1] + u32'y, gz * u32'size[2] + u32'z⟩
+                    code.compute(resources)
+                }
+            }
+        }
+    }
+}
+
+// The band's rows of each triangle, in order: `colour` and `depth` are its
+// `rows`' (`depth` empty if the target has none).
+band :: (colour: [] *u32, depth: [] *f32, rows: Band, code: Shader.Cpu_Code, resources: ^Resources, corners: [] Corner, blend: Blend) {
+    for t: 0 < corners.count / 3 {
+        clipped(colour, depth, rows, code, resources, [3] Corner⟦corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2]⟧, blend)
+    }
+}
+
+// The sides a triangle's clipped to: depth 0 and 1, and so far off each side
+// of the target (`GUARD` times its half) that its corners' places there are
+// numbers rasterize can work with.
+SIDES :: 6
+GUARD :: 64.0
+
+// How far inside a side a place is: below 0, outside.
+inside_by :: (at: Shader.Clip_Position, side: i64 -> f32) {
+    return if side is {
+        case 0: at.z
+        case 1: at.w - at.z
+        case 2: at.w * GUARD - at.x
+        case 3: at.w * GUARD + at.x
+        case 4: at.w * GUARD - at.y
+        case: at.w * GUARD + at.y
+    }
+}
+
+// The triangle clipped to `SIDES`: what's kept of it, in triangles, or none.
+clipped :: (colour: [] *u32, depth: [] *f32, rows: Band, code: Shader.Cpu_Code, resources: ^Resources, corners: [3] Corner, blend: Blend) {
+    *crosses: [SIDES] bool
+    *any := false
+    for side: 0 < SIDES {
+        *inside := 0
+        for k: 0 < 3 { if inside_by(corners[k].clip, side) >= 0 then inside += 1 }
+        if inside == 0 then return
+
+        if inside < 3 {
+            crosses[side] = true
+            any = true
+        }
+    }
+
+    if !any {
+        rasterize(colour, depth, rows, code, resources, corners, corners[0], blend)
+        return
+    }
+
+    // (a corner that's no number, or infinite: nothing, as a GPU draws it)
+    for k: 0 < 3 {
+        c := corners[k].clip
+        reach := Math.abs(c.x) + Math.abs(c.y) + Math.abs(c.z) + Math.abs(c.w)
+        if Math.is_nan(reach) or Math.is_infinite(reach)
+            return
+    }
+
+    // Sutherland-Hodgman against each side it crosses: what's kept, in
+    // order, the edges' crossings between (each side adds a corner at most)
+    *kept: [3 + SIDES] Corner
+    *next: [3 + SIDES] Corner
+    for k: 0 < 3 { kept[k] = corners[k] }
+    *count := 3
+    for side: 0 < SIDES {
+        if !crosses[side] then continue
+
+        *made := 0
+        for k: 0 < count {
+            a := ^kept[k]
+            b := ^kept[(k + 1) % count]
+            a_by := inside_by(a.clip, side)
+            b_by := inside_by(b.clip, side)
+            if a_by >= 0 {
+                next[made] = a^
+                made += 1
+            }
+
+            // (from the corner inside to the one out, so the triangle at
+            // the edge's other side crosses at the same place)
+            if a_by >= 0 and b_by < 0 {
+                next[made] = crossing(a^, b^, a_by / (a_by - b_by), code)
+                made += 1
+            }
+            else if a_by < 0 and b_by >= 0 {
+                next[made] = crossing(b^, a^, b_by / (b_by - a_by), code)
+                made += 1
+            }
+        }
+
+        count = made
+        for k: 0 < count { kept[k] = next[k] }
+        if count < 3 then return
+    }
+
+    for k: 1 < count - 1 {
+        rasterize(colour, depth, rows, code, resources, [3] Corner⟦kept[0], kept[k], kept[k + 1]⟧, corners[0], blend)
+    }
+}
+
+// What's `t` of the way from `a` to `b`: a #no_perspective number by how far
+// that is across the screen (where both corners are on it).
+crossing :: (a: Corner, b: Corner, t: f32, code: Shader.Cpu_Code -> Corner) {
+    *at: Corner
+    at.clip = Shader.Clip_Position'Math.mix(V4'a.clip, V4'b.clip, t)
+    across := if a.clip.w > 0 and b.clip.w > 0 then t * b.clip.w / at.clip.w else t
+    for j: 0 < code.varying_floats {
+        part := if (code.linear >> u64'j) & 1 != 0 then across else t
+        at.between[j] = Math.mix(a.between[j], b.between[j], part)
+    }
+
+    return at
+}
+
+// A place on the target is held in 256ths of a pixel, as a GPU holds it, so
+// which side of an edge a pixel's centre is on is exact, and the same for
+// the two triangles that share the edge.
+STEPS :: 256
+
+on_grid :: (place: f32 -> i64) {
+    return i64'Math.floor(place * STEPS + 0.5)
+}
+
+// The pixels of the band's rows whose centres the triangle covers, each
+// shaded; `first`, the triangle's first vertex (before it was clipped), gives
+// its flat numbers.
+
+// The pixels of the band's rows whose centres the triangle covers, each
+// shaded.
+rasterize :: (colour: [] *u32, depth: [] *f32, rows: Band, code: Shader.Cpu_Code, resources: ^Resources, corners: [3] Corner, first: Corner, blend: Blend) {
+    w := f32'rows.width
+    h := f32'rows.height
+
+    // each corner on the target: its pixel place, depth, and 1 / its w
+    *sx: [3] i64
+    *sy: [3] i64
+    *sz: [3] f32
+    *inv: [3] f32
+    for k: 0 < 3 {
+        c := corners[k].clip
+        if c.w <= 0 then return // (behind the eye: clipping at depth 0 leaves none for a projection)
+
+        inv[k] = 1 / c.w
+        sx[k] = on_grid((c.x * inv[k] * 0.5 + 0.5) * w)
+        up := if rows.upright then -c.y else c.y
+        sy[k] = on_grid((up * inv[k] * 0.5 + 0.5) * h)
+        sz[k] = c.z * inv[k]
+    }
+
+    area := edge(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2])
+    if area == 0 then return
+
+    // anticlockwise (y up), so the inside is on each edge's left: a
+    // clockwise one is turned round (both are drawn, as GL draws both)
+    order: [3] i64 = if area < 0 then ⟦0, 2, 1⟧ else ⟦0, 1, 2⟧
+
+    // (its facing: the anticlockwise side, rain's front, Shader.front_facing's:
+    // turned over with the rows)
+    Shader.cpu_front_facing = (area > 0) != rows.upright
+    a := order[0]
+    b := order[1]
+    c := order[2]
+    total := f32'Math.abs(area)
+    low_x := i32'Math.max(Math.min(Math.min(sx[0], sx[1]), sx[2]) / STEPS, 0)
+    high_x := i32'Math.min(Math.max(Math.max(Math.max(sx[0], sx[1]), sx[2]), -STEPS) / STEPS, i64'rows.width - 1)
+    low_y := i32'Math.max(Math.min(Math.min(sy[0], sy[1]), sy[2]) / STEPS, i64'rows.from)
+    high_y := i32'Math.min(Math.max(Math.max(Math.max(sy[0], sy[1]), sy[2]), -STEPS) / STEPS, i64'rows.to - 1)
+    if low_y > high_y or low_x > high_x
+        return
+
+    // an edge's own pixels are its triangle's if it's a top or a left edge
+    own_a := if top_left(sx[b], sy[b], sx[c], sy[c]) then 0 else 1
+    own_b := if top_left(sx[c], sy[c], sx[a], sy[a]) then 0 else 1
+    own_c := if top_left(sx[a], sy[a], sx[b], sy[b]) then 0 else 1
+
+    // 2x2 blocks of pixels, from even ones (lane bit 0 the right column,
+    // bit 1 the upper row), as a GPU shades them: a block's pixels the
+    // triangle doesn't cover are shaded too when the stage takes
+    // derivatives (their values beyond the triangle, from the same
+    // interpolation), but never written.
+    *between: [4] [Shader.MAX_VARYINGS] f32
+
+    // the varyings interpolated, each corner's value of them in order (a
+    // flat one is the triangle's first vertex's, in every lane, set here)
+    *smooth: [Shader.MAX_VARYINGS] i64
+    *from_a: [Shader.MAX_VARYINGS] f32
+    *from_b: [Shader.MAX_VARYINGS] f32
+    *from_c: [Shader.MAX_VARYINGS] f32
+    *across_screen: [Shader.MAX_VARYINGS] bool // (a #no_perspective one's: by its screen shares)
+    *smooth_count := 0
+    for j: 0 < code.varying_floats {
+        if (code.flat >> u64'j) & 1 != 0 {
+            for lane: 0 < 4 { between[lane][j] = first.between[j] }
+        }
+        else {
+            smooth[smooth_count] = j
+            across_screen[smooth_count] = (code.linear >> u64'j) & 1 != 0
+            from_a[smooth_count] = corners[a].between[j]
+            from_b[smooth_count] = corners[b].between[j]
+            from_c[smooth_count] = corners[c].between[j]
+            smooth_count += 1
+        }
+    }
+
+    *covered: [4] bool
+    *shares: [4] [3] f32
+    *depths: [4] f32
+    *places: [4] Math.Vector4(f32)
+    *colours: [4] Shader.Colour
+    *discarded: [4] bool
+    *qy := low_y - (low_y % 2)
+    while qy <= high_y {
+        *qx := low_x - (low_x % 2)
+        while qx <= high_x {
+            *any := false
+            for lane: 0 < 4 {
+                x := qx + i32'(lane & 1)
+                y := qy + i32'(lane >> 1)
+                px := i64'x * STEPS + STEPS / 2
+                py := i64'y * STEPS + STEPS / 2
+                ea := edge(sx[b], sy[b], sx[c], sy[c], px, py)
+                eb := edge(sx[c], sy[c], sx[a], sy[a], px, py)
+                ec := edge(sx[a], sy[a], sx[b], sy[b], px, py)
+                la := f32'ea / total
+                lb := f32'eb / total
+                lc := f32'ec / total
+                *z := la * sz[a] + lb * sz[b] + lc * sz[c]
+                *inside := ea >= own_a and eb >= own_b and ec >= own_c and x >= low_x and x <= high_x and y >= low_y and y <= high_y
+                if inside {
+                    z = Math.clamp(z, 0, 1) // (clipped to it but for rounding)
+                    if depth.count > 0 {
+                        at := i64'(y - rows.from) * i64'rows.width + i64'x
+                        if z >= depth[at] then inside = false
+                    }
+                }
+
+                covered[lane] = inside
+                if inside then any = true
+                shares[lane] = ⟦la, lb, lc⟧
+                depths[lane] = z
+                places[lane] = ⟨f32'x + 0.5, f32'y + 0.5, z, 0⟩
+            }
+
+            if any {
+                // perspective-correct: each corner's share over its w (the
+                // lanes shaded: those covered, or all with derivatives)
+                for lane: 0 < 4 {
+                    if !code.derivatives and !covered[lane]
+                        continue lane
+
+                    pa := shares[lane][0] * inv[a]
+                    pb := shares[lane][1] * inv[b]
+                    pc := shares[lane][2] * inv[c]
+                    s := pa + pb + pc
+                    for k: 0 < smooth_count {
+                        if across_screen[k] {
+                            between[lane][smooth[k]] = shares[lane][0] * from_a[k] + shares[lane][1] * from_b[k] + shares[lane][2] * from_c[k]
+                        }
+                        else {
+                            between[lane][smooth[k]] = (pa * from_a[k] + pb * from_b[k] + pc * from_c[k]) / s
+                        }
+                    }
+
+                    places[lane].w = s
+                }
+
+                // with derivatives, twice: first each pixel's values seen,
+                // then each derivative answered from them
+                passes := if code.derivatives then 2 else 1
+                for pass: 0 < passes {
+                    for lane: 0 < 4 {
+                        if !code.derivatives and !covered[lane]
+                            continue lane
+
+                        Shader.cpu_quad.lane = i32'lane
+                        Shader.cpu_quad.pass = i32'pass
+                        Shader.cpu_quad.call = 0
+                        Shader.cpu_fragment_position = places[lane]
+
+                        // (a pixel beyond the triangle, shaded for its block's
+                        // derivatives, writes nothing, nor does the first of
+                        // two times through, only seeing values)
+                        Shader.cpu_discarded = !covered[lane] or pass < passes - 1
+                        colours[lane] = ⟨⟩
+                        code.fragment(^between[lane], resources, colours[lane])
+                        discarded[lane] = Shader.cpu_discarded
+                    }
+                }
+
+                Shader.cpu_discarded = false
+                for lane: 0 < 4 {
+                    if !covered[lane] or discarded[lane]
+                        continue lane
+
+                    at := i64'(qy + i32'(lane >> 1) - rows.from) * i64'rows.width + i64'(qx + i32'(lane & 1))
+                    if depth.count > 0 then depth[at] = depths[lane]
+                    *shaded := colours[lane]
+                    if blend == .OVER {
+                        under := unpack(colour[at], rows.srgb)
+                        shaded = shaded + under * (1 - Math.clamp(shaded.w, 0, 1))
+                    }
+
+                    colour[at] = pack(shaded, rows.srgb)
+                }
+            }
+
+            qx += 2
+        }
+
+        qy += 2
+    }
+}
+
+// Twice the signed area of a, b, p: above 0 where p is on ab's left.
+edge :: (ax: i64, ay: i64, bx: i64, by: i64, px: i64, py: i64 -> i64) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+// Whether a to b is an anticlockwise triangle's top edge (level, going
+// left) or a left one (going down), whose own pixels it covers.
+top_left :: (ax: i64, ay: i64, bx: i64, by: i64 -> bool) {
+    return (ay == by and bx < ax) or by < ay
+}
+
+draw_mesh_tasks :: (target: *Target, code: Shader.Cpu_Code, resources: ^Resources, groups: [3] i32, blend: Blend = .REPLACE, threads := 0) {
+    assert(code.mesh != null and code.fragment != null, "draw_mesh_tasks requires Shader.Cpu_Code with mesh and fragment stages")
+    assert(target.colour.count >= i64'target.width * i64'target.height, "the target's colour has room for «target.colour.count» pixels, not its «target.width» x «target.height»")
+    assert(target.depth.count == 0 or target.depth.count >= i64'target.width * i64'target.height, "the target's depth has room for «target.depth.count» pixels, not its «target.width» x «target.height»")
+
+    total := i64'groups[0] * i64'groups[1] * i64'groups[2]
+    if total <= 0 then return
+
+    *run := code
+    if code.chooses_levels and levels_chosen(resources) then run.derivatives = true
+
+    *count := if threads > 0 then threads else System.processor_count()
+    count = Math.clamp(count, 1, Math.clamp(i64'target.height / 2, 1, MAX_GROUP_THREADS))
+    *rows := i32'((i64'target.height + count - 1) / count)
+    rows += rows % 2
+
+    with scratch.rewind() {
+        *out: Shader.Cpu_Mesh_Output in scratch
+        *corners: [Shader.MAX_MESH_PRIMITIVES * 3] Corner in scratch
+        *shared_mem: [Shader.MAX_SHARED * Shader.MAX_SHARED_BYTES] u8 in scratch
+        *held := resources^
+        *shared_at: i64 = 0
+        for k: 0 < code.shared_count {
+            bytes := code.shared_sizes[k]
+            held.shared[k] = shared_mem[shared_at:shared_at + bytes]
+            shared_at += (bytes + 15) / 16 * 16
+        }
+
+        size := code.workgroup
+        max_v := if code.max_vertices > 0 then Math.min(i64'code.max_vertices, Shader.MAX_MESH_VERTICES) else Shader.MAX_MESH_VERTICES
+        max_p := if code.max_primitives > 0 then Math.min(i64'code.max_primitives, Shader.MAX_MESH_PRIMITIVES) else Shader.MAX_MESH_PRIMITIVES
+        var_stride := Shader.MAX_VARYINGS * 4
+        var_copy_bytes := Math.min(i64'code.varying_floats * 4, var_stride)
+
+        prev_out := Shader.cpu_mesh_output
+        Shader.cpu_mesh_output = ^out
+        defer Shader.cpu_mesh_output = prev_out
+
+        for n: 0 < total {
+            out.vertex_count = 0
+            out.primitive_count = 0
+            for k: 0 < shared_at { shared_mem[k] = 0 }
+
+            if code.barriers {
+                *mesh_as_compute := code
+                mesh_as_compute.compute = code.mesh
+                gx := u32'(n % i64'groups[0])
+                gy := u32'((n / i64'groups[0]) % i64'groups[1])
+                gz := u32'(n / (i64'groups[0] * i64'groups[1]))
+
+                // Run single workgroup via side_by_side with group_id override
+                // when barriers are present
+                Shader.cpu_group_id = ⟨gx, gy, gz⟩
+                for z: 0 < size[2] {
+                    for y: 0 < size[1] {
+                        for x: 0 < size[0] {
+                            Shader.cpu_local_id = ⟨u32'x, u32'y, u32'z⟩
+                            Shader.cpu_global_id = ⟨gx * u32'size[0] + u32'x, gy * u32'size[1] + u32'y, gz * u32'size[2] + u32'z⟩
+                            code.mesh(^held)
+                        }
+                    }
+                }
+            }
+            else {
+                gx := u32'(n % i64'groups[0])
+                gy := u32'((n / i64'groups[0]) % i64'groups[1])
+                gz := u32'(n / (i64'groups[0] * i64'groups[1]))
+                Shader.cpu_group_id = ⟨gx, gy, gz⟩
+                for z: 0 < size[2] {
+                    for y: 0 < size[1] {
+                        for x: 0 < size[0] {
+                            Shader.cpu_local_id = ⟨u32'x, u32'y, u32'z⟩
+                            Shader.cpu_global_id = ⟨gx * u32'size[0] + u32'x, gy * u32'size[1] + u32'y, gz * u32'size[2] + u32'z⟩
+                            code.mesh(^held)
+                        }
+                    }
+                }
+            }
+
+            v_count := Math.min(i64'out.vertex_count, max_v)
+            p_count := Math.min(i64'out.primitive_count, max_p)
+            if v_count <= 0 or p_count <= 0
+                continue n
+
+            *emit: i64 = 0
+            for p: 0 < p_count {
+                tri := out.triangles[p]
+                if i64'tri.x >= v_count or i64'tri.y >= v_count or i64'tri.z >= v_count
+                    continue p
+
+                v_ids := [3] i64⟦i64'tri.x, i64'tri.y, i64'tri.z⟧
+                for c: 0 < 3 {
+                    vi := v_ids[c]
+                    *corner := ^corners[emit * 3 + c]
+                    corner.clip = out.positions[vi]
+                    if var_copy_bytes > 0 {
+                        dst_bytes := view_from(^u8'^corner.between[0], var_copy_bytes)
+                        src_off := vi * var_stride
+                        for bi: 0 < var_copy_bytes {
+                            dst_bytes[bi] = out.varying_bytes[src_off + bi]
+                        }
+                    }
+                }
+
+                emit += 1
+            }
+
+            if emit == 0 then continue n
+
+            made := corners[:emit * 3]
+            band(target.colour, target.depth, ⟨target.width, target.height, 0, target.height, target.srgb, target.upright⟩, run, resources, made, blend)
+        }
+    }
+}

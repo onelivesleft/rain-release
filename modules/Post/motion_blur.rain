@@ -1,0 +1,204 @@
+// Motion blur: each pixel gathered along the fastest motion near it, weighed by
+// what's in front of what and how far each moves (McGuire et al. 2012, "A
+// Reconstruction Filter for Plausible Motion Blur"), so what moves streaks over
+// what's still, and what's still before it stays sharp.
+
+// The picture's tiles, each the longest motion in it: a blur reaches no further
+// than the next.
+BLUR_TILE : i32 : 32
+
+V2 :: #alias Math.Vector2(f32)
+
+Blur_Params :: struct {
+    width: u32
+    height: u32
+    motion_width: u32
+    motion_height: u32
+    reach: f32 // from a motion vector to half its blur: half the shutter
+    most: f32 // the longest half, in pixels
+    samples: u32
+    tiles_across: u32
+}
+
+// Half the blur of a motion vector (a fraction of the screen), in pixels.
+half_blur :: (motion: V4, p: Blur_Params -> V2) #pure {
+    half := motion.xy * V2⟨f32'p.width, f32'p.height⟩ * p.reach
+    long := Math.length(half)
+    if long <= p.most then return half
+
+    return half * (p.most / long)
+}
+
+// Which of the motion vectors is the pixel's (the motion's image may be
+// smaller than the picture).
+motion_at :: (x: i32, y: i32, p: Blur_Params -> i32) #pure {
+    mx := (Math.clamp(x, 0, i32'p.width - 1) * 2 + 1) * i32'p.motion_width / (i32'p.width * 2)
+    my := (Math.clamp(y, 0, i32'p.height - 1) * 2 + 1) * i32'p.motion_height / (i32'p.height * 2)
+
+    return my * i32'p.motion_width + mx
+}
+
+// A tile's longest motion, over every other pixel of it each way.
+longest_motion :: (p: Shader.Push_Constants(Blur_Params), motion: Shader.Storage(V4), out_tiles: *Shader.Storage(V2)) {
+    gid := Shader.global_id()
+    if gid.x >= p.tiles_across or i32'gid.y * BLUR_TILE >= i32'p.height
+        return
+
+    *longest := V2⟨0, 0⟩
+    for y: i32'0 < BLUR_TILE / 2 {
+        for x: i32'0 < BLUR_TILE / 2 {
+            half := half_blur(motion[motion_at(i32'gid.x * BLUR_TILE + x * 2, i32'gid.y * BLUR_TILE + y * 2, p.value)], p.value)
+            if Math.dot(half, half) > Math.dot(longest, longest) then longest = half
+        }
+    }
+
+    out_tiles[i32'(gid.y * p.tiles_across + gid.x)] = longest
+}
+
+
+Longest_Motion :: shader {
+    compute: longest_motion
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+LONGEST_MOTION :: Longest_Motion(Render_Graph.TARGET)
+
+// Whether what's at depth `a` is in front of what's at `b`, softly: 1 where it
+// is, or they're as far.
+in_front :: (a: f32, b: f32 -> f32) #pure {
+    return Math.clamp(1 - (a - b) / (Math.max(Math.min(a, b), 0.01) * 0.004), 0, 1)
+}
+
+// How much of something blurred over `long` pixels each way is as far off as
+// `away`: thinning out to its end, and, for two that cover each other, even.
+spread_to :: (away: f32, long: f32 -> f32) #pure { return Math.clamp(1 - away / Math.max(long, 0.5), 0, 1) }
+covers :: (away: f32, long: f32 -> f32) #pure { return 1 - Math.smoothstep(0.95 * long, 1.05 * long + 0.01, away) }
+
+blur_pixels :: (
+    p: Shader.Push_Constants(Blur_Params),
+    source: Shader.Storage(V4),
+    motion: Shader.Storage(V4),
+    tiles: Shader.Storage(V2),
+    destination: *Shader.Storage(V4),
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    x := i32'gid.x
+    y := i32'gid.y
+    index := y * i32'p.width + x
+    here := source[index]
+
+    // The longest motion of the tiles about it, or it's as it was.
+    down := (i32'p.height + BLUR_TILE - 1) / BLUR_TILE
+    *along := V2⟨0, 0⟩
+    for ty: i32'-1 <= 1 {
+        for tx: i32'-1 <= 1 {
+            cx := x / BLUR_TILE + tx
+            cy := y / BLUR_TILE + ty
+            if cx >= 0 and cy >= 0 and cx < i32'p.tiles_across and cy < down {
+                half := tiles[cy * i32'p.tiles_across + cx]
+                if Math.dot(half, half) > Math.dot(along, along) then along = half
+            }
+        }
+    }
+
+    if Math.length(along) < 0.5 {
+        destination[index] = here
+        return
+    }
+
+    // (each pixel's samples start a little apart, so too few show as grain,
+    // not as copies)
+    start := Math.fract(52.9829189 * Math.fract(0.06711056 * f32'x + 0.00583715 * f32'y))
+    depth := if here.w > 0 then here.w else f32'1000000
+    own := Math.length(half_blur(motion[motion_at(x, y, p.value)], p.value))
+    *weight := 1 / Math.max(own, 0.5)
+    *sum := here.xyz * weight
+    for i: i32'0 < i32'p.samples {
+        t := (f32'i + start) / f32'p.samples * 2 - 1
+        off := along * t
+        sx := Math.clamp(i32'Math.floor(f32'x + 0.5 + off.x), 0, i32'p.width - 1)
+        sy := Math.clamp(i32'Math.floor(f32'y + 0.5 + off.y), 0, i32'p.height - 1)
+        there := source[sy * i32'p.width + sx]
+        there_depth := if there.w > 0 then there.w else f32'1000000
+        its := Math.length(half_blur(motion[motion_at(sx, sy, p.value)], p.value))
+        away := Math.length(off)
+        share := in_front(there_depth, depth) * spread_to(away, its) + in_front(depth, there_depth) * spread_to(away, own) + covers(away, its) * covers(away, own) * 2
+        weight += share
+        sum += there.xyz * share
+    }
+
+    destination[index] = ⟨sum / weight, here.w⟩
+}
+
+
+Blur_Pixels :: shader {
+    compute: blur_pixels
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+BLUR_PIXELS :: Blur_Pixels(Render_Graph.TARGET)
+
+create_motion_blur :: (device: *Render_Graph.Device -> pipelines: Motion_Blur) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    pipelines = ⟨⟩
+    if tiles := Render_Graph.create_compute_pipeline(device, LONGEST_MOTION.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.tiles = tiles
+
+    if blur := Render_Graph.create_compute_pipeline(device, BLUR_PIXELS.code) is compile_error {
+        destroy_motion_blur(device, pipelines)
+        fail: compile_error
+    }
+    else if os_error {
+        destroy_motion_blur(device, pipelines)
+        fail: os_error
+    }
+
+    pipelines.blur = blur
+}
+
+destroy_motion_blur :: (device: *Render_Graph.Device, pipelines: *Motion_Blur) {
+    Render_Graph.destroy_pipeline(device, pipelines.tiles)
+    Render_Graph.destroy_pipeline(device, pipelines.blur)
+}
+
+add_motion_blur :: (graph: *Render_Graph.Graph, pipelines: Motion_Blur, source: Render_Graph.Buffer_Handle, motion: Render_Graph.Buffer_Handle, destination: Render_Graph.Buffer_Handle, width: i32, height: i32, motion_width: i32, motion_height: i32, settings: Motion_Blur_Settings) [bad_size, aliased] {
+    if width <= 0 or height <= 0 or motion_width <= 0 or motion_height <= 0
+        fail: bad_size
+
+    if source == destination or motion == destination
+        fail: aliased
+
+    across := (width + BLUR_TILE - 1) / BLUR_TILE
+    down := (height + BLUR_TILE - 1) / BLUR_TILE
+    params := Blur_Params⟨
+        width: u32'width,
+        height: u32'height,
+        motion_width: u32'motion_width,
+        motion_height: u32'motion_height,
+        reach: Math.clamp(settings.shutter, 0, 1) * 0.5,
+        most: Math.clamp(settings.longest * 0.5, 0, f32'BLUR_TILE),
+        samples: u32'Math.clamp(settings.samples, 2, 64),
+        tiles_across: u32'across,
+    ⟩
+    tiles := graph.create_buffer(⟨name: "motion_tiles", bytes: i64'across * i64'down * 8⟩)
+    t := LONGEST_MOTION.bindings
+    longest := graph.add_pass("motion_tiles", .COMPUTE)
+    graph.set_push_constants(longest, t.p, params)
+    graph.read_buffer(longest, motion, t.motion)
+    graph.write_buffer(longest, tiles, t.out_tiles)
+    graph.set_compute(longest, pipelines.tiles, ⟦(across + 7) / 8, (down + 7) / 8, 1⟧)
+
+    b := BLUR_PIXELS.bindings
+    blur := graph.add_pass("motion_blur", .COMPUTE)
+    graph.set_push_constants(blur, b.p, params)
+    graph.read_buffer(blur, source, b.source)
+    graph.read_buffer(blur, motion, b.motion)
+    graph.read_buffer(blur, tiles, b.tiles)
+    graph.write_buffer(blur, destination, b.destination)
+    graph.set_compute(blur, pipelines.blur, ⟦(width + 7) / 8, (height + 7) / 8, 1⟧)
+}

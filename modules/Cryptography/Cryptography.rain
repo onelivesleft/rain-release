@@ -1,0 +1,273 @@
+// Cryptography: hashes, message authentication, key derivation, encryption
+// and signatures, for keeping data secret and proving where it came from
+// (Hash's are for telling data apart, and aren't cryptographic). Only
+// standard algorithms, written in 'rain (no system library, no C runtime:
+// the same bytes on Windows and Linux), each tested against its RFC's or
+// NIST's published vectors:
+//
+//     digest := Cryptography.sha256(bytes)                  // FIPS 180-4
+//     mac := Cryptography.hmac_sha256(key, message)         // RFC 2104
+//     keys := Cryptography.hkdf_sha256(secret, salt, info, 64)  // RFC 5869
+//     sealed := Cryptography.chacha20_poly1305_seal(key, nonce, data, header)  // RFC 8439
+//     if data := Cryptography.chacha20_poly1305_open(key, nonce, sealed, header) is not forged { ... }
+//     shared := Cryptography.x25519(my_secret, their_public)   // RFC 7748
+//     signature := Cryptography.ed25519_sign(seed, message)    // RFC 8032
+//     good := Cryptography.ed25519_verify(public_key, message, signature)
+//
+// Keys, seeds and nonces come from the system's cryptographic generator,
+// the Random module's Random.secure_bytes(buffer) (never Random.generator's
+// numbers, which can be worked out). A nonce is never used twice with one
+// key: 12 random bytes a message is safe for ChaCha20-Poly1305 and
+// AES-256-GCM up to about 2^32 messages a key.
+//
+// Constant time: where a secret is involved (keys, scalars, plaintext,
+// tags), the code has no branch and no array index that depends on it: the
+// field arithmetic carries by masks and shifts, X25519's ladder and
+// Ed25519's scalar multiplication swap by masks, GHASH multiplies by masks,
+// and tags are compared by `equal_constant_time`. That's kept at the source
+// level only: neither rain's own backend nor LLVM is verified to keep it
+// so. AES-256-GCM is constant time on a processor with AES-NI and PCLMUL
+// (the instructions); without them its AES rounds are `x64.aesenc_portable`
+// and its key schedule `x64.aeskeygenassist_portable`, which look up the
+// S-box in a table indexed by secret bytes, and so aren't constant time
+// (ChaCha20-Poly1305 is, everywhere). Ed25519's verification works on
+// public values, and isn't constant time.
+//
+// Everything is pure, so it runs while compiling too (a constant can be a
+// hash). Results that are bytes of a size known before are arrays; the
+// rest (sealed data, opened data, HKDF's output) are in the current arena.
+//
+// ECDSA (P-256, P-384) and RSA are here to check signatures, not make
+// them, on arithmetic of their own (TODO 10's big integers aren't built).
+// X.509 and TLS are the Tls module's. Not here yet: signing with ECDSA or
+// RSA, and password hashing (Argon2 or scrypt): don't use HKDF or a hash
+// on a password.
+//
+// The declarations in its module block are the interface.
+
+
+Cryptography :: module {
+    #import Wide
+
+    // - SHA-2 (FIPS 180-4)
+
+    // The SHA-256 hash of the `bytes` (or the text's bytes): 32 bytes.
+    sha256 :: (bytes: [] u8 -> [32] u8) #pure
+    sha256 :: (text: string -> [32] u8) #pure
+
+    // The SHA-512 hash of the `bytes` (or the text's bytes): 64 bytes.
+    sha512 :: (bytes: [] u8 -> [64] u8) #pure
+    sha512 :: (text: string -> [64] u8) #pure
+
+    // The SHA-384 hash of the `bytes` (or the text's bytes): 48 bytes.
+    sha384 :: (bytes: [] u8 -> [48] u8) #pure
+    sha384 :: (text: string -> [48] u8) #pure
+
+    // A SHA-256 hash of bytes given a piece at a time: `*h:
+    // Cryptography.Sha256`, `h.add(piece)` for each, then `h.finish()`.
+    // The hash is the same as sha256 of the pieces one after another.
+    Sha256 :: struct #sealed {
+        state: [8] u32 = SHA256_START
+        pending: [64] u8 // the bytes since the last whole block
+        pending_count: i64
+        length: u64 // every byte added
+    }
+
+    // The same for SHA-512.
+    Sha512 :: struct #sealed {
+        state: [8] u64 = SHA512_START
+        pending: [128] u8
+        pending_count: i64
+        length: u64
+    }
+
+    // The same for SHA-384.
+    Sha384 :: struct #sealed {
+        inner: Sha512 = SHA384_INNER
+    }
+
+    // The `bytes` (or text) hashed next.
+    add :: (h: *Sha256, bytes: [] u8) #pure
+    add :: (h: *Sha256, text: string) #pure
+    add :: (h: *Sha512, bytes: [] u8) #pure
+    add :: (h: *Sha512, text: string) #pure
+    add :: (h: *Sha384, bytes: [] u8) #pure
+    add :: (h: *Sha384, text: string) #pure
+
+    // The hash of everything added, leaving `h` new (empty) to hash
+    // something else. (The hash so far, with more to add after: finish a
+    // copy, `*so_far := h`.)
+    finish :: (h: *Sha256 -> [32] u8) #pure
+    finish :: (h: *Sha512 -> [64] u8) #pure
+    finish :: (h: *Sha384 -> [48] u8) #pure
+
+    // - HMAC (RFC 2104) and HKDF (RFC 5869)
+
+    // The `message`'s HMAC with the `key`, by SHA-256 or SHA-512: its whole
+    // output (a protocol that truncates it takes the first bytes). Compare
+    // one with an expected MAC by `equal_constant_time`, never ==.
+    hmac_sha256 :: (key: [] u8, message: [] u8 -> [32] u8) #pure
+    hmac_sha384 :: (key: [] u8, message: [] u8 -> [48] u8) #pure
+    hmac_sha512 :: (key: [] u8, message: [] u8 -> [64] u8) #pure
+
+    // HKDF's extract and expand: `length` bytes of keys made from
+    // `input_key` (a shared secret, say: not a password), `salt` (may be
+    // empty) and `info` (what the keys are for, so different uses get
+    // different keys), in the current arena. `length` is at most 255 times
+    // the hash's size (8160 bytes for SHA-256, 16320 for SHA-512); more is
+    // the bounds fault, in release builds too.
+    hkdf_sha256 :: (input_key: [] u8, salt: [] u8, info: [] u8, length: i64 -> [] u8) #pure
+    hkdf_sha384 :: (input_key: [] u8, salt: [] u8, info: [] u8, length: i64 -> [] u8) #pure
+    hkdf_sha512 :: (input_key: [] u8, salt: [] u8, info: [] u8, length: i64 -> [] u8) #pure
+
+    // HKDF's two steps apart, for a protocol that derives several keys
+    // from one secret (TLS 1.3's key schedule): extract's pseudorandom key,
+    // and expand's length bytes from it (in the current arena).
+    hkdf_extract_sha256 :: (salt: [] u8, input_key: [] u8 -> [32] u8) #pure
+    hkdf_extract_sha384 :: (salt: [] u8, input_key: [] u8 -> [48] u8) #pure
+    hkdf_expand_sha256 :: (key: [] u8, info: [] u8, length: i64 -> [] u8) #pure
+    hkdf_expand_sha384 :: (key: [] u8, info: [] u8, length: i64 -> [] u8) #pure
+
+    // - Authenticated encryption
+
+    // ChaCha20-Poly1305 (RFC 8439's AEAD_CHACHA20_POLY1305): the
+    // `plaintext` encrypted, followed by the 16-byte tag over it and the
+    // `associated` data (sent or known alongside, not encrypted: a header,
+    // a file's name), in the current arena. The `nonce` must never be used
+    // twice with the `key`.
+    chacha20_poly1305_seal :: (key: [32] u8, nonce: [12] u8, plaintext: [] u8, associated: [] u8 -> [] u8) #pure
+
+    // What seal sealed: the plaintext, in the current arena. It fails with
+    // `forged` when the tag doesn't match (the data, the `associated` data, the
+    // `key` or the `nonce` aren't what sealed it), the tag compared in constant
+    // time; then nothing is decrypted.
+    chacha20_poly1305_open :: (key: [32] u8, nonce: [12] u8, sealed: [] u8, associated: [] u8 -> [] u8) [forged] #pure
+
+    // AES-256-GCM (NIST SP 800-38D, a 96-bit nonce and a 128-bit tag), as
+    // ChaCha20-Poly1305's seal and open are: the ciphertext then the tag.
+    // It uses the processor's AES-NI and PCLMUL where it has them (asked as
+    // it runs), and AES's rounds and the carry-less multiply in rain where
+    // it doesn't, giving the same bytes.
+    aes256_gcm_seal :: (key: [32] u8, nonce: [12] u8, plaintext: [] u8, associated: [] u8 -> [] u8) #pure
+    aes256_gcm_open :: (key: [32] u8, nonce: [12] u8, sealed: [] u8, associated: [] u8 -> [] u8) [forged] #pure
+
+    // - Encryption without authentication
+
+    // AES-256 in counter mode (NIST SP 800-38A's CTR): a key stream, each
+    // block of it the AES of a 128-bit counter that starts at the iv and
+    // counts up (big-endian, wrapping), xored with the data, encrypting and
+    // decrypting alike. The stream goes on from where the last call left it,
+    // part-way through a block too, as SSH's aes256-ctr runs it across
+    // packets. It says nothing of whether the data was changed: pair it with
+    // a MAC over the ciphertext (encrypt, then MAC), checked before
+    // decrypting. A key and iv are never used for two streams.
+    Aes256_Ctr :: struct #sealed {
+        keys: [15] Wide.u8x16 // the round keys
+        counter: Wide.u8x16 // the next block's counter
+        stream: Wide.u8x16 // the current block's key stream
+        used: i64 // how much of `stream` is used (16: none left)
+        hardware: bool // AES-NI where the processor has it
+    }
+
+    // A stream at its start.
+    aes256_ctr :: (key: [32] u8, iv: [16] u8 -> Aes256_Ctr) #pure
+
+    // The `bytes` xored with the stream's next bytes, in place.
+    xor_key_stream :: (ctr: *Aes256_Ctr, bytes: [] *u8) #pure
+
+    // - Curve25519
+
+    // X25519 (RFC 7748): the `scalar` (a secret key, 32 random bytes) times
+    // the `point` (the other side's public key), the secret both sides share.
+    // Each side hashes it (HKDF) into the keys it uses. All zeros means the
+    // `point` was one of the few of small order: a protocol that must refuse
+    // those checks for it.
+    x25519 :: (scalar: [32] u8, point: [32] u8 -> [32] u8) #pure
+
+    // The public key of a secret one: the `scalar` times the base point, 9.
+    x25519_base :: (scalar: [32] u8 -> [32] u8) #pure
+
+    // Ed25519 (RFC 8032): the public key of a `seed` (the private key, 32
+    // random bytes).
+    ed25519_public_key :: (seed: [32] u8 -> [32] u8) #pure
+
+    // The `message`'s `signature` by the `seed`'s key (deterministic: the same
+    // `message` gives the same `signature`).
+    ed25519_sign :: (seed: [32] u8, message: [] u8 -> signature: [64] u8) #pure
+
+    // Whether the `signature` is the public key's on the `message`: false for
+    // any other `message`, key or `signature`, and for a key that isn't a
+    // point or a `signature` whose S isn't reduced (RFC 8032's checks, its
+    // equation without the cofactor).
+    ed25519_verify :: (public_key: [32] u8, message: [] u8, signature: [64] u8 -> bool) #pure
+
+    // - Checking others' signatures: ECDSA and RSA, as X.509's certificates
+    //   and TLS use them (verification only: nothing here signs). Their
+    //   arithmetic is on public values, and isn't constant time.
+
+    // The hashes a signature can be over.
+    Hash_Function :: enum u8 {
+        SHA256
+        SHA384
+        SHA512
+    }
+
+    // The bytes' digest by the hash named, `bytes[:count]` of it.
+    Digest :: struct {
+        bytes: [64] u8
+        count: i64
+    }
+
+    digest_of :: (hash: Hash_Function, bytes: [] u8 -> d: Digest) #pure
+
+    // NIST's curves ECDSA's checked on.
+    Ecdsa_Curve :: enum u8 {
+        P256 // secp256r1, prime256v1
+        P384 // secp384r1
+    }
+
+    // Whether `signature` is `public_key`'s ECDSA signature (FIPS 186-4) of
+    // the message whose hash is `digest`: the key the curve's point
+    // uncompressed (0x04, then x and y, as a certificate and TLS give it),
+    // the signature a DER SEQUENCE of r and s (as X.509 and TLS write it).
+    // A digest longer than the curve is cut to it. False for a key that
+    // isn't a point on the curve, and for r or s out of range.
+    ecdsa_verify :: (curve: Ecdsa_Curve, public_key: [] u8, digest: [] u8, signature: [] u8 -> bool) #pure
+
+    // Whether `signature` is RSASSA-PKCS1-v1_5's (RFC 8017) by the key of
+    // `modulus` and `exponent` (big-endian, as a certificate gives them) of
+    // the message whose `hash` is `digest`. Keys of 1024 to 4096 bits.
+    rsa_pkcs1_verify :: (modulus: [] u8, exponent: [] u8, hash: Hash_Function, digest: [] u8, signature: [] u8 -> bool) #pure
+
+    // The same for RSASSA-PSS (RFC 8017), its mask MGF1 by the same hash
+    // and its salt as long as the hash, as TLS 1.3 has it.
+    rsa_pss_verify :: (modulus: [] u8, exponent: [] u8, hash: Hash_Function, digest: [] u8, signature: [] u8 -> bool) #pure
+
+    // - Comparing
+
+    // Whether the two are the same bytes, examining every byte whatever
+    // they hold, so the time taken says nothing of where they differ
+    // (false at once for different counts, which aren't secret).
+    equal_constant_time :: (a: [] u8, b: [] u8 -> bool) #pure
+}
+
+
+#import Bytes
+#import x64
+
+equal_constant_time :: (a: [] u8, b: [] u8 -> bool) {
+    if a.count != b.count then return false
+
+    *difference: u8 = 0
+    for x, i: a { difference = difference | (x ~ b[i]) }
+
+    return difference == 0
+}
+
+#include "aes_gcm.rain"
+#include "chacha.rain"
+#include "curve25519.rain"
+#include "ecdsa.rain"
+#include "numbers.rain"
+#include "rsa.rain"
+#include "sha2.rain"

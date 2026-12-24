@@ -1,0 +1,303 @@
+// FLAC (RFC 9639), read: "fLaC", its metadata blocks (the first, STREAMINFO,
+// has the sound's rate, channels, bits a sample and length; the rest are
+// skipped), then frames, each a block of samples of every channel, coded as a
+// constant, as they are, or as what a predictor misses by (fixed, or of the
+// frame's own coefficients), Rice coded. The checksums aren't checked. A file
+// cut short is read as far as its whole frames go. Audio_Files.rain #includes
+// it.
+
+is_flac :: (bytes: [] u8 -> bool) {
+    return is_tag(bytes, past_id3(bytes), "fLaC")
+}
+
+// The most samples it's read to (2 GB of them): a few bytes can say a vast
+// silence.
+FLAC_SAMPLES_MOST :: 1 << 29
+
+// Further from 0 than any sample is (they're 33 bits at most): a damaged file's
+// predictor can go on growing.
+FLAC_SAMPLE_MOST :: 1 << 40
+
+// What its STREAMINFO says of the sound, and where its frames begin.
+Flac_Head :: struct {
+    rate: i64
+    channels: i64
+    sample_bits: i64
+    total: i64 // frames of sound (0: it doesn't say)
+    at: i64
+}
+
+read_flac_head :: (bytes: [] u8 -> head: Flac_Head) [bad_sound] {
+    head = ⟨⟩
+    *at := past_id3(bytes) + 4
+    *last := false
+    while !last {
+        if at + 4 > bytes.count
+            fail: bad_sound
+
+        block := Bytes.load_u32_be_or_zero(bytes, at)
+        last = block >> 31 == 1
+        kind := (block >> 24) & 0x7F
+        size := i64'(block & 0xFF_FFFF)
+        at += 4
+        if at + size > bytes.count
+            fail: bad_sound
+
+        if kind == 0 {
+            if size < 34 then fail: bad_sound
+
+            *b: Bits = ⟨bytes, (at + 10) * 8⟩ // (past its blocks' and its frames' sizes)
+            head.rate = take_bits(b, 20)
+            head.channels = take_bits(b, 3) + 1
+            head.sample_bits = take_bits(b, 5) + 1
+            head.total = (take_bits(b, 4) << 32) | take_bits(b, 32)
+        }
+
+        at += size
+    }
+
+    if head.rate == 0 or head.sample_bits < 4
+        fail: bad_sound
+
+    head.at = at
+}
+
+decode_flac :: (bytes: [] u8 -> sound: Sound) [bad_sound] {
+    sound = ⟨⟩
+    if head := read_flac_head(bytes) is bad_sound
+        fail: bad_sound
+
+    channels := head.channels
+
+    // Where each channel's samples of a frame are worked out.
+    *work := arena()
+    *blocks: [65536 * channels] i64 in work
+    *b: Bits = ⟨bytes, head.at * 8⟩
+
+    // (as many as the file says; or, if it doesn't, or says more than its bytes
+    // may be, as many as they may come to: about one a byte is usual)
+    said := head.total * channels
+    likely := Math.min(bytes.count * 8 + 65536 * channels, FLAC_SAMPLES_MOST)
+    *out: [..] f32 = ⟨max_count: if said > 0 and said <= bytes.count * 64 then said else likely⟩
+    full := 1 / f32'(i64'1 << (head.sample_bits - 1))
+    while b.at / 8 + 5 <= bytes.count {
+        if frames := decode_flac_frame(b, blocks, channels, head.sample_bits) is bad_sound
+            break
+
+        if b.at > bytes.count * 8 or out.count + frames * channels > out.max_count
+            break
+
+        for f: 0 < frames {
+            for c: 0 < channels { out.add(f32'blocks[c * 65536 + f] * full) }
+        }
+    }
+
+    if out.count == 0 then fail: bad_sound
+
+    sound = ⟨i32'head.rate, i32'channels, out⟩
+}
+
+// The next frame's samples, a channel's at each 65536 of `blocks`, and how many
+// frames of sound they are. The bits a sample may be another number than the
+// file's, but aren't scaled for: no encoder changes them.
+decode_flac_frame :: (b: *Bits, blocks: [] *i64, channels: i64, sample_bits: i64 -> frames: i64) [bad_sound] {
+    frames = 0
+    if take_bits(b, 14) != 0x3FFE
+        fail: bad_sound
+
+    _ := take_bits(b, 2) // (whether its number's a frame's or a sample's)
+    size_kind := take_bits(b, 4)
+    rate_kind := take_bits(b, 4)
+    joined := take_bits(b, 4)
+    _ := take_bits(b, 4) // (its bits a sample, and a 0)
+
+    // (its number, as UTF-8 would write it)
+    *more := take_bits(b, 8)
+    while more & 0xC0 == 0xC0 {
+        _ := take_bits(b, 8)
+        more = (more << 1) & 0xFF
+    }
+
+    size := if size_kind is {
+        case 0: 0
+        case 1: 192
+        case 2, 3, 4, 5: i64'576 << (size_kind - 2)
+        case 6: take_bits(b, 8) + 1
+        case 7: take_bits(b, 16) + 1
+        case: i64'256 << (size_kind - 8)
+    }
+
+    if rate_kind is {
+        case 12: _ := take_bits(b, 8)
+        case 13, 14: _ := take_bits(b, 16)
+        case: _
+    }
+
+    _ := take_bits(b, 8) // (the header's checksum)
+    coded := if joined < 8 then joined + 1 else 2
+    if size == 0 or size > 65535 or joined > 10 or coded != channels
+        fail: bad_sound
+
+    for c: 0 < channels {
+        // (a side channel, the two's difference, has a bit more)
+        side := (joined == 8 and c == 1) or (joined == 9 and c == 0) or (joined == 10 and c == 1)
+        if decode_flac_block(b, blocks[c * 65536:c * 65536 + size], if side then sample_bits + 1 else sample_bits) is bad_sound
+            fail: bad_sound
+    }
+
+    first := blocks[:size]
+    if joined is {
+        case 8: for x, i: first { blocks[65536 + i] = x - blocks[65536 + i] } // (left, and what the right's less by)
+        case 9: for *x, i: first { x += blocks[65536 + i] } // (that, and right)
+        case 10:
+            for *x, i: first {
+                // (the middle's lowest bit is the side's, left out)
+                apart := blocks[65536 + i]
+                sum := (x << 1) | (apart & 1)
+                x = (sum + apart) >> 1
+                blocks[65536 + i] = (sum - apart) >> 1
+            }
+        case: _
+    }
+
+    b.at = (b.at + 7) / 8 * 8 + 16 // (to a whole byte, and past the checksum)
+    frames = size
+}
+
+// One channel's block.
+decode_flac_block :: (b: *Bits, out: [] *i64, sample_bits: i64) [bad_sound] {
+    _ := take_bits(b, 1)
+    kind := take_bits(b, 6)
+
+    // (bits every sample has 0 at its end, left out of it)
+    *wasted: i64 = 0
+    if take_bits(b, 1) == 1 {
+        wasted = 1
+        while take_bits(b, 1) == 0 {
+            wasted += 1
+            if wasted >= sample_bits then fail: bad_sound
+        }
+    }
+
+    bits := sample_bits - wasted
+    if kind == 0 {
+        value := take_flac_sample(b, bits)
+        for *x: out { x = value }
+    }
+    else if kind == 1 {
+        if b.at + bits * out.count > b.data.count * 8
+            fail: bad_sound
+
+        for *x: out { x = take_flac_sample(b, bits) }
+    }
+    else if kind >= 8 and kind <= 12 {
+        order := kind - 8
+        if order > out.count then fail: bad_sound
+
+        for i: 0 < order { out[i] = take_flac_sample(b, bits) }
+        if read_rice(b, out, order) is bad_sound
+            fail: bad_sound
+
+        for i: order < out.count {
+            expected := if order is {
+                case 0: 0
+                case 1: out[i - 1]
+                case 2: 2 * out[i - 1] - out[i - 2]
+                case 3: 3 * out[i - 1] - 3 * out[i - 2] + out[i - 3]
+                case: 4 * out[i - 1] - 6 * out[i - 2] + 4 * out[i - 3] - out[i - 4]
+            }
+
+            out[i] += expected
+            if Math.abs(out[i]) > FLAC_SAMPLE_MOST
+                fail: bad_sound
+        }
+    }
+    else if kind >= 32 {
+        order := kind - 31
+        if order > out.count then fail: bad_sound
+
+        for i: 0 < order { out[i] = take_flac_sample(b, bits) }
+        precision := take_bits(b, 4) + 1
+        shift := take_signed_bits(b, 5)
+        if precision == 16 or shift < 0
+            fail: bad_sound
+
+        *weights: [32] i64
+        for i: 0 < order { weights[i] = take_signed_bits(b, precision) }
+        if read_rice(b, out, order) is bad_sound
+            fail: bad_sound
+
+        for i: order < out.count {
+            *sum: i64 = 0
+            for k: 0 < order { sum += weights[k] * out[i - 1 - k] }
+            out[i] += sum >> shift
+            if Math.abs(out[i]) > FLAC_SAMPLE_MOST
+                fail: bad_sound
+        }
+    }
+    else {
+        fail: bad_sound
+    }
+
+    if wasted > 0 { for *x: out { x <<= wasted } }
+}
+
+// (a side channel of 32-bit samples has 33)
+take_flac_sample :: (b: *Bits, bits: i64 -> i64) {
+    if bits <= BITS_MOST
+        return take_signed_bits(b, bits)
+
+    high := take_signed_bits(b, bits - 16)
+
+    return (high << 16) | take_bits(b, 16)
+}
+
+// What a block's predictor misses by, from its `order`th sample: in parts, each
+// Rice coded by a number of low bits of its own, or as they are.
+read_rice :: (b: *Bits, out: [] *i64, order: i64) [bad_sound] {
+    method := take_bits(b, 2)
+    parts := i64'1 << take_bits(b, 4)
+    if method > 1 or out.count % parts != 0 or out.count / parts < order
+        fail: bad_sound
+
+    size_bits := if method == 0 then 4 else 5
+    escape := (i64'1 << size_bits) - 1
+    *i := order
+    for part: 1 <= parts {
+        end := out.count / parts * part
+        low := take_bits(b, size_bits)
+        if low == escape {
+            bits := take_bits(b, 5)
+            while i < end {
+                out[i] = take_signed_bits(b, bits)
+                i += 1
+            }
+
+            continue part
+        }
+
+        while i < end {
+            *high: i64 = 0
+            loop zeros_on: {
+                // (its high part's as many zeros, then a 1)
+                next := peek_bits(b, BITS_MOST)
+                if next != 0 {
+                    zeros := i64'Intrinsics.leading_zeros(u32'next)
+                    high += zeros
+                    b.at += zeros + 1
+                    break zeros_on
+                }
+
+                high += BITS_MOST
+                b.at += BITS_MOST
+                if b.at > b.data.count * 8
+                    fail: bad_sound
+            }
+
+            folded := (high << low) | take_bits(b, low)
+            half := folded >> 1
+            out[i] = if folded & 1 == 1 then -1 - half else half
+            i += 1
+        }
+    }
+}

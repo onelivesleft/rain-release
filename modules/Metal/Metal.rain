@@ -1,0 +1,614 @@
+// Metal: Apple's GPU API on macOS, as rain procedures: what a renderer
+// needs of it (Draw_Metal's) and what runs a compute shader, not the whole
+// of it. Each object is a type of its own over Cocoa's `Id` (a `Device`, a
+// `Texture`, a `Command_Buffer`), and each method a procedure taking it
+// first, named for the method in snake_case (`new_buffer` is
+// newBufferWithLength:options:, `set_fragment_texture`
+// setFragmentTexture:atIndex:), its message sent through Cocoa's
+// objc_msgSend as its C signature (structs by value as AAPCS64 passes them).
+//
+// Ownership is Cocoa's: what a new_ procedure gives is the caller's to
+// `release`; what else gives an object (a command buffer, an encoder, a
+// drawable) lasts until the autorelease pool around it is popped
+// (`Cocoa.push_pool` and `Cocoa.pop_pool`).
+//
+// A shader is rain's, its code `Shader.Code` for `.MSL` (`Coloured(.MSL)`):
+// `new_pipeline` compiles both its stages (Metal's compiler, as the program
+// runs) and takes its vertex's layout from its attributes, the vertices a
+// buffer at `VERTEX_BUFFER`; `new_compute_pipeline` compiles a compute
+// shader's, run by a `compute_encoder`'s `dispatch`. A uniform's or a
+// storage buffer's slot is its buffer index, a texture's, an image's and a
+// sampler's their own, and a storage buffer's count is a uint in the buffer
+// `COUNT_BUFFERS` past its own (`set_storage` and `set_compute_storage` set
+// both). An image is a texture made with `.SHADER_WRITE` where it's written,
+// and `.SHADER_ATOMIC` where it's changed atomically.
+//
+// The declarations in its module block are the interface.
+
+
+Metal :: module {
+    #import Cocoa
+    #import Shader
+    #import Wide
+
+    Device :: Cocoa.Id // id<MTLDevice>
+    Command_Queue :: Cocoa.Id // id<MTLCommandQueue>
+    Command_Buffer :: Cocoa.Id // id<MTLCommandBuffer>
+    Render_Encoder :: Cocoa.Id // id<MTLRenderCommandEncoder>
+    Blit_Encoder :: Cocoa.Id // id<MTLBlitCommandEncoder>
+    Buffer :: Cocoa.Id // id<MTLBuffer>
+    Texture :: Cocoa.Id // id<MTLTexture>
+    Sampler_State :: Cocoa.Id // id<MTLSamplerState>
+    Pipeline_State :: Cocoa.Id // id<MTLRenderPipelineState>
+    Compute_Pipeline :: Cocoa.Id // id<MTLComputePipelineState>
+    Compute_Encoder :: Cocoa.Id // id<MTLComputeCommandEncoder>
+    Layer :: Cocoa.Id // CAMetalLayer
+    Drawable :: Cocoa.Id // id<CAMetalDrawable>
+
+    // Where rain's MSL takes its vertices, and how far past a storage
+    // buffer's own its count's buffer is (Shader.Target's MSL says so).
+    VERTEX_BUFFER :: 30
+    COUNT_BUFFERS :: 16
+
+    // MTLPixelFormat's that a renderer uses, and those of Shader's images
+    // (its Texel_Format's: `.R32_SINT` an R32I's).
+    Pixel_Format :: enum u64 #partial {
+        R8_UNORM :: 10
+        R16_FLOAT :: 25
+        RG8_UNORM :: 30
+        R32_UINT :: 53
+        R32_SINT :: 54
+        R32_FLOAT :: 55
+        RG16_FLOAT :: 65
+        RGBA8_UNORM :: 70
+        BGRA8_UNORM :: 80
+        RG32_FLOAT :: 105
+        RGBA16_FLOAT :: 115
+        RGBA32_UINT :: 123
+        RGBA32_SINT :: 124
+        RGBA32_FLOAT :: 125
+    }
+
+    // MTLTextureUsage: `SHADER_WRITE` for an image a stage writes (a
+    // `*Shader.Image_2D`), and `SHADER_ATOMIC` too for one it changes
+    // atomically (macOS 14's).
+    Texture_Usage :: enum flags u64 {
+        SHADER_READ :: 1 << 0
+        SHADER_WRITE :: 1 << 1
+        RENDER_TARGET :: 1 << 2
+        SHADER_ATOMIC :: 1 << 5
+    }
+
+    // How a sampler scales: MTLSamplerMinMagFilter (its addresses clamped
+    // to the edge).
+    Filter :: enum u64 {
+        NEAREST
+        LINEAR
+    }
+
+    // How a pipeline's colour goes onto the target: as it is, or
+    // premultiplied over what's there with the target's alpha left alone.
+    Blend :: enum {
+        NONE
+        PREMULTIPLIED_OVER
+    }
+
+    // The system's default GPU: `unsupported` where there's none.
+    create_device :: (-> device: Device) [unsupported]
+    // (the device's name, in the current arena)
+    device_name :: (device: Device -> string)
+
+    // A queue whose `most` command buffers may be in use at once (made and
+    // not yet done and let go): making another waits until one is.
+    new_command_queue :: (device: Device, most := 64 -> queue: Command_Queue) [failed]
+
+    // A buffer of `bytes`, shared by the CPU and the GPU (its `contents`
+    // written in place).
+    new_buffer :: (device: Device, bytes: i64 -> buffer: Buffer) [failed]
+    contents :: (buffer: Buffer -> ^void)
+    length :: (buffer: Buffer -> i64)
+
+    // A 2D texture of one level, shared by the CPU and the GPU.
+    new_texture :: (device: Device, size: Wide.i32x2, format: Pixel_Format, usage: Texture_Usage -> texture: Texture) [failed]
+    // `bytes` (`row_bytes` a row) into a rectangle of it, `size` from `at`;
+    // and a rectangle of it into memory. (The GPU mustn't be using it.)
+    replace_region :: (texture: Texture, at: Wide.i32x2, size: Wide.i32x2, bytes: ^void, row_bytes: i64)
+    get_bytes :: (texture: Texture, into: ^void, row_bytes: i64, at: Wide.i32x2, size: Wide.i32x2)
+
+    new_sampler :: (device: Device, filter: Filter -> sampler: Sampler_State) [failed]
+
+    // A rain shader's pipeline: its code's stages compiled (`compile_error`,
+    // Metal's compiler's messages), its vertex's layout from its
+    // attributes, drawing into `format` as `blend` says.
+    new_pipeline :: (device: Device, code: Shader.Code, format: Pixel_Format, blend: Blend -> pipeline: Pipeline_State) [compile_error: string, failed: string]
+
+    command_buffer :: (queue: Command_Queue -> Command_Buffer)
+    commit :: (commands: Command_Buffer)
+    wait_until_completed :: (commands: Command_Buffer)
+    present_drawable :: (commands: Command_Buffer, drawable: Drawable)
+
+    // Where a command buffer is: committed, scheduled, completed (its GPU
+    // times there) or failed (MTLCommandBufferStatus's).
+    Status :: enum u64 #partial {
+        NOT_ENQUEUED :: 0
+        ENQUEUED :: 1
+        COMMITTED :: 2
+        SCHEDULED :: 3
+        COMPLETED :: 4
+        ERROR :: 5
+    }
+
+    status :: (commands: Command_Buffer -> Status)
+    // When the GPU began and finished a completed command buffer's work, in
+    // seconds (the host's clock, CACurrentMediaTime's): 0 for one with none.
+    gpu_start_time :: (commands: Command_Buffer -> f64)
+    gpu_end_time :: (commands: Command_Buffer -> f64)
+
+    // An encoder drawing into `target`, what's there kept (or, `clear`,
+    // cleared to `colour`, red, green, blue and alpha).
+    render_encoder :: (commands: Command_Buffer, target: Texture, clear := false, colour := [4] f64⟦0, 0, 0, 1⟧ -> Render_Encoder)
+    set_pipeline :: (encoder: Render_Encoder, pipeline: Pipeline_State)
+    set_vertex_buffer :: (encoder: Render_Encoder, buffer: Buffer, offset: i64, index: i64)
+    set_vertex_bytes :: (encoder: Render_Encoder, bytes: [] u8, index: i64)
+    set_fragment_buffer :: (encoder: Render_Encoder, buffer: Buffer, offset: i64, index: i64)
+    set_fragment_bytes :: (encoder: Render_Encoder, bytes: [] u8, index: i64)
+    set_fragment_texture :: (encoder: Render_Encoder, texture: Texture, index: i64)
+    set_fragment_sampler :: (encoder: Render_Encoder, sampler: Sampler_State, index: i64)
+    // A storage buffer at its `slot` for both stages, `count` elements of it
+    // (the count's in the buffer `COUNT_BUFFERS` past it): a
+    // `Shader.Storage(T)`'s, a `[] T` of that many.
+    set_storage :: (encoder: Render_Encoder, buffer: Buffer, count: i64, slot: i64)
+    set_scissor :: (encoder: Render_Encoder, at: Wide.i32x2, size: Wide.i32x2)
+    set_viewport :: (encoder: Render_Encoder, size: Wide.i32x2)
+    draw_triangles :: (encoder: Render_Encoder, first: i64, count: i64)
+    end_encoding :: (encoder: Render_Encoder)
+    end_encoding :: (encoder: Blit_Encoder)
+    end_encoding :: (encoder: Compute_Encoder)
+
+    blit_encoder :: (commands: Command_Buffer -> Blit_Encoder)
+    // A rectangle of `from`, `size` from `at`, into `to` at `to_at`.
+    copy_texture :: (encoder: Blit_Encoder, from: Texture, at: Wide.i32x2, size: Wide.i32x2, to: Texture, to_at: Wide.i32x2)
+
+    // A compute shader's pipeline (`code` a compute shader's, for .MSL):
+    // its stage compiled by Metal, its workgroup's size the code's.
+    new_compute_pipeline :: (device: Device, code: Shader.Code -> pipeline: Compute_Pipeline) [compile_error: string, failed: string]
+    compute_encoder :: (commands: Command_Buffer -> Compute_Encoder)
+    set_compute_pipeline :: (encoder: Compute_Encoder, pipeline: Compute_Pipeline)
+    set_compute_buffer :: (encoder: Compute_Encoder, buffer: Buffer, offset: i64, index: i64)
+    set_compute_bytes :: (encoder: Compute_Encoder, bytes: [] u8, index: i64)
+    set_compute_texture :: (encoder: Compute_Encoder, texture: Texture, index: i64)
+    set_compute_sampler :: (encoder: Compute_Encoder, sampler: Sampler_State, index: i64)
+    // A storage buffer at its `slot`, `count` elements of it (the count's in
+    // the buffer `COUNT_BUFFERS` past it): a `Shader.Storage(T)`'s, a `[] T`
+    // of that many.
+    set_compute_storage :: (encoder: Compute_Encoder, buffer: Buffer, count: i64, slot: i64)
+    // `groups` workgroups run, each of the `code`'s workgroup's size.
+    dispatch :: (encoder: Compute_Encoder, code: Shader.Code, groups: [3] i64)
+
+    // A layer of the device's drawables, BGRA8 (`setFramebufferOnly:` off, so
+    // they're copied into) and opaque (what's drawn covers it, so the window
+    // server needn't blend it), the caller's to `release`.
+    new_layer :: (device: Device -> layer: Layer)
+    // Its drawables' size in pixels, and whether presenting waits for the
+    // screen's refresh.
+    set_drawable_size :: (layer: Layer, size: Wide.i32x2)
+    set_vsync :: (layer: Layer, vsync: bool)
+
+    // A layer shown in a `view` (a Window's handle): put inside the layer the
+    // view hosts, that one's geometry flipped so its sublayers are placed
+    // from its top-left (as Draw_Software's is). The view keeps it.
+    show_layer :: (layer: Layer, view: Cocoa.Id)
+    // The view's size in the screen's pixels (two a point on a Retina screen).
+    view_pixels :: (view: Cocoa.Id -> Wide.i32x2)
+    // The layer made to cover the `view` (at once, not animated), at its
+    // screen's scale, its drawables `pixels` (`view_pixels`'s): after the
+    // view's made or resized.
+    fit_layer :: (layer: Layer, view: Cocoa.Id, pixels: Wide.i32x2)
+    // The next drawable (null if none comes in a second), and its texture.
+    next_drawable :: (layer: Layer -> Drawable)
+    texture_of :: (drawable: Drawable -> Texture)
+    texture_size :: (texture: Texture -> Wide.i32x2)
+
+    release :: (object: $T)
+}
+
+
+objc :: #system_library "libobjc.dylib"
+metal :: #system_library "Metal.framework"
+
+MTLCreateSystemDefaultDevice :: (-> Device) #foreign metal
+
+Id :: #alias Cocoa.Id
+Selector :: #alias Cocoa.Selector
+
+// MTLRegion, MTLOrigin and MTLSize, MTLScissorRect and MTLViewport.
+Region :: struct #c {
+    x : u64; y : u64; z: u64
+    width : u64; height : u64; depth: u64
+}
+
+Triple :: struct #c { a: u64; b: u64; c: u64 }
+Scissor :: struct #c { x: u64; y: u64; width: u64; height: u64 }
+Viewport :: struct #c { x: f64; y: f64; width: f64; height: f64; near: f64; far: f64 }
+
+// objc_msgSend as each method's C signature.
+send_u64_u64 :: (r: Id, m: Selector, a: u64, b: u64 -> Id) #foreign objc "objc_msgSend"
+send_u64_u64_u64 :: (r: Id, m: Selector, a: u64, b: u64, c: u64 -> Id) #foreign objc "objc_msgSend"
+send_u64_u64_u64_bool :: (r: Id, m: Selector, a: u64, b: u64, c: u64, d: bool -> Id) #foreign objc "objc_msgSend"
+send_id_u64 :: (r: Id, m: Selector, a: Id, b: u64 -> Id) #foreign objc "objc_msgSend"
+send_id_u64_u64 :: (r: Id, m: Selector, a: Id, b: u64, c: u64 -> Id) #foreign objc "objc_msgSend"
+send_id_id_pointer :: (r: Id, m: Selector, a: Id, b: Id, c: ^Id -> Id) #foreign objc "objc_msgSend"
+send_id_pointer :: (r: Id, m: Selector, a: Id, b: ^Id -> Id) #foreign objc "objc_msgSend"
+send_region_u64_pointer_u64 :: (r: Id, m: Selector, a: Region, b: u64, c: ^void, d: u64 -> Id) #foreign objc "objc_msgSend"
+send_pointer_u64_region_u64 :: (r: Id, m: Selector, a: ^void, b: u64, c: Region, d: u64 -> Id) #foreign objc "objc_msgSend"
+send_scissor :: (r: Id, m: Selector, a: Scissor -> Id) #foreign objc "objc_msgSend"
+send_triple_triple :: (r: Id, m: Selector, a: Triple, b: Triple -> Id) #foreign objc "objc_msgSend"
+send_viewport :: (r: Id, m: Selector, a: Viewport -> Id) #foreign objc "objc_msgSend"
+send_copy_texture :: (r: Id, m: Selector, from: Id, slice: u64, level: u64, origin: Triple, size: Triple, to: Id, to_slice: u64, to_level: u64, to_origin: Triple -> Id) #foreign objc "objc_msgSend"
+
+create_device :: (-> device: Device) [unsupported] {
+    device = MTLCreateSystemDefaultDevice()
+    if device == null then fail: unsupported
+}
+
+device_name :: (device: Device -> string) {
+    return Cocoa.text_of(Cocoa.send(Id'device, Cocoa.selector("name")))
+}
+
+new_command_queue :: (device: Device, most := 64 -> queue: Command_Queue) [failed] {
+    queue = Command_Queue'Cocoa.send_i64(Id'device, Cocoa.selector("newCommandQueueWithMaxCommandBufferCount:"), most)
+    if queue == null then fail: failed
+}
+
+new_buffer :: (device: Device, bytes: i64 -> buffer: Buffer) [failed] {
+    // (MTLResourceStorageModeShared, 0)
+    buffer = Buffer'send_u64_u64(Id'device, Cocoa.selector("newBufferWithLength:options:"), u64'bytes, 0)
+    if buffer == null then fail: failed
+}
+
+contents :: (buffer: Buffer -> ^void) { return ^void'Cocoa.send(Id'buffer, Cocoa.selector("contents")) }
+length :: (buffer: Buffer -> i64) { return i64'Cocoa.u64_of(Id'buffer, Cocoa.selector("length")) }
+
+new_texture :: (device: Device, size: Wide.i32x2, format: Pixel_Format, usage: Texture_Usage -> texture: Texture) [failed] {
+    texture = null
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    descriptor := send_u64_u64_u64_bool(Cocoa.class_named("MTLTextureDescriptor"), Cocoa.selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), u64'format, u64'size[0], u64'size[1], false)
+    if descriptor == null then fail: failed
+
+    _ := Cocoa.send_i64(descriptor, Cocoa.selector("setUsage:"), i64'u64'usage)
+    _ := Cocoa.send_i64(descriptor, Cocoa.selector("setStorageMode:"), 0) // (MTLStorageModeShared)
+    texture = Texture'Cocoa.send_id(Id'device, Cocoa.selector("newTextureWithDescriptor:"), descriptor)
+    if texture == null then fail: failed
+}
+
+replace_region :: (texture: Texture, at: Wide.i32x2, size: Wide.i32x2, bytes: ^void, row_bytes: i64) {
+    region := Region⟨u64'at[0], u64'at[1], 0, u64'size[0], u64'size[1], 1⟩
+    _ := send_region_u64_pointer_u64(Id'texture, Cocoa.selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), region, 0, bytes, u64'row_bytes)
+}
+
+get_bytes :: (texture: Texture, into: ^void, row_bytes: i64, at: Wide.i32x2, size: Wide.i32x2) {
+    region := Region⟨u64'at[0], u64'at[1], 0, u64'size[0], u64'size[1], 1⟩
+    _ := send_pointer_u64_region_u64(Id'texture, Cocoa.selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), into, u64'row_bytes, region, 0)
+}
+
+new_sampler :: (device: Device, filter: Filter -> sampler: Sampler_State) [failed] {
+    descriptor := Cocoa.send(Cocoa.send(Cocoa.class_named("MTLSamplerDescriptor"), Cocoa.selector("alloc")), Cocoa.selector("init"))
+    if descriptor == null then fail: failed
+
+    defer Cocoa.release(descriptor)
+    _ := Cocoa.send_i64(descriptor, Cocoa.selector("setMinFilter:"), i64'u64'filter)
+    _ := Cocoa.send_i64(descriptor, Cocoa.selector("setMagFilter:"), i64'u64'filter)
+
+    // (clamped to the edge, MTLSamplerAddressModeClampToEdge, each way)
+    _ := Cocoa.send_i64(descriptor, Cocoa.selector("setSAddressMode:"), 0)
+    _ := Cocoa.send_i64(descriptor, Cocoa.selector("setTAddressMode:"), 0)
+    sampler = Sampler_State'Cocoa.send_id(Id'device, Cocoa.selector("newSamplerStateWithDescriptor:"), descriptor)
+    if sampler == null then fail: failed
+}
+
+// MTLVertexFormat of each of Shader's formats.
+vertex_format :: (format: Shader.Format -> u64) {
+    return if format is {
+        case .F32: 28; case .F32X2: 29; case .F32X3: 30; case .F32X4: 31
+        case .I32: 32; case .I32X2: 33; case .I32X3: 34; case .I32X4: 35
+        case .U32: 36; case .U32X2: 37; case .U32X3: 38; case .U32X4: 39
+        case .I16: 50; case .I16X2: 16; case .I16X4: 18
+        case .U16: 49; case .U16X2: 13; case .U16X4: 15
+        case .I8: 46; case .I8X2: 4; case .I8X4: 6
+        case .U8: 45; case .U8X2: 1; case .U8X4: 3
+    }
+}
+
+MATH_MODE_SAFE :: 0 // MTLMathModeSafe
+MATH_MODE_RELAXED :: 1 // MTLMathModeRelaxed
+MATH_FUNCTIONS_FAST :: 0 // MTLMathFloatingPointFunctionsFast
+
+// Whether the `object` answers the `message` (one a later macOS added).
+responds :: (object: Id, message: string -> bool) {
+    answer := Cocoa.send_id(object, Cocoa.selector("respondsToSelector:"), Id'Cocoa.selector(message))
+    return u64'answer & 0xFF != 0
+}
+
+// A stage's text compiled, and its function rain_main: with fast maths off
+// (IEEE's, nothing reordered or fused) where its code is `exact`.
+stage_function :: (device: Device, text: string, exact: bool -> function: Id) [compile_error: string] {
+    function = null
+    source := Cocoa.string_object(text)
+    defer Cocoa.release(source)
+
+    // (relaxed math where Metal can say so, macOS 15 on: arithmetic
+    // reordered and fused, and the GPU's fast sin, pow and exp, as GLSL's,
+    // HLSL's and SPIR-V's drivers do (MoltenVK's fast math too), but with
+    // infinities and NaNs kept as IEEE's are. Strict IEEE arithmetic and
+    // Metal's precise functions take a shader full of them several times as
+    // long: Raza's table's shaders, 16 ms a frame against 2. Before macOS 15,
+    // fast math off: IEEE's. A shader with an #exact procedure in it,
+    // Shader.Code's exact, has IEEE's arithmetic always (safe maths, its
+    // functions still the fast ones), as Metal has no way to keep one
+    // procedure's alone as written)
+    options := Cocoa.send(Cocoa.send(Cocoa.class_named("MTLCompileOptions"), Cocoa.selector("alloc")), Cocoa.selector("init"))
+    defer Cocoa.release(options)
+    _ := Cocoa.send_bool(options, Cocoa.selector("setFastMathEnabled:"), false)
+    if responds(options, "setMathFloatingPointFunctions:") {
+        _ := Cocoa.send_i64(options, Cocoa.selector("setMathMode:"), if exact then MATH_MODE_SAFE else MATH_MODE_RELAXED)
+        _ := Cocoa.send_i64(options, Cocoa.selector("setMathFloatingPointFunctions:"), MATH_FUNCTIONS_FAST)
+    }
+
+    *error: Id = null
+    library := send_id_id_pointer(Id'device, Cocoa.selector("newLibraryWithSource:options:error:"), source, options, ^error)
+    if library == null {
+        fail: compile_error = Cocoa.text_of(Cocoa.send(error, Cocoa.selector("localizedDescription")))
+    }
+
+    defer Cocoa.release(library)
+    name := Cocoa.string_object("rain_main")
+    defer Cocoa.release(name)
+    function = Cocoa.send_id(library, Cocoa.selector("newFunctionWithName:"), name)
+    if function == null then fail: compile_error = "the shader's stage has no rain_main"
+}
+
+new_pipeline :: (device: Device, code: Shader.Code, format: Pixel_Format, blend: Blend -> pipeline: Pipeline_State) [compile_error: string, failed: string] {
+    pipeline = null
+    if code.target != .MSL then fail: failed = "the shader's code is for .«code.target», not .MSL"
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    *vertex: Id = null
+    if vertex_made := stage_function(device, code.vertex, code.exact) is compile_error
+        fail: compile_error
+
+    vertex = vertex_made
+    defer Cocoa.release(vertex)
+    *fragment: Id = null
+    if fragment_made := stage_function(device, code.fragment, code.exact) is compile_error
+        fail: compile_error
+
+    fragment = fragment_made
+    defer Cocoa.release(fragment)
+    descriptor := Cocoa.send(Cocoa.send(Cocoa.class_named("MTLRenderPipelineDescriptor"), Cocoa.selector("alloc")), Cocoa.selector("init"))
+    if descriptor == null then fail: failed = "no pipeline descriptor"
+
+    defer Cocoa.release(descriptor)
+    _ := Cocoa.send_id(descriptor, Cocoa.selector("setVertexFunction:"), vertex)
+    _ := Cocoa.send_id(descriptor, Cocoa.selector("setFragmentFunction:"), fragment)
+
+    // the vertex's layout: each attribute from the buffer at VERTEX_BUFFER
+    layout := Cocoa.send(Cocoa.class_named("MTLVertexDescriptor"), Cocoa.selector("vertexDescriptor"))
+    attributes := Cocoa.send(layout, Cocoa.selector("attributes"))
+    for k: 0 < code.attribute_count {
+        a := code.attributes[k]
+        attribute := Cocoa.send_i64(attributes, Cocoa.selector("objectAtIndexedSubscript:"), i64'a.location)
+        _ := Cocoa.send_i64(attribute, Cocoa.selector("setFormat:"), i64'vertex_format(a.format))
+        _ := Cocoa.send_i64(attribute, Cocoa.selector("setOffset:"), a.offset)
+        _ := Cocoa.send_i64(attribute, Cocoa.selector("setBufferIndex:"), VERTEX_BUFFER)
+    }
+
+    if code.attribute_count > 0 {
+        buffer_layout := Cocoa.send_i64(Cocoa.send(layout, Cocoa.selector("layouts")), Cocoa.selector("objectAtIndexedSubscript:"), VERTEX_BUFFER)
+        _ := Cocoa.send_i64(buffer_layout, Cocoa.selector("setStride:"), code.stride)
+        _ := Cocoa.send_i64(buffer_layout, Cocoa.selector("setStepFunction:"), 1) // (MTLVertexStepFunctionPerVertex)
+        _ := Cocoa.send_id(descriptor, Cocoa.selector("setVertexDescriptor:"), layout)
+    }
+
+    target := Cocoa.send_i64(Cocoa.send(descriptor, Cocoa.selector("colorAttachments")), Cocoa.selector("objectAtIndexedSubscript:"), 0)
+    _ := Cocoa.send_i64(target, Cocoa.selector("setPixelFormat:"), i64'u64'format)
+    if blend == .PREMULTIPLIED_OVER {
+        // (MTLBlendFactorOne 1, OneMinusSourceAlpha 5, Zero 0;
+        // MTLBlendOperationAdd 0)
+        _ := Cocoa.send_bool(target, Cocoa.selector("setBlendingEnabled:"), true)
+        _ := Cocoa.send_i64(target, Cocoa.selector("setSourceRGBBlendFactor:"), 1)
+        _ := Cocoa.send_i64(target, Cocoa.selector("setDestinationRGBBlendFactor:"), 5)
+        _ := Cocoa.send_i64(target, Cocoa.selector("setSourceAlphaBlendFactor:"), 0)
+        _ := Cocoa.send_i64(target, Cocoa.selector("setDestinationAlphaBlendFactor:"), 1)
+    }
+
+    *error: Id = null
+    pipeline = Pipeline_State'send_id_pointer(Id'device, Cocoa.selector("newRenderPipelineStateWithDescriptor:error:"), descriptor, ^error)
+    if pipeline == null then fail: failed = Cocoa.text_of(Cocoa.send(error, Cocoa.selector("localizedDescription")))
+}
+
+command_buffer :: (queue: Command_Queue -> Command_Buffer) { return Command_Buffer'Cocoa.send(Id'queue, Cocoa.selector("commandBuffer")) }
+commit :: (commands: Command_Buffer) { _ := Cocoa.send(Id'commands, Cocoa.selector("commit")) }
+wait_until_completed :: (commands: Command_Buffer) { _ := Cocoa.send(Id'commands, Cocoa.selector("waitUntilCompleted")) }
+present_drawable :: (commands: Command_Buffer, drawable: Drawable) { _ := Cocoa.send_id(Id'commands, Cocoa.selector("presentDrawable:"), Id'drawable) }
+status :: (commands: Command_Buffer -> Status) { return Status'Cocoa.u64_of(Id'commands, Cocoa.selector("status")) }
+gpu_start_time :: (commands: Command_Buffer -> f64) { return Cocoa.f64_of(Id'commands, Cocoa.selector("GPUStartTime")) }
+gpu_end_time :: (commands: Command_Buffer -> f64) { return Cocoa.f64_of(Id'commands, Cocoa.selector("GPUEndTime")) }
+
+render_encoder :: (commands: Command_Buffer, target: Texture, clear := false, colour := [4] f64⟦0, 0, 0, 1⟧ -> Render_Encoder) {
+    pass := Cocoa.send(Cocoa.class_named("MTLRenderPassDescriptor"), Cocoa.selector("renderPassDescriptor"))
+    attachment := Cocoa.send_i64(Cocoa.send(pass, Cocoa.selector("colorAttachments")), Cocoa.selector("objectAtIndexedSubscript:"), 0)
+    _ := Cocoa.send_id(attachment, Cocoa.selector("setTexture:"), Id'target)
+
+    // (MTLLoadActionLoad 1, Clear 2; MTLStoreActionStore 1)
+    load: i64 = if clear then 2 else 1
+    _ := Cocoa.send_i64(attachment, Cocoa.selector("setLoadAction:"), load)
+    _ := Cocoa.send_i64(attachment, Cocoa.selector("setStoreAction:"), 1)
+    if clear then _ := Cocoa.send_f64_f64_f64_f64(attachment, Cocoa.selector("setClearColor:"), colour[0], colour[1], colour[2], colour[3])
+
+    return Render_Encoder'Cocoa.send_id(Id'commands, Cocoa.selector("renderCommandEncoderWithDescriptor:"), pass)
+}
+
+set_pipeline :: (encoder: Render_Encoder, pipeline: Pipeline_State) { _ := Cocoa.send_id(Id'encoder, Cocoa.selector("setRenderPipelineState:"), Id'pipeline) }
+
+set_vertex_buffer :: (encoder: Render_Encoder, buffer: Buffer, offset: i64, index: i64) {
+    _ := send_id_u64_u64(Id'encoder, Cocoa.selector("setVertexBuffer:offset:atIndex:"), Id'buffer, u64'offset, u64'index)
+}
+
+set_vertex_bytes :: (encoder: Render_Encoder, bytes: [] u8, index: i64) {
+    _ := Cocoa.send_pointer_u64_u64(Id'encoder, Cocoa.selector("setVertexBytes:length:atIndex:"), ^void'bytes.data, u64'bytes.count, u64'index)
+}
+
+set_fragment_buffer :: (encoder: Render_Encoder, buffer: Buffer, offset: i64, index: i64) {
+    _ := send_id_u64_u64(Id'encoder, Cocoa.selector("setFragmentBuffer:offset:atIndex:"), Id'buffer, u64'offset, u64'index)
+}
+
+set_fragment_bytes :: (encoder: Render_Encoder, bytes: [] u8, index: i64) {
+    _ := Cocoa.send_pointer_u64_u64(Id'encoder, Cocoa.selector("setFragmentBytes:length:atIndex:"), ^void'bytes.data, u64'bytes.count, u64'index)
+}
+
+set_fragment_texture :: (encoder: Render_Encoder, texture: Texture, index: i64) {
+    _ := send_id_u64(Id'encoder, Cocoa.selector("setFragmentTexture:atIndex:"), Id'texture, u64'index)
+}
+
+set_fragment_sampler :: (encoder: Render_Encoder, sampler: Sampler_State, index: i64) {
+    _ := send_id_u64(Id'encoder, Cocoa.selector("setFragmentSamplerState:atIndex:"), Id'sampler, u64'index)
+}
+
+set_scissor :: (encoder: Render_Encoder, at: Wide.i32x2, size: Wide.i32x2) {
+    _ := send_scissor(Id'encoder, Cocoa.selector("setScissorRect:"), ⟨u64'at[0], u64'at[1], u64'size[0], u64'size[1]⟩)
+}
+
+set_viewport :: (encoder: Render_Encoder, size: Wide.i32x2) {
+    _ := send_viewport(Id'encoder, Cocoa.selector("setViewport:"), ⟨0, 0, f64'size[0], f64'size[1], 0, 1⟩)
+}
+
+draw_triangles :: (encoder: Render_Encoder, first: i64, count: i64) {
+    // (MTLPrimitiveTypeTriangle, 3)
+    _ := send_u64_u64_u64(Id'encoder, Cocoa.selector("drawPrimitives:vertexStart:vertexCount:"), 3, u64'first, u64'count)
+}
+
+end_encoding :: (encoder: Render_Encoder) { _ := Cocoa.send(Id'encoder, Cocoa.selector("endEncoding")) }
+end_encoding :: (encoder: Blit_Encoder) { _ := Cocoa.send(Id'encoder, Cocoa.selector("endEncoding")) }
+end_encoding :: (encoder: Compute_Encoder) { _ := Cocoa.send(Id'encoder, Cocoa.selector("endEncoding")) }
+
+new_compute_pipeline :: (device: Device, code: Shader.Code -> pipeline: Compute_Pipeline) [compile_error: string, failed: string] {
+    pipeline = null
+    if code.target != .MSL then fail: failed = "the shader's code is for .«code.target», not .MSL"
+    if code.compute == "" then fail: failed = "the shader '«code.name»' isn't a compute shader"
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    *function: Id = null
+    if made := stage_function(device, code.compute, code.exact) is compile_error
+        fail: compile_error
+
+    function = made
+    defer Cocoa.release(function)
+    *error: Id = null
+    pipeline = Compute_Pipeline'send_id_pointer(Id'device, Cocoa.selector("newComputePipelineStateWithFunction:error:"), function, ^error)
+    if pipeline == null then fail: failed = Cocoa.text_of(Cocoa.send(error, Cocoa.selector("localizedDescription")))
+}
+
+compute_encoder :: (commands: Command_Buffer -> Compute_Encoder) {
+    return Compute_Encoder'Cocoa.send(Id'commands, Cocoa.selector("computeCommandEncoder"))
+}
+
+set_compute_pipeline :: (encoder: Compute_Encoder, pipeline: Compute_Pipeline) {
+    _ := Cocoa.send_id(Id'encoder, Cocoa.selector("setComputePipelineState:"), Id'pipeline)
+}
+
+set_compute_buffer :: (encoder: Compute_Encoder, buffer: Buffer, offset: i64, index: i64) {
+    _ := send_id_u64_u64(Id'encoder, Cocoa.selector("setBuffer:offset:atIndex:"), Id'buffer, u64'offset, u64'index)
+}
+
+set_compute_bytes :: (encoder: Compute_Encoder, bytes: [] u8, index: i64) {
+    _ := Cocoa.send_pointer_u64_u64(Id'encoder, Cocoa.selector("setBytes:length:atIndex:"), ^void'bytes.data, u64'bytes.count, u64'index)
+}
+
+set_compute_texture :: (encoder: Compute_Encoder, texture: Texture, index: i64) {
+    _ := send_id_u64(Id'encoder, Cocoa.selector("setTexture:atIndex:"), Id'texture, u64'index)
+}
+
+set_compute_sampler :: (encoder: Compute_Encoder, sampler: Sampler_State, index: i64) {
+    _ := send_id_u64(Id'encoder, Cocoa.selector("setSamplerState:atIndex:"), Id'sampler, u64'index)
+}
+
+set_storage :: (encoder: Render_Encoder, buffer: Buffer, count: i64, slot: i64) {
+    *n := u32'count
+    counted := view_from(^u8'^n, 4)
+    set_vertex_buffer(encoder, buffer, 0, slot)
+    set_fragment_buffer(encoder, buffer, 0, slot)
+    set_vertex_bytes(encoder, counted, COUNT_BUFFERS + slot)
+    set_fragment_bytes(encoder, counted, COUNT_BUFFERS + slot)
+}
+
+set_compute_storage :: (encoder: Compute_Encoder, buffer: Buffer, count: i64, slot: i64) {
+    *n := u32'count
+    set_compute_buffer(encoder, buffer, 0, slot)
+    set_compute_bytes(encoder, view_from(^u8'^n, 4), COUNT_BUFFERS + slot)
+}
+
+dispatch :: (encoder: Compute_Encoder, code: Shader.Code, groups: [3] i64) {
+    _ := send_triple_triple(Id'encoder, Cocoa.selector("dispatchThreadgroups:threadsPerThreadgroup:"), ⟨u64'groups[0], u64'groups[1], u64'groups[2]⟩, ⟨u64'code.workgroup[0], u64'code.workgroup[1], u64'code.workgroup[2]⟩)
+}
+
+blit_encoder :: (commands: Command_Buffer -> Blit_Encoder) { return Blit_Encoder'Cocoa.send(Id'commands, Cocoa.selector("blitCommandEncoder")) }
+
+copy_texture :: (encoder: Blit_Encoder, from: Texture, at: Wide.i32x2, size: Wide.i32x2, to: Texture, to_at: Wide.i32x2) {
+    _ := send_copy_texture(Id'encoder, Cocoa.selector("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"), Id'from, 0, 0, ⟨u64'at[0], u64'at[1], 0⟩, ⟨u64'size[0], u64'size[1], 1⟩, Id'to, 0, 0, ⟨u64'to_at[0], u64'to_at[1], 0⟩)
+}
+
+new_layer :: (device: Device -> layer: Layer) {
+    layer = Layer'Cocoa.send(Cocoa.send(Cocoa.class_named("CAMetalLayer"), Cocoa.selector("alloc")), Cocoa.selector("init"))
+    if layer == null then return
+
+    _ := Cocoa.send_id(Id'layer, Cocoa.selector("setDevice:"), Id'device)
+    _ := Cocoa.send_i64(Id'layer, Cocoa.selector("setPixelFormat:"), i64'u64'Pixel_Format.BGRA8_UNORM)
+    _ := Cocoa.send_bool(Id'layer, Cocoa.selector("setFramebufferOnly:"), false)
+    _ := Cocoa.send_bool(Id'layer, Cocoa.selector("setOpaque:"), true)
+}
+
+set_drawable_size :: (layer: Layer, size: Wide.i32x2) {
+    _ := Cocoa.send_size(Id'layer, Cocoa.selector("setDrawableSize:"), ⟨f64'size[0], f64'size[1]⟩)
+}
+
+set_vsync :: (layer: Layer, vsync: bool) { _ := Cocoa.send_bool(Id'layer, Cocoa.selector("setDisplaySyncEnabled:"), vsync) }
+
+show_layer :: (layer: Layer, view: Id) {
+    host := Cocoa.send(view, Cocoa.selector("layer"))
+    if host == null then return
+
+    _ := Cocoa.send_bool(host, Cocoa.selector("setGeometryFlipped:"), true)
+    _ := Cocoa.send_id(host, Cocoa.selector("addSublayer:"), Id'layer)
+}
+
+view_pixels :: (view: Id -> Wide.i32x2) {
+    bounds := Cocoa.rect_of(view, Cocoa.selector("bounds"))
+    backing := Cocoa.rect_of_rect(view, Cocoa.selector("convertRectToBacking:"), bounds)
+
+    return ⟨i32'backing.size.width, i32'backing.size.height⟩
+}
+
+fit_layer :: (layer: Layer, view: Id, pixels: Wide.i32x2) {
+    bounds := Cocoa.rect_of(view, Cocoa.selector("bounds"))
+    window := Cocoa.send(view, Cocoa.selector("window"))
+    scale := if window != null then Cocoa.f64_of(window, Cocoa.selector("backingScaleFactor")) else 1.0
+    transaction := Cocoa.class_named("CATransaction")
+    _ := Cocoa.send(transaction, Cocoa.selector("begin"))
+    _ := Cocoa.send_bool(transaction, Cocoa.selector("setDisableActions:"), true)
+    _ := Cocoa.send_rect(Id'layer, Cocoa.selector("setFrame:"), ⟨⟨0, 0⟩, bounds.size⟩)
+    _ := Cocoa.send_f64(Id'layer, Cocoa.selector("setContentsScale:"), scale)
+    _ := Cocoa.send(transaction, Cocoa.selector("commit"))
+    set_drawable_size(layer, pixels)
+}
+
+next_drawable :: (layer: Layer -> Drawable) { return Drawable'Cocoa.send(Id'layer, Cocoa.selector("nextDrawable")) }
+texture_of :: (drawable: Drawable -> Texture) { return Texture'Cocoa.send(Id'drawable, Cocoa.selector("texture")) }
+
+texture_size :: (texture: Texture -> Wide.i32x2) {
+    return ⟨i32'Cocoa.u64_of(Id'texture, Cocoa.selector("width")), i32'Cocoa.u64_of(Id'texture, Cocoa.selector("height"))⟩
+}
+
+release :: (object: $T) { Cocoa.release(Id'object) }

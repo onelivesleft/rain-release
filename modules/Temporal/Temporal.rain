@@ -1,0 +1,395 @@
+// Reconstruct a stable display grid from jittered low-resolution samples.
+// All images are row-major, rows from the top (pixels from the top left, y
+// down, as Draw's canvases and Scene_GPU's are). Use two display-sized
+// buffers and swap them after a successful resolve. Reset on a camera cut.
+//
+// Motion vectors are the engine's one convention, this module's, as
+// Unreal's velocity is: a buffer of one Vector4(f32) a pixel of the image
+// that wrote it (the render's), rows from the top; a pixel's xy its
+// surface's place last frame less its place this frame, unjittered, as a
+// fraction of the screen (0.5 is half its width or height), x right and y
+// down; z a reactive mask (1 discards history); w its linear depth last
+// frame less its linear depth now (so a surface the camera moves toward,
+// or turns past, is still known as the same one: 0 for the sky, and for
+// what doesn't know). Each reader multiplies xy by its own size: this
+// resolve by the display's, Global_Illumination and Stochastic_Lighting by
+// the render's.
+
+
+Temporal :: module {
+    #import Math
+    #import Render_Graph
+    #import Shader
+
+    ////////////////////////////////
+    // Jitter
+
+    // Source dimensions and display dimensions in pixels. Offset is the
+    // current projection jitter in source pixels, as `project` moves the
+    // image: x right and y up, clip space's. History is the maximum reuse
+    // fraction (zero resets). Tolerance is how far last frame's depth where
+    // a pixel was may be from its depth now plus its motion's change (w) and
+    // still be its surface: a fraction of the depth (of a metre, nearer than
+    // one).
+    Frame :: struct {
+        width: i32
+        height: i32
+        display_width: i32
+        display_height: i32
+        offset: Math.Vector2(f32)
+        history: f32 = 0.9
+        tolerance: f32 = 0.05
+    }
+
+    // Centred Halton (2,3) offset for frame zero onwards.
+    jitter :: (frame: u32 -> Math.Vector2(f32)) #pure
+
+    // Translate clip X and Y by the offset scaled by W. Works with
+    // perspective and orthographic projections. Rejects invalid sizes.
+    project :: (projection: Math.Matrix4(f32), frame: Frame -> Math.Matrix4(f32)) [bad_frame] #pure
+
+    ////////////////////////////////
+    // Resolving
+
+    // The four Catmull-Rom tap weights at a fraction between the inner pair,
+    // the taps from one before the pair to one after it.
+    weights :: (fraction: f32 -> [4] f32) #pure
+
+    // The resolve pass's pipeline, made once for the graph's backend (the
+    // same shader runs on the software backend); destroyed by
+    // `Render_Graph.destroy_pipeline`, or by the `with` form as its block
+    // ends.
+    create_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+
+    // Add a TAA or upscaling pass. Source and motion each hold one f32x4
+    // per input pixel. Source is linear RGB and increasing depth. Motion
+    // is this module's motion vectors (above). Previous and result hold
+    // display-sized RGB and depth, even on reset (the depth to 1 part in
+    // 16384: its last bits say how many frames the pixel's of). Fails with
+    // `bad_frame` for invalid frame settings, and `aliased` if the result is
+    // one of the inputs.
+    add_pass :: (graph: *Render_Graph.Graph, pipeline: Render_Graph.Pipeline, frame: Frame, source: Render_Graph.Buffer_Handle, motion: Render_Graph.Buffer_Handle, previous: Render_Graph.Buffer_Handle, result: Render_Graph.Buffer_Handle) [bad_frame, aliased]
+
+    ////////////////////////////////
+    // Reading motion vectors in a shader
+
+    // The place in a motion buffer (the motion vectors, rows from the top)
+    // of the pixel (x, y) of an image `width` across.
+    motion_index :: (x: u32, y: u32, width: u32 -> u32) #pure
+
+    // Where the pixel (x, y)'s surface was last frame, in pixels from the
+    // top left (y down) of an image `width` by `height` (the reader's: the
+    // render's, for Global_Illumination and Stochastic_Lighting): its centre
+    // plus its `motion` (a fraction of the screen) times that size. A
+    // shader's stage's.
+    previous_place :: (motion: Shader.Storage(Math.Vector4(f32)), x: u32, y: u32, width: u32, height: u32 -> Math.Vector2(f32))
+
+    // Last frame's value at `at` (in pixels from the top left) of `history`,
+    // an image whose w is each pixel's linear depth (0 where it holds
+    // nothing): bilinear between the four pixels about it, leaving out those
+    // off the image, holding nothing, or of another surface (a depth more
+    // than `tolerance` of `depth` from it), and valid where any is left.
+    // Where `at` comes from: previous_place. A shader's stage's.
+    history_at :: (history: Shader.Texture_2D(f32), at: Math.Vector2(f32), depth: f32, width: i32, height: i32, tolerance: f32 = 0.1 -> colour: Math.Vector3(f32), valid: bool)
+}
+
+
+V2 :: #alias Math.Vector2(f32)
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+M4 :: #alias Math.Matrix4(f32)
+
+////////////////////////////////
+// Jitter
+
+jitter :: (frame: u32 -> V2) #pure {
+    index := u32''(u64'frame + 1)
+    return ⟨Math.radical_inverse(index, 2) - 0.5, Math.radical_inverse(index, 3) - 0.5⟩
+}
+
+// Whether a frame's settings are ones the resolve can use.
+usable :: (f: Frame -> bool) #pure {
+    return f.width > 0 and f.height > 0 and f.display_width >= f.width and f.display_height >= f.height and f.display_width <= 32768 and f.display_height <= 32768 and Math.abs(f.offset.x) <= 0.5 and Math.abs(f.offset.y) <= 0.5 and f.history >= 0 and f.history <= 1 and f.tolerance >= 0 and Math.is_finite(f.tolerance)
+}
+
+project :: (projection: M4, frame: Frame -> M4) [bad_frame] #pure {
+    if !usable(frame) then fail: bad_frame
+
+    size := V2⟨f32'frame.width, f32'frame.height⟩
+    *m := projection
+    for *column: m.columns { column.xy += 2 * frame.offset * column.w / size }
+
+    return m
+}
+
+////////////////////////////////
+// Resolving
+
+weights :: (fraction: f32 -> [4] f32) #pure {
+    t := fraction
+    s := 1 - t
+
+    return ⟦-0.5 * t * s * s, 1 - t * t * (2.5 - 1.5 * t), 1 - s * s * (2.5 - 1.5 * s), -0.5 * s * t * t⟧
+}
+
+// RGB to YCoCg and back, where the neighbourhood's bounds are taken.
+ycocg :: (rgb: V3 -> V3) #pure {
+    co := (rgb.x - rgb.z) * 0.5
+    cg := (rgb.y - (rgb.x + rgb.z) * 0.5) * 0.5
+
+    return ⟨rgb.y - cg, co, cg⟩
+}
+
+rgb_of :: (ycc: V3 -> V3) #pure {
+    return ⟨ycc.x + ycc.y - ycc.z, ycc.x + ycc.z, ycc.x - ycc.y - ycc.z⟩
+}
+
+// The index of the pixel at x, y of an image, clamped to its edges.
+address :: (x: i32, y: i32, width: i32, height: i32 -> i32) #pure {
+    return Math.clamp(y, 0, height - 1) * width + Math.clamp(x, 0, width - 1)
+}
+
+// A pixel's depth as its history keeps it, with how many frames it's of (1 to
+// 31) in the last of its bits: to 1 part in 16384 the depth as it is, so
+// whatever reads the history's depth needs know nothing of it.
+with_frames :: (depth: f32, frames: f32 -> f32) #pure {
+    if depth <= 0 then return depth
+
+    whole := Math.pow(f32'2, Math.floor(Math.log2(depth)))
+
+    return (Math.floor(depth / whole * 16384) + Math.clamp(frames, 1, 31) / 32) / 16384 * whole
+}
+
+// How many frames a kept depth says (one kept by something else, with none:
+// as many as there can be).
+frames_of :: (kept: f32 -> f32) #pure {
+    if kept <= 0 then return 31
+
+    whole := Math.pow(f32'2, Math.floor(Math.log2(kept)))
+    frames := Math.floor(Math.fract(kept / whole * 16384) * 32 + 0.5)
+    if frames < 1 then return 31
+
+    return Math.min(frames, 31)
+}
+
+// How much of a frame's share of the history a sample has, `d` display
+// pixels from the pixel's centre: a Gaussian about a pixel across, so over
+// the jitter's frames the history comes to what the pixel covers (its edges
+// smooth), not to the last sample near it.
+sample_weight :: (d: V2 -> f32) #pure {
+    return Math.exp(-3 * Math.dot(d, d))
+}
+
+// Resolve one pixel. Gather colour bounds, variance, current bilinear
+// reconstruction and the closest surface motion from the same 3x3 taps,
+// and the share of each that falls on the pixel itself.
+resolve :: (settings: Shader.Uniforms(Frame), source: Shader.Storage(V4), motion: Shader.Storage(V4), previous: Shader.Storage(V4), result: *Shader.Storage(V4)) {
+    x := i32'Shader.global_id().x
+    y := i32'Shader.global_id().y
+    w := settings.display_width
+    h := settings.display_height
+    if x >= w or y >= h
+        return
+
+    at := y * w + x
+    pixel := V2⟨f32'x, f32'y⟩
+    display := V2⟨f32'w, f32'h⟩
+    scale := V2⟨f32'settings.width / f32'w, f32'settings.height / f32'h⟩
+
+    // The source's place of the pixel's centre: a sample sees what's the
+    // jitter back from it (the jitter's y is up, the rows' down).
+    pos := (pixel + 0.5) * scale + V2⟨settings.offset.x, -settings.offset.y⟩ - 0.5
+    cx := i32'Math.floor(pos.x + 0.5)
+    cy := i32'Math.floor(pos.y + 0.5)
+    centre := address(cx, cy, settings.width, settings.height)
+    depth := source[centre].w
+    *closest := centre
+    *nearest := depth
+    *low := ycocg(source[centre].rgb)
+    *high := low
+    *sum := V3⟨0, 0, 0⟩
+    *squares := sum
+    *current := sum
+    *own := sum
+    *nearness: f32 = 0
+    for j: 0 < 3 {
+        for i: 0 < 3 {
+            sx := cx + i32'i - 1
+            sy := cy + i32'j - 1
+            index := address(sx, sy, settings.width, settings.height)
+            tap := source[index]
+            if tap.w < nearest { nearest = tap.w; closest = index }
+            c := ycocg(tap.rgb)
+            low = Math.min(low, c)
+            high = Math.max(high, c)
+            sum = sum + c
+            squares = squares + c * c
+            away := V2⟨f32'sx, f32'sy⟩ - pos
+            tent := Math.max(1 - Math.abs(away), 0)
+            current = current + c * (tent.x * tent.y)
+            on := sample_weight(away / scale)
+            own = own + c * on
+            nearness += on
+        }
+    }
+
+    mean := sum / 9
+    sigma := Math.sqrt(Math.max(squares / 9 - mean * mean, 0))
+
+    // Preserve current high frequencies on upscale, constrained by the
+    // neighbourhood to avoid ringing beyond the local signal.
+    detail := current - mean
+    sharp := (1 - scale.x * scale.y) * 0.25
+    fresh := Math.clamp(current + detail * sharp, low, high)
+    velocity := motion[closest]
+    moved := velocity.xy * display
+    old := pixel + moved
+    mask := Math.max(velocity.z, motion[centre].z)
+    if settings.history <= 0 or mask >= 1 or old.x < 0 or old.y < 0 or old.x > f32'(w - 1) or old.y > f32'(h - 1) {
+        result[at] = V4⟨Math.max(rgb_of(fresh), 0), with_frames(depth, 1)⟩
+        return
+    }
+
+    // Last frame's surface there is one of those about the pixel now where
+    // its depth is one of theirs then (its depth now, plus how its depth
+    // changed), within the tolerance's share of it. Not the pixel's own
+    // alone: at a surface's edge the jitter has the pixel see each side of
+    // it in turn, and history let go at each would never smooth it (what a
+    // pixel just uncovered keeps of the other side is held to the colours
+    // about it, below).
+    old_index := address(i32'Math.floor(old.x + 0.5), i32'Math.floor(old.y + 0.5), w, h)
+    kept_depth := previous[old_index].w
+    *known := false
+    for j: 0 < 3 {
+        for i: 0 < 3 {
+            index := address(cx + i32'i - 1, cy + i32'j - 1, settings.width, settings.height)
+            was_depth := source[index].w + motion[index].w
+            if Math.abs(kept_depth - was_depth) <= settings.tolerance * Math.max(was_depth, 1) then known = true
+        }
+    }
+
+    if !known {
+        result[at] = V4⟨Math.max(rgb_of(fresh), 0), with_frames(depth, 1)⟩
+        return
+    }
+
+    base := Math.floor(old)
+    wx := weights(old.x - base.x)
+    wy := weights(old.y - base.y)
+    *history := V3⟨0, 0, 0⟩
+    for j: 0 < 4 {
+        for i: 0 < 4 {
+            index := address(i32'base.x + i32'i - 1, i32'base.y + i32'j - 1, w, h)
+            history = history + previous[index].rgb * (wx[i] * wy[j])
+        }
+    }
+
+    // History is kept within what's about the pixel now. This frame's share of
+    // the pixel is as much as its samples came near it: with a render of a
+    // quarter the pixels, one frame in four or so has one that did, and the
+    // pixel's own detail is built from those, the others adding little. So an
+    // edge, or a line thinner than a sample, is as steady moving as still. A
+    // pixel just uncovered takes each frame's alike at first, so it settles in
+    // a few. Inverse luminance weighting reduces the contribution of very
+    // bright history to dark pixels.
+    spread := sigma * 1.25
+    clipped := Math.clamp(ycocg(history), Math.max(low, mean - spread), Math.min(high, mean + spread))
+    reactive := Math.clamp(mask, 0, 1)
+    frames := frames_of(kept_depth)
+    confidence := Math.clamp(nearness * 3, 0.1, 1)
+    *least := f32'0
+    if frames < 10 then least = 1 / (frames + 1)
+    share := 1 - (1 - Math.max((1 - settings.history) * confidence, least)) * (1 - reactive)
+    newest := Math.mix(fresh, Math.clamp(own / Math.max(nearness, 0.00001), low, high), Math.clamp(frames / 8, 0, 1) * (1 - reactive))
+    previous_weight := (1 - share) / (1 + Math.max(clipped.x, 0))
+    current_weight := share / (1 + Math.max(newest.x, 0))
+    mixed := Math.mix(newest, clipped, previous_weight / (previous_weight + current_weight))
+    *now := frames + 1
+    if reactive > 0.5 then now = 1
+    result[at] = V4⟨Math.max(rgb_of(mixed), 0), with_frames(depth, now)⟩
+}
+
+Resolve :: shader { compute: resolve; workgroup: ⟨8, 8, 1⟩ }
+RESOLVE :: Resolve(Render_Graph.TARGET)
+
+create_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := Render_Graph.create_compute_pipeline(device, RESOLVE.code) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipeline = made
+}
+
+create_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_pipeline(device) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipeline = made
+    defer Render_Graph.destroy_pipeline(device, pipeline)
+}
+
+add_pass :: (graph: *Render_Graph.Graph, pipeline: Render_Graph.Pipeline, frame: Frame, source: Render_Graph.Buffer_Handle, motion: Render_Graph.Buffer_Handle, previous: Render_Graph.Buffer_Handle, result: Render_Graph.Buffer_Handle) [bad_frame, aliased] {
+    if !usable(frame) then fail: bad_frame
+
+    if result == source or result == motion or result == previous
+        fail: aliased
+
+    pass := graph.add_pass("Temporal resolve", .COMPUTE)
+    graph.read_buffer(pass, source, RESOLVE.bindings.source)
+    graph.read_buffer(pass, motion, RESOLVE.bindings.motion)
+    graph.read_buffer(pass, previous, RESOLVE.bindings.previous)
+    graph.write_buffer(pass, result, RESOLVE.bindings.result)
+    graph.set_uniforms(pass, RESOLVE.bindings.settings, frame)
+    graph.set_compute(pass, pipeline, ⟦(frame.display_width + 7) / 8, (frame.display_height + 7) / 8, 1⟧)
+}
+
+////////////////////////////////
+// Reading motion vectors in a shader
+
+motion_index :: (x: u32, y: u32, width: u32 -> u32) {
+    return y * width + x
+}
+
+previous_place :: (motion: Shader.Storage(V4), x: u32, y: u32, width: u32, height: u32 -> V2) {
+    centre := V2⟨f32'x + 0.5, f32'y + 0.5⟩
+    moved := motion.items[motion_index(x, y, width)]
+
+    return centre + moved.xy * V2⟨f32'width, f32'height⟩
+}
+
+history_at :: (history: Shader.Texture_2D(f32), at: V2, depth: f32, width: i32, height: i32, tolerance: f32 = 0.1 -> colour: V3, valid: bool) {
+    place := at - 0.5
+    low := Math.floor(place)
+    fraction := place - low
+    *sum := V3⟨0, 0, 0⟩
+    *weight: f32 = 0
+    for corner: 0 < i32'4 {
+        dx := corner & 1
+        dy := corner >> 1
+        x := i32'low.x + dx
+        y := i32'low.y + dy
+        if x < 0 or y < 0 or x >= width or y >= height
+            continue corner
+
+        kept := Shader.load(history, ⟨x, y⟩, 0)
+        if kept.w <= 0 or Math.abs(kept.w - depth) > tolerance * depth
+            continue corner
+
+        wx := if dx == 0 then 1 - fraction.x else fraction.x
+        wy := if dy == 0 then 1 - fraction.y else fraction.y
+        w := wx * wy
+        sum = sum + kept.xyz * w
+        weight += w
+    }
+
+    valid = weight > 0.001
+    colour = if valid then sum / weight else V3⟨0, 0, 0⟩
+}

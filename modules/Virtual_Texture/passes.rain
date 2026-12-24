@@ -1,0 +1,126 @@
+// The SVT/RVT sampling and screen-space page feedback compute pass: each
+// pixel's virtual UV read through its virtual texture's page table into the
+// one physical atlas, and the tile it wants written as its feedback word.
+
+////////////////////////////////
+// The kernel
+
+vt_sample_and_feedback_kernel :: (
+    pc: Shader.Push_Constants(Sample_Feedback_Params),
+    uv_mip_tex: Shader.Texture_2D(f32),
+    indirection: Shader.Storage(u32),
+    feedback_out: *Shader.Storage(u32),
+    out_color: *Shader.Image_2D(.RGBA32F),
+    physical_atlas: Shader.Texture_2D(f32),
+    atlas_sampler: Shader.Sampler,
+) {
+    gid := Shader.global_id()
+    if gid.x >= pc.width or gid.y >= pc.height
+        return
+
+    pixel := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    px_idx := i32'(gid.y * pc.width + gid.x)
+    in_px := Shader.load(uv_mip_tex, pixel, 0)
+    if in_px.w <= 0.0 {
+        feedback_out[px_idx] = EMPTY_REQUEST
+        Shader.store(out_color, pixel, ⟨0, 0, 0, 0⟩)
+
+        return
+    }
+
+    uv := Math.clamp(in_px.xy, 0.0, 0.999999)
+    req_mip := u32'Math.clamp(Math.floor(in_px.z + 0.5), 0.0, f32'pc.max_mip)
+    page0 := Math.floor(uv * V2⟨f32'pc.page_table_width, f32'pc.page_table_height⟩)
+    page0_x := u32'page0.x
+    page0_y := u32'page0.y
+    entry := unpack_indirection(indirection[i32'indirection_index(pc.vt_id, page0_x, page0_y, pc.page_table_width, pc.page_table_height)])
+
+    // The tile this pixel wants, resident or not: one on screen is used this
+    // frame, so the atlas never puts it out while it's seen.
+    feedback_out[px_idx] = request_word(⟨vt_id: pc.vt_id, mip: req_mip, x: page0_x >> req_mip, y: page0_y >> req_mip⟩)
+
+    if !entry.valid {
+        Shader.store(out_color, pixel, ⟨1, 0, 1, 1⟩)
+        return
+    }
+
+    phys_uv := virtual_to_physical_uv(
+        uv,
+        entry,
+        pc.page_table_width,
+        pc.page_table_height,
+        pc.atlas_tiles_x,
+        pc.atlas_tiles_y,
+        tile_size: pc.tile_size,
+        border: pc.border,
+    )
+    sampled := Shader.sample_level(physical_atlas, atlas_sampler, phys_uv, 0.0)
+    Shader.store(out_color, pixel, sampled)
+}
+
+
+Vt_Sample_Feedback_Shader :: shader {
+    compute: vt_sample_and_feedback_kernel
+    workgroup: ⟨8, 8, 1⟩
+    targets: .SPIRV
+}
+
+
+VT_SAMPLE_CODE :: Vt_Sample_Feedback_Shader(Render_Graph.TARGET)
+
+////////////////////////////////
+// Pipelines and the pass
+
+create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    pipelines = ⟨⟩
+    if p := Render_Graph.create_compute_pipeline(device, VT_SAMPLE_CODE.code) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipelines.sample_feedback = p
+}
+
+create_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_pipelines(device) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipelines = made
+    defer destroy_pipelines(device, pipelines)
+}
+
+destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines) {
+    Render_Graph.destroy_pipeline(device, pipelines.sample_feedback)
+    pipelines = ⟨⟩
+}
+
+add_sample_and_feedback_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    uv_mip_tex: Render_Graph.Texture_Handle,
+    indirection_buf: Render_Graph.Buffer_Handle,
+    physical_atlas: Render_Graph.Texture_Handle,
+    feedback_out: Render_Graph.Buffer_Handle,
+    params: Sample_Feedback_Params,
+    -> Render_Graph.Texture_Handle) {
+    bindings := VT_SAMPLE_CODE.bindings
+    out_tex := g.create_texture(⟨name: "vt_sampled", format: .RGBA32F, width: i32'params.width, height: i32'params.height⟩)
+    pass := g.add_pass("vt_sample_feedback", .COMPUTE)
+    g.set_push_constants(pass, bindings.pc, params)
+
+    // The UVs are loaded, not sampled, so they take the form with no sampler.
+    g.read_texture(pass, uv_mip_tex, bindings.uv_mip_tex)
+    g.read_buffer(pass, indirection_buf, bindings.indirection)
+    g.write_buffer(pass, feedback_out, bindings.feedback_out)
+    g.write_texture(pass, out_tex, bindings.out_color)
+    g.read_texture(pass, physical_atlas, bindings.physical_atlas, bindings.atlas_sampler, ⟨mag_filter: .LINEAR, min_filter: .LINEAR⟩)
+    g.set_compute(pass, pipelines.sample_feedback, ⟦(i32'params.width + 7) / 8, (i32'params.height + 7) / 8, 1⟧)
+
+    return out_tex
+}

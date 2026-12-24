@@ -1,0 +1,966 @@
+// Virtual_Geometry's passes on the GPU: the cull (the cut, the frustum and
+// the HZB), the software rasterizer into a 64-bit visibility buffer, the
+// resolve into Scene_GPU's visibility buffer, the depth and a shaded colour,
+// the surfaces, and the texel cut of a shadow map's views.
+
+////////////////////////////////
+// Dispatches
+
+dispatch_groups :: (items: i64, group_size: i64 -> groups: [3] i32, row_items: u32) #pure {
+    needed := Math.max((items + group_size - 1) / group_size, 1)
+    across := Math.min(needed, MAX_GROUPS_ACROSS)
+    rows := (needed + across - 1) / across
+    assert(rows <= MAX_GROUPS_ACROSS, "«items» work items in groups of «group_size»: more than a dispatch's axes hold")
+    groups = ⟦i32'across, i32'rows, 1⟧
+    row_items = u32'(across * group_size)
+}
+
+// The groups an indirect dispatch of `count` workgroups takes, at most
+// MAX_GROUPS_ACROSS along x and rows of those along y: workgroup k is the
+// one at x = k % MAX_GROUPS_ACROSS, y = k / MAX_GROUPS_ACROSS. None for 0.
+groups_of :: (count: u32 -> x: u32, y: u32) #pure {
+    x = Math.min(count, u32'MAX_GROUPS_ACROSS)
+    y = (count + u32'MAX_GROUPS_ACROSS - 1) / u32'MAX_GROUPS_ACROSS
+}
+
+// Which workgroup of an indirect dispatch groups_of made `group` is.
+group_index :: (group: Math.Vector3(u32) -> u32) #pure {
+    return group.y * u32'MAX_GROUPS_ACROSS + group.x
+}
+
+////////////////////////////////
+// The cull
+
+// Whether a sphere (`center`, `radius`, in the view's space) is surely
+// hidden by the HZB: its nearest depth behind the farthest the pyramid has
+// over its whole rectangle on the screen, read at the level where that
+// rectangle covers at most 2 × 2 texels.
+sphere_occluded :: (
+    v: Scene_GPU.View_Uniforms,
+    hzb: Shader.Texture_2D_Table(f32),
+    p: Cull_Params,
+    center: V3,
+    radius: f32,
+    -> bool) {
+    in_view := (v.view_from_world * V4⟨center, 1⟩).xyz
+
+    // The nearest the sphere comes along the view's axis (looking down -z);
+    // one reaching the near plane isn't hidden.
+    nearest := in_view.z + radius
+    if nearest > -v.camera_pos_near.w then return false
+
+    near_clip := v.clip_from_view * V4⟨in_view.xy, nearest, 1⟩
+    near_depth := near_clip.z / near_clip.w
+
+    // The rectangle on the screen: the box about the sphere, each corner
+    // projected.
+    *low := V2⟨1e30, 1e30⟩
+    *high := V2⟨-1e30, -1e30⟩
+    for corner: u32'0 < 8 {
+        x := if (corner & 1) != 0 then radius else -radius
+        y := if (corner & 2) != 0 then radius else -radius
+        z := if (corner & 4) != 0 then radius else -radius
+        clip := v.clip_from_view * V4⟨in_view + V3⟨x, y, z⟩, 1⟩
+        ndc := clip.xy / clip.w
+        low = Math.min(low, ndc)
+        high = Math.max(high, ndc)
+    }
+
+    // Rows from the top: the screen's y goes down as the clip's goes up.
+    uv_min := Math.clamp(V2⟨low.x * 0.5 + 0.5, 0.5 - high.y * 0.5⟩, 0, 1)
+    uv_max := Math.clamp(V2⟨high.x * 0.5 + 0.5, 0.5 - low.y * 0.5⟩, 0, 1)
+    width := i32'p.hzb_width
+    height := i32'p.hzb_height
+    level := Scene_GPU.hzb_select_mip(uv_min, uv_max, width, height, i32'p.hzb_levels)
+
+    // The pyramid's own mapping of a place to its texels (at an odd size a
+    // share of the level's size isn't its texel).
+    base := Math.Vector2(i32)⟨width, height⟩
+    pixels := V2⟨f32'width, f32'height⟩
+    low_texel := Scene_GPU.hzb_texel(uv_min * pixels, base, level)
+    high_texel := Scene_GPU.hzb_texel(uv_max * pixels, base, level)
+    x0 := low_texel.x
+    y0 := low_texel.y
+    x1 := high_texel.x
+    y1 := high_texel.y
+
+    // The coarsest level may still be finer than the rectangle: then it isn't
+    // known to be hidden.
+    if x1 - x0 > 1 or y1 - y0 > 1
+        return false
+
+    at := u32'level
+    t00 := Shader.load(hzb, at, ⟨x0, y0⟩, 0)
+    t10 := Shader.load(hzb, at, ⟨x1, y0⟩, 0)
+    t01 := Shader.load(hzb, at, ⟨x0, y1⟩, 0)
+    t11 := Shader.load(hzb, at, ⟨x1, y1⟩, 0)
+
+    // Each texel holds its least and its greatest depth: the farthest is the
+    // least where the depth's reversed, the greatest where it isn't.
+    reverse_z := (v.flags & u32'Scene_GPU.View_Flags.REVERSE_Z) != 0
+    farthest := if reverse_z then Math.min(Math.min(t00.x, t10.x), Math.min(t01.x, t11.x)) else Math.max(Math.max(t00.y, t10.y), Math.max(t01.y, t11.y))
+
+    return Scene_GPU.hzb_is_occluded(near_depth, farthest, reverse_z)
+}
+
+
+// The cull: one invocation a work item, an instance's cluster.
+Nanite_Cull_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦64, 1, 1⟧
+    compute: nanite_cull_main
+}
+
+
+nanite_cull_main :: (
+    view: Shader.Uniforms(Scene_GPU.View_Uniforms),
+    params: Shader.Push_Constants(Cull_Params),
+    instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+    clusters: Shader.Storage(Gpu_Cluster),
+    visible: *Shader.Storage(Visible_Cluster),
+    stats: *Shader.Storage(Cull_Stats),
+    hzb: Shader.Texture_2D_Table(f32) ⌈set: 1⌋,
+) {
+    gid := Shader.global_id()
+    p := params.value
+    v := view.value
+    idx := gid.y * p.row_items + gid.x
+    in_bounds := p.cluster_count > 0 and idx < p.instance_count * p.cluster_count
+
+    *is_small := false
+    *is_big := false
+    *inst_id: u32 = 0
+    *cl_id: u32 = 0
+    if in_bounds {
+        inst_id = idx / p.cluster_count
+        cl_id = idx - inst_id * p.cluster_count
+        inst := instances.items[i32'inst_id]
+        cl := clusters.items[i32'cl_id]
+        cam_pos := v.camera_pos_near.xyz
+        scale := max_scale(inst.world_from_local)
+        if (inst.flags & u32'Scene_GPU.Instance_Flags.VISIBLE) != 0 and cut_contains(cl, inst.world_from_local, scale, cam_pos, p.screen_height, p.cot_half_fov, p.error_threshold_px) {
+            world_c := (inst.world_from_local * V4⟨cl.bounds_center_radius.xyz, 1⟩).xyz
+            world_r := cl.bounds_center_radius.w * scale
+            if !Scene_GPU.sphere_in_frustum(v.frustum_planes, world_c, world_r) {
+                _ := Shader.atomic_add(stats.items[0].frustum_culled_count, u32'1)
+            }
+            else if p.enable_hzb != 0 and sphere_occluded(v, hzb, p, world_c, world_r) {
+                _ := Shader.atomic_add(stats.items[0].occluded_count, u32'1)
+            }
+            else {
+                edge_px := projected_error_px(world_c, world_r, cl.lod_errors.z * scale, cam_pos, p.screen_height, p.cot_half_fov)
+                if edge_px <= p.big_edge_px {
+                    is_small = true
+                }
+                else {
+                    is_big = true
+                }
+            }
+        }
+    }
+
+    // Each kind appended to the list a subgroup at a time (the small from
+    // its start, the big from its end): one atomic add for its count, each
+    // invocation its place after those before it (control flow uniform, as
+    // the ballots need).
+    capacity := u32'visible.items.count
+    small_ballot := Shader.subgroup_ballot(is_small)
+    small_count := Shader.subgroup_ballot_count(small_ballot)
+    small_before := Shader.subgroup_ballot_exclusive_count(small_ballot)
+    *small_base: u32 = 0
+    if small_count > 0 {
+        if Shader.subgroup_elect() then small_base = Shader.atomic_add(stats.items[0].small_cluster_count, small_count)
+
+        small_base = Shader.subgroup_broadcast_first(small_base)
+    }
+
+    if is_small {
+        place := small_base + small_before
+        if place < capacity then visible.items[i32'place] = ⟨instance_id: inst_id, cluster_id: cl_id⟩
+    }
+
+    big_ballot := Shader.subgroup_ballot(is_big)
+    big_count := Shader.subgroup_ballot_count(big_ballot)
+    big_before := Shader.subgroup_ballot_exclusive_count(big_ballot)
+    *big_base: u32 = 0
+    if big_count > 0 {
+        if Shader.subgroup_elect() then big_base = Shader.atomic_add(stats.items[0].big_cluster_count, big_count)
+
+        big_base = Shader.subgroup_broadcast_first(big_base)
+    }
+
+    if is_big {
+        from_end := big_base + big_before
+        if from_end < capacity then visible.items[i32'(capacity - 1 - from_end)] = ⟨instance_id: inst_id, cluster_id: cl_id⟩
+    }
+}
+
+////////////////////////////////
+// The software rasterizer
+
+// The depth's place in the 64-bit key: its 32 bits, from 0 to the largest
+// f32 below 2^32.
+DEPTH_KEY_SCALE : f32 : 4294967040.0
+
+// The clusters the raster draws of the cull's counts: the small, at most
+// the list's `capacity`, and the big, at most what's left of it.
+raster_counts :: (stats: Cull_Stats, capacity: u32 -> small: u32, big: u32) #pure {
+    small = Math.min(stats.small_cluster_count, capacity)
+    big = Math.min(stats.big_cluster_count, capacity - small)
+}
+
+
+// The raster's indirect dispatches: a workgroup a small cluster, and one a
+// big cluster's triangle.
+Nanite_Raster_Arguments_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦1, 1, 1⟧
+    compute: nanite_raster_arguments_main
+}
+
+
+nanite_raster_arguments_main :: (
+    params: Shader.Push_Constants(Raster_Params),
+    stats: Shader.Storage(Cull_Stats),
+    arguments: *Shader.Storage(u32),
+) {
+    small, big := raster_counts(stats.items[0], params.value.max_clusters)
+    small_x, small_y := groups_of(small)
+    big_x, big_y := groups_of(big)
+    arguments.items[0] = small_x
+    arguments.items[1] = small_y
+    arguments.items[2] = 1
+    arguments.items[3] = big_x
+    arguments.items[4] = big_y
+    arguments.items[5] = u32'CLUSTER_MAX_TRIANGLES
+}
+
+// A clip-space position on a screen of `size` pixels, rows from the top.
+screen_of :: (clip: V4, size: V2 -> V2) #pure {
+    return V2⟨clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5⟩ * size
+}
+
+// Where the edge from a corner in front of the near plane (`front`, in clip
+// space) to one behind it (`behind`) crosses it: w = `near`, a
+// perspective's.
+near_crossing :: (front: V4, behind: V4, near: f32 -> V4) #pure {
+    t := (near - front.w) / (behind.w - front.w)
+
+    return front + (behind - front) * t
+}
+
+// A triangle's corners in clip space clipped at the near plane (w = `near`,
+// a perspective's): `count` triangles, none, one (`a0` to `a2`) or two (and
+// `b0` to `b2`), each wound as the triangle is.
+near_clipped :: (c0: V4, c1: V4, c2: V4, near: f32 -> count: i32, a0: V4, a1: V4, a2: V4, b0: V4, b1: V4, b2: V4) #pure {
+    a0, a1, a2 = c0, c1, c2
+    b0, b1, b2 = c0, c1, c2
+    in0 := c0.w >= near
+    in1 := c1.w >= near
+    in2 := c2.w >= near
+    *in_front := 0
+    if in0 then in_front += 1
+    if in1 then in_front += 1
+    if in2 then in_front += 1
+    count = 0
+    if in_front == 3 {
+        count = 1
+    }
+    else if in_front > 0 {
+        // The corner that's alone on its side first (in front where one is,
+        // behind where two are), the winding kept.
+        lone := in_front == 1
+        *p, *q, *r := c0, c1, c2
+        if in0 != lone {
+            if in1 == lone { p, q, r = c1, c2, c0 } else { p, q, r = c2, c0, c1 }
+        }
+
+        if lone {
+            count = 1
+            a0, a1, a2 = p, near_crossing(p, q, near), near_crossing(p, r, near)
+        }
+        else {
+            qp := near_crossing(q, p, near)
+            rp := near_crossing(r, p, near)
+            count = 2
+            a0, a1, a2 = qp, q, r
+            b0, b1, b2 = qp, r, rp
+        }
+    }
+}
+
+// A triangle (its corners in clip space, each in front of the near plane)
+// written into `vis_buf64` on a screen of `size` pixels: each pixel whose
+// centre it covers, by atomic max of its depth (the nearest the greatest
+// key, `reverse_z` saying which the projection's nearest is) and
+// `payload`. Of the pixels of its box, those from `first`, every `step`th:
+// an invocation's share.
+raster_triangle :: (
+    vis_buf64: *Shader.Storage(u64),
+    c0: V4,
+    c1: V4,
+    c2: V4,
+    size: V2,
+    reverse_z: bool,
+    payload: u32,
+    first: i32,
+    step: i32,
+) {
+    s0 := screen_of(c0, size)
+    s1 := screen_of(c1, size)
+    s2 := screen_of(c2, size)
+    z0 := c0.z / c0.w
+    z1 := c1.z / c1.w
+    z2 := c2.z / c2.w
+    area := Virtual_Shadows.edge_function(s0, s1, s2)
+    if Math.abs(area) <= 1e-4
+        return
+
+    sign: f32 = if area > 0 then 1 else -1
+    inv_area := 1.0 / (area * sign)
+    wi := i32'size.x
+    hi := i32'size.y
+    min_x := Math.max(0, i32'Math.floor(Math.min(s0.x, Math.min(s1.x, s2.x))))
+    max_x := Math.min(wi - 1, i32'Math.ceil(Math.max(s0.x, Math.max(s1.x, s2.x))))
+    min_y := Math.max(0, i32'Math.floor(Math.min(s0.y, Math.min(s1.y, s2.y))))
+    max_y := Math.min(hi - 1, i32'Math.ceil(Math.max(s0.y, Math.max(s1.y, s2.y))))
+    if max_x < min_x or max_y < min_y
+        return
+
+    width := max_x - min_x + 1
+    pixels := width * (max_y - min_y + 1)
+    *k := first
+    while k < pixels {
+        px := min_x + k % width
+        py := min_y + k / width
+        sample := V2⟨f32'px + 0.5, f32'py + 0.5⟩
+        w0 := Virtual_Shadows.edge_function(s1, s2, sample) * sign
+        w1 := Virtual_Shadows.edge_function(s2, s0, sample) * sign
+        w2 := Virtual_Shadows.edge_function(s0, s1, sample) * sign
+        if w0 >= 0 and w1 >= 0 and w2 >= 0 {
+            z := Math.clamp((w0 * z0 + w1 * z1 + w2 * z2) * inv_area, 0, 1)
+
+            // The nearest is the greatest key: the depth itself where it's
+            // reversed (1 near), else 1 - it.
+            key_depth := if reverse_z then z else 1 - z
+            key := Scene_GPU.pack_depth_vis64(u32'(key_depth * DEPTH_KEY_SCALE), payload)
+            _ := Shader.atomic_max(vis_buf64.items[py * wi + px], key)
+        }
+
+        k += step
+    }
+}
+
+// Triangle `tri` of the cluster `slot` of the visible list names, clipped
+// at the view's near plane and written into `vis_buf64` (raster_triangle's
+// share of its pixels: from `first`, every `step`th).
+raster_cluster_triangle :: (
+    v: Scene_GPU.View_Uniforms,
+    p: Raster_Params,
+    mvp: M4,
+    cl: Gpu_Cluster,
+    vertices: Shader.Storage(Gpu_Vertex),
+    indices: Shader.Storage(u32),
+    vis_buf64: *Shader.Storage(u64),
+    slot: u32,
+    tri: u32,
+    first: i32,
+    step: i32,
+) {
+    base := cl.triangle_offset + tri * 3
+    c0 := mvp * V4⟨vertices.items[i32'(indices.items[i32'base] + cl.vertex_offset)].pos_u.xyz, 1⟩
+    c1 := mvp * V4⟨vertices.items[i32'(indices.items[i32'(base + 1)] + cl.vertex_offset)].pos_u.xyz, 1⟩
+    c2 := mvp * V4⟨vertices.items[i32'(indices.items[i32'(base + 2)] + cl.vertex_offset)].pos_u.xyz, 1⟩
+    size := V2⟨f32'p.screen_width, f32'p.screen_height⟩
+    reverse_z := (v.flags & u32'Scene_GPU.View_Flags.REVERSE_Z) != 0
+    payload := ((slot << 7) | (tri & 0x7F)) + 1
+    count, a0, a1, a2, b0, b1, b2 := near_clipped(c0, c1, c2, v.camera_pos_near.w)
+    if count > 0 then raster_triangle(vis_buf64, a0, a1, a2, size, reverse_z, payload, first, step)
+    if count > 1 then raster_triangle(vis_buf64, b0, b1, b2, size, reverse_z, payload, first, step)
+}
+
+
+// The small clusters' raster: a workgroup a cluster, an invocation a
+// triangle.
+Nanite_Small_Raster_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦64, 1, 1⟧
+    compute: nanite_small_raster_main
+}
+
+
+nanite_small_raster_main :: (
+    view: Shader.Uniforms(Scene_GPU.View_Uniforms),
+    params: Shader.Push_Constants(Raster_Params),
+    instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+    clusters: Shader.Storage(Gpu_Cluster),
+    vertices: Shader.Storage(Gpu_Vertex),
+    indices: Shader.Storage(u32),
+    visible: Shader.Storage(Visible_Cluster),
+    stats: Shader.Storage(Cull_Stats),
+    vis_buf64: *Shader.Storage(u64),
+) {
+    p := params.value
+    v := view.value
+    slot := group_index(Shader.group_id())
+    small, _ := raster_counts(stats.items[0], p.max_clusters)
+    if slot >= small then return
+
+    vc := visible.items[i32'slot]
+    inst := instances.items[i32'vc.instance_id]
+    cl := clusters.items[i32'vc.cluster_id]
+    mvp := v.clip_from_world * inst.world_from_local
+    *tri := Shader.local_id().x
+    while tri < cl.triangle_count {
+        raster_cluster_triangle(v, p, mvp, cl, vertices, indices, vis_buf64, slot, tri, 0, 1)
+        tri += 64
+    }
+}
+
+
+// The big clusters' raster: a workgroup a triangle, its invocations sharing
+// its pixels.
+Nanite_Big_Raster_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦64, 1, 1⟧
+    compute: nanite_big_raster_main
+}
+
+
+nanite_big_raster_main :: (
+    view: Shader.Uniforms(Scene_GPU.View_Uniforms),
+    params: Shader.Push_Constants(Raster_Params),
+    instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+    clusters: Shader.Storage(Gpu_Cluster),
+    vertices: Shader.Storage(Gpu_Vertex),
+    indices: Shader.Storage(u32),
+    visible: Shader.Storage(Visible_Cluster),
+    stats: Shader.Storage(Cull_Stats),
+    vis_buf64: *Shader.Storage(u64),
+) {
+    p := params.value
+    v := view.value
+    group := Shader.group_id()
+    from_end := group_index(group)
+    _, big := raster_counts(stats.items[0], p.max_clusters)
+    if from_end >= big then return
+
+    slot := p.max_clusters - 1 - from_end
+    vc := visible.items[i32'slot]
+    inst := instances.items[i32'vc.instance_id]
+    cl := clusters.items[i32'vc.cluster_id]
+    if group.z >= cl.triangle_count then return
+
+    mvp := v.clip_from_world * inst.world_from_local
+    raster_cluster_triangle(v, p, mvp, cl, vertices, indices, vis_buf64, slot, group.z, i32'Shader.local_id().x, 64)
+}
+
+////////////////////////////////
+// The resolve
+
+// The surface of triangle `tri_idx` of cluster `cl` of `inst` at the pixel
+// (`px`, `py`) of a screen `size` pixels, rows from the top, as the view
+// `v` sees it: its place (frame-relative) and its normal, of length 1, by
+// the pixel's barycentrics on the triangle (perspective-correct, right
+// where a corner is behind the camera too); and where that point of the
+// triangle was last frame, by the instance's last transform (in this
+// frame's origin too).
+pixel_surface :: (
+    v: Scene_GPU.View_Uniforms,
+    inst: Scene_GPU.Gpu_Instance,
+    cl: Gpu_Cluster,
+    vertices: Shader.Storage(Gpu_Vertex),
+    indices: Shader.Storage(u32),
+    tri_idx: u32,
+    px: i32,
+    py: i32,
+    size: V2,
+    -> place: V3, normal: V3, previous: V3) {
+    base := cl.triangle_offset + tri_idx * 3
+    v0 := vertices.items[i32'(indices.items[i32'base] + cl.vertex_offset)]
+    v1 := vertices.items[i32'(indices.items[i32'(base + 1)] + cl.vertex_offset)]
+    v2 := vertices.items[i32'(indices.items[i32'(base + 2)] + cl.vertex_offset)]
+
+    w0 := inst.world_from_local * V4⟨v0.pos_u.xyz, 1⟩
+    w1 := inst.world_from_local * V4⟨v1.pos_u.xyz, 1⟩
+    w2 := inst.world_from_local * V4⟨v2.pos_u.xyz, 1⟩
+    c0 := (v.clip_from_world * w0).xyw
+    c1 := (v.clip_from_world * w1).xyw
+    c2 := (v.clip_from_world * w2).xyw
+
+    // The weights whose mix of the corners' clip x, y and w is on the
+    // pixel's ray (its x and y over w the pixel's): the inverse of those
+    // three columns (each of its rows the cross product of the other two
+    // columns) times the pixel's place, made to sum to 1.
+    at := V3⟨(f32'px + 0.5) / size.x * 2 - 1, 1 - (f32'py + 0.5) / size.y * 2, 1⟩
+    l0 := Math.dot(Math.cross(c1, c2), at)
+    l1 := Math.dot(Math.cross(c2, c0), at)
+    l2 := Math.dot(Math.cross(c0, c1), at)
+    sum := l0 + l1 + l2
+    *b0: f32 = 1.0 / 3.0
+    *b1: f32 = 1.0 / 3.0
+    *b2: f32 = 1.0 / 3.0
+    if Math.abs(sum) > 1e-20 {
+        // (a pixel at the triangle's edge kept on it)
+        b0 = Math.max(l0 / sum, 0)
+        b1 = Math.max(l1 / sum, 0)
+        b2 = Math.max(l2 / sum, 0)
+        total := b0 + b1 + b2
+        b0 /= total
+        b1 /= total
+        b2 /= total
+    }
+
+    // A normal goes by the inverse transpose, right under a scale that
+    // isn't the same on every axis.
+    place = w0.xyz * b0 + w1.xyz * b1 + w2.xyz * b2
+    local_n := v0.norm_v.xyz * b0 + v1.norm_v.xyz * b1 + v2.norm_v.xyz * b2
+    normal_from_local := Math.transpose(Math.inverse(Math.top_left(inst.world_from_local)))
+    normal = Math.normalize(normal_from_local * local_n)
+    local := v0.pos_u.xyz * b0 + v1.pos_u.xyz * b1 + v2.pos_u.xyz * b2
+    previous = (inst.prev_world_from_local * V4⟨local, 1⟩).xyz
+}
+
+// Where a frame-relative point now at `place` and last frame at `previous`
+// moved on the screen of the view `v`: Temporal's motion vector (its
+// module's comment), last frame's place less this one's as a fraction of
+// the screen, y down, each frame's jitter taken out. Last frame's view is
+// of its own origin's places: `previous` is moved there first.
+screen_motion :: (v: Scene_GPU.View_Uniforms, place: V3, previous: V3 -> V2) #pure {
+    now := screen_of(v.clip_from_world * V4⟨place, 1⟩, V2⟨1, 1⟩)
+    was := screen_of(v.prev_clip_from_world * V4⟨previous - v.origin_delta_far.xyz, 1⟩, V2⟨1, 1⟩)
+
+    // A jitter moves the image by its pixels, x right and y up.
+    jitter_now := V2⟨v.jitter_cur_prev.x * v.viewport_inv_size.z, -v.jitter_cur_prev.y * v.viewport_inv_size.w⟩
+    jitter_was := V2⟨v.jitter_cur_prev.z * v.viewport_inv_size.z, -v.jitter_cur_prev.w * v.viewport_inv_size.w⟩
+
+    return (was - jitter_was) - (now - jitter_now)
+}
+
+// How much nearer the view `v` a frame-relative point now at `place` and
+// last frame at `previous` came: its linear depth last frame (its clip w,
+// a perspective's) less its linear depth now, Temporal's motion vector's w.
+depth_change :: (v: Scene_GPU.View_Uniforms, place: V3, previous: V3 -> f32) #pure {
+    now := v.clip_from_world * V4⟨place, 1⟩
+    was := v.prev_clip_from_world * V4⟨previous - v.origin_delta_far.xyz, 1⟩
+
+    return was.w - now.w
+}
+
+
+// The resolve and its shading: an invocation a pixel.
+Nanite_Resolve_Shade_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: nanite_resolve_shade_main
+}
+
+
+nanite_resolve_shade_main :: (
+    view: Shader.Uniforms(Scene_GPU.View_Uniforms),
+    params: Shader.Push_Constants(Shade_Params),
+    instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+    clusters: Shader.Storage(Gpu_Cluster),
+    vertices: Shader.Storage(Gpu_Vertex),
+    indices: Shader.Storage(u32),
+    visible: Shader.Storage(Visible_Cluster),
+    vis_buf64: Shader.Storage(u64),
+    out_vis_lo: *Shader.Image_2D(.R32U, u32),
+    out_vis_hi: *Shader.Image_2D(.R32U, u32),
+    out_depth: *Shader.Image_2D(.R32F),
+    out_color: *Shader.Image_2D(.RGBA16F),
+) {
+    gid := Shader.global_id()
+    p := params.value
+    if gid.x >= p.screen_width or gid.y >= p.screen_height
+        return
+
+    px := i32'gid.x
+    py := i32'gid.y
+    v_u := view.value
+    reverse_z := (v_u.flags & u32'Scene_GPU.View_Flags.REVERSE_Z) != 0
+    depth_bits, payload := Scene_GPU.unpack_depth_vis64(vis_buf64.items[py * i32'p.screen_width + px])
+
+    // Nothing drawn: the far plane's depth.
+    if payload == 0 {
+        far: f32 = if reverse_z then 0 else 1
+        Shader.store(out_vis_lo, ⟨px, py⟩, ⟨0, 0, 0, 0⟩)
+        Shader.store(out_vis_hi, ⟨px, py⟩, ⟨Scene_GPU.VIS_EMPTY, 0, 0, 0⟩)
+        Shader.store(out_depth, ⟨px, py⟩, ⟨far, 0, 0, 1⟩)
+        Shader.store(out_color, ⟨px, py⟩, ⟨0.03, 0.05, 0.09, 1⟩)
+
+        return
+    }
+
+    vis_slot := (payload - 1) >> 7
+    tri_idx := (payload - 1) & 0x7F
+    vc := visible.items[i32'vis_slot]
+    inst := instances.items[i32'vc.instance_id]
+    cl := clusters.items[i32'vc.cluster_id]
+
+    // The key's depth back as the projection's (the rasterizer's own
+    // convention undone).
+    key_depth := f32'depth_bits / DEPTH_KEY_SCALE
+    depth := if reverse_z then key_depth else 1 - key_depth
+    Shader.store(out_vis_lo, ⟨px, py⟩, ⟨Scene_GPU.pack_vis_lo(vc.cluster_id, tri_idx), 0, 0, 0⟩)
+    Shader.store(out_vis_hi, ⟨px, py⟩, ⟨Scene_GPU.pack_vis_hi(vc.instance_id), 0, 0, 0⟩)
+    Shader.store(out_depth, ⟨px, py⟩, ⟨depth, 0, 0, 1⟩)
+
+    world_pos, world_n, _ := pixel_surface(v_u, inst, cl, vertices, indices, tri_idx, px, py, V2⟨f32'p.screen_width, f32'p.screen_height⟩)
+    view_dir := Math.normalize(v_u.camera_pos_near.xyz - world_pos)
+    light_dir := Math.normalize(p.light_dir_intensity.xyz)
+    nl := Math.max(Math.dot(world_n, light_dir), 0)
+
+    surf: Materials.Surface = ⟨
+        base_color: p.albedo_roughness.xyz,
+        metallic: p.metallic,
+        roughness: Math.clamp(p.albedo_roughness.w, 0.05, 1),
+    ⟩
+    slab := Materials.slab_from_surface(surf, normal: world_n)
+    brdf := Materials.slab_brdf(slab, view_dir, light_dir)
+    direct := brdf * p.light_color_ambient.xyz * (p.light_dir_intensity.w * nl)
+    ambient := p.albedo_roughness.xyz * p.light_color_ambient.w
+    col := direct + ambient
+
+    Shader.store(out_color, ⟨px, py⟩, ⟨col, 1⟩)
+}
+
+
+// The surfaces, as a G-buffer has them: an invocation a pixel.
+Nanite_Surface_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: nanite_surface_main
+}
+
+
+nanite_surface_main :: (
+    view: Shader.Uniforms(Scene_GPU.View_Uniforms),
+    params: Shader.Push_Constants(Raster_Params),
+    instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+    clusters: Shader.Storage(Gpu_Cluster),
+    vertices: Shader.Storage(Gpu_Vertex),
+    indices: Shader.Storage(u32),
+    visible: Shader.Storage(Visible_Cluster),
+    vis_buf64: Shader.Storage(u64),
+    out_place: *Shader.Image_2D(.RGBA32F),
+    out_normal: *Shader.Image_2D(.RGBA32F),
+    out_motion: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    p := params.value
+    if gid.x >= p.screen_width or gid.y >= p.screen_height
+        return
+
+    px := i32'gid.x
+    py := i32'gid.y
+    _, payload := Scene_GPU.unpack_depth_vis64(vis_buf64.items[py * i32'p.screen_width + px])
+    if payload == 0 {
+        Shader.store(out_place, ⟨px, py⟩, ⟨0, 0, 0, 0⟩)
+        Shader.store(out_normal, ⟨px, py⟩, ⟨0, 1, 0, 0⟩)
+        Shader.store(out_motion, ⟨px, py⟩, ⟨0, 0, 0, 0⟩)
+
+        return
+    }
+
+    vc := visible.items[i32'((payload - 1) >> 7)]
+    v := view.value
+    place, normal, previous := pixel_surface(v, instances.items[i32'vc.instance_id], clusters.items[i32'vc.cluster_id], vertices, indices, (payload - 1) & 0x7F, px, py, V2⟨f32'p.screen_width, f32'p.screen_height⟩)
+
+    // Its linear depth: how far along the view's axis (looking down -z).
+    depth := -(v.view_from_world * V4⟨place, 1⟩).z
+    Shader.store(out_place, ⟨px, py⟩, ⟨place, depth⟩)
+    Shader.store(out_normal, ⟨px, py⟩, ⟨normal, 0⟩)
+    Shader.store(out_motion, ⟨px, py⟩, ⟨screen_motion(v, place, previous), 0, depth_change(v, place, previous)⟩)
+}
+
+////////////////////////////////
+// The texel cut
+
+
+// The texel cut: one invocation a work item, an instance's cluster, which
+// it lists for each view whose cut takes it.
+Nanite_Texel_Cut_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦64, 1, 1⟧
+    compute: nanite_texel_cut_main
+}
+
+
+nanite_texel_cut_main :: (
+    params: Shader.Push_Constants(Texel_Cut_Params),
+    instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+    clusters: Shader.Storage(Gpu_Cluster),
+    texel_sizes: Shader.Storage(f32),
+    lists: *Shader.Storage(Visible_Cluster),
+    counts: *Shader.Storage(u32),
+) {
+    gid := Shader.global_id()
+    p := params.value
+    idx := gid.y * p.row_items + gid.x
+    if p.cluster_count == 0 or idx >= p.instance_count * p.cluster_count
+        return
+
+    inst_id := idx / p.cluster_count
+    cl_id := idx - inst_id * p.cluster_count
+    inst := instances.items[i32'inst_id]
+    if (inst.flags & u32'Scene_GPU.Instance_Flags.CAST_SHADOW) == 0
+        return
+
+    cl := clusters.items[i32'cl_id]
+    scale := max_scale(inst.world_from_local)
+    for view: u32'0 < p.view_count {
+        if in_texel_cut(cl, scale, texel_sizes.items[i32'view], p.threshold_texels) {
+            at := Shader.atomic_add(counts.items[i32'view], u32'1)
+            if at < p.capacity then lists.items[i32'(view * p.capacity + at)] = ⟨instance_id: inst_id, cluster_id: cl_id⟩
+        }
+    }
+}
+
+////////////////////////////////
+// Pipelines and passes
+
+NANITE_CULL_CODE :: Nanite_Cull_Shader(Render_Graph.TARGET)
+NANITE_RASTER_ARGUMENTS_CODE :: Nanite_Raster_Arguments_Shader(Render_Graph.TARGET)
+NANITE_SMALL_RASTER_CODE :: Nanite_Small_Raster_Shader(Render_Graph.TARGET)
+NANITE_BIG_RASTER_CODE :: Nanite_Big_Raster_Shader(Render_Graph.TARGET)
+NANITE_RESOLVE_CODE :: Nanite_Resolve_Shade_Shader(Render_Graph.TARGET)
+NANITE_SURFACE_CODE :: Nanite_Surface_Shader(Render_Graph.TARGET)
+NANITE_TEXEL_CUT_CODE :: Nanite_Texel_Cut_Shader(Render_Graph.TARGET)
+
+create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    pipelines = ⟨⟩
+
+    // Each made in turn into its place; where one fails, those made before
+    // it are destroyed.
+    make :: (code: Render_Graph.Code, made: *Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        if pipeline := Render_Graph.create_compute_pipeline(device, code) is compile_error {
+            destroy_pipelines(device, pipelines)
+            fail: compile_error
+        }
+        else if os_error {
+            destroy_pipelines(device, pipelines)
+            fail: os_error
+        }
+
+        made = pipeline
+    }
+
+    if make(NANITE_CULL_CODE.code, pipelines.cull) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    if make(NANITE_RASTER_ARGUMENTS_CODE.code, pipelines.raster_arguments) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    if make(NANITE_SMALL_RASTER_CODE.code, pipelines.small_raster) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    if make(NANITE_BIG_RASTER_CODE.code, pipelines.big_raster) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    if make(NANITE_RESOLVE_CODE.code, pipelines.resolve_shade) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    if make(NANITE_SURFACE_CODE.code, pipelines.surface) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    if make(NANITE_TEXEL_CUT_CODE.code, pipelines.texel_cut) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+}
+
+create_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_pipelines(device) is {
+        case compile_error: fail: compile_error
+        case os_error: fail: os_error
+    }
+
+    pipelines = made
+    defer destroy_pipelines(device, pipelines)
+}
+
+destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines) {
+    Render_Graph.destroy_pipeline(device, pipelines.cull)
+    Render_Graph.destroy_pipeline(device, pipelines.raster_arguments)
+    Render_Graph.destroy_pipeline(device, pipelines.small_raster)
+    Render_Graph.destroy_pipeline(device, pipelines.big_raster)
+    Render_Graph.destroy_pipeline(device, pipelines.resolve_shade)
+    Render_Graph.destroy_pipeline(device, pipelines.surface)
+    Render_Graph.destroy_pipeline(device, pipelines.texel_cut)
+    pipelines = ⟨⟩
+}
+
+add_cull_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    view: Scene_GPU.View_Uniforms,
+    params: Cull_Params,
+    instances_buf: Render_Graph.Buffer_Handle,
+    clusters_buf: Render_Graph.Buffer_Handle,
+    hzb: Scene_GPU.Hzb_Pyramid,
+    visible_buf: Render_Graph.Buffer_Handle,
+    stats_buf: Render_Graph.Buffer_Handle,
+    -> Render_Graph.Pass_Handle) {
+    assert(params.enable_hzb == 0 or hzb.level_count > 0, "the HZB test is on (enable_hzb), but the pyramid has no levels")
+    work_items := i64'params.instance_count * i64'params.cluster_count
+    assert(work_items <= 0xFFFF_FFFF, "«params.instance_count» instances × «params.cluster_count» clusters: more work items than a u32 counts")
+    groups, row_items := dispatch_groups(work_items, 64)
+    *p := params
+    p.hzb_width = u32'hzb.base_width
+    p.hzb_height = u32'hzb.base_height
+    p.hzb_levels = u32'hzb.level_count
+    p.row_items = row_items
+
+    bindings := NANITE_CULL_CODE.bindings
+    pass := g.add_pass("nanite_cull", .COMPUTE)
+    g.set_uniforms(pass, bindings.view, view)
+    g.set_push_constants(pass, bindings.params, p)
+    g.read_buffer(pass, instances_buf, bindings.instances)
+    g.read_buffer(pass, clusters_buf, bindings.clusters)
+    g.read_texture_table(pass, hzb.levels[:hzb.level_count], bindings.hzb)
+    g.write_buffer(pass, visible_buf, bindings.visible)
+    g.read_write_buffer(pass, stats_buf, bindings.stats)
+    g.set_compute(pass, pipelines.cull, groups)
+
+    return pass
+}
+
+add_raster_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    view: Scene_GPU.View_Uniforms,
+    params: Raster_Params,
+    instances_buf: Render_Graph.Buffer_Handle,
+    clusters_buf: Render_Graph.Buffer_Handle,
+    vertices_buf: Render_Graph.Buffer_Handle,
+    indices_buf: Render_Graph.Buffer_Handle,
+    visible_buf: Render_Graph.Buffer_Handle,
+    stats_buf: Render_Graph.Buffer_Handle,
+    vis_buf64: Render_Graph.Buffer_Handle,
+    -> Render_Graph.Pass_Handle) {
+    // The dispatches' sizes, from the cull's counts: the small clusters'
+    // groups, then the big ones'.
+    arguments := g.create_buffer(⟨name: "nanite_raster_arguments", bytes: 24⟩)
+    counting := g.add_pass("nanite_raster_arguments", .COMPUTE)
+    g.set_push_constants(counting, NANITE_RASTER_ARGUMENTS_CODE.bindings.params, params)
+    g.read_buffer(counting, stats_buf, NANITE_RASTER_ARGUMENTS_CODE.bindings.stats)
+    g.write_buffer(counting, arguments, NANITE_RASTER_ARGUMENTS_CODE.bindings.arguments)
+    g.set_compute(counting, pipelines.raster_arguments, ⟦1, 1, 1⟧)
+
+    // Each raster's pass, the small clusters' and the big ones' (whose
+    // stages take the same resources in the same order, so the same
+    // bindings).
+    raster :: (name: string, pipeline: Render_Graph.Pipeline, offset: i64 -> Render_Graph.Pass_Handle) {
+        bindings := NANITE_SMALL_RASTER_CODE.bindings
+        pass := g.add_pass(name, .COMPUTE)
+        g.set_uniforms(pass, bindings.view, view)
+        g.set_push_constants(pass, bindings.params, params)
+        g.read_buffer(pass, instances_buf, bindings.instances)
+        g.read_buffer(pass, clusters_buf, bindings.clusters)
+        g.read_buffer(pass, vertices_buf, bindings.vertices)
+        g.read_buffer(pass, indices_buf, bindings.indices)
+        g.read_buffer(pass, visible_buf, bindings.visible)
+        g.read_buffer(pass, stats_buf, bindings.stats)
+        g.read_write_buffer(pass, vis_buf64, bindings.vis_buf64)
+        g.read_buffer(pass, arguments)
+        g.set_compute_indirect(pass, pipeline, arguments, offset)
+
+        return pass
+    }
+
+    _ := raster("nanite_small_raster", pipelines.small_raster, 0)
+
+    return raster("nanite_big_raster", pipelines.big_raster, 12)
+}
+
+add_resolve_shade_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    view: Scene_GPU.View_Uniforms,
+    params: Shade_Params,
+    instances_buf: Render_Graph.Buffer_Handle,
+    clusters_buf: Render_Graph.Buffer_Handle,
+    vertices_buf: Render_Graph.Buffer_Handle,
+    indices_buf: Render_Graph.Buffer_Handle,
+    visible_buf: Render_Graph.Buffer_Handle,
+    vis_buf64: Render_Graph.Buffer_Handle,
+    out_vis_lo: Render_Graph.Texture_Handle,
+    out_vis_hi: Render_Graph.Texture_Handle,
+    out_depth: Render_Graph.Texture_Handle,
+    out_color: Render_Graph.Texture_Handle,
+    width: i32,
+    height: i32,
+    -> Render_Graph.Pass_Handle) {
+    bindings := NANITE_RESOLVE_CODE.bindings
+    pass := g.add_pass("nanite_resolve_shade", .COMPUTE)
+    g.set_uniforms(pass, bindings.view, view)
+    g.set_push_constants(pass, bindings.params, params)
+    g.read_buffer(pass, instances_buf, bindings.instances)
+    g.read_buffer(pass, clusters_buf, bindings.clusters)
+    g.read_buffer(pass, vertices_buf, bindings.vertices)
+    g.read_buffer(pass, indices_buf, bindings.indices)
+    g.read_buffer(pass, visible_buf, bindings.visible)
+    g.read_buffer(pass, vis_buf64, bindings.vis_buf64)
+    g.write_texture(pass, out_vis_lo, bindings.out_vis_lo)
+    g.write_texture(pass, out_vis_hi, bindings.out_vis_hi)
+    g.write_texture(pass, out_depth, bindings.out_depth)
+    g.write_texture(pass, out_color, bindings.out_color)
+    g.set_compute(pass, pipelines.resolve_shade, ⟦Scene_GPU.div_up_i32(width, 8), Scene_GPU.div_up_i32(height, 8), 1⟧)
+
+    return pass
+}
+
+add_surface_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    view: Scene_GPU.View_Uniforms,
+    params: Raster_Params,
+    instances_buf: Render_Graph.Buffer_Handle,
+    clusters_buf: Render_Graph.Buffer_Handle,
+    vertices_buf: Render_Graph.Buffer_Handle,
+    indices_buf: Render_Graph.Buffer_Handle,
+    visible_buf: Render_Graph.Buffer_Handle,
+    vis_buf64: Render_Graph.Buffer_Handle,
+    out_place: Render_Graph.Texture_Handle,
+    out_normal: Render_Graph.Texture_Handle,
+    out_motion: Render_Graph.Texture_Handle,
+    -> Render_Graph.Pass_Handle) {
+    bindings := NANITE_SURFACE_CODE.bindings
+    pass := g.add_pass("nanite_surface", .COMPUTE)
+    g.set_uniforms(pass, bindings.view, view)
+    g.set_push_constants(pass, bindings.params, params)
+    g.read_buffer(pass, instances_buf, bindings.instances)
+    g.read_buffer(pass, clusters_buf, bindings.clusters)
+    g.read_buffer(pass, vertices_buf, bindings.vertices)
+    g.read_buffer(pass, indices_buf, bindings.indices)
+    g.read_buffer(pass, visible_buf, bindings.visible)
+    g.read_buffer(pass, vis_buf64, bindings.vis_buf64)
+    g.write_texture(pass, out_place, bindings.out_place)
+    g.write_texture(pass, out_normal, bindings.out_normal)
+    g.write_texture(pass, out_motion, bindings.out_motion)
+    g.set_compute(pass, pipelines.surface, ⟦Scene_GPU.div_up_i32(i32'params.screen_width, 8), Scene_GPU.div_up_i32(i32'params.screen_height, 8), 1⟧)
+
+    return pass
+}
+
+add_texel_cut_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    params: Texel_Cut_Params,
+    instances_buf: Render_Graph.Buffer_Handle,
+    clusters_buf: Render_Graph.Buffer_Handle,
+    texel_sizes_buf: Render_Graph.Buffer_Handle,
+    lists_buf: Render_Graph.Buffer_Handle,
+    counts_buf: Render_Graph.Buffer_Handle,
+    -> Render_Graph.Pass_Handle) {
+    work_items := i64'params.instance_count * i64'params.cluster_count
+    assert(work_items <= 0xFFFF_FFFF, "«params.instance_count» instances × «params.cluster_count» clusters: more work items than a u32 counts")
+    groups, row_items := dispatch_groups(work_items, 64)
+    *p := params
+    p.row_items = row_items
+
+    bindings := NANITE_TEXEL_CUT_CODE.bindings
+    pass := g.add_pass("nanite_texel_cut", .COMPUTE)
+    g.set_push_constants(pass, bindings.params, p)
+    g.read_buffer(pass, instances_buf, bindings.instances)
+    g.read_buffer(pass, clusters_buf, bindings.clusters)
+    g.read_buffer(pass, texel_sizes_buf, bindings.texel_sizes)
+    g.write_buffer(pass, lists_buf, bindings.lists)
+    g.read_write_buffer(pass, counts_buf, bindings.counts)
+    g.set_compute(pass, pipelines.texel_cut, groups)
+
+    return pass
+}

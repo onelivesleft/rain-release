@@ -1,0 +1,373 @@
+// Virtual_Texture: Streaming Virtual Texturing (SVT) and Runtime Virtual
+// Texturing (RVT) following Unreal Engine 5's architecture.
+//
+// Provides virtual-to-physical page-table indirection with automatic coarse-
+// mip fallback, 4-texel padded physical tiles (128 + 2*4 = 136), one
+// physical tile atlas for every virtual texture, whose tiles a Page_Cache
+// keeps (the least recently used put out for another, never one requested
+// this frame or pinned, as root mips are), the page table written as tiles
+// change (only the pages a tile covers), GPU screen-space page feedback of
+// the tile each pixel wants (resident or not, so a tile on screen stays),
+// its coarsest-first deduplication and requests, RVT procedural/terrain tile
+// baking on the CPU, and the GPU pass that samples through the page table.
+// Streaming the texels (from disk, or baked) is the caller's: what
+// request_feedback gives it to stream, then map_tile.
+//
+// The declarations in its module block are the interface.
+
+
+Virtual_Texture :: module {
+    #import Math
+    #import Page_Cache
+    #import Render_Graph
+
+    // A UV, a world place on the ground, or a page's size.
+    V2 :: #alias Math.Vector2(f32)
+
+    // A colour, or a pixel's UV, mip and whether it wants one.
+    V4 :: #alias Math.Vector4(f32)
+
+    ////////////////////////////////
+    // Tiles, pages and their limits
+
+    // Texels across a physical tile's inside.
+    TILE_SIZE :: 128
+
+    // Texels of gutter on each side of a tile, so bilinear and anisotropic
+    // filtering near its edge read its neighbours' texels.
+    TILE_BORDER :: 4
+
+    // Texels across a tile with its gutters: 136.
+    PADDED_TILE_SIZE :: TILE_SIZE + TILE_BORDER * 2
+
+    // The most mip levels a virtual texture has.
+    MAX_MIP_LEVELS :: 12
+
+    // The most virtual textures an atlas pages: a request word's vt_id has 4
+    // bits.
+    MAX_TEXTURES :: 16
+
+    // The most pages across or down a page table: a request word's page x and
+    // y have 12 bits each.
+    MAX_PAGE_TABLE_SIZE :: 4096
+
+    // The most tiles across or down a physical atlas: an indirection word's x
+    // and y have 10 bits each.
+    MAX_ATLAS_TILES :: 1024
+
+    // The feedback word of a pixel that wants no page. No request packs to it,
+    // as a request's mip is below MAX_MIP_LEVELS.
+    EMPTY_REQUEST : u32 : 0xFFFF_FFFF
+
+    // A tile of a virtual texture: page (x, y) of virtual texture vt_id's mip,
+    // x and y counted in that mip's pages. A feedback word asks for one, and
+    // an atlas keeps its tiles by it.
+    Tile_Key :: struct {
+        vt_id: u32
+        mip: u32
+        x: u32
+        y: u32
+    }
+
+    // Where a virtual page's texels are: the physical tile (phys_x, phys_y)
+    // holding the finest mip of it that's resident, resident_mip. Not valid
+    // where no mip of it is resident.
+    Page_Table_Entry :: struct {
+        phys_x: u32
+        phys_y: u32
+        resident_mip: u32
+        valid: bool
+    }
+
+    // A tile's feedback word: x and y 12 bits each, then the mip's 4 bits
+    // and vt_id's 4, as the feedback pass's shader packs them. A vt_id from
+    // MAX_TEXTURES, a mip from MAX_MIP_LEVELS or a page from
+    // MAX_PAGE_TABLE_SIZE up is an assert.
+    pack_request :: (key: Tile_Key -> u32) #pure
+
+    // The tile a feedback word asks for; empty for EMPTY_REQUEST.
+    unpack_request :: (word: u32 -> key: Tile_Key) [empty] #pure
+
+    // An entry's indirection word: x and y 10 bits each, then the mip's 4
+    // bits, then a bit set for a valid entry (0 for one that isn't). An x or
+    // y from MAX_ATLAS_TILES, or a mip from MAX_MIP_LEVELS, is an assert.
+    pack_indirection :: (entry: Page_Table_Entry -> u32) #pure
+
+    // The entry an indirection word holds.
+    unpack_indirection :: (word: u32 -> Page_Table_Entry) #pure
+
+    // Where mip-0 page (page_x, page_y) of virtual texture vt_id is in an
+    // atlas's indirection: each virtual texture's page table after the one
+    // before, each a row at a time. map_tile and request_tile write by it and
+    // the feedback pass's shader reads by it.
+    indirection_index :: (vt_id: u32, page_x: u32, page_y: u32, page_table_width: u32, page_table_height: u32 -> u32) #pure
+
+    // The virtual mip a pixel wants, from its UV's derivatives across the
+    // screen and the virtual texture's size in texels: 0 up to max_mip.
+    compute_virtual_mip :: (duv_dx: V2, duv_dy: V2, virtual_size: V2, max_mip: i32 -> i32) #pure
+
+    // Translates a normalized virtual UV [0, 1]^2 through an indirection entry
+    // into normalized physical atlas UV coordinates, accounting for coarse-mip
+    // fallback scaling and gutter border padding.
+    virtual_to_physical_uv :: (
+        uv: V2,
+        entry: Page_Table_Entry,
+        page_table_width: u32,
+        page_table_height: u32,
+        atlas_tiles_x: u32,
+        atlas_tiles_y: u32,
+        tile_size: u32 = TILE_SIZE,
+        border: u32 = TILE_BORDER,
+        -> V2) #pure
+
+    ////////////////////////////////
+    // The physical atlas
+
+    // Virtual textures' tiles in one physical atlas of tiles: texture_count
+    // virtual textures with page tables of one size, which tile each of the
+    // atlas's holds (a Page_Cache), whether each holds its texels yet
+    // (mapped), and the indirection each virtual page reads to find its
+    // texels. Its members are this module's to change.
+    Virtual_Atlas :: struct #sealed {
+        page_table_width: u32 // pages across each virtual texture's mip 0
+        page_table_height: u32 // pages down each virtual texture's mip 0
+        texture_count: u32 // how many virtual textures: vt_id 0 up to it
+        mip_count: u32 // the page table's mips, down to one page or MAX_MIP_LEVELS
+        atlas_tiles_x: u32 // tiles across the physical atlas
+        atlas_tiles_y: u32 // tiles down the physical atlas
+        tiles: Page_Cache.Page_Cache(Tile_Key) // the tile in each of the atlas's, by slot (a row at a time)
+        mapped: [] *bool // by slot: whether its tile's texels are there, so pages read it
+        indirection: [] *u32 // every virtual texture's mip-0 page table, at indirection_index
+    }
+
+    // A tile to stream, and its place in the atlas.
+    Tile_Place :: struct {
+        key: Tile_Key
+        phys_x: u32
+        phys_y: u32
+    }
+
+    // An atlas of atlas_tiles_x by atlas_tiles_y tiles for texture_count
+    // virtual textures, each page_table_width by page_table_height pages, its
+    // indirection made in the current arena, every page not valid (its tiles'
+    // bookkeeping in the arena current at the first request_tile). A size of 0
+    // or over MAX_PAGE_TABLE_SIZE or MAX_ATLAS_TILES, or a texture_count of 0
+    // or over MAX_TEXTURES, is an assert.
+    create_virtual_atlas :: (
+        page_table_width: u32,
+        page_table_height: u32,
+        atlas_tiles_x: u32,
+        atlas_tiles_y: u32,
+        texture_count: u32 = 1,
+        -> Virtual_Atlas)
+
+    // Starts a frame: the tiles requested in the last can be put out again,
+    // and the frame's stats start from nothing. Call it at each frame's start.
+    begin_frame :: (atlas: *Virtual_Atlas)
+
+    // The physical tile (phys_x, phys_y) holding key's tile, now the most
+    // recently used (and pinned, with `pin`, as a root mip's should be, so
+    // it's never put out). outcome says it was there (.HIT), or is to be
+    // streamed into a free tile (.FILLED) or into the tile of one put out for
+    // it (.EVICTED: the pages that read that one read the finest mapped tile
+    // coarser than it at once, or none). A tile filled is read by no page
+    // until map_tile says its texels are there. Fails with full when every
+    // tile is pinned or requested this frame: draw the page coarser this
+    // frame. A vt_id, mip or page outside the atlas is an assert.
+    request_tile :: (atlas: *Virtual_Atlas, key: Tile_Key, pin := false -> phys_x: u32, phys_y: u32, outcome: Page_Cache.Outcome) [full]
+
+    // The feedback pass's words, deduplicated (deduplicate_feedback's
+    // order), each requested: every tile wanted counts as used this frame,
+    // those resident too, so a tile on screen is never put out. Gives the
+    // tiles to stream (filled, or put in another's place), in the current
+    // arena, in streaming order; those refused (full) are left out, counted
+    // in frame_stats. Call begin_frame before it, and map_tile for each once
+    // its texels are in the atlas.
+    request_feedback :: (atlas: *Virtual_Atlas, feedback: [] u32 -> [] Tile_Place)
+
+    // This frame's requests, as the atlas's Page_Cache counted them (a
+    // tile streamed is one filled or evicted for).
+    frame_stats :: (atlas: Virtual_Atlas -> Page_Cache.Page_Stats)
+
+    // Says key's tile's texels are in its place in the atlas: each page it
+    // covers whose finest mapped tile is coarser (or that has none) reads it
+    // now. Only those pages are written. Fails with absent where the tile
+    // isn't resident (put out since it was requested).
+    map_tile :: (atlas: *Virtual_Atlas, key: Tile_Key) [absent]
+
+    // The distinct requests among feedback words, EMPTY_REQUEST left out, in
+    // the current arena: the coarsest mip first, so a coarse fallback streams
+    // before detail, and by word within a mip. Linear in the words.
+    deduplicate_feedback :: (raw_requests: [] u32 -> [] u32)
+
+    ////////////////////////////////
+    // Runtime Virtual Texturing (RVT) tile baking
+
+    // A runtime virtual texture over the ground: the world rectangle its page
+    // table covers, and its tiles' size and gutter in texels.
+    Rvt_Bake_Desc :: struct {
+        world_origin: V2
+        world_size: V2
+        tile_size: u32 = TILE_SIZE
+        border: u32 = TILE_BORDER
+    }
+
+    // Bakes one padded RVT tile (including border gutter) by evaluating `eval`
+    // at each texel's world XY coordinate.
+    bake_rvt_tile_cpu :: (
+        desc: Rvt_Bake_Desc,
+        px: u32,
+        py: u32,
+        mip: u32,
+        page_table_width: u32,
+        page_table_height: u32,
+        eval: #signature (world_xy: V2 -> V4),
+        out_pixels: [] *V4,
+    )
+
+    ////////////////////////////////
+    // Render Graph bindless GPU sampling and feedback pass
+
+    // The feedback pass's push constants: the screen's size in pixels, the
+    // page table's in pages (each virtual texture's), the atlas's in tiles,
+    // a tile's size and gutter in texels, the virtual texture sampled, and
+    // its coarsest mip.
+    Sample_Feedback_Params :: struct {
+        width: u32
+        height: u32
+        page_table_width: u32
+        page_table_height: u32
+        atlas_tiles_x: u32
+        atlas_tiles_y: u32
+        tile_size: u32
+        border: u32
+        vt_id: u32
+        max_mip: u32
+        pad0: u32
+        pad1: u32
+    }
+
+    // The module's pipelines on a device.
+    Pipelines :: struct {
+        sample_feedback: Render_Graph.Pipeline
+    }
+
+    // The module's pipelines made on the device; destroy them with
+    // destroy_pipelines (none made, where it fails).
+    create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+
+    // The pipelines, destroyed as the with's block ends.
+    create_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+
+    // Destroys the pipelines create_pipelines made, leaving them empty.
+    destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines)
+
+    // Adds the SVT/RVT sampling & feedback compute pass to `g`, for virtual
+    // texture `params.vt_id`. `uv_mip_tex` stores (u, v, requested_mip,
+    // valid) per pixel; `indirection_buf` holds the atlas's indirection
+    // (every virtual texture's page table, as map_tile writes it);
+    // `physical_atlas` is the one atlas of every virtual texture's tiles,
+    // sampled bilinearly; `feedback_out` receives the request word of the
+    // tile each valid pixel wants, resident or not (EMPTY_REQUEST for the
+    // rest), for request_feedback. Gives the sampled colours.
+    add_sample_and_feedback_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        uv_mip_tex: Render_Graph.Texture_Handle,
+        indirection_buf: Render_Graph.Buffer_Handle,
+        physical_atlas: Render_Graph.Texture_Handle,
+        feedback_out: Render_Graph.Buffer_Handle,
+        params: Sample_Feedback_Params,
+        -> Render_Graph.Texture_Handle)
+}
+
+
+#import Array
+#import Shader
+
+#include "paging.rain"
+#include "passes.rain"
+
+////////////////////////////////
+// Requests, indirection and UV translation
+
+pack_request :: (key: Tile_Key -> u32) #pure {
+    assert(key.vt_id < MAX_TEXTURES, "vt_id «key.vt_id» is past a request word's 4 bits")
+    assert(key.mip < MAX_MIP_LEVELS, "mip «key.mip» is past the most a virtual texture has, «MAX_MIP_LEVELS»")
+    assert(key.x < MAX_PAGE_TABLE_SIZE and key.y < MAX_PAGE_TABLE_SIZE, "page («key.x», «key.y») is past a request word's 12 bits")
+
+    return request_word(key)
+}
+
+// A tile's feedback word, unchecked: the feedback shader's (a shader has no
+// asserts), whose values are in range as its params are, a page below the
+// page table's size and a mip at most max_mip.
+request_word :: (key: Tile_Key -> u32) #pure {
+    return key.x | (key.y << 12) | (key.mip << 24) | (key.vt_id << 28)
+}
+
+unpack_request :: (word: u32 -> key: Tile_Key) [empty] #pure {
+    if word == EMPTY_REQUEST then fail: empty
+
+    key = ⟨
+        vt_id: word >> 28,
+        mip: (word >> 24) & 0xF,
+        x: word & 0xFFF,
+        y: (word >> 12) & 0xFFF,
+    ⟩
+}
+
+pack_indirection :: (entry: Page_Table_Entry -> u32) #pure {
+    if !entry.valid then return 0
+
+    assert(entry.phys_x < MAX_ATLAS_TILES and entry.phys_y < MAX_ATLAS_TILES, "tile («entry.phys_x», «entry.phys_y») is past an indirection word's 10 bits")
+    assert(entry.resident_mip < MAX_MIP_LEVELS, "mip «entry.resident_mip» is past the most a virtual texture has, «MAX_MIP_LEVELS»")
+
+    return entry.phys_x | (entry.phys_y << 10) | (entry.resident_mip << 20) | (u32'1 << 24)
+}
+
+unpack_indirection :: (word: u32 -> Page_Table_Entry) #pure {
+    if (word & (u32'1 << 24)) == 0
+        return ⟨valid: false⟩
+
+    return ⟨
+        phys_x: word & 0x3FF,
+        phys_y: (word >> 10) & 0x3FF,
+        resident_mip: (word >> 20) & 0xF,
+        valid: true,
+    ⟩
+}
+
+indirection_index :: (vt_id: u32, page_x: u32, page_y: u32, page_table_width: u32, page_table_height: u32 -> u32) #pure {
+    return (vt_id * page_table_height + page_y) * page_table_width + page_x
+}
+
+compute_virtual_mip :: (duv_dx: V2, duv_dy: V2, virtual_size: V2, max_mip: i32 -> i32) #pure {
+    dx := duv_dx * virtual_size
+    dy := duv_dy * virtual_size
+    rho2 := Math.max(Math.dot(dx, dx), Math.dot(dy, dy))
+    if rho2 <= 1.0 then return 0
+
+    return Math.clamp(i32'Math.floor(0.5 * Math.log2(rho2)), 0, max_mip)
+}
+
+virtual_to_physical_uv :: (
+    uv: V2,
+    entry: Page_Table_Entry,
+    page_table_width: u32,
+    page_table_height: u32,
+    atlas_tiles_x: u32,
+    atlas_tiles_y: u32,
+    tile_size: u32 = TILE_SIZE,
+    border: u32 = TILE_BORDER,
+    -> V2) #pure {
+    // Pages across the virtual texture at the resident mip, and where in its
+    // page the UV falls, [0, 1).
+    mip_scale := f32'(u32'1 << entry.resident_mip)
+    mip_pages := Math.max(V2⟨f32'page_table_width, f32'page_table_height⟩ / mip_scale, 1.0)
+    in_tile := Math.fract(Math.clamp(uv, 0.0, 0.999999) * mip_pages)
+    padded := f32'(tile_size + border * 2)
+    texel := V2⟨f32'entry.phys_x, f32'entry.phys_y⟩ * padded + f32'border + in_tile * f32'tile_size
+
+    return texel / (V2⟨f32'atlas_tiles_x, f32'atlas_tiles_y⟩ * padded)
+}

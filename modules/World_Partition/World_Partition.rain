@@ -1,0 +1,289 @@
+// A sparse XZ grid in world coordinates. Keep the baked catalogue in
+// memory. Give each resident chunk an arena of its own, load its entities
+// on entry and release them when swapping to its distant box or unloading.
+// A failed load leaves the previous representation usable.
+//
+// The grid is LWC's (`LWC.cell_xz_at`, `LWC.lower_corner`), so a chunk's
+// cell is the one every other module that asks LWC gives for the point: a
+// point on an edge is in the cell above it.
+
+
+World_Partition :: module {
+    #import File
+    #import LWC
+    #import Storage
+
+    ////////////////////////////////
+    // Entities and their chunks
+
+    // An entity's placement, unique among a world's: its file's name.
+    Entity_Id :: u64 #base_operators()
+
+    // The detailed model an entity places.
+    Asset_Id :: u64 #base_operators()
+
+    // Each layer is one bit. An entity with no bits is always enabled.
+    // An asset key names the detailed model, id its unique placement.
+    Entity :: struct {
+        id: Entity_Id
+        asset: Asset_Id
+        layers: u64
+        bounds: LWC.World_Bounds
+    }
+
+    // A chunk's box is its distant proxy, enclosing all its members, and its
+    // cell LWC's that holds their boxes' centres. Separate layer masks allow
+    // independent switches within a cell.
+    Chunk :: struct {
+        cell: LWC.Cell_XZ
+        layers: u64
+        proxy: LWC.World_Bounds
+        ids: [] Entity_Id
+    }
+
+    // Group by centre cell (in LWC's grid of `size`) and layer mask, in first
+    // appearance order. The catalogue and its ids are in the current arena,
+    // a chunk and an id for each made. Fails with out_of_range for a size or
+    // a centre LWC's grid can't place, bad_bounds for nonfinite or reversed
+    // bounds and duplicate_id for a repeated entity id.
+    bake :: (entities: [] Entity, size: f64 -> chunks: [] Chunk) [out_of_range, bad_bounds, duplicate_id]
+
+    ////////////////////////////////
+    // Streaming
+
+    // Residency of one chunk. A proxy needs only the catalogue.
+    Detail :: enum { UNLOADED; PROXY; FULL }
+
+    // Distances to the closest point of the proxy in world units.
+    // Margin applies only while receding to avoid repeated swaps.
+    Policy :: struct {
+        full: f64 = 256
+        proxy: f64 = 1024
+        margin: f64 = 32
+        enabled: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    }
+
+    // The next representation for the nearest of the streaming sources.
+    // With no sources every chunk unloads. Radii must be nonnegative
+    // and ordered. Invalid radii or sources fail with bad_policy.
+    desired :: (chunk: Chunk, current: Detail, sources: [] LWC.World_Point, policy: Policy -> Detail) [bad_policy] #pure
+
+    // Apply a change to the corresponding state only after a successful load.
+    Change :: struct { index: i64; detail: Detail }
+
+    // Changes in catalogue order, in the current arena (room for one a
+    // chunk, the view as long as the changes). Leaves the caller's state
+    // untouched. Expects one state per chunk, otherwise bad_state.
+    plan :: (chunks: [] Chunk, current: [] Detail, sources: [] LWC.World_Point, policy: Policy -> [] Change) [bad_policy, bad_state]
+
+    ////////////////////////////////
+    // Files and settings
+
+    // Write one versioned JSON file per entity in an existing folder.
+    // Fails on invalid bounds or if the file cannot be written.
+    save :: (folder: string, entity: Entity) [bad_bounds, absent, os_error: File.System_Error]
+
+    // Read and validate a single placement. A corrupt file, wrong id,
+    // invalid bounds or unsupported version fails with bad_entity.
+    read :: (folder: string, id: Entity_Id -> Entity) [absent, os_error: File.System_Error, bad_entity]
+
+    // Load all placements into the current arena. Reject stale layer
+    // membership or bounds outside the baked proxy as bad_entity.
+    load :: (folder: string, chunk: Chunk -> [] Entity) [absent, os_error: File.System_Error, bad_entity]
+
+    // Persist the active layer mask under a Storage key on the main thread.
+    save_layers :: (key: string, policy: Policy) [os_error: Storage.Storage_Error]
+
+    // Restore the mask, keeping the policy's default when none is saved.
+    restore_layers :: (key: string, policy: *Policy)
+}
+
+
+#import Json
+#import Math
+#import Table
+
+Point :: #alias LWC.World_Point
+Bounds :: #alias LWC.World_Bounds
+
+// A chunk's key: its cell and its members' layers.
+Group :: struct { cell: LWC.Cell_XZ; layers: u64 }
+
+// An entity's file, as JSON.
+Record :: struct { version: i32; entity: Entity }
+
+////////////////////////////////
+// Baking
+
+bake :: (entities: [] Entity, size: f64 -> chunks: [] Chunk) [out_of_range, bad_bounds, duplicate_id] {
+    if !(size > 0) or !Math.is_finite(size)
+        fail: out_of_range
+
+    // What only the grouping needs, released as this returns, so the
+    // catalogue (in the current arena, scratch or not) is only its chunks.
+    *work := arena()
+    *groups: Table(Group, i64)
+    *seen: Table(Entity_Id, bool)
+    *proxies: [entities.count] Bounds in work
+    *indices: [entities.count] i64 in work
+    *counts: [entities.count] i64 in work
+    for e, i: entities {
+        if !LWC.is_valid(e.bounds) then fail: bad_bounds
+        if seen.contains(e.id) then fail: duplicate_id
+
+        `work seen.set(e.id, true)
+        if cell := LWC.cell_xz_at(LWC.centre(e.bounds), size) is out_of_range
+            fail: out_of_range
+
+        k := (`work groups.place_or_add(Group⟨cell, e.layers⟩, groups.count))^
+        indices[i] = k
+        proxies[k] = if counts[k] == 0 then e.bounds else LWC.union_with(proxies[k], e.bounds)
+        counts[k] += 1
+    }
+
+    *out: [groups.count] Chunk in #arena
+    *ids: [entities.count] Entity_Id in #arena
+    *offset := 0
+    for k, group: groups {
+        out[k] = ⟨cell: group.cell, layers: group.layers, proxy: proxies[k], ids: ids[offset:offset + counts[k]]⟩
+        next := offset + counts[k]
+        counts[k] = offset
+        offset = next
+    }
+
+    for e, i: entities {
+        k := indices[i]
+        ids[counts[k]] = e.id
+        counts[k] += 1
+    }
+
+    chunks = out
+}
+
+////////////////////////////////
+// Streaming
+
+validate :: (sources: [] Point, policy: Policy) [bad_policy] #pure {
+    if policy.full < 0 or policy.proxy < policy.full or policy.margin < 0 or !Math.is_finite(policy.full) or !Math.is_finite(policy.proxy + policy.margin)
+        fail: bad_policy
+
+    for p: sources {
+        if !Math.is_finite(p) then fail: bad_policy
+    }
+}
+
+desired :: (chunk: Chunk, current: Detail, sources: [] Point, policy: Policy -> Detail) [bad_policy] #pure {
+    if validate(sources, policy) is bad_policy
+        fail: bad_policy
+
+    return select_detail(chunk, current, sources, policy)
+}
+
+// `desired`, its sources and policy checked already.
+select_detail :: (chunk: Chunk, current: Detail, sources: [] Point, policy: Policy -> Detail) #pure {
+    if chunk.layers != 0 and (chunk.layers & policy.enabled) == 0
+        return .UNLOADED
+
+    *next := Detail.UNLOADED
+    near := policy.full + (if current == .FULL then policy.margin else 0)
+    far := policy.proxy + (if current != .UNLOADED then policy.margin else 0)
+    for p: sources {
+        apart := LWC.distance_squared(chunk.proxy, p)
+        if apart <= near * near
+            return .FULL
+
+        if apart <= far * far then next = .PROXY
+    }
+
+    return next
+}
+
+plan :: (chunks: [] Chunk, current: [] Detail, sources: [] Point, policy: Policy -> [] Change) [bad_policy, bad_state] {
+    if chunks.count != current.count then fail: bad_state
+
+    if validate(sources, policy) is bad_policy
+        fail: bad_policy
+
+    *changes: [chunks.count] Change in #arena
+    *count := 0
+    for chunk, i: chunks {
+        next := select_detail(chunk, current[i], sources, policy)
+        if next != current[i] {
+            changes[count] = ⟨i, next⟩
+            count += 1
+        }
+    }
+
+    return changes[:count]
+}
+
+////////////////////////////////
+// Files and settings
+
+path_of :: (folder: string, id: Entity_Id -> string) {
+    return File.join_path(folder, "entity-«u64'id».json")
+}
+
+save :: (folder: string, entity: Entity) [bad_bounds, absent, os_error: File.System_Error] {
+    with scratch.rewind()
+
+    if !LWC.is_valid(entity.bounds) then fail: bad_bounds
+
+    text := `scratch Json.to_json(Record⟨1, entity⟩)
+    if File.write_file(`scratch path_of(folder, entity.id), text) is absent {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+}
+
+read :: (folder: string, id: Entity_Id -> Entity) [absent, os_error: File.System_Error, bad_entity] {
+    with scratch.rewind()
+
+    if text := `scratch File.read_file(`scratch path_of(folder, id)) is absent {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    if record := `scratch Json.parse_json(text, Record) is bad_json or mismatch
+        fail: bad_entity
+
+    if record.version != 1 or record.entity.id != id or !LWC.is_valid(record.entity.bounds)
+        fail: bad_entity
+
+    return record.entity
+}
+
+load :: (folder: string, chunk: Chunk -> [] Entity) [absent, os_error: File.System_Error, bad_entity] {
+    *out: [chunk.ids.count] Entity in #arena
+    for id, i: chunk.ids {
+        if e := read(folder, id) is absent {
+            fail: absent
+        }
+        else if os_error {
+            fail: os_error
+        }
+        else if bad_entity {
+            fail: bad_entity
+        }
+
+        if e.layers != chunk.layers or !LWC.contains(chunk.proxy, e.bounds.min) or !LWC.contains(chunk.proxy, e.bounds.max)
+            fail: bad_entity
+
+        out[i] = e
+    }
+
+    return out
+}
+
+save_layers :: (key: string, policy: Policy) [os_error: Storage.Storage_Error] {
+    if Storage.set(key, policy.enabled) is os_error
+        fail: os_error
+}
+
+restore_layers :: (key: string, policy: *Policy) {
+    policy.enabled = Storage.get(key, policy.enabled)
+}

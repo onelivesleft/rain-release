@@ -1,0 +1,276 @@
+// upload_folder: a folder's contents copied to a server by SFTP, as a
+// website's are to its host. Each file goes where it isn't there already, or
+// where its size or the time it was written differs from the copy there
+// (which is given the original's time, so the next run passes it by); the
+// folders on the way are made. Nothing is deleted from the server.
+//
+//     rain -run modules/Ssh/examples/upload_folder.rain html example.com public_html -user:me -port:722
+//
+// The server's key is checked against the user's known_hosts (OpenSSH's):
+// a server it doesn't list yet shows its fingerprint, to be compared with
+// the one its host gives, and is added once the user says it's the same.
+
+
+Upload_Folder :: program { rain: "0.0.1" }
+
+
+#import Arguments
+#import Console
+#import File
+#import Ssh
+#import String
+#import System
+#import Time
+
+Options :: struct {
+    folder: string ⌈positional, required, help: "the folder whose contents are uploaded"⌋
+    host: string ⌈positional, required, help: "the server"⌋
+    remote: string ⌈positional, required, help: "the folder on the server they go to (from the user's home folder there, unless it starts with /)"⌋
+    user: string ⌈required, help: "who to log in as"⌋
+    port: i64 = 22 ⌈help: "the server's SSH port"⌋
+    key: string = "" ⌈help: "the user's private key (OpenSSH's Ed25519, with no passphrase): .ssh/id_ed25519 in their home folder unless given"⌋
+    dry_run: bool ⌈help: "say what would be uploaded, and upload nothing"⌋
+}
+
+// What happened to a file or folder.
+Counts :: struct {
+    uploaded: i64
+    bytes: u64
+    unchanged: i64
+    folders_made: i64
+}
+
+// A session with the server, logged in with the user's key: asking the user
+// about a server not known yet, and trusting it from then on if they say so.
+connect_to :: (options: Options -> session: Ssh.Session) [failed: string] {
+    session = ⟨⟩
+
+    // (what's made to connect, let go once it's done)
+    *memory := arena()
+    if options.port < 1 or options.port > 65535
+        fail: failed = "-port:«options.port» isn't a port"
+
+    port := u16'options.port
+
+    *key_path := options.key
+    if key_path == "" {
+        name := if #program.os == .WINDOWS then "USERPROFILE" else "HOME"
+        if home := `memory System.environment(name) is absent or os_error
+            fail: failed = "no home folder: give -key:"
+
+        key_path = `memory File.join_path(home, ".ssh", "id_ed25519")
+    }
+
+    *key: Ssh.Key
+    if read := Ssh.read_key(key_path) is absent { fail: failed = "there's no key at «key_path» (ssh-keygen -t ed25519 makes one)" }
+    else if encrypted { fail: failed = "«key_path» has a passphrase, which isn't read yet (ssh-keygen -p takes it off)" }
+    else if invalid { fail: failed = "«key_path» isn't an OpenSSH Ed25519 key" }
+    else if os_error { fail: failed = "«key_path» couldn't be read: «os_error»" }
+
+    key = read
+
+    *known_hosts := ""
+    if path := `memory Ssh.default_known_hosts() is absent {
+        fail: failed = "no home folder for known_hosts"
+    }
+    else {
+        known_hosts = path
+    }
+
+    if connected := try_connect(options, port, key, key_path, known_hosts) {
+        session = connected
+        return
+    }
+    else if failed {
+        fail: failed
+    }
+    else if unknown_host {
+        echo("«options.host» isn't in «known_hosts» yet. Its key's fingerprint is")
+        echo("    «Ssh.fingerprint(unknown_host)»")
+        write("Is that the one its host gives? (yes or no) ")
+        *answer := ""
+        if line := `scratch read_line() is end_of_input { }
+        else {
+            answer = String.trim(line)
+        }
+
+        if answer != "yes" then fail: failed = "the server's key isn't trusted"
+
+        if Ssh.add_known_host(known_hosts, options.host, port, unknown_host) is os_error {
+            fail: failed = "«known_hosts» couldn't be written: «os_error»"
+        }
+    }
+
+    // (again, now the user trusts it)
+    if trusted := try_connect(options, port, key, key_path, known_hosts) is failed {
+        fail: failed
+    }
+    else if unknown_host {
+        fail: failed = "«options.host» still wasn't known after its key was added"
+    }
+
+    session = trusted
+}
+
+try_connect :: (options: Options, port: u16, key: Ssh.Key, key_path: string, known_hosts: string -> session: Ssh.Session) [unknown_host: Ssh.Host_Key, failed: string] {
+    session = ⟨⟩
+    if connected := Ssh.connect(options.host, port, options.user, key, known_hosts) is unknown_host {
+        fail: unknown_host
+    }
+    else if changed_host {
+        fingerprint := Ssh.fingerprint(changed_host)
+        fail: failed = "«options.host»'s key isn't the one «known_hosts» lists for it: «fingerprint». It may be an attack; if its host says the key changed, take the old line out of known_hosts."
+    }
+    else if absent {
+        fail: failed = "there's no host «options.host»"
+    }
+    else if denied {
+        fail: failed = "«options.host» refused «options.user» with «key_path» (is its public key in the server's ~/.ssh/authorized_keys?)"
+    }
+    else if unsupported {
+        fail: failed = "«options.host» has no algorithm in common with Ssh (it needs curve25519-sha256, ssh-ed25519, and aes256-gcm@openssh.com or aes256-ctr with hmac-sha2-256-etm@openssh.com)"
+    }
+    else if protocol_error {
+        fail: failed = "«options.host»: «protocol_error»"
+    }
+    else if os_error {
+        fail: failed = "«options.host» couldn't be reached: «os_error»"
+    }
+
+    session = connected
+}
+
+// Every file and folder under the folder, to its place on the server.
+upload_all :: (session: *Ssh.Session, options: Options, counts: *Counts) [failed: string] {
+    *folder := options.folder
+    while folder.count > 1 and (folder[folder.count - 1] == "/" or folder[folder.count - 1] == "\\") { folder = folder[:folder.count - 1] }
+    *remote := options.remote
+    while remote.count > 1 and remote[remote.count - 1] == "/" { remote = remote[:remote.count - 1] }
+
+    *entries: [] File.Entry
+    if all := File.all_files(folder) is absent { fail: failed = "there's no folder «folder»" }
+    else if os_error { fail: failed = "«folder» couldn't be read: «os_error»" }
+
+    entries = all
+
+    if session.make_folder_if_absent(remote, options, counts) is failed
+        fail: failed
+
+    for entry: entries {
+        *entry_memory := arena()
+
+        // (an entry's path is the folder's, then / and the rest)
+        relative := entry.path[folder.count + 1:]
+        target := `entry_memory "«remote»/«relative»"
+        if entry.is_folder {
+            if session.make_folder_if_absent(target, options, counts) is failed
+                fail: failed
+
+            continue
+        }
+
+        if session.upload_file(entry, relative, target, options, counts) is failed
+            fail: failed
+    }
+}
+
+make_folder_if_absent :: (session: *Ssh.Session, path: string, options: Options, counts: *Counts) [failed: string] {
+    if info := session.file_info(path) is {
+        case absent:
+            counts.folders_made += 1
+            if options.dry_run {
+                echo("would make «path»/")
+                return
+            }
+
+            if session.make_folder(path) is {
+                case absent: fail: failed = "«path»: the folder it's in isn't there"
+                case denied: fail: failed = "«path»: not allowed to make it"
+                case refused: fail: failed = "«path»: «refused»"
+                case protocol_error: fail: failed = "«path»: «protocol_error»"
+                case os_error: fail: failed = "«path»: «os_error»"
+            }
+
+            echo("made «path»/")
+        case denied: fail: failed = "«path»: not allowed to look"
+        case refused: fail: failed = "«path»: «refused»"
+        case protocol_error: fail: failed = "«path»: «protocol_error»"
+        case os_error: fail: failed = "«path»: «os_error»"
+    }
+    else {
+        if info.kind != .FOLDER then fail: failed = "«path» is on the server, but not as a folder"
+    }
+}
+
+upload_file :: (session: *Ssh.Session, entry: File.Entry, relative: string, target: string, options: Options, counts: *Counts) [failed: string] {
+    *file_memory := arena()
+
+    // (the same where its size and its time, to the second, are)
+    if info := session.file_info(target) is {
+        case absent: _
+        case denied: fail: failed = "«target»: not allowed to look"
+        case refused: fail: failed = "«target»: «refused»"
+        case protocol_error: fail: failed = "«target»: «protocol_error»"
+        case os_error: fail: failed = "«target»: «os_error»"
+    }
+    else {
+        if info.size == entry.size and Time.unix_seconds(info.modified) == Time.unix_seconds(entry.modified) {
+            counts.unchanged += 1
+            return
+        }
+    }
+
+    counts.uploaded += 1
+    counts.bytes += entry.size
+    if options.dry_run {
+        echo("would upload «relative» («entry.size» bytes)")
+        return
+    }
+
+    *bytes: [] u8
+    if read := `file_memory File.read_file(entry.path) is absent { fail: failed = "«entry.path» went while uploading" }
+    else if os_error { fail: failed = "«entry.path» couldn't be read: «os_error»" }
+
+    bytes = [] u8'read
+
+    if session.write_file(target, bytes) is {
+        case absent: fail: failed = "«target»: the folder it's in isn't there"
+        case denied: fail: failed = "«target»: not allowed to write it"
+        case refused: fail: failed = "«target»: «refused»"
+        case protocol_error: fail: failed = "«target»: «protocol_error»"
+        case os_error: fail: failed = "«target»: «os_error»"
+    }
+
+    if session.set_modified(target, entry.modified) is {
+        case absent: fail: failed = "«target» went as it was written"
+        case denied: fail: failed = "«target»: not allowed to set its time"
+        case refused: fail: failed = "«target»: «refused»"
+        case protocol_error: fail: failed = "«target»: «protocol_error»"
+        case os_error: fail: failed = "«target»: «os_error»"
+    }
+
+    echo("uploaded «relative» («entry.size» bytes)")
+}
+
+main :: (args: [] string) [usage: string, failed: string] {
+    if options := args.parse(Options) {
+        *session: Ssh.Session
+        if connected := connect_to(options) is failed
+            fail: failed
+
+        session = connected
+        defer Ssh.close(session)
+        *counts: Counts
+        if session.upload_all(options, counts) is failed
+            fail: failed
+
+        done := if options.dry_run then "would be uploaded" else "uploaded"
+        echo("«counts.uploaded» files «done» («counts.bytes» bytes), «counts.unchanged» unchanged, «counts.folders_made» folders made")
+    }
+    else if help {
+        write(help)
+    }
+    else if bad_arguments {
+        fail: usage = bad_arguments
+    }
+}

@@ -1,0 +1,167 @@
+// Compute_Metal: Compute's backend through Metal, a kernel's code its MSL
+// (Name(.MSL)), compiled by Metal's compiler as the kernel's made, on macOS.
+// Its device is the system's default GPU. Its buffers are shared by the CPU
+// and the GPU, written and read in place; the dispatches are encoded into
+// one command buffer (one compute encoder, its dispatches serial, each
+// seeing what those before it wrote), committed and waited for when
+// something's written or read. That command buffer and its encoder are an
+// autorelease pool's of its own, pushed as the first dispatch is encoded and
+// popped as it's committed, so a program's own pools on that thread go
+// around a whole computation, not into one.
+//
+// The declarations in its module block are the interface.
+
+
+Compute_Metal :: module implements Compute_Backend.Backend {
+    #import Compute_Backend
+    #import Metal
+    #import Shader
+
+    Code :: #alias Shader.Code
+    Compute_Error :: #alias i32 // (Metal's command buffer's status, failed: ERROR's)
+
+    Device :: struct {
+        device: Metal.Device
+        queue: Metal.Command_Queue
+        commands: Metal.Command_Buffer // what's encoded, not yet committed (null: none)
+        encoder: Metal.Compute_Encoder
+        pool: ^void
+        failed: bool // a command buffer failed: the next read fails
+    }
+
+    Buffer :: struct {
+        count: i64
+        buffer: Metal.Buffer
+    }
+
+    Kernel :: struct {
+        pipeline: Metal.Compute_Pipeline
+        code: Shader.Code
+        slots: [Shader.MAX_BINDINGS] i32
+        binding_count: i64
+    }
+
+    create_device :: (-> device: Device) [unsupported, os_error: Compute_Error]
+    destroy :: (device: *Device)
+    create_buffer :: (device: *Device, count: i64 -> buffer: Buffer) [os_error: Compute_Error]
+    destroy :: (device: *Device, buffer: *Buffer)
+    write :: (device: *Device, buffer: Buffer, at: i64, bytes: [] u8)
+    read :: (device: *Device, buffer: Buffer, at: i64, bytes: [] *u8) [os_error: Compute_Error]
+    create_kernel :: (device: *Device, code: Code -> kernel: Kernel) [compile_error: string, os_error: Compute_Error]
+    destroy :: (device: *Device, kernel: *Kernel)
+    dispatch :: (device: *Device, kernel: Kernel, buffers: [] Buffer, groups: [3] i32)
+}
+
+
+#import Cocoa
+
+// What a failed command buffer's status is, as a Compute_Error.
+COMMANDS_FAILED :: 5
+
+create_device :: (-> device: Device) [unsupported, os_error: Compute_Error] {
+    device = ⟨⟩
+    if made := Metal.create_device() is unsupported
+        fail: unsupported
+
+    device.device = made
+    if queue := Metal.new_command_queue(made) is failed {
+        Cocoa.release(Cocoa.Id'made)
+        device = ⟨⟩
+        fail: os_error = COMMANDS_FAILED
+    }
+
+    device.queue = queue
+}
+
+destroy :: (device: *Device) {
+    finish(device)
+    Cocoa.release(Cocoa.Id'device.queue)
+    Cocoa.release(Cocoa.Id'device.device)
+    device = ⟨⟩
+}
+
+// What's encoded committed and waited for.
+finish :: (device: *Device) {
+    if device.commands == null then return
+
+    Metal.end_encoding(device.encoder)
+    Metal.commit(device.commands)
+    Metal.wait_until_completed(device.commands)
+    if Metal.status(device.commands) == .ERROR then device.failed = true
+    device.commands = null
+    device.encoder = null
+    Cocoa.pop_pool(device.pool)
+    device.pool = null
+}
+
+// (its words zero, as the other backends' are)
+create_buffer :: (device: *Device, count: i64 -> buffer: Buffer) [os_error: Compute_Error] {
+    buffer = ⟨count: count⟩
+    bytes := if count > 0 then count * 4 else 4
+    if made := Metal.new_buffer(device.device, bytes) is failed
+        fail: os_error = COMMANDS_FAILED
+
+    buffer.buffer = made
+    words := view_from(^u8'Metal.contents(made), bytes)
+    for *w: words { w = 0 }
+}
+
+destroy :: (device: *Device, buffer: *Buffer) {
+    if buffer.buffer != null {
+        finish(device)
+        Cocoa.release(Cocoa.Id'buffer.buffer)
+    }
+
+    buffer = ⟨⟩
+}
+
+// (once what's encoded before is done, as it's written in place)
+write :: (device: *Device, buffer: Buffer, at: i64, bytes: [] u8) {
+    assert(at >= 0 and bytes.count % 4 == 0 and at + bytes.count / 4 <= buffer.count, "a write's bytes are whole words, inside the buffer")
+    finish(device)
+    to := view_from(^u8'Metal.contents(buffer.buffer), buffer.count * 4)
+    for b, i: bytes { to[at * 4 + i] = b }
+}
+
+read :: (device: *Device, buffer: Buffer, at: i64, bytes: [] *u8) [os_error: Compute_Error] {
+    assert(at >= 0 and bytes.count % 4 == 0 and at + bytes.count / 4 <= buffer.count, "a read's bytes are whole words, inside the buffer")
+    finish(device)
+    if device.failed then fail: os_error = COMMANDS_FAILED
+
+    from := view_from(^u8'Metal.contents(buffer.buffer), buffer.count * 4)
+    for *b, i: bytes { b = from[at * 4 + i] }
+}
+
+create_kernel :: (device: *Device, code: Code -> kernel: Kernel) [compile_error: string, os_error: Compute_Error] {
+    Compute_Backend.check_bindings(code.bindings[:code.binding_count])
+    kernel = ⟨code: code, binding_count: code.binding_count⟩
+    for b, i: code.bindings[:code.binding_count] { kernel.slots[i] = b.slot }
+    if pipeline := Metal.new_compute_pipeline(device.device, code) is compile_error
+        fail: compile_error
+    else if failed
+        fail: os_error = COMMANDS_FAILED
+
+    kernel.pipeline = pipeline
+}
+
+destroy :: (device: *Device, kernel: *Kernel) {
+    if kernel.pipeline != null {
+        finish(device)
+        Cocoa.release(Cocoa.Id'kernel.pipeline)
+    }
+
+    kernel = ⟨⟩
+}
+
+dispatch :: (device: *Device, kernel: Kernel, buffers: [] Buffer, groups: [3] i32) {
+    assert(buffers.count == kernel.binding_count, "a dispatch gives a buffer for each of its kernel's bindings")
+    if device.commands == null {
+        device.pool = Cocoa.push_pool()
+        device.commands = Metal.command_buffer(device.queue)
+        device.encoder = Metal.compute_encoder(device.commands)
+    }
+
+    Metal.set_compute_pipeline(device.encoder, kernel.pipeline)
+    for b, i: buffers { Metal.set_compute_storage(device.encoder, b.buffer, b.count, i64'kernel.slots[i]) }
+    Metal.dispatch(device.encoder, kernel.code, ⟦i64'groups[0], i64'groups[1], i64'groups[2]⟧)
+}

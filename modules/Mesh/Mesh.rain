@@ -1,0 +1,2668 @@
+// Mesh: CPU-only indexed triangle mesh inspection, connectivity, provenance-
+// preserving transforms, corner splitting and UV-derivative tangent frames.
+//
+// Read-only views borrow caller slices; edits copy into the caller's current
+// arena and keep every original immutable, with provenance maps back to source
+// vertices, corners and triangles. No dependency on GLTF, files or GPU.
+//
+// Conventions:
+// - Right-handed 3D coordinates, counter-clockwise (CCW) front-facing winding.
+// - Column-vector matrices (`Math.Matrix4(f64)`): normals transform by the
+//   inverse-transpose of the upper 3x3 (or cofactor matrix when singular and
+//   allowed); reflected transforms (`det < 0`) flip triangle winding and
+//   tangent handedness w by default so outward frames stay consistent.
+// - Tangent frames (`Vector4(f32)`): xyz is unit tangent orthogonalized
+//   against the normal, w is +1 or -1 such that `bitangent = w * cross(N, T)`.
+//   `make_tangents` computes angle-weighted UV-derivative tangents (not
+//   claimed identical to MikkTSpace without a reference comparison).
+
+
+Mesh :: module {
+    #import Math
+
+    V2 :: #alias Math.Vector2(f32)
+    V3 :: #alias Math.Vector3(f32)
+    V4 :: #alias Math.Vector4(f32)
+    V3d :: #alias Math.Vector3(f64)
+    M3 :: #alias Math.Matrix3(f64)
+    M4 :: #alias Math.Matrix4(f64)
+
+    ////////////////////////////////
+    // Views and errors
+
+    // Why a mesh view or operation was refused.
+    Problem :: struct {
+        where: string // e.g. "indices[7]", "normals", "matrix"
+        why: string
+    }
+
+    // Borrowed read-only view of an indexed triangle mesh. Optional per-vertex
+    // channels must be empty or match `positions.count`; optional per-corner
+    // channels must be empty or match `indices.count` (and take precedence
+    // over per-vertex channels when both are supplied); per-triangle IDs must
+    // be empty or match `indices.count / 3`.
+    View :: struct {
+        positions: [] V3
+        indices: [] u32
+
+        // Optional per-vertex channels (length 0 or positions.count).
+        normals: [] V3
+        tangents: [] V4
+        uv0: [] V2
+        uv1: [] V2
+        colors: [] V4
+
+        // Optional per-corner channels (length 0 or indices.count).
+        corner_normals: [] V3
+        corner_tangents: [] V4
+        corner_uv0: [] V2
+        corner_uv1: [] V2
+        corner_colors: [] V4
+
+        // Optional per-triangle metadata (length 0 or indices.count / 3).
+        primitive_ids: [] u32
+        material_ids: [] i32
+    }
+
+    triangle_count :: (view: View -> i64) #pure
+    corner_count :: (view: View -> i64) #pure
+    vertex_count :: (view: View -> i64) #pure
+    describe :: (p: Problem -> string)
+
+    ////////////////////////////////
+    // Inspection
+
+    // Documented tolerances for `inspect`. A face is counted as zero-area when
+    // `area <= max(min_area, area_scale * bbox_diagonal^2)`.
+    Inspect_Options :: struct {
+        area_scale: f64 = 1e-12
+        min_area: f64 = 1e-12
+        normal_tolerance: f64 = 0.02
+        tangent_tolerance: f64 = 0.02
+        uv_area_epsilon: f64 = 1e-12
+        position_epsilon: f64 = 1e-5
+    }
+
+    Audit :: struct {
+        vertices: i64
+        unreferenced_vertices: i64
+        triangles: i64
+        corners: i64
+
+        has_bounds: bool
+        bounds_min: V3d
+        bounds_max: V3d
+        diagonal: f64
+
+        // Non-finite sample counts across supplied channels.
+        non_finite_positions: i64
+        non_finite_normals: i64
+        non_finite_tangents: i64
+        non_finite_uv0: i64
+        non_finite_uv1: i64
+        non_finite_colors: i64
+
+        // Face and channel diagnostics.
+        degenerate_index_triangles: i64
+        zero_area_triangles: i64
+        area_threshold: f64
+        total_area: f64
+        signed_volume: f64
+        broken_normals: i64
+        broken_tangents: i64
+        degenerate_uv0_triangles: i64
+        degenerate_uv1_triangles: i64
+        flipped_uv0_triangles: i64
+        flipped_uv1_triangles: i64
+
+        // Index connectivity (by vertex index pairs).
+        unique_edges: i64
+        open_edges: i64
+        interior_edges: i64
+        non_manifold_edges: i64
+        inconsistent_winding_edges: i64
+        connected_components: i64
+
+        // Geometric coincidence (by spatial position within position_epsilon),
+        // reported separately so UV/hard seams stand apart from open shells.
+        coincident_position_groups: i64
+        duplicate_position_vertices: i64
+        geometric_open_edges: i64
+        geometric_non_manifold_edges: i64
+        geometric_inconsistent_winding_edges: i64
+        seam_edges: i64
+        material_boundary_edges: i64
+        primitive_boundary_edges: i64
+    }
+
+    // Validate structural integrity and audit geometry, channels, index
+    // connectivity and geometric coincidence without mutating `view`.
+    inspect :: (view: View, options: Inspect_Options = ⟨⟩ -> audit: Audit) [bad_mesh: Problem]
+
+    ////////////////////////////////
+    // Adjacency
+
+    Edge_Kind :: enum {
+        OPEN
+        INTERIOR
+        NON_MANIFOLD
+    }
+
+    Half_Edge :: struct {
+        triangle: u32
+        local_edge: u8 // 0: (0->1), 1: (1->2), 2: (2->0)
+        from: u32
+        to: u32
+        reversed: bool // true when from > to
+    }
+
+    Edge :: struct {
+        a: u32 // canonical endpoint min(from, to)
+        b: u32 // canonical endpoint max(from, to)
+        kind: Edge_Kind
+        winding_consistent: bool // true if open, or forward_count == reverse_count
+        first_half_edge: i64
+        half_edge_count: i64
+        is_seam: bool // open by index, interior/non-manifold geometrically
+        material_boundary: bool
+        primitive_boundary: bool
+    }
+
+    Edges :: struct {
+        edges: [] Edge
+        half_edges: [] Half_Edge
+        geometric_edges: [] Edge
+        geometric_half_edges: [] Half_Edge
+        position_group: [] u32 // canonical geometric root vertex per vertex
+        opposite_half_edge: [] i64 // per triangle edge t*3+e, or -1
+    }
+
+    // Build deterministic edge adjacency (both indexed and
+    // geometric-coincidence) in the caller's current arena.
+    adjacency :: (view: View, position_epsilon: f64 = 1e-5 -> result: Edges) [bad_mesh: Problem]
+
+    ////////////////////////////////
+    // Provenance-preserving edits (split_corners and transform)
+
+    Split_Reason :: enum flags u32 {
+        HARD_EDGE :: 1 << 0
+        UV0_SEAM :: 1 << 1
+        UV1_SEAM :: 1 << 2
+        UV_HANDEDNESS :: 1 << 3
+        COLOR_SEAM :: 1 << 4
+        MATERIAL_BOUNDARY :: 1 << 5
+        PRIMITIVE_BOUNDARY :: 1 << 6
+        NORMAL_SEAM :: 1 << 7
+        TANGENT_SEAM :: 1 << 8
+        SELECTED_BOUNDARY :: 1 << 9
+    }
+
+    // Channels omitted from `Edited` because merging corners with a disabled
+    // split rule would otherwise silently corrupt per-corner values.
+    Channel_Flags :: enum flags u32 {
+        NORMALS :: 1 << 0
+        TANGENTS :: 1 << 1
+        UV0 :: 1 << 2
+        UV1 :: 1 << 3
+        COLORS :: 1 << 4
+    }
+
+    Boundary_Edge :: struct {
+        a: u32
+        b: u32
+    }
+
+    Split_Rules :: struct {
+        crease_angle_degrees: f64 = 60.0
+        split_hard_edges: bool = true
+        split_uv0_seams: bool = true
+        split_uv1_seams: bool = true
+        split_uv_handedness: bool = true
+        split_colors: bool = true
+        split_materials: bool = true
+        split_primitives: bool = false
+        split_authored_normals: bool = true
+        split_authored_tangents: bool = true
+        recompute_normals: bool = false
+        generate_missing_normals: bool = false
+        weld_positions_first: bool = false
+        position_epsilon: f64 = 1e-5
+        uv_epsilon: f64 = 1e-5
+        color_epsilon: f64 = 1e-4
+        normal_epsilon: f64 = 1e-3
+        selected_boundary_edges: [] Boundary_Edge
+    }
+
+    Split_Record :: struct {
+        source_vertex: u32
+        output_vertex: u32
+        reasons: Split_Reason
+    }
+
+    // An owned repaired/transformed copy in the caller's current arena, with
+    // full provenance back to the source mesh.
+    Edited :: struct {
+        positions: [] V3
+        indices: [] u32
+        normals: [] V3
+        tangents: [] V4
+        uv0: [] V2
+        uv1: [] V2
+        colors: [] V4
+        primitive_ids: [] u32
+        material_ids: [] i32
+
+        // Provenance maps back to the input View.
+        source_vertex: [] u32 // per output vertex
+        source_corner: [] u32 // per output corner (indices.count)
+        source_triangle: [] u32 // per output triangle
+        vertex_reasons: [] Split_Reason // per output vertex (0 if unsplit)
+        splits: [] Split_Record
+
+        // Channels omitted because a disabled split rule merged corners that
+        // disagreed on that channel (never silently corrupted).
+        omitted_channels: Channel_Flags
+
+        // Set by `transform`.
+        determinant: f64 = 1.0
+        reflected: bool
+    }
+
+    view_of :: (edited: Edited -> View) #pure
+
+    // Split vertices on enabled discontinuities (hard edges, UV seams, UV
+    // handedness, colors, materials, primitives, authored frames, or caller-
+    // selected boundary edges). Returns a new copy containing vertices
+    // referenced by triangles (unreferenced vertices are omitted) and leaves
+    // `view` intact. If a disabled split rule merges corners with conflicting
+    // values on a channel, that channel is omitted and flagged in
+    // omitted_channels rather than silently corrupted.
+    split_corners :: (view: View, rules: Split_Rules = ⟨⟩ -> edited: Edited) [bad_mesh: Problem]
+
+    Transform_Options :: struct {
+        flip_winding_on_reflection: bool = true
+        allow_singular: bool = false
+
+        // Relative singularity tolerance: singular when `|det(M)| <=
+        // singular_epsilon * |c0| * |c1| * |c2|` (scale-invariant).
+        singular_epsilon: f64 = 1e-12
+    }
+
+    // Apply an affine transform to a copy of `view`, using inverse-transpose
+    // for normals, linear transform + Gram-Schmidt orthogonalization +
+    // handedness flip for tangents, and winding reversal when reflected
+    // (`det < 0`). Rejects outputs outside finite `f32` range as `bad_mesh`.
+    transform :: (view: View, matrix: M4, options: Transform_Options = ⟨⟩ -> edited: Edited) [bad_mesh: Problem]
+
+    ////////////////////////////////
+    // Tangent frames
+
+    Tangent_Options :: struct {
+        preserve_authored: bool = true
+        uv_area_epsilon: f64 = 1e-12
+    }
+
+    Tangents :: struct {
+        per_vertex: [] V4 // length positions.count
+        per_corner: [] V4 // length indices.count
+        preserved_count: i64
+        computed_count: i64
+        fallback_count: i64
+        handedness_conflicts: i64
+    }
+
+    // Compute angle-weighted UV-derivative tangents with Gram-Schmidt
+    // orthogonalization and handedness sign w (+1 or -1). Per-corner tangents
+    // accumulate only across corners sharing the same vertex, normal, UV and
+    // handedness so hard edges and UV seams stay crisp even before splitting.
+    // Preserves valid authored tangents by default (`preserve_authored ==
+    // true`).
+    make_tangents :: (view: View, uv_set: i64 = 0, options: Tangent_Options = ⟨⟩ -> result: Tangents) [bad_mesh: Problem]
+}
+
+
+#import Array
+#import Table
+
+F32_MAX_D :: f64'3.4028234e38
+
+////////////////////////////////
+// Basic accessors and validation
+
+triangle_count :: (view: View -> i64) { return view.indices.count / 3 }
+corner_count :: (view: View -> i64) { return view.indices.count }
+vertex_count :: (view: View -> i64) { return view.positions.count }
+
+describe :: (p: Problem -> string) {
+    if p.where.count == 0
+        return p.why
+
+    return "«p.where»: «p.why»"
+}
+
+view_of :: (edited: Edited -> View) {
+    return ⟨
+        positions: edited.positions,
+        indices: edited.indices,
+        normals: edited.normals,
+        tangents: edited.tangents,
+        uv0: edited.uv0,
+        uv1: edited.uv1,
+        colors: edited.colors,
+        primitive_ids: edited.primitive_ids,
+        material_ids: edited.material_ids,
+    ⟩
+}
+
+validate_view :: (view: View) [bad_mesh: Problem] {
+    if view.indices.count % 3 != 0
+        fail: bad_mesh = ⟨where: "indices", why: "count «view.indices.count» is not a multiple of 3"⟩
+
+    vc := view.positions.count
+    cc := view.indices.count
+    tc := cc / 3
+
+    if view.normals.count != 0 and view.normals.count != vc
+        fail: bad_mesh = ⟨where: "normals", why: "count «view.normals.count» does not match «vc» vertices"⟩
+
+    if view.tangents.count != 0 and view.tangents.count != vc
+        fail: bad_mesh = ⟨where: "tangents", why: "count «view.tangents.count» does not match «vc» vertices"⟩
+
+    if view.uv0.count != 0 and view.uv0.count != vc
+        fail: bad_mesh = ⟨where: "uv0", why: "count «view.uv0.count» does not match «vc» vertices"⟩
+
+    if view.uv1.count != 0 and view.uv1.count != vc
+        fail: bad_mesh = ⟨where: "uv1", why: "count «view.uv1.count» does not match «vc» vertices"⟩
+
+    if view.colors.count != 0 and view.colors.count != vc
+        fail: bad_mesh = ⟨where: "colors", why: "count «view.colors.count» does not match «vc» vertices"⟩
+
+    if view.corner_normals.count != 0 and view.corner_normals.count != cc
+        fail: bad_mesh = ⟨where: "corner_normals", why: "count «view.corner_normals.count» does not match «cc» corners"⟩
+
+    if view.corner_tangents.count != 0 and view.corner_tangents.count != cc
+        fail: bad_mesh = ⟨where: "corner_tangents", why: "count «view.corner_tangents.count» does not match «cc» corners"⟩
+
+    if view.corner_uv0.count != 0 and view.corner_uv0.count != cc
+        fail: bad_mesh = ⟨where: "corner_uv0", why: "count «view.corner_uv0.count» does not match «cc» corners"⟩
+
+    if view.corner_uv1.count != 0 and view.corner_uv1.count != cc
+        fail: bad_mesh = ⟨where: "corner_uv1", why: "count «view.corner_uv1.count» does not match «cc» corners"⟩
+
+    if view.corner_colors.count != 0 and view.corner_colors.count != cc
+        fail: bad_mesh = ⟨where: "corner_colors", why: "count «view.corner_colors.count» does not match «cc» corners"⟩
+
+    if view.primitive_ids.count != 0 and view.primitive_ids.count != tc
+        fail: bad_mesh = ⟨where: "primitive_ids", why: "count «view.primitive_ids.count» does not match «tc» triangles"⟩
+
+    if view.material_ids.count != 0 and view.material_ids.count != tc
+        fail: bad_mesh = ⟨where: "material_ids", why: "count «view.material_ids.count» does not match «tc» triangles"⟩
+
+    for idx, i: view.indices {
+        if i64'idx >= vc
+            fail: bad_mesh = ⟨where: "indices[«i»]", why: "vertex index «idx» is out of range (vertices: «vc»)"⟩
+    }
+}
+
+require_finite_positions :: (view: View) [bad_mesh: Problem] {
+    for p, i: view.positions {
+        if !Math.is_finite(p) then fail: bad_mesh = ⟨where: "positions[«i»]", why: "non-finite position"⟩
+    }
+}
+
+////////////////////////////////
+// Corner channel accessors and vector helpers
+
+has_normals :: (view: View -> bool) #pure { return view.corner_normals.count > 0 or view.normals.count > 0 }
+has_tangents :: (view: View -> bool) #pure { return view.corner_tangents.count > 0 or view.tangents.count > 0 }
+has_uv0 :: (view: View -> bool) #pure { return view.corner_uv0.count > 0 or view.uv0.count > 0 }
+has_uv1 :: (view: View -> bool) #pure { return view.corner_uv1.count > 0 or view.uv1.count > 0 }
+has_colors :: (view: View -> bool) #pure { return view.corner_colors.count > 0 or view.colors.count > 0 }
+
+corner_normal_at :: (view: View, corner: i64 -> V3) #pure {
+    if view.corner_normals.count > 0
+        return view.corner_normals[corner]
+
+    if view.normals.count > 0
+        return view.normals[view.indices[corner]]
+
+    return ⟨⟩
+}
+
+corner_tangent_at :: (view: View, corner: i64 -> V4) #pure {
+    if view.corner_tangents.count > 0
+        return view.corner_tangents[corner]
+
+    if view.tangents.count > 0
+        return view.tangents[view.indices[corner]]
+
+    return ⟨⟩
+}
+
+corner_uv0_at :: (view: View, corner: i64 -> V2) #pure {
+    if view.corner_uv0.count > 0
+        return view.corner_uv0[corner]
+
+    if view.uv0.count > 0
+        return view.uv0[view.indices[corner]]
+
+    return ⟨⟩
+}
+
+corner_uv1_at :: (view: View, corner: i64 -> V2) #pure {
+    if view.corner_uv1.count > 0
+        return view.corner_uv1[corner]
+
+    if view.uv1.count > 0
+        return view.uv1[view.indices[corner]]
+
+    return ⟨⟩
+}
+
+corner_color_at :: (view: View, corner: i64 -> V4) #pure {
+    if view.corner_colors.count > 0
+        return view.corner_colors[corner]
+
+    if view.colors.count > 0
+        return view.colors[view.indices[corner]]
+
+    return ⟨⟩
+}
+
+v3d :: (v: V3 -> V3d) #pure { return ⟨f64'v.x, f64'v.y, f64'v.z⟩ }
+v3f :: (v: V3d -> V3) #pure { return ⟨f32'v.x, f32'v.y, f32'v.z⟩ }
+
+fits_f32 :: (v: V3d -> bool) #pure {
+    return Math.is_finite(v) and Math.abs(v.x) <= F32_MAX_D and Math.abs(v.y) <= F32_MAX_D and Math.abs(v.z) <= F32_MAX_D
+}
+
+safe_normalize_d :: (v: V3d, min_len: f64 = 1e-30 -> n: V3d, ok: bool) #pure {
+    len := Math.length(v)
+    if !Math.is_finite(len) or len <= min_len
+        return ⟨0, 0, 0⟩, false
+
+    return v * (1.0 / len), true
+}
+
+// Scale-invariant triangle face normal: normalize edges first so tiny valid
+// faces (e.g. 1e-6 across) still produce exact unit normals and creases.
+unit_face_normal :: (p0: V3d, p1: V3d, p2: V3d -> n: V3d, ok: bool) #pure {
+    u1, ok1 := safe_normalize_d(p1 - p0, 1e-30)
+    u2, ok2 := safe_normalize_d(p2 - p0, 1e-30)
+    if !ok1 or !ok2
+        return ⟨0, 0, 0⟩, false
+
+    rn, rok := safe_normalize_d(Math.cross(u1, u2), 1e-12)
+
+    return rn, rok
+}
+
+////////////////////////////////
+// Geometric coincidence clustering (O(N) exact-dedup + 27-neighbor union-find)
+
+Cell_Key :: struct {
+    x: i64
+    y: i64
+    z: i64
+}
+
+operator== :: (a: Cell_Key, b: Cell_Key -> bool) #pure {
+    return a.x == b.x and a.y == b.y and a.z == b.z
+}
+
+Exact_Pos_Key :: struct {
+    x: u32
+    y: u32
+    z: u32
+}
+
+operator== :: (a: Exact_Pos_Key, b: Exact_Pos_Key -> bool) #pure {
+    return a.x == b.x and a.y == b.y and a.z == b.z
+}
+
+F32_Bits :: struct {
+    bits: u32
+    val: f32 #overlay(bits)
+}
+
+canonical_f32_bits :: (x: f32 -> u32) #pure {
+    if x == 0 then return 0
+
+    return F32_Bits⟨val: x⟩.bits
+}
+
+uf_find :: (parent: [] *u32, idx: u32 -> u32) {
+    *r := idx
+    while parent[r] != r { r = parent[r] }
+    *cur := idx
+    while parent[cur] != r {
+        next := parent[cur]
+        parent[cur] = r
+        cur = next
+    }
+
+    return r
+}
+
+uf_union_min :: (parent: [] *u32, a: u32, b: u32) {
+    ra := uf_find(parent, a)
+    rb := uf_find(parent, b)
+    if ra == rb then return
+
+    if ra < rb then parent[rb] = ra else parent[ra] = rb
+}
+
+// Compute canonical geometric vertex group (minimum vertex index in each
+// spatial cluster within `eps`). Exact-bit duplicates are unified in O(1)
+// before touching the spatial grid, so collapsed meshes with N coincident
+// vertices run in O(N) rather than O(N^2). Non-finite vertices stay singletons.
+compute_position_groups :: (positions: [] V3, eps: f64 -> groups: [] u32) {
+    n := positions.count
+    *parent: [n] u32 in #arena
+    for i: 0 < n { parent[i] = u32'i }
+    if n <= 1 {
+        groups = parent
+        return
+    }
+
+    *exact_seen: Table(Exact_Pos_Key, u32) in scratch
+    if eps <= 0 {
+        for p, i: positions {
+            if !Math.is_finite(p) then continue
+
+            key := Exact_Pos_Key⟨canonical_f32_bits(p.x), canonical_f32_bits(p.y), canonical_f32_bits(p.z)⟩
+            if prev := exact_seen.get(key) is absent {
+                `scratch exact_seen.set(key, u32'i)
+            }
+            else {
+                uf_union_min(parent, prev, u32'i)
+            }
+        }
+    }
+    else {
+        inv_eps := 1.0 / eps
+        eps_sq := eps * eps
+
+        // Linked list per spatial cell (in scratch) holding only distinct-bit
+        // representatives so collapsed points never build O(N) chains.
+        *cell_head: Table(Cell_Key, i64) in scratch
+        *next_in_cell: [n] i64 in scratch
+        for *nx: next_in_cell { nx = -1 }
+
+        for p, i: positions {
+            if !Math.is_finite(p) then continue
+
+            // 1. O(1) exact-bit deduplication first.
+            ekey := Exact_Pos_Key⟨canonical_f32_bits(p.x), canonical_f32_bits(p.y), canonical_f32_bits(p.z)⟩
+            if prev := exact_seen.get(ekey) is not absent {
+                uf_union_min(parent, prev, u32'i)
+                continue
+            }
+
+            `scratch exact_seen.set(ekey, u32'i)
+
+            pd := v3d(p)
+            sx := pd.x * inv_eps
+            sy := pd.y * inv_eps
+            sz := pd.z * inv_eps
+            if !Math.is_finite(sx) or !Math.is_finite(sy) or !Math.is_finite(sz) or Math.abs(sx) >= 1e15 or Math.abs(sy) >= 1e15 or Math.abs(sz) >= 1e15
+                continue
+
+            cx := i64'Math.floor(sx)
+            cy := i64'Math.floor(sy)
+            cz := i64'Math.floor(sz)
+
+            // 2. Check 27 neighboring cells for already-inserted distinct
+            // points.
+            for dx: -1 <= 1 {
+                for dy: -1 <= 1 {
+                    for dz: -1 <= 1 {
+                        nk := Cell_Key⟨cx + dx, cy + dy, cz + dz⟩
+                        if head := cell_head.get(nk) is not absent {
+                            *other := head
+                            while other >= 0 {
+                                od := v3d(positions[other])
+                                diff := pd - od
+                                if Math.dot(diff, diff) <= eps_sq {
+                                    uf_union_min(parent, u32'other, u32'i)
+                                }
+
+                                other = next_in_cell[other]
+                            }
+                        }
+                    }
+                }
+            }
+
+            ck := Cell_Key⟨cx, cy, cz⟩
+            if prev_head := cell_head.get(ck) is not absent {
+                next_in_cell[i] = prev_head
+            }
+
+            `scratch cell_head.set(ck, i)
+        }
+    }
+
+    for i: 0 < n { parent[i] = uf_find(parent, u32'i) }
+    groups = parent
+}
+
+////////////////////////////////
+// Edge table construction
+
+Raw_Half_Edge :: struct {
+    a: u32
+    b: u32
+    triangle: u32
+    local_edge: u8
+    from: u32
+    to: u32
+    reversed: bool
+}
+
+raw_he_before :: (x: Raw_Half_Edge, y: Raw_Half_Edge -> bool) #pure {
+    if x.a != y.a
+        return x.a < y.a
+
+    if x.b != y.b
+        return x.b < y.b
+
+    if x.triangle != y.triangle
+        return x.triangle < y.triangle
+
+    return x.local_edge < y.local_edge
+}
+
+edge_pair_key :: (a: u32, b: u32 -> u64) #pure {
+    lo := if a < b then u64'a else u64'b
+    hi := if a < b then u64'b else u64'a
+
+    return (lo << 32) | hi
+}
+
+build_edge_list :: (view: View, remap: [] u32 -> edges: [] Edge, half_edges: [] Half_Edge, opp: [] i64) {
+    tc := triangle_count(view)
+    *raw: [..] Raw_Half_Edge in scratch
+    for t: 0 < tc {
+        v0 := view.indices[t * 3]
+        v1 := view.indices[t * 3 + 1]
+        v2 := view.indices[t * 3 + 2]
+        m0 := if remap.count > 0 then remap[v0] else v0
+        m1 := if remap.count > 0 then remap[v1] else v1
+        m2 := if remap.count > 0 then remap[v2] else v2
+        pairs := [3] [2] u32⟦⟦m0, m1⟧, ⟦m1, m2⟧, ⟦m2, m0⟧⟧
+        for e: 0 < 3 {
+            u := pairs[e][0]
+            w := pairs[e][1]
+            if u == w then continue e // degenerate repeated-vertex edge
+
+            a := if u < w then u else w
+            b := if u < w then w else u
+            `scratch raw.add(⟨a, b, u32't, u8'e, u, w, u > w⟩)
+        }
+    }
+
+    Array.merge_sort(raw, raw_he_before)
+
+    *out_he: [raw.count] Half_Edge in #arena
+    for r, i: raw {
+        out_he[i] = ⟨r.triangle, r.local_edge, r.from, r.to, r.reversed⟩
+    }
+
+    *out_opp: [tc * 3] i64 in #arena
+    for *o: out_opp { o = -1 }
+
+    *unique_count := i64'0
+    *scan := i64'0
+    while scan < raw.count {
+        *end := scan + 1
+        while end < raw.count and raw[end].a == raw[scan].a and raw[end].b == raw[scan].b { end += 1 }
+        unique_count += 1
+        scan = end
+    }
+
+    *out_edges: [unique_count] Edge in #arena
+    *ei := i64'0
+    *pos := i64'0
+    while pos < raw.count {
+        *end := pos + 1
+        while end < raw.count and raw[end].a == raw[pos].a and raw[end].b == raw[pos].b { end += 1 }
+
+        cnt := end - pos
+        *fwd := i64'0
+        *rev := i64'0
+        *mat_diff := false
+        *prim_diff := false
+        first_t := i64'raw[pos].triangle
+        for k: pos < end {
+            if raw[k].reversed then rev += 1 else fwd += 1
+            tk := i64'raw[k].triangle
+            if view.material_ids.count > 0 and view.material_ids[tk] != view.material_ids[first_t] then mat_diff = true
+            if view.primitive_ids.count > 0 and view.primitive_ids[tk] != view.primitive_ids[first_t] then prim_diff = true
+        }
+
+        kind := if cnt == 1 then Edge_Kind.OPEN else if cnt == 2 then Edge_Kind.INTERIOR else Edge_Kind.NON_MANIFOLD
+
+        // Open edges have 1 half-edge (trivially consistent); closed interior
+        // or kissing non-manifold edges are consistent iff forward == reverse.
+        consistent := if cnt == 1 then true else fwd == rev
+
+        if cnt == 2 and consistent {
+            slot0 := i64'raw[pos].triangle * 3 + i64'raw[pos].local_edge
+            slot1 := i64'raw[pos + 1].triangle * 3 + i64'raw[pos + 1].local_edge
+            out_opp[slot0] = pos + 1
+            out_opp[slot1] = pos
+        }
+
+        out_edges[ei] = ⟨
+            a: raw[pos].a,
+            b: raw[pos].b,
+            kind: kind,
+            winding_consistent: consistent,
+            first_half_edge: pos,
+            half_edge_count: cnt,
+            is_seam: false,
+            material_boundary: mat_diff,
+            primitive_boundary: prim_diff,
+        ⟩
+        ei += 1
+        pos = end
+    }
+
+    edges = out_edges
+    half_edges = out_he
+    opp = out_opp
+}
+
+build_adjacency :: (view: View, position_epsilon: f64 -> result: Edges) {
+    pos_groups := compute_position_groups(view.positions, position_epsilon)
+    idx_edges, idx_he, opp := build_edge_list(view, ⟦⟧)
+    geom_edges, geom_he, _ := build_edge_list(view, pos_groups)
+
+    *geom_kind: Table(u64, Edge_Kind) in scratch
+    for ge: geom_edges {
+        `scratch geom_kind.set(edge_pair_key(ge.a, ge.b), ge.kind)
+    }
+
+    *marked: [idx_edges.count] Edge in #arena
+    for e, i: idx_edges {
+        *copy := e
+        if copy.kind == .OPEN {
+            ga := pos_groups[copy.a]
+            gb := pos_groups[copy.b]
+            if ga != gb {
+                if gk := geom_kind.get(edge_pair_key(ga, gb)) is not absent {
+                    if gk != .OPEN then copy.is_seam = true
+                }
+            }
+        }
+
+        marked[i] = copy
+    }
+
+    result = ⟨
+        edges: marked,
+        half_edges: idx_he,
+        geometric_edges: geom_edges,
+        geometric_half_edges: geom_he,
+        position_group: pos_groups,
+        opposite_half_edge: opp,
+    ⟩
+}
+
+adjacency :: (view: View, position_epsilon: f64 = 1e-5 -> result: Edges) [bad_mesh: Problem] {
+    result = ⟨⟩
+    if validate_view(view) is bad_mesh
+        fail: bad_mesh
+
+    result = build_adjacency(view, position_epsilon)
+}
+
+////////////////////////////////
+// Inspection
+
+inspect :: (view: View, options: Inspect_Options = ⟨⟩ -> audit: Audit) [bad_mesh: Problem] {
+    audit = ⟨⟩
+    if validate_view(view) is bad_mesh
+        fail: bad_mesh
+
+    vc := vertex_count(view)
+    tc := triangle_count(view)
+    cc := corner_count(view)
+    audit.vertices = vc
+    audit.triangles = tc
+    audit.corners = cc
+
+    // 1. Bounds, non-finite position scan, and unreferenced vertex count.
+    *bmin := V3d⟨1e300, 1e300, 1e300⟩
+    *bmax := V3d⟨-1e300, -1e300, -1e300⟩
+    *any_pos := false
+    for p: view.positions {
+        if !Math.is_finite(p) {
+            audit.non_finite_positions += 1
+            continue
+        }
+
+        pd := v3d(p)
+        bmin = Math.min(bmin, pd)
+        bmax = Math.max(bmax, pd)
+        any_pos = true
+    }
+
+    if any_pos {
+        audit.has_bounds = true
+        audit.bounds_min = bmin
+        audit.bounds_max = bmax
+        audit.diagonal = Math.length(bmax - bmin)
+    }
+
+    // 2. Non-finite and length checks across supplied attribute channels.
+    if view.corner_normals.count > 0 {
+        for n: view.corner_normals {
+            if !Math.is_finite(n) { audit.non_finite_normals += 1; audit.broken_normals += 1 }
+            else if Math.abs(Math.length(v3d(n)) - 1.0) > options.normal_tolerance { audit.broken_normals += 1 }
+        }
+    }
+    else {
+        for n: view.normals {
+            if !Math.is_finite(n) { audit.non_finite_normals += 1; audit.broken_normals += 1 }
+            else if Math.abs(Math.length(v3d(n)) - 1.0) > options.normal_tolerance { audit.broken_normals += 1 }
+        }
+    }
+
+    if view.corner_tangents.count > 0 {
+        for t: view.corner_tangents {
+            if !Math.is_finite(t) {
+                audit.non_finite_tangents += 1
+                audit.broken_tangents += 1
+            }
+            else {
+                len := Math.length(V3d⟨f64't.x, f64't.y, f64't.z⟩)
+                w_ok := Math.abs(Math.abs(f64't.w) - 1.0) <= options.tangent_tolerance
+                if Math.abs(len - 1.0) > options.tangent_tolerance or !w_ok then audit.broken_tangents += 1
+            }
+        }
+    }
+    else {
+        for t: view.tangents {
+            if !Math.is_finite(t) {
+                audit.non_finite_tangents += 1
+                audit.broken_tangents += 1
+            }
+            else {
+                len := Math.length(V3d⟨f64't.x, f64't.y, f64't.z⟩)
+                w_ok := Math.abs(Math.abs(f64't.w) - 1.0) <= options.tangent_tolerance
+                if Math.abs(len - 1.0) > options.tangent_tolerance or !w_ok then audit.broken_tangents += 1
+            }
+        }
+    }
+
+    uv0_slice := if view.corner_uv0.count > 0 then view.corner_uv0 else view.uv0
+    for u: uv0_slice { if !Math.is_finite(u) then audit.non_finite_uv0 += 1 }
+
+    uv1_slice := if view.corner_uv1.count > 0 then view.corner_uv1 else view.uv1
+    for u: uv1_slice { if !Math.is_finite(u) then audit.non_finite_uv1 += 1 }
+
+    col_slice := if view.corner_colors.count > 0 then view.corner_colors else view.colors
+    for c: col_slice { if !Math.is_finite(c) then audit.non_finite_colors += 1 }
+
+    // 3. Triangle area, signed volume, UV degeneracy & UV mirroring.
+    area_thresh := Math.max(options.min_area, options.area_scale * audit.diagonal * audit.diagonal)
+    audit.area_threshold = area_thresh
+    has_u0 := has_uv0(view)
+    has_u1 := has_uv1(view)
+
+    for t: 0 < tc {
+        i0 := view.indices[t * 3]
+        i1 := view.indices[t * 3 + 1]
+        i2 := view.indices[t * 3 + 2]
+        if i0 == i1 or i1 == i2 or i2 == i0 {
+            audit.degenerate_index_triangles += 1
+            audit.zero_area_triangles += 1
+        }
+        else {
+            p0 := view.positions[i0]
+            p1 := view.positions[i1]
+            p2 := view.positions[i2]
+            if Math.is_finite(p0) and Math.is_finite(p1) and Math.is_finite(p2) {
+                q0 := v3d(p0)
+                q1 := v3d(p1)
+                q2 := v3d(p2)
+                c := Math.cross(q1 - q0, q2 - q0)
+                area := 0.5 * Math.length(c)
+                if !Math.is_finite(area) or area <= area_thresh {
+                    audit.zero_area_triangles += 1
+                }
+                else {
+                    audit.total_area += area
+                    audit.signed_volume += Math.dot(q0, Math.cross(q1, q2)) / 6.0
+                }
+            }
+            else {
+                audit.zero_area_triangles += 1
+            }
+        }
+
+        if has_u0 {
+            u0 := corner_uv0_at(view, t * 3)
+            u1 := corner_uv0_at(view, t * 3 + 1)
+            u2 := corner_uv0_at(view, t * 3 + 2)
+            if !Math.is_finite(u0) or !Math.is_finite(u1) or !Math.is_finite(u2) {
+                audit.degenerate_uv0_triangles += 1
+            }
+            else {
+                det := f64'(u1.x - u0.x) * f64'(u2.y - u0.y) - f64'(u2.x - u0.x) * f64'(u1.y - u0.y)
+                if Math.abs(det) <= options.uv_area_epsilon then audit.degenerate_uv0_triangles += 1
+                else if det < 0 then audit.flipped_uv0_triangles += 1
+            }
+        }
+
+        if has_u1 {
+            u0 := corner_uv1_at(view, t * 3)
+            u1 := corner_uv1_at(view, t * 3 + 1)
+            u2 := corner_uv1_at(view, t * 3 + 2)
+            if !Math.is_finite(u0) or !Math.is_finite(u1) or !Math.is_finite(u2) {
+                audit.degenerate_uv1_triangles += 1
+            }
+            else {
+                det := f64'(u1.x - u0.x) * f64'(u2.y - u0.y) - f64'(u2.x - u0.x) * f64'(u1.y - u0.y)
+                if Math.abs(det) <= options.uv_area_epsilon then audit.degenerate_uv1_triangles += 1
+                else if det < 0 then audit.flipped_uv1_triangles += 1
+            }
+        }
+    }
+
+    // 4. Connectivity, unreferenced vertices & geometric coincidence (in
+    // scratch).
+    with scratch.rewind() {
+        if vc > 0 {
+            *used: [vc] bool in scratch
+            for *u: used { u = false }
+            for idx: view.indices { used[idx] = true }
+            for u: used { if !u then audit.unreferenced_vertices += 1 }
+        }
+
+        adj := `scratch build_adjacency(view, options.position_epsilon)
+
+        audit.unique_edges = adj.edges.count
+        for e: adj.edges {
+            if e.kind is {
+                case .OPEN: audit.open_edges += 1
+                case .INTERIOR: audit.interior_edges += 1
+                case .NON_MANIFOLD: audit.non_manifold_edges += 1
+            }
+
+            if !e.winding_consistent then audit.inconsistent_winding_edges += 1
+            if e.is_seam then audit.seam_edges += 1
+        }
+
+        if tc > 0 {
+            *tri_parent: [tc] u32 in scratch
+            for t: 0 < tc { tri_parent[t] = u32't }
+            for e: adj.edges {
+                first_t := adj.half_edges[e.first_half_edge].triangle
+                for k: 1 < e.half_edge_count {
+                    other_t := adj.half_edges[e.first_half_edge + k].triangle
+                    uf_union_min(tri_parent, first_t, other_t)
+                }
+            }
+
+            for t: 0 < tc {
+                if uf_find(tri_parent, u32't) == u32't then audit.connected_components += 1
+            }
+        }
+
+        if vc > 0 {
+            *group_counts: [vc] i64 in scratch
+            for *c: group_counts { c = 0 }
+            for g: adj.position_group { group_counts[g] += 1 }
+            for c: group_counts {
+                if c >= 2 {
+                    audit.coincident_position_groups += 1
+                    audit.duplicate_position_vertices += c - 1
+                }
+            }
+        }
+
+        for ge: adj.geometric_edges {
+            if ge.kind is {
+                case .OPEN: audit.geometric_open_edges += 1
+                case .INTERIOR:
+                    if ge.material_boundary then audit.material_boundary_edges += 1
+                    if ge.primitive_boundary then audit.primitive_boundary_edges += 1
+                case .NON_MANIFOLD:
+                    audit.geometric_non_manifold_edges += 1
+                    if ge.material_boundary then audit.material_boundary_edges += 1
+                    if ge.primitive_boundary then audit.primitive_boundary_edges += 1
+            }
+
+            if !ge.winding_consistent then audit.geometric_inconsistent_winding_edges += 1
+        }
+    }
+}
+
+////////////////////////////////
+// Provenance-preserving affine transform
+
+cofactor_matrix :: (m: M3 -> M3) #pure {
+    c0 := m.columns[0]
+    c1 := m.columns[1]
+    c2 := m.columns[2]
+    *r: M3
+    r.columns[0] = Math.cross(c1, c2)
+    r.columns[1] = Math.cross(c2, c0)
+    r.columns[2] = Math.cross(c0, c1)
+
+    return r
+}
+
+transform_normal_vec :: (n_in: V3, normal_mat: M3, fallback_face_n: V3d -> V3) #pure {
+    if Math.is_finite(n_in) {
+        nd := normal_mat * v3d(n_in)
+        unit, ok := safe_normalize_d(nd, 1e-30)
+        if ok
+            return v3f(unit)
+    }
+
+    fb, fb_ok := safe_normalize_d(fallback_face_n, 1e-30)
+    if fb_ok
+        return v3f(fb)
+
+    return ⟨0, 1, 0⟩
+}
+
+transform_tangent_vec :: (t_in: V4, scaled_upper: M3, new_normal: V3, reflected: bool -> V4) #pure {
+    n_unit, n_ok := safe_normalize_d(v3d(new_normal), 1e-30)
+    if !n_ok then return ⟨1, 0, 0, 1⟩
+
+    *w := if t_in.w < 0 then f64'-1.0 else 1.0
+    if reflected then w = -w
+
+    if Math.is_finite(t_in) {
+        td := scaled_upper * V3d⟨f64't_in.x, f64't_in.y, f64't_in.z⟩
+        ortho := td - n_unit * Math.dot(n_unit, td)
+        unit, ok := safe_normalize_d(ortho, 1e-30)
+        if ok
+            return ⟨f32'unit.x, f32'unit.y, f32'unit.z, f32'w⟩
+    }
+
+    fb, _ := Math.tangent_basis(n_unit)
+
+    return ⟨f32'fb.x, f32'fb.y, f32'fb.z, f32'w⟩
+}
+
+transform :: (view: View, matrix: M4, options: Transform_Options = ⟨⟩ -> edited: Edited) [bad_mesh: Problem] {
+    edited = ⟨⟩
+    if validate_view(view) is bad_mesh
+        fail: bad_mesh
+
+    if require_finite_positions(view) is bad_mesh
+        fail: bad_mesh
+
+    if !Math.is_finite(matrix) then fail: bad_mesh = ⟨where: "matrix", why: "transform matrix contains non-finite values"⟩
+
+    upper := Math.top_left(matrix)
+
+    // Scale-invariant singularity test: normalize columns by the largest
+    // column norm so tiny uniform scales (e.g. 1e-4 or 1e-20) are never
+    // wrongly rejected as singular and never underflow determinant/inverse.
+    l0 := Math.length(upper.columns[0])
+    l1 := Math.length(upper.columns[1])
+    l2 := Math.length(upper.columns[2])
+    max_col := Math.max(l0, Math.max(l1, l2))
+    *is_singular := !Math.is_finite(max_col) or max_col == 0
+    *scaled_upper: M3 = upper
+    *det_scaled := f64'0
+    if !is_singular {
+        scaled_upper = upper * (1.0 / max_col)
+        det_scaled = Math.determinant(scaled_upper)
+        vol_scaled := (l0 / max_col) * (l1 / max_col) * (l2 / max_col)
+        if !Math.is_finite(det_scaled) or vol_scaled == 0 or Math.abs(det_scaled) <= options.singular_epsilon * vol_scaled {
+            is_singular = true
+        }
+    }
+
+    det := Math.determinant(upper)
+    if !Math.is_finite(det) then fail: bad_mesh = ⟨where: "matrix", why: "transform determinant is not finite"⟩
+
+    if is_singular and !options.allow_singular
+        fail: bad_mesh = ⟨where: "matrix", why: "singular transform (determinant «det»)"⟩
+
+    reflected := det_scaled < 0
+    flip_winding := reflected and options.flip_winding_on_reflection
+    normal_mat := if is_singular then cofactor_matrix(scaled_upper) else Math.transpose(Math.inverse(scaled_upper))
+
+    has_per_corner := view.corner_normals.count > 0 or view.corner_tangents.count > 0 or view.corner_uv0.count > 0 or view.corner_uv1.count > 0 or view.corner_colors.count > 0
+    tc := triangle_count(view)
+    cc := corner_count(view)
+    vc := vertex_count(view)
+
+    *out_indices: [cc] u32 in #arena
+    *out_src_corner: [cc] u32 in #arena
+    *out_src_tri: [tc] u32 in #arena
+    for t: 0 < tc { out_src_tri[t] = u32't }
+
+    if !has_per_corner {
+        *out_pos: [vc] V3 in #arena
+        *out_src_v: [vc] u32 in #arena
+        *out_reasons: [vc] Split_Reason in #arena
+        for p, i: view.positions {
+            tp := (matrix * Math.Vector4(f64)⟨f64'p.x, f64'p.y, f64'p.z, 1.0⟩).xyz
+            if !fits_f32(tp) then fail: bad_mesh = ⟨where: "positions[«i»]", why: "transformed position exceeds finite f32 range"⟩
+
+            out_pos[i] = v3f(tp)
+            out_src_v[i] = u32'i
+            out_reasons[i] = ⟨⟩
+        }
+
+        for t: 0 < tc {
+            c0 := t * 3
+            c1 := if flip_winding then t * 3 + 2 else t * 3 + 1
+            c2 := if flip_winding then t * 3 + 1 else t * 3 + 2
+            out_indices[t * 3] = view.indices[c0]
+            out_indices[t * 3 + 1] = view.indices[c1]
+            out_indices[t * 3 + 2] = view.indices[c2]
+            out_src_corner[t * 3] = u32'c0
+            out_src_corner[t * 3 + 1] = u32'c1
+            out_src_corner[t * 3 + 2] = u32'c2
+        }
+
+        *v_face_n: [vc] V3d in scratch
+        for *fn: v_face_n { fn = ⟨⟩ }
+        for t: 0 < tc {
+            i0 := out_indices[t * 3]
+            i1 := out_indices[t * 3 + 1]
+            i2 := out_indices[t * 3 + 2]
+            fn, ok := unit_face_normal(v3d(out_pos[i0]), v3d(out_pos[i1]), v3d(out_pos[i2]))
+            if ok {
+                v_face_n[i0] = v_face_n[i0] + fn
+                v_face_n[i1] = v_face_n[i1] + fn
+                v_face_n[i2] = v_face_n[i2] + fn
+            }
+        }
+
+        *out_n: [] V3 = ⟦⟧
+        if view.normals.count > 0 {
+            *nbuf: [vc] V3 in #arena
+            for n, i: view.normals { nbuf[i] = transform_normal_vec(n, normal_mat, v_face_n[i]) }
+            out_n = nbuf
+        }
+
+        *out_t: [] V4 = ⟦⟧
+        if view.tangents.count > 0 {
+            *tbuf: [vc] V4 in #arena
+            for t, i: view.tangents {
+                ref_n := if out_n.count > 0 then out_n[i] else v3f(v_face_n[i])
+                tbuf[i] = transform_tangent_vec(t, scaled_upper, ref_n, reflected)
+            }
+
+            out_t = tbuf
+        }
+
+        edited = ⟨
+            positions: out_pos,
+            indices: out_indices,
+            normals: out_n,
+            tangents: out_t,
+            uv0: if view.uv0.count > 0 then view.uv0.copied() else ⟦⟧,
+            uv1: if view.uv1.count > 0 then view.uv1.copied() else ⟦⟧,
+            colors: if view.colors.count > 0 then view.colors.copied() else ⟦⟧,
+            primitive_ids: if view.primitive_ids.count > 0 then view.primitive_ids.copied() else ⟦⟧,
+            material_ids: if view.material_ids.count > 0 then view.material_ids.copied() else ⟦⟧,
+            source_vertex: out_src_v,
+            source_corner: out_src_corner,
+            source_triangle: out_src_tri,
+            vertex_reasons: out_reasons,
+            splits: ⟦⟧,
+            determinant: det,
+            reflected: reflected,
+        ⟩
+
+        return
+    }
+
+    // Per-corner layout preservation when caller passed per-corner attributes.
+    *out_pos: [cc] V3 in #arena
+    *out_src_v: [cc] u32 in #arena
+    *out_reasons: [cc] Split_Reason in #arena
+    want_n := has_normals(view)
+    want_t := has_tangents(view)
+    want_u0 := has_uv0(view)
+    want_u1 := has_uv1(view)
+    want_c := has_colors(view)
+
+    *out_n: [if want_n then cc else 0] V3 in #arena
+    *out_t: [if want_t then cc else 0] V4 in #arena
+    *out_u0: [if want_u0 then cc else 0] V2 in #arena
+    *out_u1: [if want_u1 then cc else 0] V2 in #arena
+    *out_c: [if want_c then cc else 0] V4 in #arena
+
+    for t: 0 < tc {
+        src_cs := [3] i64⟦t * 3, if flip_winding then t * 3 + 2 else t * 3 + 1, if flip_winding then t * 3 + 1 else t * 3 + 2⟧
+        *tp_tri: [3] V3d
+        for k: 0 < 3 {
+            sv := view.indices[src_cs[k]]
+            p := view.positions[sv]
+            tp := (matrix * Math.Vector4(f64)⟨f64'p.x, f64'p.y, f64'p.z, 1.0⟩).xyz
+            if !fits_f32(tp) then fail: bad_mesh = ⟨where: "positions[«sv»]", why: "transformed position exceeds finite f32 range"⟩
+
+            tp_tri[k] = tp
+        }
+
+        face_n, _ := unit_face_normal(tp_tri[0], tp_tri[1], tp_tri[2])
+        for k: 0 < 3 {
+            dst := t * 3 + k
+            sc := src_cs[k]
+            sv := view.indices[sc]
+            out_pos[dst] = v3f(tp_tri[k])
+            out_indices[dst] = u32'dst
+            out_src_v[dst] = sv
+            out_src_corner[dst] = u32'sc
+            out_reasons[dst] = ⟨⟩
+            if want_n then out_n[dst] = transform_normal_vec(corner_normal_at(view, sc), normal_mat, face_n)
+            if want_t {
+                ref_n := if want_n then out_n[dst] else v3f(face_n)
+                out_t[dst] = transform_tangent_vec(corner_tangent_at(view, sc), scaled_upper, ref_n, reflected)
+            }
+
+            if want_u0 then out_u0[dst] = corner_uv0_at(view, sc)
+            if want_u1 then out_u1[dst] = corner_uv1_at(view, sc)
+            if want_c then out_c[dst] = corner_color_at(view, sc)
+        }
+    }
+
+    edited = ⟨
+        positions: out_pos,
+        indices: out_indices,
+        normals: out_n,
+        tangents: out_t,
+        uv0: out_u0,
+        uv1: out_u1,
+        colors: out_c,
+        primitive_ids: if view.primitive_ids.count > 0 then view.primitive_ids.copied() else ⟦⟧,
+        material_ids: if view.material_ids.count > 0 then view.material_ids.copied() else ⟦⟧,
+        source_vertex: out_src_v,
+        source_corner: out_src_corner,
+        source_triangle: out_src_tri,
+        vertex_reasons: out_reasons,
+        splits: ⟦⟧,
+        determinant: det,
+        reflected: reflected,
+    ⟩
+}
+
+////////////////////////////////
+// Corner splitting with O(C) edge walk, order-independent creases & channel
+// safety
+
+corner_angle :: (p0: V3d, p1: V3d, p2: V3d, local: i64 -> f64) #pure {
+    a := if local == 0 then p0 else if local == 1 then p1 else p2
+    b := if local == 0 then p1 else if local == 1 then p2 else p0
+    c := if local == 0 then p2 else if local == 1 then p0 else p1
+    e1, ok1 := safe_normalize_d(b - a, 1e-30)
+    e2, ok2 := safe_normalize_d(c - a, 1e-30)
+    if !ok1 or !ok2
+        return 0
+
+    return Math.acos(Math.clamp(Math.dot(e1, e2), -1.0, 1.0))
+}
+
+uv_close :: (a: V2, b: V2, eps: f64 -> bool) #pure {
+    if !Math.is_finite(a) or !Math.is_finite(b)
+        return false
+
+    du := f64'(a.x - b.x)
+    dv := f64'(a.y - b.y)
+
+    return du * du + dv * dv <= eps * eps
+}
+
+color_close :: (a: V4, b: V4, eps: f64 -> bool) #pure {
+    if !Math.is_finite(a) or !Math.is_finite(b)
+        return false
+
+    d := a - b
+
+    return f64'Math.dot(d, d) <= eps * eps
+}
+
+normal_close :: (a: V3, b: V3, eps: f64 -> bool) #pure {
+    u1, ok1 := safe_normalize_d(v3d(a), 1e-30)
+    u2, ok2 := safe_normalize_d(v3d(b), 1e-30)
+    if !ok1 or !ok2
+        return false
+
+    return Math.dot(u1, u2) >= 1.0 - eps
+}
+
+tangent_close :: (a: V4, b: V4, eps: f64 -> bool) #pure {
+    u1, ok1 := safe_normalize_d(V3d⟨f64'a.x, f64'a.y, f64'a.z⟩, 1e-30)
+    u2, ok2 := safe_normalize_d(V3d⟨f64'b.x, f64'b.y, f64'b.z⟩, 1e-30)
+    same_sign := (a.w < 0) == (b.w < 0)
+    if !ok1 or !ok2 or !same_sign
+        return false
+
+    return Math.dot(u1, u2) >= 1.0 - eps
+}
+
+// Compute all enabled split reasons separating two corners c1 and c2 using
+// explicit face normals n1 and n2 (either per-triangle or component average).
+pair_split_reasons :: (
+    view: View,
+    rules: Split_Rules,
+    cos_crease: f64,
+    n1: V3d,
+    n2: V3d,
+    uv0_hand: [] i8,
+    c1: i64,
+    c2: i64,
+    -> Split_Reason
+) #pure {
+    *reasons: Split_Reason = ⟨⟩
+    t1 := c1 / 3
+    t2 := c2 / 3
+
+    if rules.split_hard_edges and rules.crease_angle_degrees > 0 {
+        if Math.dot(n1, n1) > 0.5 and Math.dot(n2, n2) > 0.5 {
+            if Math.dot(n1, n2) < cos_crease then reasons |= .HARD_EDGE
+        }
+    }
+
+    if rules.split_uv0_seams and has_uv0(view) {
+        if !uv_close(corner_uv0_at(view, c1), corner_uv0_at(view, c2), rules.uv_epsilon) then reasons |= .UV0_SEAM
+    }
+
+    if rules.split_uv1_seams and has_uv1(view) {
+        if !uv_close(corner_uv1_at(view, c1), corner_uv1_at(view, c2), rules.uv_epsilon) then reasons |= .UV1_SEAM
+    }
+
+    if rules.split_uv_handedness and has_uv0(view) {
+        h1 := uv0_hand[t1]
+        h2 := uv0_hand[t2]
+        if h1 != 0 and h2 != 0 and h1 != h2 then reasons |= .UV_HANDEDNESS
+    }
+
+    if rules.split_colors and has_colors(view) {
+        if !color_close(corner_color_at(view, c1), corner_color_at(view, c2), rules.color_epsilon) then reasons |= .COLOR_SEAM
+    }
+
+    if rules.split_materials and view.material_ids.count > 0 {
+        if view.material_ids[t1] != view.material_ids[t2] then reasons |= .MATERIAL_BOUNDARY
+    }
+
+    if rules.split_primitives and view.primitive_ids.count > 0 {
+        if view.primitive_ids[t1] != view.primitive_ids[t2] then reasons |= .PRIMITIVE_BOUNDARY
+    }
+
+    if rules.split_authored_normals and !rules.recompute_normals and has_normals(view) {
+        if !normal_close(corner_normal_at(view, c1), corner_normal_at(view, c2), rules.normal_epsilon) then reasons |= .NORMAL_SEAM
+    }
+
+    if rules.split_authored_tangents and has_tangents(view) {
+        if !tangent_close(corner_tangent_at(view, c1), corner_tangent_at(view, c2), rules.normal_epsilon) then reasons |= .TANGENT_SEAM
+    }
+
+    return reasons
+}
+
+Blocked_Pair :: struct {
+    a: u32
+    b: u32
+    why: Split_Reason
+}
+
+// Coarse spatial signature for high-valence (> 64 disconnected Pass-1 fans at
+// one vertex) Pass-2 candidate lookup; pair_split_reasons always has the final
+// word, and UV handedness is intentionally omitted so degenerate (0) UV
+// triangles still compare against +/-1 neighbors.
+Fan_Cell_Key :: struct {
+    mat: i32
+    prim: u32
+    a: i64
+    b: i64
+    c: i64
+}
+
+rb_push :: (head: [] *i64, cnt: [] *i64, val: *[..] u32, next: *[..] i64, owner: u32, other: u32) {
+    slot := val.count
+    val.add(other)
+    next.add(head[owner])
+    head[owner] = slot
+    cnt[owner] += 1
+}
+
+rb_merge_roots :: (
+    comp_uf: [] *u32,
+    blocked_roots: *Table(u64, bool),
+    rb_head: [] *i64,
+    rb_cnt: [] *i64,
+    rb_val: *[..] u32,
+    rb_next: *[..] i64,
+    ra: u32,
+    rb: u32,
+) {
+    small := if rb_cnt[ra] <= rb_cnt[rb] then ra else rb
+    big := if small == ra then rb else ra
+    comp_uf[small] = big
+    *cur := rb_head[small]
+    while cur >= 0 {
+        other := uf_find(comp_uf, rb_val[cur])
+        cur = rb_next[cur]
+        if other == big or other == small
+            continue
+
+        pk := edge_pair_key(big, other)
+        if !blocked_roots.contains(pk) {
+            blocked_roots.set(pk, true)
+            rb_push(rb_head, rb_cnt, rb_val, rb_next, big, other)
+            rb_push(rb_head, rb_cnt, rb_val, rb_next, other, big)
+        }
+    }
+
+    rb_head[small] = -1
+    rb_cnt[small] = 0
+}
+
+operator== :: (x: Fan_Cell_Key, y: Fan_Cell_Key -> bool) #pure {
+    return x.mat == y.mat and x.prim == y.prim and x.a == y.a and x.b == y.b and x.c == y.c
+}
+
+floor_cell :: (x: f64, inv_step: f64 -> i64) #pure {
+    if !Math.is_finite(x) then return 0x7FFF_FFFF_FFFF_FFFF
+
+    s := x * inv_step
+    if !Math.is_finite(s) or Math.abs(s) >= 1e15
+        return i64'canonical_f32_bits(f32'x)
+
+    return i64'Math.floor(s)
+}
+
+Fan_Cell_Mode :: enum {
+    UV0
+    UV1
+    NORMAL
+    NONE
+}
+
+fan_cell_key :: (view: View, rules: Split_Rules, avg_n: V3d, n_inv: f64, uv_inv: f64, c: i64, mode: Fan_Cell_Mode -> Fan_Cell_Key) #pure {
+    *k: Fan_Cell_Key = ⟨⟩
+    t := c / 3
+    if rules.split_materials and view.material_ids.count > 0 then k.mat = view.material_ids[t]
+    if rules.split_primitives and view.primitive_ids.count > 0 then k.prim = view.primitive_ids[t]
+    if mode is {
+        case .UV0: {
+            u := corner_uv0_at(view, c)
+            k.a = floor_cell(f64'u.x, uv_inv)
+            k.b = floor_cell(f64'u.y, uv_inv)
+        }
+        case .UV1: {
+            u := corner_uv1_at(view, c)
+            k.a = floor_cell(f64'u.x, uv_inv)
+            k.b = floor_cell(f64'u.y, uv_inv)
+        }
+        case .NORMAL: {
+            k.a = floor_cell(avg_n.x, n_inv)
+            k.b = floor_cell(avg_n.y, n_inv)
+            k.c = floor_cell(avg_n.z, n_inv)
+        }
+        case .NONE: _
+    }
+
+    return k
+}
+
+split_corners :: (view: View, rules: Split_Rules = ⟨⟩ -> edited: Edited) [bad_mesh: Problem] {
+    edited = ⟨⟩
+    if validate_view(view) is bad_mesh
+        fail: bad_mesh
+
+    if require_finite_positions(view) is bad_mesh
+        fail: bad_mesh
+
+    vc := vertex_count(view)
+    tc := triangle_count(view)
+    cc := corner_count(view)
+
+    *pos_groups: [] u32 = ⟦⟧
+    if rules.weld_positions_first {
+        pos_groups = `scratch compute_position_groups(view.positions, rules.position_epsilon)
+    }
+
+    *selected_edges: Table(u64, bool) in scratch
+    for be: rules.selected_boundary_edges {
+        if i64'be.a >= vc or i64'be.b >= vc
+            fail: bad_mesh = ⟨where: "selected_boundary_edges", why: "edge («be.a», «be.b») out of vertex range «vc»"⟩
+
+        ka := if pos_groups.count > 0 then pos_groups[be.a] else be.a
+        kb := if pos_groups.count > 0 then pos_groups[be.b] else be.b
+        `scratch selected_edges.set(edge_pair_key(ka, kb), true)
+    }
+
+    // Per-triangle scale-invariant unit face normals & UV0 handedness signs.
+    *face_normals: [tc] V3d in scratch
+    *uv0_hand: [tc] i8 in scratch
+    has_u0 := has_uv0(view)
+    for t: 0 < tc {
+        p0 := v3d(view.positions[view.indices[t * 3]])
+        p1 := v3d(view.positions[view.indices[t * 3 + 1]])
+        p2 := v3d(view.positions[view.indices[t * 3 + 2]])
+        fn, ok := unit_face_normal(p0, p1, p2)
+        face_normals[t] = if ok then fn else ⟨0, 0, 0⟩
+
+        if has_u0 {
+            u0 := corner_uv0_at(view, t * 3)
+            u1 := corner_uv0_at(view, t * 3 + 1)
+            u2 := corner_uv0_at(view, t * 3 + 2)
+            if Math.is_finite(u0) and Math.is_finite(u1) and Math.is_finite(u2) {
+                det := f64'(u1.x - u0.x) * f64'(u2.y - u0.y) - f64'(u2.x - u0.x) * f64'(u1.y - u0.y)
+                uv0_hand[t] = if det > 1e-12 then i8'1 else if det < -1e-12 then i8'-1 else i8'0
+            }
+            else {
+                uv0_hand[t] = 0
+            }
+        }
+        else {
+            uv0_hand[t] = 0
+        }
+    }
+
+    cos_crease := Math.cos(Math.clamp(rules.crease_angle_degrees, 0.0, 180.0) * Math.PI / 180.0)
+
+    // Group corners by vertex (or geometric group when welding) via CSR
+    // offsets.
+    *counts: [vc] i64 in scratch
+    for *cnt: counts { cnt = 0 }
+    for c: 0 < cc {
+        v := view.indices[c]
+        gv := if pos_groups.count > 0 then pos_groups[v] else v
+        counts[gv] += 1
+    }
+
+    *offsets: [vc + 1] i64 in scratch
+    offsets[0] = 0
+    for i: 0 < vc { offsets[i + 1] = offsets[i] + counts[i] }
+
+    *cursor: [vc] i64 in scratch
+    for i: 0 < vc { cursor[i] = offsets[i] }
+
+    *incident: [cc] i64 in scratch
+    for c: 0 < cc {
+        v := view.indices[c]
+        gv := if pos_groups.count > 0 then pos_groups[v] else v
+        incident[cursor[gv]] = c
+        cursor[gv] += 1
+    }
+
+    *corner_to_out: [cc] u32 in scratch
+    *out_pos_list: [..] V3 in #arena
+    *out_src_v_list: [..] u32 in #arena
+    *out_reasons_list: [..] Split_Reason in #arena
+    *out_splits_list: [..] Split_Record in #arena
+    *out_rep_corner: [..] i64 in scratch
+
+    *vwork := arena()
+    for gv: 0 < vc {
+        vwork.reset()
+        start := offsets[gv]
+        end := offsets[gv + 1]
+        m := end - start
+        if m == 0 then continue
+
+        // Fast path for a single corner at gv: emit immediately with zero
+        // temporary allocations.
+        if m == 1 {
+            c0 := incident[start]
+            orig_v := view.indices[c0]
+            out_idx := u32'out_pos_list.count
+            out_pos_list.add(view.positions[orig_v])
+            out_src_v_list.add(orig_v)
+            out_reasons_list.add(⟨⟩)
+            `scratch out_rep_corner.add(c0)
+            corner_to_out[c0] = out_idx
+            continue
+        }
+
+        *uf: [m] u32 in vwork
+        for k: 0 < m { uf[k] = u32'k }
+
+        *blocked: [..] Blocked_Pair in vwork
+        if m <= 16 {
+            // Fast small-valence path (zero Table allocation): compare shared
+            // incident edges directly among the <= 16 incident corners.
+            *others: [m * 2] u32 in vwork
+            for k: 0 < m {
+                c := incident[start + k]
+                t := c / 3
+                local := c % 3
+                v_next := view.indices[t * 3 + (local + 1) % 3]
+                v_prev := view.indices[t * 3 + (local + 2) % 3]
+                others[k * 2] = if pos_groups.count > 0 then pos_groups[v_next] else v_next
+                others[k * 2 + 1] = if pos_groups.count > 0 then pos_groups[v_prev] else v_prev
+            }
+
+            for i: 0 < m {
+                ca := incident[start + i]
+                ta := ca / 3
+                a0 := others[i * 2]
+                a1 := others[i * 2 + 1]
+                for j: i + 1 < m {
+                    cb := incident[start + j]
+                    tb := cb / 3
+                    if ta == tb then continue j
+
+                    b0 := others[j * 2]
+                    b1 := others[j * 2 + 1]
+                    *shared_other := u32'0
+                    *shared := false
+                    if a0 != u32'gv and (a0 == b0 or a0 == b1) {
+                        shared_other = a0
+                        shared = true
+                    }
+                    else if a1 != u32'gv and (a1 == b0 or a1 == b1) {
+                        shared_other = a1
+                        shared = true
+                    }
+
+                    if !shared then continue j
+
+                    *why := pair_split_reasons(view, rules, cos_crease, face_normals[ta], face_normals[tb], uv0_hand, ca, cb)
+                    if selected_edges.count > 0 and selected_edges.contains(edge_pair_key(u32'gv, shared_other)) then why |= .SELECTED_BOUNDARY
+                    if why == ⟨⟩ {
+                        uf_union_min(uf, u32'i, u32'j)
+                    }
+                    else {
+                        `vwork blocked.add(⟨u32'i, u32'j, why⟩)
+                    }
+                }
+            }
+        }
+        else {
+            // High-valence O(m) edge-indexed fan walk around gv.
+            *edge_head: Table(u32, i64) in vwork
+            *edge_list_keys: [..] u32 in vwork
+            *entry_corner: [m * 2] u32 in vwork
+            *entry_next: [m * 2] i64 in vwork
+            *entry_count := i64'0
+
+            for k: 0 < m {
+                c := incident[start + k]
+                t := c / 3
+                local := c % 3
+                v_next := view.indices[t * 3 + (local + 1) % 3]
+                v_prev := view.indices[t * 3 + (local + 2) % 3]
+                g_next := if pos_groups.count > 0 then pos_groups[v_next] else v_next
+                g_prev := if pos_groups.count > 0 then pos_groups[v_prev] else v_prev
+
+                for other, oi: [2] u32⟦g_next, g_prev⟧ {
+                    if other == u32'gv or (oi == 1 and g_prev == g_next)
+                        continue other
+
+                    slot := entry_count
+                    entry_count += 1
+                    entry_corner[slot] = u32'k
+                    if prev := edge_head.get(other) is absent {
+                        entry_next[slot] = -1
+                        `vwork edge_list_keys.add(other)
+                    }
+                    else {
+                        entry_next[slot] = prev
+                    }
+
+                    `vwork edge_head.set(other, slot)
+                }
+            }
+
+            *edge_members: [m * 2] u32 in vwork
+            for other: edge_list_keys {
+                *deg := i64'0
+                if head := edge_head.get(other) is not absent {
+                    *cur := head
+                    while cur >= 0 {
+                        edge_members[deg] = entry_corner[cur]
+                        deg += 1
+                        cur = entry_next[cur]
+                    }
+                }
+
+                if deg < 2 then continue other
+
+                is_sel := selected_edges.count > 0 and selected_edges.contains(edge_pair_key(u32'gv, other))
+                if deg <= 8 {
+                    for i: 0 < deg {
+                        a := edge_members[i]
+                        ca := incident[start + i64'a]
+                        ta := ca / 3
+                        for j: i + 1 < deg {
+                            b := edge_members[j]
+                            cb := incident[start + i64'b]
+                            tb := cb / 3
+                            if ta == tb then continue j
+
+                            *why := pair_split_reasons(view, rules, cos_crease, face_normals[ta], face_normals[tb], uv0_hand, ca, cb)
+                            if is_sel then why |= .SELECTED_BOUNDARY
+                            if why == ⟨⟩ {
+                                uf_union_min(uf, a, b)
+                            }
+                            else {
+                                `vwork blocked.add(⟨a, b, why⟩)
+                            }
+                        }
+                    }
+                }
+                else {
+                    // Bounded O(deg) chain for huge non-manifold edges.
+                    for i: 1 < deg {
+                        a := edge_members[i - 1]
+                        b := edge_members[i]
+                        ca := incident[start + i64'a]
+                        cb := incident[start + i64'b]
+                        ta := ca / 3
+                        tb := cb / 3
+                        if ta == tb then continue i
+
+                        *why := pair_split_reasons(view, rules, cos_crease, face_normals[ta], face_normals[tb], uv0_hand, ca, cb)
+                        if is_sel then why |= .SELECTED_BOUNDARY
+                        if why == ⟨⟩ {
+                            uf_union_min(uf, a, b)
+                        }
+                        else {
+                            `vwork blocked.add(⟨a, b, why⟩)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fast check: if all m corners united into 1 component, emit 1 vertex
+        // with zero Pass-2 overhead!
+        root_first := uf_find(uf, 0)
+        *all_one := true
+        for k: 1 < m {
+            if uf_find(uf, u32'k) != root_first {
+                all_one = false
+                break k
+            }
+        }
+
+        if all_one {
+            c_rep := incident[start]
+            orig_v := view.indices[c_rep]
+            out_idx := u32'out_pos_list.count
+            out_pos_list.add(view.positions[orig_v])
+            out_src_v_list.add(orig_v)
+            out_reasons_list.add(⟨⟩)
+            `scratch out_rep_corner.add(c_rep)
+            for k: 0 < m { corner_to_out[incident[start + k]] = out_idx }
+            continue
+        }
+
+        // Collect Pass-1 components & their order-independent average normals.
+        *comp_of: [m] i64 in vwork
+        for *x: comp_of { x = -1 }
+        *comp_rep: [..] i64 in vwork
+        *comp_avg_n: [..] V3d in vwork
+        for k: 0 < m {
+            rk := i64'uf_find(uf, u32'k)
+            if comp_of[rk] < 0 {
+                comp_of[rk] = comp_rep.count
+                `vwork comp_rep.add(k)
+                `vwork comp_avg_n.add(⟨0, 0, 0⟩)
+            }
+
+            cid := comp_of[rk]
+            comp_of[k] = cid
+            t := incident[start + k] / 3
+            comp_avg_n[cid] = comp_avg_n[cid] + face_normals[t]
+        }
+
+        c_count := comp_rep.count
+        for cid: 0 < c_count {
+            u, ok := safe_normalize_d(comp_avg_n[cid], 1e-30)
+            comp_avg_n[cid] = if ok then u else ⟨0, 0, 0⟩
+        }
+
+        *comp_uf: [c_count] u32 in vwork
+        for cid: 0 < c_count { comp_uf[cid] = u32'cid }
+        *comp_reasons: [c_count] Split_Reason in vwork
+        for *cr: comp_reasons { cr = ⟨⟩ }
+
+        // Pass 2: merge truly disconnected bowtie/pinch fans ONLY when NO
+        // blocked shared edge separates them AND every enabled rule agrees
+        // (using order-independent component average normals).
+        if c_count > 1 {
+            if c_count <= 64 {
+                // Fast zero-Table exact all-pairs path using a 64-bit
+                // blocked-root bitmask: zero heap allocations, zero
+                // quantization boundary or order-cap artifacts.
+                *bmask: [64] u64
+                for *bm: bmask { bm = 0 }
+                for bp: blocked {
+                    ca := comp_of[bp.a]
+                    cb := comp_of[bp.b]
+                    if ca == cb then continue bp
+
+                    bmask[ca] |= u64'1 << u64'cb
+                    bmask[cb] |= u64'1 << u64'ca
+                }
+
+                for ci: 0 < c_count {
+                    ri := incident[start + comp_rep[ci]]
+                    for cj: ci + 1 < c_count {
+                        ra := uf_find(comp_uf, u32'ci)
+                        rb := uf_find(comp_uf, u32'cj)
+                        if ra == rb then continue cj
+
+                        if (bmask[ra] & (u64'1 << u64'rb)) != 0
+                            continue cj
+
+                        rj := incident[start + comp_rep[cj]]
+                        why := pair_split_reasons(view, rules, cos_crease, comp_avg_n[ci], comp_avg_n[cj], uv0_hand, ri, rj)
+                        if why == ⟨⟩ {
+                            keep := if ra < rb then ra else rb
+                            drop := if ra < rb then rb else ra
+                            comp_uf[drop] = keep
+                            bmask[keep] |= bmask[drop]
+                            for k: 0 < c_count {
+                                if (bmask[k] & (u64'1 << u64'drop)) != 0 then bmask[k] |= u64'1 << u64'keep
+                            }
+                        }
+                        else {
+                            comp_reasons[ra] |= why
+                            comp_reasons[rb] |= why
+                        }
+                    }
+                }
+
+                for bp: blocked {
+                    ra := uf_find(comp_uf, u32'comp_of[bp.a])
+                    rb := uf_find(comp_uf, u32'comp_of[bp.b])
+                    if ra != rb {
+                        comp_reasons[ra] |= bp.why
+                        comp_reasons[rb] |= bp.why
+                    }
+                }
+
+                for cid: 0 < c_count {
+                    root0 := uf_find(comp_uf, 0)
+                    rc := uf_find(comp_uf, u32'cid)
+                    if rc == root0 then continue cid
+
+                    if comp_reasons[rc] == ⟨⟩ {
+                        rep0 := incident[start + comp_rep[root0]]
+                        repc := incident[start + comp_rep[rc]]
+                        why := pair_split_reasons(view, rules, cos_crease, comp_avg_n[root0], comp_avg_n[rc], uv0_hand, rep0, repc)
+                        if why != ⟨⟩ {
+                            comp_reasons[rc] |= why
+                            comp_reasons[root0] |= why
+                        }
+                        else if (bmask[root0] & (u64'1 << u64'rc)) == 0 {
+                            comp_uf[rc] = root0
+                        }
+                    }
+                }
+            }
+            else {
+                // High-valence (> 64 separate fans at one vertex): O(1)
+                // blocked-root lookup with small-to-large adjacency merge +
+                // spatial cell index with adjacent-cell probing and per-cell
+                // distinct active-root representatives (capped at 16 per cell
+                // so pathological high-valence poles stay O(C log C)).
+                *hi := arena()
+                *blocked_roots: Table(u64, bool) in hi
+                *rb_head: [c_count] i64 in hi
+                *rb_cnt: [c_count] i64 in hi
+                for *h: rb_head { h = -1 }
+                for *c: rb_cnt { c = 0 }
+                *rb_val: [..] u32 in hi
+                *rb_next: [..] i64 in hi
+
+                for bp: blocked {
+                    ca := comp_of[bp.a]
+                    cb := comp_of[bp.b]
+                    if ca == cb then continue bp
+
+                    pk := edge_pair_key(u32'ca, u32'cb)
+                    if !blocked_roots.contains(pk) {
+                        `hi {
+                            blocked_roots.set(pk, true)
+                            rb_push(rb_head, rb_cnt, rb_val, rb_next, u32'ca, u32'cb)
+                            rb_push(rb_head, rb_cnt, rb_val, rb_next, u32'cb, u32'ca)
+                        }
+                    }
+                }
+
+                // Select primary spatial cell channel (UV0, else UV1, else
+                // normal) and keep an unbounded intrusive linked list of
+                // distinct unmerged representatives per cell so > 16 distinct
+                // secondary-channel classes in one cell are never dropped.
+                *cell_mode := Fan_Cell_Mode.NONE
+                uv_inv := if rules.uv_epsilon > 0 then 1.0 / Math.max(rules.uv_epsilon, 1e-9) else 1e6
+                *n_inv := f64'0
+                if rules.split_uv0_seams and has_uv0(view) {
+                    cell_mode = .UV0
+                }
+                else if rules.split_uv1_seams and has_uv1(view) {
+                    cell_mode = .UV1
+                }
+                else if rules.split_hard_edges {
+                    chord := Math.sqrt(Math.max(2.0 - 2.0 * cos_crease, 1e-6))
+                    n_inv = 1.0 / Math.max(chord, 1e-3)
+                    cell_mode = .NORMAL
+                }
+
+                *cell_head: Table(Fan_Cell_Key, i64) in hi
+                *rep_val: [..] u32 in hi
+                *rep_next: [..] i64 in hi
+
+                for cid: 0 < c_count {
+                    ri := incident[start + comp_rep[cid]]
+                    fk := fan_cell_key(view, rules, comp_avg_n[cid], n_inv, uv_inv, ri, cell_mode)
+
+                    // Probe this cell and its immediate neighbors so values
+                    // straddling a cell boundary still meet.
+                    *merged := false
+                    if cell_mode is {
+                        case .UV0, .UV1:
+                            for du: i64'-1 <= 1 {
+                                for dv: i64'-1 <= 1 {
+                                    nk := Fan_Cell_Key⟨fk.mat, fk.prim, fk.a + du, fk.b + dv, 0⟩
+                                    if head := cell_head.get(nk) is not absent {
+                                        *cur := head
+                                        while walk: cur >= 0 {
+                                            rep_raw := rep_val[cur]
+                                            cur = rep_next[cur]
+                                            ra := uf_find(comp_uf, u32'cid)
+                                            rb := uf_find(comp_uf, rep_raw)
+                                            if ra == rb {
+                                                merged = true
+                                                break walk
+                                            }
+
+                                            if blocked_roots.contains(edge_pair_key(ra, rb))
+                                                continue walk
+
+                                            rj := incident[start + comp_rep[rep_raw]]
+                                            why := pair_split_reasons(view, rules, cos_crease, comp_avg_n[cid], comp_avg_n[rep_raw], uv0_hand, ri, rj)
+                                            if why == ⟨⟩ {
+                                                `hi rb_merge_roots(comp_uf, blocked_roots, rb_head, rb_cnt, rb_val, rb_next, ra, rb)
+                                                merged = true
+                                                break walk
+                                            }
+                                            else {
+                                                comp_reasons[ra] |= why
+                                                comp_reasons[rb] |= why
+                                            }
+                                        }
+                                    }
+
+                                    if merged then break dv
+                                }
+
+                                if merged then break du
+                            }
+                        case .NORMAL:
+                            for dx: i64'-1 <= 1 {
+                                for dy: i64'-1 <= 1 {
+                                    for dz: i64'-1 <= 1 {
+                                        nk := Fan_Cell_Key⟨fk.mat, fk.prim, fk.a + dx, fk.b + dy, fk.c + dz⟩
+                                        if head := cell_head.get(nk) is not absent {
+                                            *cur := head
+                                            while walk: cur >= 0 {
+                                                rep_raw := rep_val[cur]
+                                                cur = rep_next[cur]
+                                                ra := uf_find(comp_uf, u32'cid)
+                                                rb := uf_find(comp_uf, rep_raw)
+                                                if ra == rb {
+                                                    merged = true
+                                                    break walk
+                                                }
+
+                                                if blocked_roots.contains(edge_pair_key(ra, rb))
+                                                    continue walk
+
+                                                rj := incident[start + comp_rep[rep_raw]]
+                                                why := pair_split_reasons(view, rules, cos_crease, comp_avg_n[cid], comp_avg_n[rep_raw], uv0_hand, ri, rj)
+                                                if why == ⟨⟩ {
+                                                    `hi rb_merge_roots(comp_uf, blocked_roots, rb_head, rb_cnt, rb_val, rb_next, ra, rb)
+                                                    merged = true
+                                                    break walk
+                                                }
+                                                else {
+                                                    comp_reasons[ra] |= why
+                                                    comp_reasons[rb] |= why
+                                                }
+                                            }
+                                        }
+
+                                        if merged then break dz
+                                    }
+
+                                    if merged then break dy
+                                }
+
+                                if merged then break dx
+                            }
+                        case .NONE:
+                            if head := cell_head.get(fk) is not absent {
+                                *cur := head
+                                while walk: cur >= 0 {
+                                    rep_raw := rep_val[cur]
+                                    cur = rep_next[cur]
+                                    ra := uf_find(comp_uf, u32'cid)
+                                    rb := uf_find(comp_uf, rep_raw)
+                                    if ra == rb {
+                                        merged = true
+                                        break walk
+                                    }
+
+                                    if blocked_roots.contains(edge_pair_key(ra, rb))
+                                        continue walk
+
+                                    rj := incident[start + comp_rep[rep_raw]]
+                                    why := pair_split_reasons(view, rules, cos_crease, comp_avg_n[cid], comp_avg_n[rep_raw], uv0_hand, ri, rj)
+                                    if why == ⟨⟩ {
+                                        `hi rb_merge_roots(comp_uf, blocked_roots, rb_head, rb_cnt, rb_val, rb_next, ra, rb)
+                                        merged = true
+                                        break walk
+                                    }
+                                    else {
+                                        comp_reasons[ra] |= why
+                                        comp_reasons[rb] |= why
+                                    }
+                                }
+                            }
+                    }
+
+                    if !merged {
+                        prev := if h := cell_head.get(fk) is not absent then h else i64'-1
+                        slot := rep_val.count
+                        `hi rep_val.add(u32'cid)
+                        `hi rep_next.add(prev)
+                        `hi cell_head.set(fk, slot)
+                    }
+                }
+
+                // Attribute exact split reasons for every pair of remaining
+                // distinct final components from blocked shared edges.
+                for bp: blocked {
+                    ra := uf_find(comp_uf, u32'comp_of[bp.a])
+                    rb := uf_find(comp_uf, u32'comp_of[bp.b])
+                    if ra != rb {
+                        comp_reasons[ra] |= bp.why
+                        comp_reasons[rb] |= bp.why
+                    }
+                }
+
+                // Guarantee no remaining component is left unmerged with zero
+                // reason: compare against component 0's root, and merge if they
+                // agree and are not blocked.
+                for cid: 0 < c_count {
+                    root0 := uf_find(comp_uf, 0)
+                    rc := uf_find(comp_uf, u32'cid)
+                    if rc == root0 then continue cid
+
+                    if comp_reasons[rc] == ⟨⟩ {
+                        rep0 := incident[start + comp_rep[root0]]
+                        repc := incident[start + comp_rep[rc]]
+                        why := pair_split_reasons(view, rules, cos_crease, comp_avg_n[root0], comp_avg_n[rc], uv0_hand, rep0, repc)
+                        if why != ⟨⟩ {
+                            comp_reasons[rc] |= why
+                            comp_reasons[root0] |= why
+                        }
+                        else if !blocked_roots.contains(edge_pair_key(root0, rc)) {
+                            comp_uf[rc] = root0
+                        }
+                    }
+                }
+            }
+        }
+
+        // Propagate component reasons to final roots and assign output
+        // vertices.
+        *final_to_out: [c_count] i64 in vwork
+        for *f: final_to_out { f = -1 }
+        *final_reasons: [c_count] Split_Reason in vwork
+        for *fr: final_reasons { fr = ⟨⟩ }
+        for cid: 0 < c_count {
+            rc := i64'uf_find(comp_uf, u32'cid)
+            final_reasons[rc] |= comp_reasons[cid]
+        }
+
+        *final_count := i64'0
+        for cid: 0 < c_count {
+            rc := i64'uf_find(comp_uf, u32'cid)
+            if final_to_out[rc] < 0 {
+                final_to_out[rc] = final_count
+                final_count += 1
+            }
+        }
+
+        base_out := out_pos_list.count
+        for cid: 0 < c_count {
+            rc := i64'uf_find(comp_uf, u32'cid)
+            if rc != cid then continue cid
+
+            c_rep := incident[start + comp_rep[cid]]
+            orig_v := view.indices[c_rep]
+            out_idx := u32'out_pos_list.count
+            out_pos_list.add(view.positions[orig_v])
+            out_src_v_list.add(orig_v)
+            reason := if final_count > 1 then final_reasons[rc] else Split_Reason⟨⟩
+            out_reasons_list.add(reason)
+            `scratch out_rep_corner.add(c_rep)
+            if final_count > 1 {
+                out_splits_list.add(⟨source_vertex: orig_v, output_vertex: out_idx, reasons: reason⟩)
+            }
+        }
+
+        for k: 0 < m {
+            rc := i64'uf_find(comp_uf, u32'comp_of[k])
+            corner_to_out[incident[start + k]] = u32'(base_out + final_to_out[rc])
+        }
+    }
+
+    out_vc := out_pos_list.count
+
+    *out_indices: [cc] u32 in #arena
+    *out_src_corner: [cc] u32 in #arena
+    for c: 0 < cc {
+        out_indices[c] = corner_to_out[c]
+        out_src_corner[c] = u32'c
+    }
+
+    *out_src_tri: [tc] u32 in #arena
+    for t: 0 < tc { out_src_tri[t] = u32't }
+
+    // Verify per-channel consistency across every merged vertex so a disabled
+    // split rule never silently corrupts a returned channel.
+    *omitted: Channel_Flags = ⟨⟩
+
+    *n_ok := true
+    *t_ok := true
+    *u0_ok := true
+    *u1_ok := true
+    *c_ok := true
+    check_n := has_normals(view) and !rules.recompute_normals
+    check_t := has_tangents(view)
+    check_u0 := has_u0
+    check_u1 := has_uv1(view)
+    check_c := has_colors(view)
+
+    for c: 0 < cc {
+        ov := out_indices[c]
+        rep := out_rep_corner[ov]
+        if c == rep then continue
+
+        if check_n and n_ok and !normal_close(corner_normal_at(view, c), corner_normal_at(view, rep), rules.normal_epsilon) then n_ok = false
+        if check_t and t_ok and !tangent_close(corner_tangent_at(view, c), corner_tangent_at(view, rep), rules.normal_epsilon) then t_ok = false
+        if check_u0 and u0_ok and !uv_close(corner_uv0_at(view, c), corner_uv0_at(view, rep), rules.uv_epsilon) then u0_ok = false
+        if check_u1 and u1_ok and !uv_close(corner_uv1_at(view, c), corner_uv1_at(view, rep), rules.uv_epsilon) then u1_ok = false
+        if check_c and c_ok and !color_close(corner_color_at(view, c), corner_color_at(view, rep), rules.color_epsilon) then c_ok = false
+    }
+
+    // Materialize channels (omitting any inconsistent channel and flagging it).
+    *out_n: [] V3 = ⟦⟧
+    if rules.recompute_normals or (!has_normals(view) and rules.generate_missing_normals) {
+        *nbuf: [out_vc] V3 in #arena
+        *accum: [out_vc] V3d in scratch
+        for *a: accum { a = ⟨0, 0, 0⟩ }
+        for t: 0 < tc {
+            i0 := out_indices[t * 3]
+            i1 := out_indices[t * 3 + 1]
+            i2 := out_indices[t * 3 + 2]
+            p0 := v3d(out_pos_list[i0])
+            p1 := v3d(out_pos_list[i1])
+            p2 := v3d(out_pos_list[i2])
+            fn := face_normals[t]
+            if Math.dot(fn, fn) > 0.5 {
+                accum[i0] = accum[i0] + fn * corner_angle(p0, p1, p2, 0)
+                accum[i1] = accum[i1] + fn * corner_angle(p0, p1, p2, 1)
+                accum[i2] = accum[i2] + fn * corner_angle(p0, p1, p2, 2)
+            }
+        }
+
+        for v: 0 < out_vc {
+            unit, ok := safe_normalize_d(accum[v], 1e-30)
+            nbuf[v] = if ok then v3f(unit) else ⟨0, 1, 0⟩
+        }
+
+        out_n = nbuf
+    }
+    else if has_normals(view) {
+        if n_ok {
+            *nbuf: [out_vc] V3 in #arena
+            for v: 0 < out_vc { nbuf[v] = corner_normal_at(view, out_rep_corner[v]) }
+            out_n = nbuf
+        }
+        else {
+            omitted |= .NORMALS
+        }
+    }
+
+    *out_t: [] V4 = ⟦⟧
+    if check_t {
+        if t_ok {
+            *tbuf: [out_vc] V4 in #arena
+            for v: 0 < out_vc { tbuf[v] = corner_tangent_at(view, out_rep_corner[v]) }
+            out_t = tbuf
+        }
+        else {
+            omitted |= .TANGENTS
+        }
+    }
+
+    *out_u0: [] V2 = ⟦⟧
+    if check_u0 {
+        if u0_ok {
+            *ubuf: [out_vc] V2 in #arena
+            for v: 0 < out_vc { ubuf[v] = corner_uv0_at(view, out_rep_corner[v]) }
+            out_u0 = ubuf
+        }
+        else {
+            omitted |= .UV0
+        }
+    }
+
+    *out_u1: [] V2 = ⟦⟧
+    if check_u1 {
+        if u1_ok {
+            *ubuf: [out_vc] V2 in #arena
+            for v: 0 < out_vc { ubuf[v] = corner_uv1_at(view, out_rep_corner[v]) }
+            out_u1 = ubuf
+        }
+        else {
+            omitted |= .UV1
+        }
+    }
+
+    *out_c: [] V4 = ⟦⟧
+    if check_c {
+        if c_ok {
+            *cbuf: [out_vc] V4 in #arena
+            for v: 0 < out_vc { cbuf[v] = corner_color_at(view, out_rep_corner[v]) }
+            out_c = cbuf
+        }
+        else {
+            omitted |= .COLORS
+        }
+    }
+
+    edited = ⟨
+        positions: out_pos_list[:],
+        indices: out_indices,
+        normals: out_n,
+        tangents: out_t,
+        uv0: out_u0,
+        uv1: out_u1,
+        colors: out_c,
+        primitive_ids: if view.primitive_ids.count > 0 then view.primitive_ids.copied() else ⟦⟧,
+        material_ids: if view.material_ids.count > 0 then view.material_ids.copied() else ⟦⟧,
+        source_vertex: out_src_v_list[:],
+        source_corner: out_src_corner,
+        source_triangle: out_src_tri,
+        vertex_reasons: out_reasons_list[:],
+        splits: out_splits_list[:],
+        omitted_channels: omitted,
+        determinant: 1.0,
+        reflected: false,
+    ⟩
+}
+
+////////////////////////////////
+// Two-pass per-vertex corner-grouped tangent builder:
+// Pass 1 computes triangle derivatives and smooth vertex normals; Pass 2 groups
+// each vertex's incident corners by exact (hand, used shading normal, UV)
+// tolerances (exact pairwise for valence <= 32, neighbor-probed cells above).
+
+// Keyed only by (hand, UV cell): normal is omitted from the hash key so
+// normals straddling a rounding boundary (e.g. +/-1e-7 around an axis) always
+// compare via exact dot(cn[k], cn[rep]) >= 0.9999 across each UV cell's reps.
+Tangent_Cell_Key :: struct {
+    hand: i8
+    ux: i64
+    uy: i64
+}
+
+operator== :: (a: Tangent_Cell_Key, b: Tangent_Cell_Key -> bool) #pure {
+    return a.hand == b.hand and a.ux == b.ux and a.uy == b.uy
+}
+
+Tangent_Group_Acc :: struct {
+    t_acc: V3d
+    b_acc: V3d
+}
+
+is_valid_authored_tangent :: (t: V4 -> bool) #pure {
+    if !Math.is_finite(t) then return false
+
+    len := Math.length(V3d⟨f64't.x, f64't.y, f64't.z⟩)
+    w_ok := Math.abs(Math.abs(f64't.w) - 1.0) <= 0.02
+
+    return Math.abs(len - 1.0) <= 0.02 and w_ok
+}
+
+orthogonalize_tangent :: (n_in: V3d, t_acc: V3d, b_acc: V3d -> tangent: V4, used_fallback: bool) #pure {
+    n_unit, n_ok := safe_normalize_d(n_in, 1e-30)
+    n_use := if n_ok then n_unit else V3d⟨0, 1, 0⟩
+    ortho := t_acc - n_use * Math.dot(n_use, t_acc)
+    t_unit, t_ok := safe_normalize_d(ortho, 1e-30)
+    if t_ok {
+        w := if Math.dot(Math.cross(n_use, t_unit), b_acc) < 0 then f32'-1.0 else f32'1.0
+
+        return ⟨f32't_unit.x, f32't_unit.y, f32't_unit.z, w⟩, false
+    }
+
+    fb, _ := Math.tangent_basis(n_use)
+
+    return ⟨f32'fb.x, f32'fb.y, f32'fb.z, 1.0⟩, true
+}
+
+make_tangents :: (view: View, uv_set: i64 = 0, options: Tangent_Options = ⟨⟩ -> result: Tangents) [bad_mesh: Problem] {
+    result = ⟨⟩
+    if validate_view(view) is bad_mesh
+        fail: bad_mesh
+
+    if require_finite_positions(view) is bad_mesh
+        fail: bad_mesh
+
+    if uv_set != 0 and uv_set != 1
+        fail: bad_mesh = ⟨where: "uv_set", why: "expected UV set 0 or 1, got «uv_set»"⟩
+
+    if uv_set == 0 and !has_uv0(view)
+        fail: bad_mesh = ⟨where: "uv0", why: "UV set 0 is missing"⟩
+
+    if uv_set == 1 and !has_uv1(view)
+        fail: bad_mesh = ⟨where: "uv1", why: "UV set 1 is missing"⟩
+
+    vc := vertex_count(view)
+    tc := triangle_count(view)
+    cc := corner_count(view)
+
+    *v_t_pos: [vc] V3d in scratch
+    *v_b_pos: [vc] V3d in scratch
+    *v_t_neg: [vc] V3d in scratch
+    *v_b_neg: [vc] V3d in scratch
+    *v_n_acc: [vc] V3d in scratch
+    *v_saw_pos: [vc] bool in scratch
+    *v_saw_neg: [vc] bool in scratch
+    *v_counts: [vc] i64 in scratch
+    for i: 0 < vc {
+        v_t_pos[i] = ⟨0, 0, 0⟩
+        v_b_pos[i] = ⟨0, 0, 0⟩
+        v_t_neg[i] = ⟨0, 0, 0⟩
+        v_b_neg[i] = ⟨0, 0, 0⟩
+        v_n_acc[i] = ⟨0, 0, 0⟩
+        v_saw_pos[i] = false
+        v_saw_neg[i] = false
+        v_counts[i] = 0
+    }
+
+    *tri_hand: [tc] i8 in scratch
+    *tri_t: [tc] V3d in scratch
+    *tri_b: [tc] V3d in scratch
+    *tri_n: [tc] V3d in scratch
+    *corner_w: [cc] f64 in scratch
+
+    // Pass 1: per-triangle UV derivatives, smooth vertex normals, and vertex
+    // corner counts.
+    for t: 0 < tc {
+        i0 := view.indices[t * 3]
+        i1 := view.indices[t * 3 + 1]
+        i2 := view.indices[t * 3 + 2]
+        v_counts[i0] += 1
+        v_counts[i1] += 1
+        v_counts[i2] += 1
+
+        p0 := v3d(view.positions[i0])
+        p1 := v3d(view.positions[i1])
+        p2 := v3d(view.positions[i2])
+
+        e1 := p1 - p0
+        e2 := p2 - p0
+        fn, fn_ok := unit_face_normal(p0, p1, p2)
+        tri_n[t] = if fn_ok then fn else ⟨0, 1, 0⟩
+
+        a0 := corner_angle(p0, p1, p2, 0)
+        a1 := corner_angle(p0, p1, p2, 1)
+        a2 := corner_angle(p0, p1, p2, 2)
+        corner_w[t * 3] = if a0 > 0 then a0 else 1.0
+        corner_w[t * 3 + 1] = if a1 > 0 then a1 else 1.0
+        corner_w[t * 3 + 2] = if a2 > 0 then a2 else 1.0
+
+        if fn_ok {
+            v_n_acc[i0] = v_n_acc[i0] + fn * a0
+            v_n_acc[i1] = v_n_acc[i1] + fn * a1
+            v_n_acc[i2] = v_n_acc[i2] + fn * a2
+        }
+
+        u0 := if uv_set == 0 then corner_uv0_at(view, t * 3) else corner_uv1_at(view, t * 3)
+        u1 := if uv_set == 0 then corner_uv0_at(view, t * 3 + 1) else corner_uv1_at(view, t * 3 + 1)
+        u2 := if uv_set == 0 then corner_uv0_at(view, t * 3 + 2) else corner_uv1_at(view, t * 3 + 2)
+
+        tri_hand[t] = 0
+        tri_t[t] = ⟨0, 0, 0⟩
+        tri_b[t] = ⟨0, 0, 0⟩
+
+        if Math.is_finite(u0) and Math.is_finite(u1) and Math.is_finite(u2) {
+            du1 := f64'(u1.x - u0.x)
+            dv1 := f64'(u1.y - u0.y)
+            du2 := f64'(u2.x - u0.x)
+            dv2 := f64'(u2.y - u0.y)
+            det := du1 * dv2 - du2 * dv1
+            if Math.abs(det) > options.uv_area_epsilon {
+                inv := 1.0 / det
+                t_raw := (e1 * dv2 - e2 * dv1) * inv
+                b_raw := (e2 * du1 - e1 * du2) * inv
+                t_dir, tok := safe_normalize_d(t_raw, 1e-30)
+                b_dir, bok := safe_normalize_d(b_raw, 1e-30)
+                if tok and bok {
+                    hand := if Math.dot(Math.cross(tri_n[t], t_dir), b_dir) < 0 then i8'-1 else i8'1
+                    tri_hand[t] = hand
+                    tri_t[t] = t_dir
+                    tri_b[t] = b_dir
+                    verts := [3] u32⟦i0, i1, i2⟧
+                    for k: 0 < 3 {
+                        w := corner_w[t * 3 + k]
+                        vk := verts[k]
+                        if hand > 0 {
+                            v_t_pos[vk] = v_t_pos[vk] + t_dir * w
+                            v_b_pos[vk] = v_b_pos[vk] + b_dir * w
+                            v_saw_pos[vk] = true
+                        }
+                        else {
+                            v_t_neg[vk] = v_t_neg[vk] + t_dir * w
+                            v_b_neg[vk] = v_b_neg[vk] + b_dir * w
+                            v_saw_neg[vk] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build unit smooth vertex normals and per-vertex incident corner CSR.
+    *v_n_unit: [vc] V3d in scratch
+    *v_n_ok: [vc] bool in scratch
+    *v_offsets: [vc + 1] i64 in scratch
+    v_offsets[0] = 0
+    for v: 0 < vc {
+        nu, ok := safe_normalize_d(v_n_acc[v], 1e-30)
+        v_n_unit[v] = if ok then nu else ⟨0, 1, 0⟩
+        v_n_ok[v] = ok
+        v_offsets[v + 1] = v_offsets[v] + v_counts[v]
+    }
+
+    *v_cursor: [vc] i64 in scratch
+    for v: 0 < vc { v_cursor[v] = v_offsets[v] }
+    *v_corners: [cc] i64 in scratch
+    for c: 0 < cc {
+        v := view.indices[c]
+        v_corners[v_cursor[v]] = c
+        v_cursor[v] += 1
+    }
+
+    *out_vert: [vc] V4 in #arena
+    *out_corner: [cc] V4 in #arena
+    *preserved := i64'0
+    *computed := i64'0
+    *fallbacks := i64'0
+    *conflicts := i64'0
+
+    has_norm := has_normals(view)
+    has_auth_v := view.tangents.count > 0
+    has_auth_c := view.corner_tangents.count > 0
+
+    for v: 0 < vc {
+        if v_saw_pos[v] and v_saw_neg[v] then conflicts += 1
+
+        if options.preserve_authored and has_auth_v and is_valid_authored_tangent(view.tangents[v]) {
+            out_vert[v] = view.tangents[v]
+            continue
+        }
+
+        n_use := if view.normals.count > 0 and Math.is_finite(view.normals[v]) then v3d(view.normals[v]) else v_n_acc[v]
+        t_acc := if Math.dot(v_t_pos[v], v_t_pos[v]) >= Math.dot(v_t_neg[v], v_t_neg[v]) then v_t_pos[v] else v_t_neg[v]
+        b_acc := if Math.dot(v_t_pos[v], v_t_pos[v]) >= Math.dot(v_t_neg[v], v_t_neg[v]) then v_b_pos[v] else v_b_neg[v]
+        tg, _ := orthogonalize_tangent(n_use, t_acc, b_acc)
+        out_vert[v] = tg
+    }
+
+    // Pass 2: group each vertex's incident corners by exact (hand, used
+    // shading normal, UV) tolerances so smooth meshes without normals share
+    // one tangent per vertex, hard edges/UV seams stay separate, and corners
+    // straddling a rounding boundary never split.
+    *vwork := arena()
+    for v: 0 < vc {
+        start := v_offsets[v]
+        m := v_offsets[v + 1] - start
+        if m == 0 then continue
+
+        vwork.reset()
+        *cn: [m] V3d in vwork
+        *cu: [m] V2 in vwork
+        *ch: [m] i8 in vwork
+        *cuf: [m] u32 in vwork
+
+        for k: 0 < m {
+            c := v_corners[start + k]
+            t := c / 3
+            cuf[k] = u32'k
+            ch[k] = tri_hand[t]
+            cu[k] = if uv_set == 0 then corner_uv0_at(view, c) else corner_uv1_at(view, c)
+            if has_norm and Math.is_finite(corner_normal_at(view, c)) {
+                nu, ok := safe_normalize_d(v3d(corner_normal_at(view, c)), 1e-30)
+                cn[k] = if ok then nu else tri_n[t]
+            }
+            else if v_n_ok[v] {
+                cn[k] = v_n_unit[v]
+            }
+            else {
+                cn[k] = tri_n[t]
+            }
+        }
+
+        if m <= 32 {
+            // Exact pairwise tolerance grouping (no quantization boundary!).
+            for i: 0 < m {
+                if ch[i] == 0 then continue i
+
+                for j: i + 1 < m {
+                    if ch[j] != ch[i] then continue j
+
+                    if Math.dot(cn[i], cn[j]) < 0.9999
+                        continue j
+
+                    if Math.abs(f64'(cu[i].x - cu[j].x)) > 1e-5 or Math.abs(f64'(cu[i].y - cu[j].y)) > 1e-5
+                        continue j
+
+                    uf_union_min(cuf, u32'i, u32'j)
+                }
+            }
+        }
+        else {
+            // High-valence vertex (> 32 corners): group by 3x3 UV-cell
+            // neighbor probing with an unbounded list of distinct-normal
+            // representatives per UV cell (normal is NOT quantized in the key,
+            // so float noise across 0 never splits a smooth hub/cap).
+            *tc_head: Table(Tangent_Cell_Key, i64) in vwork
+            *tc_rep: [..] i64 in vwork
+            *tc_next: [..] i64 in vwork
+            for k: 0 < m {
+                if ch[k] == 0 then continue k
+
+                ck := Tangent_Cell_Key⟨
+                    hand: ch[k],
+                    ux: floor_cell(f64'cu[k].x, 1e5),
+                    uy: floor_cell(f64'cu[k].y, 1e5),
+                ⟩
+                *matched := false
+                for du: i64'-1 <= 1 {
+                    for dv: i64'-1 <= 1 {
+                        nk := Tangent_Cell_Key⟨ck.hand, ck.ux + du, ck.uy + dv⟩
+                        if head := tc_head.get(nk) is not absent {
+                            *cur := head
+                            while cur >= 0 {
+                                rep := tc_rep[cur]
+                                cur = tc_next[cur]
+                                if Math.dot(cn[k], cn[rep]) >= 0.9999 and Math.abs(f64'(cu[k].x - cu[rep].x)) <= 1e-5 and Math.abs(f64'(cu[k].y - cu[rep].y)) <= 1e-5 {
+                                    uf_union_min(cuf, u32'k, u32'rep)
+                                    matched = true
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !matched {
+                    prev := if h := tc_head.get(ck) is not absent then h else i64'-1
+                    slot := tc_rep.count
+                    `vwork tc_rep.add(k)
+                    `vwork tc_next.add(prev)
+                    `vwork tc_head.set(ck, slot)
+                }
+            }
+        }
+
+        *acc: [m] Tangent_Group_Acc in vwork
+        for *a: acc { a = ⟨⟨0, 0, 0⟩, ⟨0, 0, 0⟩⟩ }
+        for k: 0 < m {
+            if ch[k] == 0 then continue k
+
+            c := v_corners[start + k]
+            t := c / 3
+            rk := i64'uf_find(cuf, u32'k)
+            w := corner_w[c]
+            acc[rk].t_acc = acc[rk].t_acc + tri_t[t] * w
+            acc[rk].b_acc = acc[rk].b_acc + tri_b[t] * w
+        }
+
+        for k: 0 < m {
+            c := v_corners[start + k]
+            t := c / 3
+            if options.preserve_authored and (has_auth_c or has_auth_v) {
+                auth := corner_tangent_at(view, c)
+                if is_valid_authored_tangent(auth) {
+                    out_corner[c] = auth
+                    preserved += 1
+                    continue k
+                }
+            }
+
+            rk := i64'uf_find(cuf, u32'k)
+            t_acc := if ch[k] != 0 then acc[rk].t_acc else tri_t[t]
+            b_acc := if ch[k] != 0 then acc[rk].b_acc else tri_b[t]
+            tg, fb := orthogonalize_tangent(cn[k], t_acc, b_acc)
+            out_corner[c] = tg
+            if fb then fallbacks += 1 else computed += 1
+        }
+    }
+
+    result = ⟨
+        per_vertex: out_vert,
+        per_corner: out_corner,
+        preserved_count: preserved,
+        computed_count: computed,
+        fallback_count: fallbacks,
+        handedness_conflicts: conflicts,
+    ⟩
+}

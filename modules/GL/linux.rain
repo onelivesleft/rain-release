@@ -1,0 +1,742 @@
+// GL on Linux: a context made through GLX, by the system's libGL (libglvnd's
+// libGL.so.1, which loads the driver's own: Mesa's, or a GPU maker's), on an
+// Xlib connection of GL's own, beside Window's. A framebuffer config is chosen
+// (glXChooseFBConfig: double-buffered, 8 bits a colour, 24 of depth and 8 of
+// stencil, on a TrueColor visual of depth 24, so the window isn't see-through);
+// X can't change a window's visual, so Window makes the window again with the
+// config's (Window.use_visual: it isn't shown until update_windows, so that's
+// unseen); then glXCreateContextAttribsARB makes the core context of `CORE`'s
+// version on it, and the commands are filled in from glXGetProcAddress. The
+// libraries need glibc, which GL.rain gives the program (OS_Linux's GLIBC).
+//
+// Xlib's own way with an error from the server (a context the driver won't
+// make, say) is to end the program, so while a context is made the errors
+// are caught instead (XSetErrorHandler), and one is unsupported.
+
+#import Wayland // (used where Window's BACKEND is .WAYLAND)
+#import Window
+
+////////////////////////////////
+// libX11's and libGL's own, under their names (Xlib.h's, glx.h's)
+
+x11 :: #system_library "libX11.so.6"
+libgl :: #system_library "libGL.so.1"
+
+X_Error_Handler :: #signature (display: ^void, event: ^void -> i32) #c
+
+XOpenDisplay :: (display_name: ^u8 -> ^void) #foreign x11
+XCloseDisplay :: (display: ^void -> i32) #foreign x11
+XDefaultScreen :: (display: ^void -> i32) #foreign x11
+XFree :: (data: ^void -> i32) #foreign x11
+XSync :: (display: ^void, discard: i32 -> i32) #foreign x11
+XSetErrorHandler :: (handler: X_Error_Handler -> X_Error_Handler) #foreign x11
+
+// (Its first fields: the rest aren't read.)
+XVisualInfo :: struct #c {
+    visual: ^void
+    visualid: u64
+    screen: i32
+    depth: i32
+    class: i32
+}
+
+glXQueryExtensionsString :: (dpy: ^void, screen: i32 -> ^u8) #foreign libgl
+glXChooseFBConfig :: (dpy: ^void, screen: i32, attrib_list: ^i32, nelements: ^i32 -> ^^void) #foreign libgl
+glXGetVisualFromFBConfig :: (dpy: ^void, config: ^void -> ^XVisualInfo) #foreign libgl
+glXGetProcAddress :: (procName: ^u8 -> ^void) #foreign libgl
+glXMakeCurrent :: (dpy: ^void, drawable: u64, ctx: ^void -> i32) #foreign libgl
+glXSwapBuffers :: (dpy: ^void, drawable: u64) #foreign libgl
+glXDestroyContext :: (dpy: ^void, ctx: ^void) #foreign libgl
+glXQueryDrawable :: (dpy: ^void, draw: u64, attribute: i32, value: ^u32) #foreign libgl
+glXCreatePbuffer :: (dpy: ^void, config: ^void, attrib_list: ^i32 -> u64) #foreign libgl
+glXDestroyPbuffer :: (dpy: ^void, pbuf: u64) #foreign libgl
+glXMakeContextCurrent :: (dpy: ^void, draw: u64, read: u64, ctx: ^void -> i32) #foreign libgl
+
+GLX_PBUFFER_BIT :: 0x4
+GLX_PBUFFER_HEIGHT :: 0x8040
+GLX_PBUFFER_WIDTH :: 0x8041
+
+GLX_WIDTH :: 0x801D
+GLX_HEIGHT :: 0x801E
+
+// GLX's constants (glx.h's, and GLX_ARB_create_context's).
+GLX_DOUBLEBUFFER :: 5
+GLX_RED_SIZE :: 8
+GLX_GREEN_SIZE :: 9
+GLX_BLUE_SIZE :: 10
+GLX_DEPTH_SIZE :: 12
+GLX_STENCIL_SIZE :: 13
+GLX_X_VISUAL_TYPE :: 0x22
+GLX_TRUE_COLOR :: 0x8002
+GLX_DRAWABLE_TYPE :: 0x8010
+GLX_RENDER_TYPE :: 0x8011
+GLX_X_RENDERABLE :: 0x8012
+GLX_WINDOW_BIT :: 0x1
+GLX_RGBA_BIT :: 0x1
+GLX_CONTEXT_MAJOR_VERSION_ARB :: 0x2091
+GLX_CONTEXT_MINOR_VERSION_ARB :: 0x2092
+GLX_CONTEXT_FLAGS_ARB :: 0x2094
+GLX_CONTEXT_PROFILE_MASK_ARB :: 0x9126
+GLX_CONTEXT_DEBUG_BIT_ARB :: 0x0001
+GLX_CONTEXT_CORE_PROFILE_BIT_ARB :: 0x0001
+
+Create_Context_Attribs :: #signature (dpy: ^void, config: ^void, share_context: ^void, direct: i32, attrib_list: ^i32 -> ^void) #c
+Swap_Interval_EXT :: #signature (dpy: ^void, drawable: u64, interval: i32) #c
+Swap_Interval_MESA :: #signature (interval: u32 -> i32) #c
+
+swap_interval_ext: Swap_Interval_EXT // glXSwapIntervalEXT, if the driver has GLX_EXT_swap_control
+swap_interval_mesa: Swap_Interval_MESA // ...or glXSwapIntervalMESA, GLX_MESA_swap_control's
+x_error: bool #thread_local // an error from the server, while errors are caught
+
+// Xlib's error handler while a context is made: the error noted, not the
+// program ended.
+on_x_error :: (display: ^void, event: ^void -> i32) #c {
+    x_error = true
+    return 0
+}
+
+// Is name in the space-separated list of extensions?
+has_extension :: (extensions: string, name: string -> bool) {
+    *at := 0
+    while at < extensions.count {
+        *end := at
+        while end < extensions.count and extensions[end] != 32 { end += 1 }
+        if extensions[at:end] == name
+            return true
+
+        at = end + 1
+    }
+
+    return false
+}
+
+// A command's (or GLX's) address, by name: EGL's, for an EGL context.
+address_of :: ($$name: string -> ^void) {
+    with scratch.rewind()
+
+    bytes := `scratch String.to_c(name)
+    #if Wayland.USED {
+        if using_egl
+            return eglGetProcAddress(bytes)
+    }
+
+    return glXGetProcAddress(bytes)
+}
+
+create_context :: (window: Window_Handle, vsync: bool = true -> context: Context) [os_error: GL_Error, unsupported] {
+    context = ⟨⟩
+    if made := make_context(window, vsync, false) is os_error { fail: os_error }
+    else if unsupported { fail: unsupported }
+
+    context = made
+}
+
+// A context on a pbuffer of 1 x 1 (a drawable that's no window): to draw
+// into framebuffers, then into windows by `use_window`.
+create_offscreen_context :: (vsync: bool = false -> context: Context) [os_error: GL_Error, unsupported] {
+    context = ⟨⟩
+    if made := make_context(0, vsync, true) is os_error { fail: os_error }
+    else if unsupported { fail: unsupported }
+
+    context = made
+}
+
+// The context: on the window (made again with its config's visual), or
+// offscreen, on a pbuffer of its own (its config one that draws into
+// windows too, for `use_window`).
+make_context :: (window: Window_Handle, vsync: bool, offscreen: bool -> context: Context) [os_error: GL_Error, unsupported] {
+    context = ⟨⟩
+    #if Wayland.USED {
+        // Under a compositor, Window's windows are Wayland's: EGL's context,
+        // on its display.
+        if c := Wayland.shared() is not absent or os_error {
+            if made := make_egl_context(c, window, vsync, offscreen) {
+                context = made
+                return
+            }
+            else if os_error {
+                fail: os_error
+            }
+            else if unsupported {
+                fail: unsupported
+            }
+        }
+    }
+
+    display := XOpenDisplay(null)
+    if display == null then fail: os_error = .ENOENT // (no X server to reach, as Window says)
+
+    screen := XDefaultScreen(display)
+    extensions := String.from_c(glXQueryExtensionsString(display, screen))
+    if !has_extension(extensions, "GLX_ARB_create_context") or !has_extension(extensions, "GLX_ARB_create_context_profile") {
+        _ := XCloseDisplay(display)
+        fail: unsupported
+    }
+
+    // The framebuffer config: of those that fit, the first on a visual of
+    // depth 24 (one of 32 has alpha a compositor would show through), or
+    // the first.
+    drawable_types: i32 = if offscreen then GLX_WINDOW_BIT | GLX_PBUFFER_BIT else GLX_WINDOW_BIT
+    *attributes := [23] i32⟦GLX_X_RENDERABLE, 1, GLX_DRAWABLE_TYPE, drawable_types, GLX_RENDER_TYPE, GLX_RGBA_BIT, GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR, GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_DEPTH_SIZE, 24, GLX_STENCIL_SIZE, 8, GLX_DOUBLEBUFFER, 1, 0, 0, 0⟧
+    *count: i32 = 0
+    configs := glXChooseFBConfig(display, screen, ^attributes[0], ^count)
+    if configs == null or count == 0 {
+        if configs != null then _ := XFree(configs)
+        _ := XCloseDisplay(display)
+        fail: unsupported
+    }
+
+    *config: ^void = null
+    *visual: u32 = 0
+    *depth: u8 = 0
+    for k: 0 < i64'count {
+        candidate := (configs ++ k)^
+        info := glXGetVisualFromFBConfig(display, candidate)
+        if info == null then continue
+
+        if config == null or (info.depth == 24 and depth != 24) {
+            config = candidate
+            visual = u32'info.visualid
+            depth = u8'info.depth
+        }
+
+        _ := XFree(info)
+        if depth == 24 then break
+    }
+
+    _ := XFree(configs)
+    if config == null {
+        _ := XCloseDisplay(display)
+        fail: unsupported
+    }
+
+    // The window, made again with the config's visual (one not of Window's
+    // is drawn into as it is).
+    *drawable := window
+    if !offscreen {
+        if made := Window.use_visual(window, visual, depth) is {
+            case os_error:
+                _ := XCloseDisplay(display)
+                fail: os_error
+            case absent: _
+        }
+        else {
+            drawable = made
+        }
+    }
+
+    // The core context of `CORE`'s version, with the server's errors caught.
+    *create_attribs: Create_Context_Attribs
+    *address := address_of("glXCreateContextAttribsARB")
+    if address != null then create_attribs = (^Create_Context_Attribs'^address)^
+    if create_attribs == null {
+        _ := XCloseDisplay(display)
+        fail: unsupported
+    }
+
+    *wanted := [9] i32⟦GLX_CONTEXT_MAJOR_VERSION_ARB, core_major(), GLX_CONTEXT_MINOR_VERSION_ARB, core_minor(), GLX_CONTEXT_PROFILE_MASK_ARB, GLX_CONTEXT_CORE_PROFILE_BIT_ARB, GLX_CONTEXT_FLAGS_ARB, 0, 0⟧
+    if #program.mode == .DEBUG then wanted[7] = GLX_CONTEXT_DEBUG_BIT_ARB
+    x_error = false
+    before := XSetErrorHandler(on_x_error)
+    core := create_attribs(display, config, null, 1, ^wanted[0])
+    _ := XSync(display, 0)
+    *current := false
+    *pbuffer: u64 = 0
+    if core != null and !x_error {
+        if offscreen {
+            sizes := [5] i32⟦GLX_PBUFFER_WIDTH, 1, GLX_PBUFFER_HEIGHT, 1, 0⟧
+            pbuffer = glXCreatePbuffer(display, config, ^sizes[0])
+            _ := XSync(display, 0)
+            if pbuffer != 0 and !x_error then current = glXMakeContextCurrent(display, pbuffer, pbuffer, core) != 0
+            if current {
+                current_drawable = pbuffer
+                current_glx = core
+            }
+        }
+        else {
+            current = glXMakeCurrent(display, u64'drawable, core) != 0
+            if current {
+                current_drawable = u64'drawable
+                current_glx = core
+            }
+        }
+
+        _ := XSync(display, 0)
+    }
+
+    _ := XSetErrorHandler(before)
+    if core == null or x_error or !current {
+        if pbuffer != 0 then glXDestroyPbuffer(display, pbuffer)
+        if core != null then glXDestroyContext(display, core)
+        _ := XCloseDisplay(display)
+        fail: unsupported
+    }
+
+    context.native = ⟨drawable, display, core, visual, depth, pbuffer⟩
+
+    load_functions()
+    drop_missing_commands()
+    swap_interval_ext = null
+    swap_interval_mesa = null
+    if has_extension(extensions, "GLX_EXT_swap_control") {
+        address = address_of("glXSwapIntervalEXT")
+        if address != null then swap_interval_ext = (^Swap_Interval_EXT'^address)^
+    }
+    else if has_extension(extensions, "GLX_MESA_swap_control") {
+        address = address_of("glXSwapIntervalMESA")
+        if address != null then swap_interval_mesa = (^Swap_Interval_MESA'^address)^
+    }
+
+    context.set_vsync(vsync)
+    glGetIntegerv(MAJOR_VERSION, ^context.major)
+    glGetIntegerv(MINOR_VERSION, ^context.minor)
+    if #program.mode == .DEBUG then context.debug = check_debug_output()
+}
+
+// A command's address, libGL's: every command it knows of, whether the
+// driver has it or not, since a context of `CORE`'s version has all of its.
+function_address :: (name: string -> ^void) {
+    return address_of(name)
+}
+
+swap_buffers :: (context: *Context) {
+    if Frame_Capture.API then Frame_Capture.api_call_alone("GL.swap_buffers")
+    defer if Frame_Capture.API then Frame_Capture.api_presented()
+
+    #if Wayland.USED {
+        if context.native.egl_display != null {
+            egl_swap_buffers(context)
+            return
+        }
+    }
+
+    if context.native.window != 0 then glXSwapBuffers(context.native.display, u64'context.native.window)
+}
+
+set_vsync :: (context: *Context, vsync: bool) {
+    context.native.vsync = vsync
+
+    // (a pbuffer has no swaps to wait for: a window it draws into takes it
+    // when `use_window` makes it current)
+    if context.native.window == 0 then return
+
+    interval: i32 = if vsync then 1 else 0
+    #if Wayland.USED {
+        if context.native.egl_display != null {
+            _ := eglSwapInterval(context.native.egl_display, interval)
+            return
+        }
+    }
+
+    if swap_interval_ext != null {
+        swap_interval_ext(context.native.display, u64'context.native.window, interval)
+    }
+    else if swap_interval_mesa != null {
+        _ := swap_interval_mesa(u32'interval)
+    }
+}
+
+// What's current on this thread, as GL made it (its drawable, and its
+// context): making it current again is a driver's flush that changes
+// nothing, and a program presents each frame (`use_window`), so it's skipped.
+// GL's own calls set it; creating a context makes its own current.
+current_drawable: u64 #thread_local
+current_glx: ^void #thread_local
+
+make_current :: (context: *Context) [os_error: GL_Error] {
+    #if Wayland.USED {
+        if context.native.egl_display != null {
+            if egl_make_current(context, context.native.egl_surface) is os_error
+                fail: os_error
+
+            return
+        }
+    }
+
+    drawable := if context.native.window == 0 then context.native.pbuffer else u64'context.native.window
+    if current_drawable == drawable and current_glx == context.native.context
+        return
+
+    // (with the server's errors caught, as `use_window`'s are)
+    x_error = false
+    before := XSetErrorHandler(on_x_error)
+    *made := false
+    if context.native.window == 0 {
+        made = glXMakeContextCurrent(context.native.display, drawable, drawable, context.native.context) != 0
+    }
+    else {
+        made = glXMakeCurrent(context.native.display, drawable, context.native.context) != 0
+    }
+
+    _ := XSync(context.native.display, 0)
+    _ := XSetErrorHandler(before)
+    if !made or x_error {
+        current_drawable = 0
+        current_glx = null
+        fail: os_error = .EINVAL
+    }
+
+    current_drawable = drawable
+    current_glx = context.native.context
+}
+
+use_window :: (context: *Context, window: Window_Handle -> handle: Window_Handle) [os_error: GL_Error] {
+    handle = window
+    #if Wayland.USED {
+        if context.native.egl_display != null {
+            if egl_use_window(context, window) is os_error
+                fail: os_error
+
+            return
+        }
+    }
+
+    if window != context.native.window {
+        // (The same visual again leaves it as it is.)
+        if made := Window.use_visual(window, context.native.visual, context.native.depth) is {
+            case os_error: fail: os_error
+            case absent: _
+        }
+        else {
+            handle = made
+        }
+    }
+
+    if current_drawable != u64'handle or current_glx != context.native.context {
+        // (with the server's errors caught: Xlib's own way with one, a
+        // window GLX can't draw into, is to end the program)
+        x_error = false
+        before := XSetErrorHandler(on_x_error)
+        made := glXMakeCurrent(context.native.display, u64'handle, context.native.context) != 0
+        _ := XSync(context.native.display, 0)
+        _ := XSetErrorHandler(before)
+        if !made or x_error {
+            current_drawable = 0
+            current_glx = null
+            fail: os_error = .EINVAL
+        }
+
+        current_drawable = u64'handle
+        current_glx = context.native.context
+    }
+
+    // (a swap's wait is a drawable's own)
+    if context.native.window != handle {
+        context.native.window = handle
+        context.set_vsync(context.native.vsync)
+    }
+}
+
+drawable_size :: (context: *Context -> width: i32, height: i32) {
+    #if Wayland.USED {
+        if context.native.egl_display != null {
+            *w: i32 = 0
+            *h: i32 = 0
+            _ := eglQuerySurface(context.native.egl_display, context.native.egl_surface, EGL_WIDTH, ^w)
+            _ := eglQuerySurface(context.native.egl_display, context.native.egl_surface, EGL_HEIGHT, ^h)
+            width = w
+            height = h
+
+            return
+        }
+    }
+
+    *w: u32 = 0
+    *h: u32 = 0
+
+    // (an offscreen context's drawable, until `use_window`, is its pbuffer)
+    drawable := if context.native.window != 0 then u64'context.native.window else context.native.pbuffer
+    glXQueryDrawable(context.native.display, drawable, GLX_WIDTH, ^w)
+    glXQueryDrawable(context.native.display, drawable, GLX_HEIGHT, ^h)
+    width = i32'w
+    height = i32'h
+}
+
+destroy :: (context: *Context) {
+    #if Wayland.USED {
+        if context.native.egl_display != null {
+            egl_destroy(context)
+            return
+        }
+    }
+
+    if context.native.context == null then return
+
+    _ := glXMakeCurrent(context.native.display, 0, null)
+    current_drawable = 0
+    current_glx = null
+    glXDestroyContext(context.native.display, context.native.context)
+    if context.native.pbuffer != 0 then glXDestroyPbuffer(context.native.display, context.native.pbuffer)
+    _ := XCloseDisplay(context.native.display)
+    context = ⟨⟩
+}
+
+////////////////////////////////
+// EGL, on the Wayland compositor's display: where Window's windows are
+// Wayland's (Window's BACKEND .WAYLAND, under a compositor), a context is
+// EGL's (libEGL.so.1, glvnd's, which loads the driver's), drawing into a
+// 1 x 1 pbuffer until use_window gives it a window, and into each window's
+// surface through a wl_egl_window of its pixel size (libwayland-egl's),
+// resized as the window is. Each swap asks the compositor for a frame
+// callback, so Window's wait_for_next_frame waits for it as it does for a
+// present of Draw_Software's. An X window can't be drawn into then: GL's
+// one context is the compositor's.
+
+#if Wayland.USED {
+    egl :: #system_library "libEGL.so.1"
+    wayland_egl :: #system_library "libwayland-egl.so.1"
+
+    eglGetPlatformDisplay :: (platform: u32, native_display: ^void, attrib_list: ^i64 -> ^void) #foreign egl
+    eglInitialize :: (dpy: ^void, major: ^i32, minor: ^i32 -> u32) #foreign egl
+    eglTerminate :: (dpy: ^void -> u32) #foreign egl
+    eglBindAPI :: (api: u32 -> u32) #foreign egl
+    eglChooseConfig :: (dpy: ^void, attrib_list: ^i32, configs: ^^void, config_size: i32, num_config: ^i32 -> u32) #foreign egl
+    eglCreateContext :: (dpy: ^void, config: ^void, share_context: ^void, attrib_list: ^i32 -> ^void) #foreign egl
+    eglDestroyContext :: (dpy: ^void, ctx: ^void -> u32) #foreign egl
+    eglCreateWindowSurface :: (dpy: ^void, config: ^void, win: ^void, attrib_list: ^i32 -> ^void) #foreign egl
+    eglCreatePbufferSurface :: (dpy: ^void, config: ^void, attrib_list: ^i32 -> ^void) #foreign egl
+    eglDestroySurface :: (dpy: ^void, surface: ^void -> u32) #foreign egl
+    eglMakeCurrent :: (dpy: ^void, draw: ^void, read: ^void, ctx: ^void -> u32) #foreign egl
+    eglSwapBuffers :: (dpy: ^void, surface: ^void -> u32) #foreign egl
+    eglSwapInterval :: (dpy: ^void, interval: i32 -> u32) #foreign egl
+    eglQuerySurface :: (dpy: ^void, surface: ^void, attribute: i32, value: ^i32 -> u32) #foreign egl
+    eglGetProcAddress :: (procname: ^u8 -> ^void) #foreign egl
+
+    wl_egl_window_create :: (surface: ^void, width: i32, height: i32 -> ^void) #foreign wayland_egl
+    wl_egl_window_resize :: (window: ^void, width: i32, height: i32, dx: i32, dy: i32) #foreign wayland_egl
+    wl_egl_window_destroy :: (window: ^void) #foreign wayland_egl
+
+    // egl.h's
+    EGL_PLATFORM_WAYLAND_KHR : u32 : 0x31D8
+    EGL_OPENGL_API : u32 : 0x30A2
+    EGL_NONE :: 0x3038
+    EGL_SURFACE_TYPE :: 0x3033
+    EGL_RENDERABLE_TYPE :: 0x3040
+    EGL_RED_SIZE :: 0x3024
+    EGL_GREEN_SIZE :: 0x3023
+    EGL_BLUE_SIZE :: 0x3022
+    EGL_ALPHA_SIZE :: 0x3021
+    EGL_DEPTH_SIZE :: 0x3025
+    EGL_STENCIL_SIZE :: 0x3026
+    EGL_WIDTH :: 0x3057
+    EGL_HEIGHT :: 0x3056
+    EGL_WINDOW_BIT :: 0x4
+    EGL_PBUFFER_BIT :: 0x1
+    EGL_OPENGL_BIT :: 0x8
+    EGL_CONTEXT_MAJOR_VERSION :: 0x3098
+    EGL_CONTEXT_MINOR_VERSION :: 0x30FB
+    EGL_CONTEXT_OPENGL_PROFILE_MASK :: 0x30FD
+    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT :: 0x1
+    EGL_CONTEXT_OPENGL_DEBUG :: 0x31B0
+
+    // The context's commands are EGL's (eglGetProcAddress), once one's made;
+    // how many there are, which share the compositor's one display (so it's
+    // ended with the last); and what's current on this thread.
+    using_egl: bool
+    egl_contexts: i64
+    current_egl_surface: ^void #thread_local
+    current_egl: ^void #thread_local
+
+    // A window's surface as a context's EGL draws into it, by its handle.
+    Egl_Window :: struct {
+        context: ^void
+        handle: u32
+        window: ^void // the wl_egl_window
+        surface: ^void // the EGLSurface on it
+        size: [2] i32
+    }
+
+    egl_windows: [..] Egl_Window
+
+    make_egl_context :: (c: ^Wayland.Connection, window: Window_Handle, vsync: bool, offscreen: bool -> context: Context) [os_error: GL_Error, unsupported] {
+        context = ⟨⟩
+        display := eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, ^void'c.display, null)
+        if display == null then fail: unsupported
+
+        *major: i32 = 0
+        *minor: i32 = 0
+        if eglInitialize(display, ^major, ^minor) == 0
+            fail: unsupported
+
+        // (the display is every context's: ended only where there's no other)
+        give_up :: () {
+            if egl_contexts == 0 then _ := eglTerminate(display)
+        }
+
+        if eglBindAPI(EGL_OPENGL_API) == 0 {
+            give_up()
+            fail: unsupported
+        }
+
+        // 8 bits a colour (none for alpha: the compositor would show
+        // through), 24 of depth and 8 of stencil, for windows and pbuffers.
+        *attributes := [17] i32⟦EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_NONE⟧
+        *config: ^void = null
+        *count: i32 = 0
+        if eglChooseConfig(display, ^attributes[0], ^config, 1, ^count) == 0 or count == 0 {
+            give_up()
+            fail: unsupported
+        }
+
+        // (one with debug output, which EGL 1.5 can ask for, in a debug build)
+        *wanted := [9] i32⟦EGL_CONTEXT_MAJOR_VERSION, core_major(), EGL_CONTEXT_MINOR_VERSION, core_minor(), EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE, 0, 0⟧
+        if #program.mode == .DEBUG and (major > 1 or minor >= 5) {
+            wanted[6] = EGL_CONTEXT_OPENGL_DEBUG
+            wanted[7] = 1
+            wanted[8] = EGL_NONE
+        }
+
+        made := eglCreateContext(display, config, null, ^wanted[0])
+        if made == null {
+            give_up()
+            fail: unsupported
+        }
+
+        egl_contexts += 1
+
+        sizes := [5] i32⟦EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE⟧
+        pbuffer := eglCreatePbufferSurface(display, config, ^sizes[0])
+        context.native.egl_display = display
+        context.native.egl_config = config
+        context.native.egl_context = made
+        context.native.egl_pbuffer = pbuffer
+        context.native.egl_surface = pbuffer
+        using_egl = true
+        if !offscreen {
+            if egl_use_window(context, window) is os_error {
+                egl_destroy(context)
+                fail: os_error
+            }
+        }
+        else if egl_make_current(context, pbuffer) is os_error {
+            egl_destroy(context)
+            fail: unsupported
+        }
+
+        load_functions()
+        drop_missing_commands()
+        context.set_vsync(vsync)
+        glGetIntegerv(MAJOR_VERSION, ^context.major)
+        glGetIntegerv(MINOR_VERSION, ^context.minor)
+        if #program.mode == .DEBUG then context.debug = check_debug_output()
+    }
+
+    egl_make_current :: (context: *Context, surface: ^void) [os_error: GL_Error] {
+        if surface != current_egl_surface or context.native.egl_context != current_egl {
+            if eglMakeCurrent(context.native.egl_display, surface, surface, context.native.egl_context) == 0
+                fail: os_error = .EINVAL
+
+            current_egl_surface = surface
+            current_egl = context.native.egl_context
+        }
+
+        context.native.egl_surface = surface
+    }
+
+    // The window's EGL surface (made the first time, at its pixel size, or
+    // resized to it), current.
+    egl_use_window :: (context: *Context, window: Window_Handle) [os_error: GL_Error] {
+        handle := u32'window
+        s := Wayland.surface_of(handle)
+        if s == null then fail: os_error = .EINVAL // (an X window, or one gone)
+
+        width := if s.pixel_size[0] > 0 then s.pixel_size[0] else 1
+        height := if s.pixel_size[1] > 0 then s.pixel_size[1] else 1
+        size := [2] i32⟦width, height⟧
+        drop_closed(context)
+        *found: ^Egl_Window = null
+        for *e: egl_windows { if e.handle == handle and e.context == context.native.egl_context then found = ^e }
+        if found == null {
+            native := wl_egl_window_create(^void's.surface, size[0], size[1])
+            if native == null then fail: os_error = .ENOMEM
+
+            surface := eglCreateWindowSurface(context.native.egl_display, context.native.egl_config, native, null)
+            if surface == null {
+                wl_egl_window_destroy(native)
+                fail: os_error = .EINVAL
+            }
+
+            `global egl_windows.add(⟨context.native.egl_context, handle, native, surface, size⟩)
+            found = ^egl_windows[egl_windows.count - 1]
+        }
+        else if found.size != size {
+            wl_egl_window_resize(found.window, size[0], size[1], 0, 0)
+            found.size = size
+        }
+
+        if egl_make_current(context, found.surface) is os_error
+            fail: os_error
+
+        if context.native.window != window {
+            context.native.window = window
+            context.set_vsync(context.native.vsync)
+        }
+    }
+
+    // The context's surfaces on windows since closed, let go.
+    drop_closed :: (context: *Context) {
+        for e: egl_windows {
+            if e.context != context.native.egl_context or Wayland.surface_of(e.handle) != null
+                continue e
+
+            if context.native.egl_surface == e.surface {
+                if egl_make_current(context, context.native.egl_pbuffer) is { case os_error: _ }
+                context.native.window = 0
+            }
+
+            _ := eglDestroySurface(context.native.egl_display, e.surface)
+            wl_egl_window_destroy(e.window)
+            remove e
+        }
+    }
+
+    // The frame shown: the window's surface's frame callback asked for first,
+    // so wait_for_next_frame waits for this swap's.
+    egl_swap_buffers :: (context: *Context) {
+        if context.native.window == 0 then return
+
+        if c := Wayland.shared() is not absent or os_error {
+            s := Wayland.surface_of(u32'context.native.window)
+            if s != null {
+                // (one that isn't shown mustn't have a buffer: the program's
+                // paced as if it had a refresh)
+                if s.hidden {
+                    OS_Linux.sleep(16)
+                    return
+                }
+
+                Wayland.ask_frame(c, s)
+                s.presented = true
+            }
+        }
+
+        _ := eglSwapBuffers(context.native.egl_display, context.native.egl_surface)
+    }
+
+    egl_destroy :: (context: *Context) {
+        display := context.native.egl_display
+        if current_egl == context.native.egl_context {
+            _ := eglMakeCurrent(display, null, null, null)
+            current_egl = null
+            current_egl_surface = null
+        }
+
+        for e: egl_windows {
+            if e.context != context.native.egl_context then continue e
+
+            _ := eglDestroySurface(display, e.surface)
+            wl_egl_window_destroy(e.window)
+            remove e
+        }
+
+        if context.native.egl_pbuffer != null then _ := eglDestroySurface(display, context.native.egl_pbuffer)
+        _ := eglDestroyContext(display, context.native.egl_context)
+        egl_contexts -= 1
+        if egl_contexts == 0 {
+            _ := eglTerminate(display)
+            using_egl = false
+        }
+
+        context = ⟨⟩
+    }
+}

@@ -1,0 +1,1681 @@
+// Rain_Lang's checker's types (src/rain_check.c's Types): each type a
+// Checked_Type in the checker's list, made from its syntax (check_type) or
+// a declaration (check_resolve_type_symbol), and written as the compiler
+// writes it (type_name), which is how the catalog gives it.
+
+Type_Kind :: enum u8 {
+    VOID
+    INT
+    FLOAT
+    BOOL
+    STRING
+    POINTER
+    VIEW
+    DYNAMIC
+    ARRAY
+    PROCEDURE
+    STRUCT
+    ENUM
+    MULTIPLE
+}
+
+Checked_Type :: struct {
+    kind: Type_Kind
+    name: string // a built-in's, a declared type's, a polymorphic struct's copy's (Table(string, i64))
+    size: i64
+    is_distinct: bool // Name :: Type: it only matches itself
+    distinct_of: i64 = -1 // ...and that Type
+    element: i64 = -1 // a pointer's, view's, [..]'s or array's; an enum's backing integer
+    count: i64 // an array's
+    index_enum: i64 = -1 // [Foo] T: Foo
+    is_writable: bool // [] *T
+    is_union: bool
+    is_flags: bool // enum flags
+    is_swizzles: bool // a struct's, or a distinct array's (Wide's)
+    symbol: i64 = -1 // what declares it (a struct's, enum's, union's, distinct type's), or a polymorphic struct's copy's struct
+    file: i64 = -1 // its syntax (a Struct, Enum, Union or Procedure), in its file
+    node: i64
+    module: i64 = -1 // ...whose names it sees
+    parts_ready: bool // its fields (or values, variants) are in parts
+    first_part: i64 = -1 // its fields, values or variants; a procedure's parameters: in parts, part_count of them
+    part_count: i64
+    first_result: i64 = -1 // a procedure's results
+    result_count: i64
+    first_fail: i64 = -1 // ...its fail states
+    fail_count: i64
+    first_arg: i64 = -1 // a polymorphic struct's copy's arguments, by its parameters' names (a type's, or a value's)
+    arg_count: i64
+    c_abi: bool
+    c_variadic: bool
+    any_thread: bool
+    cpu_mask: u64 // #cpu(...): its features, a bit each in CPU_FEATURES' order
+    joins: i64 = -1 // a Thread(-> R)'s R: what its join gives
+    joins_from: i64 = -1 // ...and the procedure it runs, for a thread(f(x))'s: its join gives that's results and fail states
+}
+
+// Thread(-> R), a thread whose join gives R (or a plain Thread, R void or
+// -1): one type of each, as the compiler names it.
+thread_type :: (c: *Checker, result: i64 -> i64) {
+    shown := if result >= 0 and c.types[result].kind != .VOID then `scratch "Thread(-> «type_text(c, result)»)" else "Thread"
+    for t, i: c.types {
+        if t.kind == .STRUCT and t.joins >= 0 and t.name == shown
+            return i
+    }
+
+    joined := if result >= 0 then result else TYPE_VOID
+
+    return new_type(c, ⟨kind: .STRUCT, name: String.copy(shown), parts_ready: true, joins: joined⟩)
+}
+
+// Whether a type is a flags enum past 64 flags, enum flags [2] u64: the
+// compiler works its values and flags out as bits, so its catalog lists no
+// name of them where they're used.
+is_wide_flags :: (c: *Checker, t: i64 -> bool) {
+    if t < 0 then return false
+
+    ty := c.types[underlying(c, t)]
+    if ty.kind != .ENUM or !ty.is_flags or ty.file < 0 or ty.node == 0
+        return false
+
+    declared := c.files[ty.file].parsed.nodes[ty.node]
+
+    return declared.kind == .ENUM and declared.a != 0 and c.files[ty.file].parsed.nodes[declared.a].kind == .ARRAY_TYPE
+}
+
+// #signature_of add(x, f32): the type of the overload that call would pick,
+// each argument a type or a value (-1: not known here).
+// (check_signature_of)
+signature_of_type :: (c: *Checker, f: i64, m: i64, call: i64 -> i64) {
+    if call == 0 then return -1
+
+    parsed := c.files[f].parsed
+    node := parsed.nodes[call]
+    if node.kind != .CALL or node.a == 0 or parsed.nodes[node.a].kind != .IDENTIFIER
+        return -1
+
+    name := parsed.nodes[node.a].string
+    *s: i64 = -1
+    if found := lookup_global(c, m, name, false) is absent
+        return -1
+
+    s = found
+    if c.symbols[s].kind != .PROCEDURE then return -1
+
+    quiet: Walk = ⟨f, m, false⟩
+    *temp := arena(reserve_size: LOCAL_LISTS)
+    *args: [..] Call_Arg in temp
+    for arg: children(parsed, call) {
+        given := parsed.nodes[arg]
+        value := if given.kind == .ARG then given.a else arg
+        t := if names_type(c, f, m, value, 0) then resolve_type(c, f, m, value) else peek(c, quiet, value)
+        `temp args.add(⟨node: value, type: t⟩)
+    }
+
+    outer_file := c.call_file
+    outer_module := c.call_module
+    c.call_file = f
+    c.call_module = m
+    picked := pick_overload(c, m, name, s, args, false)
+    c.call_file = outer_file
+    c.call_module = outer_module
+
+    return symbol_type(c, picked)
+}
+
+// thread(f(x))'s type: Thread(-> R) of f's results, its fail states after
+// it, Thread(-> i64, i64), Thread(-> i64) [negative], as the compiler
+// names it; its join gives what f gives, and fails as f does.
+thread_of :: (c: *Checker, procedure: i64 -> i64) {
+    if procedure < 0 or c.types[procedure].kind != .PROCEDURE
+        return thread_type(c, -1)
+
+    ty := c.types[procedure]
+    only := if ty.result_count == 1 then c.parts[ty.first_result].type else -1
+    if ty.result_count <= 1 and ty.fail_count == 0
+        return thread_type(c, only)
+
+    *b: String.Builder
+    b.add("Thread")
+    if ty.result_count > 0 {
+        b.add("(-> ")
+        for k: 0 < ty.result_count {
+            if k > 0 then b.add(", ")
+            b.add(`scratch type_text(c, c.parts[ty.first_result + k].type))
+        }
+
+        b.add(")")
+    }
+
+    if ty.fail_count > 0 {
+        b.add(" [")
+        for k: 0 < ty.fail_count {
+            f := c.parts[ty.first_fail + k]
+            if k > 0 then b.add(", ")
+            b.add(f.name)
+            if f.type >= 0 then b.add(": ", `scratch type_text(c, f.type))
+        }
+
+        b.add("]")
+    }
+
+    shown := `scratch b.build_and_reset()
+    for t, i: c.types {
+        if t.kind == .STRUCT and t.joins >= 0 and t.name == shown
+            return i
+    }
+
+    first := if ty.result_count > 0 then c.parts[ty.first_result].type else TYPE_VOID
+
+    return new_type(c, ⟨kind: .STRUCT, name: String.copy(shown), parts_ready: true, joins: first, joins_from: procedure⟩)
+}
+
+// The processor's features #cpu names, in the compiler's order
+// (rain_cpu.c's RAIN_CPU_FEATURES), as a procedure type's text lists them.
+CPU_FEATURES :: [] string⟦"SSE4_2", "F16C", "AES", "PCLMUL", "AVX2", "BMI2", "RDRAND", "RDSEED", "SHA", "AVX512F", "AVX512BW", "AVX512DQ", "AVX512VL", "AVX512VNNI", "GFNI", "VAES", "VPCLMULQDQ", "AVX_VNNI"⟧
+
+// A part of a type: a struct's field, an enum's value, a union's variant, a
+// procedure's parameter, result or fail state.
+Type_Part :: struct {
+    name: string
+    type: i64 = -1
+    is_reference: bool // a * parameter
+    is_variadic: bool // .. name: T (its type a [] T)
+    is_kept: bool // #kept
+    is_reference_mark: bool // #reference
+    file: i64 = -1 // where it's declared
+    node: i64
+    value: Constant // a struct's copy's argument that's a value
+}
+
+// The built-in types, first in the list, in this order.
+TYPE_VOID :: 0
+TYPE_I8 :: 1
+TYPE_I16 :: 2
+TYPE_I32 :: 3
+TYPE_I64 :: 4
+TYPE_I128 :: 5
+TYPE_U8 :: 6
+TYPE_U16 :: 7
+TYPE_U32 :: 8
+TYPE_U64 :: 9
+TYPE_U128 :: 10
+TYPE_F32 :: 11
+TYPE_F64 :: 12
+TYPE_BOOL :: 13
+TYPE_STRING :: 14
+TYPE_MULTIPLE :: 15
+TYPE_UNTYPED_INT :: 16 // an integer literal's, before what it's given to says its type (an i64 where nothing does)
+TYPE_UNTYPED_FLOAT :: 17 // a float literal's (an f64)
+TYPE_NULL :: 18 // null's (a ^void)
+
+// (not a type: what add_name is given for a name listed with none)
+TYPE_NO_TYPE :: -2
+
+init_types :: (c: *Checker) {
+    add_builtin(c, .VOID, "void", 0)
+    add_builtin(c, .INT, "i8", 1)
+    add_builtin(c, .INT, "i16", 2)
+    add_builtin(c, .INT, "i32", 4)
+    add_builtin(c, .INT, "i64", 8)
+    add_builtin(c, .INT, "i128", 16)
+    add_builtin(c, .INT, "u8", 1)
+    add_builtin(c, .INT, "u16", 2)
+    add_builtin(c, .INT, "u32", 4)
+    add_builtin(c, .INT, "u64", 8)
+    add_builtin(c, .INT, "u128", 16)
+    add_builtin(c, .FLOAT, "f32", 4)
+    add_builtin(c, .FLOAT, "f64", 8)
+    add_builtin(c, .BOOL, "bool", 1)
+    add_builtin(c, .STRING, "string", 16)
+    add_builtin(c, .MULTIPLE, "several values", 0)
+    add_builtin(c, .INT, "i64", 8)
+    add_builtin(c, .FLOAT, "f64", 8)
+    c.types.add(⟨kind: .POINTER, size: 8, element: TYPE_VOID⟩)
+}
+
+add_builtin :: (c: *Checker, kind: Type_Kind, name: string, size: i64) {
+    c.types.add(⟨kind: kind, name: name, size: size⟩)
+}
+
+// A built-in type by its name (-1: none).
+// (builtin_type_from_name)
+builtin_type :: (name: string -> i64) {
+    return if name is {
+        case "i8": TYPE_I8
+        case "i16": TYPE_I16
+        case "i32": TYPE_I32
+        case "i64": TYPE_I64
+        case "i128": TYPE_I128
+        case "u8": TYPE_U8
+        case "u16": TYPE_U16
+        case "u32": TYPE_U32
+        case "u64": TYPE_U64
+        case "u128": TYPE_U128
+        case "f32": TYPE_F32
+        case "f64": TYPE_F64
+        case "bool": TYPE_BOOL
+        case "string": TYPE_STRING
+        case: -1
+    }
+}
+
+new_type :: (c: *Checker, t: Checked_Type -> i64) {
+    c.types.add(t)
+    return c.types.count - 1
+}
+
+pointer_to :: (c: *Checker, element: i64 -> i64) {
+    return new_type(c, ⟨kind: .POINTER, size: 8, element: element⟩)
+}
+
+view_of :: (c: *Checker, element: i64, writable: bool -> i64) {
+    return new_type(c, ⟨kind: .VIEW, size: 16, element: element, is_writable: writable⟩)
+}
+
+// [count] element.
+array_of :: (c: *Checker, element: i64, count: i64 -> i64) {
+    size := if element >= 0 then c.types[element].size * count else 0
+    return new_type(c, ⟨kind: .ARRAY, size: size, element: element, count: count⟩)
+}
+
+dynamic_of :: (c: *Checker, element: i64 -> i64) {
+    return new_type(c, ⟨kind: .DYNAMIC, size: 40, element: element⟩)
+}
+
+////////////////////////////////
+// A type as the compiler writes it
+
+// (type_name)
+type_text :: (c: *Checker, t: i64 -> string) {
+    if t < 0 then return "?"
+
+    ty := c.types[t]
+    if ty.is_distinct and ty.name.count > 0
+        return ty.name
+
+    return if ty.kind is {
+        case .POINTER: "^«type_text(c, ty.element)»"
+        case .VIEW: "[] «if_star(ty.is_writable)»«type_text(c, ty.element)»"
+        case .DYNAMIC: "[..] «type_text(c, ty.element)»"
+        case .ARRAY: array_name(c, ty)
+        case .PROCEDURE: procedure_name(c, ty)
+
+            // (a module copy's, Big.Block: by the #import's name)
+        case .STRUCT, .ENUM:
+            if ty.symbol >= 0 and c.symbols[ty.symbol].module >= 0 and c.modules[c.symbols[ty.symbol].module].shown_as.count > 0 {
+                "«c.modules[c.symbols[ty.symbol].module].shown_as».«ty.name»"
+            }
+            else {
+                ty.name
+            }
+        case .VOID, .INT, .FLOAT, .BOOL, .STRING, .MULTIPLE: ty.name
+    }
+}
+
+if_star :: (yes: bool -> string) {
+    return if yes then "*" else ""
+}
+
+array_name :: (c: *Checker, ty: Checked_Type -> string) {
+    if ty.index_enum >= 0 then return "[«type_text(c, ty.index_enum)»] «type_text(c, ty.element)»"
+
+    return "[«ty.count»] «type_text(c, ty.element)»"
+}
+
+// (a: i64, b: i64 -> i64): its parameters' types, * and .. as written,
+// #kept; C's .. ; its results; #c; #any_thread; its fail states.
+procedure_name :: (c: *Checker, ty: Checked_Type -> string) {
+    *b: String.Builder
+    b.add("(")
+    for k: 0 < ty.part_count {
+        p := c.parts[ty.first_part + k]
+        if k > 0 then b.add(", ")
+        if p.is_reference then b.add("*")
+        else if p.is_variadic then b.add(".. ")
+        shown := if p.is_variadic and p.type >= 0 then c.types[p.type].element else p.type
+        b.add(`scratch type_text(c, shown))
+        if p.is_kept then b.add(" #kept")
+        else if p.is_reference_mark then b.add(" #reference")
+    }
+
+    if ty.c_variadic { if ty.part_count > 0 { b.add(", ..") } else { b.add("..") } }
+    if ty.result_count > 0 then b.add(" -> ")
+    for k: 0 < ty.result_count {
+        if k > 0 then b.add(", ")
+        b.add(`scratch type_text(c, c.parts[ty.first_result + k].type))
+    }
+
+    if ty.c_abi { b.add(") #c") } else { b.add(")") }
+    if ty.any_thread then b.add(" #any_thread")
+    if ty.cpu_mask != 0 {
+        b.add(" #cpu(")
+        *first := true
+        for name, k: CPU_FEATURES {
+            if ty.cpu_mask & (u64'1 << u64'k) == 0
+                continue
+
+            if !first then b.add(", ")
+            b.add(".", name)
+            first = false
+        }
+
+        b.add(")")
+    }
+
+    if ty.fail_count > 0 {
+        b.add(" [")
+        for k: 0 < ty.fail_count {
+            f := c.parts[ty.first_fail + k]
+            if k > 0 then b.add(", ")
+            b.add(f.name)
+            if f.type >= 0 then b.add(": ", `scratch type_text(c, f.type))
+        }
+
+        b.add("]")
+    }
+
+    return b.build_and_reset()
+}
+
+////////////////////////////////
+// Types from their syntax
+
+// The type a type's syntax names, where its file and module see it (-1:
+// none known). An enum written in place is named `anonymous`.
+// (check_type)
+resolve_type :: (c: *Checker, f: i64, m: i64, n: i64, anonymous: string = "" -> i64) {
+    if n == 0 then return -1
+
+    node := c.files[f].parsed.nodes[n]
+
+    return if node.kind is {
+        // (a struct with parameters named bare, each with a default: the copy
+        // for them)
+        case .IDENTIFIER:
+            // (Thread(-> R), the compiler's own: a thread whose join gives R)
+            if node.string == "Thread" and node.a != 0 and c.files[f].parsed.nodes[node.a].kind == .PROCEDURE {
+                // (its results and fail states as written: Thread(-> words:
+                // i64) [odd])
+                thread_of(c, procedure_type(c, f, m, node.a, ""))
+            }
+            else {
+                named := defaults_copy(c, named_type(c, f, m, n))
+
+                // (Thread alone, the compiler's own: a thread whose join gives
+                // nothing)
+                if named < 0 and node.string == "Thread" then thread_type(c, TYPE_VOID) else named
+            }
+        case .MEMBER: defaults_copy(c, member_type(c, f, m, n))
+        case .UNARY:
+            // (^T, parsed as an expression: Name :: ^u8)
+            if node.string == "^" then pointer_type(c, f, m, node.a) else -1
+        case .POINTER_TYPE: pointer_type(c, f, m, node.a)
+        case .ARRAY_TYPE: array_type(c, f, m, n)
+        case .SIGNATURE: procedure_type(c, f, m, node.a, "")
+        case .SIGNATURE_OF: signature_of_type(c, f, m, node.a)
+
+            // (#if WIDE { i64 } #else { i32 }: the chosen branch's type)
+        case .STATIC_IF, .VALUE: {
+            chosen := static_if_expression(c, f, m, n)
+            if chosen > 0 then resolve_type(c, f, m, chosen) else -1
+        }
+        case .PROCEDURE: procedure_type(c, f, m, n, "")
+        case .ALIAS: resolve_type(c, f, m, node.a, anonymous)
+        case .STRUCT: anonymous_type(c, f, m, n, .STRUCT, struct_text(c, f, n))
+        case .UNION: anonymous_type(c, f, m, n, .STRUCT, "union")
+        case .ENUM:
+            name := if anonymous.count > 0 then anonymous else "enum"
+            anonymous_type(c, f, m, n, .ENUM, name)
+        case .CALL:
+            callee := c.files[f].parsed.nodes[node.a]
+            if callee.is_builtin and callee.string == "type_of" {
+                if t := c.types_of.get(f << 32 | n) then t else if absent then -1
+            }
+            else {
+                struct_instance_type(c, f, m, n)
+            }
+        case .POLY_TYPE: bound_type(c, node.string)
+        case .UNSIGNED_OF: made_of_type(c, node.string, resolve_type(c, f, m, node.a))
+        case: -1
+    }
+}
+
+// #element_of(T), #unsigned(T), #signed(T): T's elements' type (a #swizzles
+// struct's fields', an array's), or the integers of T's size, lane by lane
+// for a Wide type (#unsigned(f32x8) is u32x8); -1 for what has none.
+// (check_made_of, check_element_of, check_integer_of)
+made_of_type :: (c: *Checker, which: string, t: i64 -> i64) {
+    if t < 0 then return -1
+
+    plain := underlying(c, t)
+    ty := c.types[plain]
+    if which == "element_of" {
+        if ty.kind == .ARRAY or ty.kind == .VIEW or ty.kind == .DYNAMIC
+            return ty.element
+
+        if ty.kind == .STRUCT and ty.is_swizzles {
+            ready_parts(c, plain)
+
+            // (its parts made just now: the type as it is after)
+            if c.types[plain].part_count > 0
+                return c.parts[c.types[plain].first_part].type
+        }
+
+        // (a number's is itself, as Math's procedures take one lane by lane)
+        if ty.kind == .INT or ty.kind == .FLOAT
+            return t
+
+        return -1
+    }
+
+    // (a Wide type's lanes: an array of numbers, named, in Wide)
+    wide := ty.kind == .ARRAY and c.types[t].name.count > 0 and ty.element >= 0
+    lane := if wide then ty.element else plain
+    lk := c.types[lane].kind
+    if lk != .INT and lk != .FLOAT
+        return -1
+
+    size := c.types[lane].size
+    signed := which == "signed"
+    integer := if size is {
+        case 1: if signed then TYPE_I8 else TYPE_U8
+        case 2: if signed then TYPE_I16 else TYPE_U16
+        case 4: if signed then TYPE_I32 else TYPE_U32
+        case 8: if signed then TYPE_I64 else TYPE_U64
+        case 16: if signed then TYPE_I128 else TYPE_U128
+        case: -1
+    }
+
+    if integer < 0 or !wide
+        return integer
+
+    *wide_module: i64 = -1
+    for mod, k: c.modules { if mod.name == "Wide" then wide_module = k }
+    if wide_module < 0 then return -1
+
+    name := `scratch "«c.types[integer].name»x«ty.count»"
+    if found := find_in_module(c, wide_module, name, false) { return symbol_type_as_type(c, found) }
+    else if absent { return -1 }
+}
+
+pointer_type :: (c: *Checker, f: i64, m: i64, n: i64 -> i64) {
+    if n != 0 {
+        to := c.files[f].parsed.nodes[n]
+        if to.kind == .IDENTIFIER and to.string == "void"
+            return pointer_to(c, TYPE_VOID)
+    }
+
+    element := resolve_type(c, f, m, n)
+    if element < 0 then return -1
+
+    return pointer_to(c, element)
+}
+
+array_type :: (c: *Checker, f: i64, m: i64, n: i64 -> i64) {
+    node := c.files[f].parsed.nodes[n]
+    element := resolve_type(c, f, m, node.b)
+    if element < 0 then return -1
+
+    if node.flags.DYNAMIC
+        return dynamic_of(c, element)
+
+    if node.flags.VIEW
+        return view_of(c, element, node.flags.MUTABLE)
+
+    // [N] T, or [Foo] T (an element for each of an enum's values)
+    if names_type(c, f, m, node.a, 0) {
+        index := resolve_type(c, f, m, node.a)
+        if index < 0 then return -1
+
+        values := enum_value_count(c, index)
+
+        return new_type(c, ⟨kind: .ARRAY, element: element, count: values, index_enum: index⟩)
+    }
+
+    count := evaluate(c, f, m, node.a, 0)
+
+    // ([M] T in a copy, M bound to an enum: an element for each of its values)
+    if count.kind == .TYPE and count.number >= 0 {
+        return new_type(c, ⟨kind: .ARRAY, element: element, count: enum_value_count(c, count.number), index_enum: count.number⟩)
+    }
+
+    if count.kind != .INT then return -1
+
+    return new_type(c, ⟨kind: .ARRAY, element: element, count: count.number⟩)
+}
+
+// A type named bare: a built-in, or a declared type (a constant whose value
+// names one is one).
+named_type :: (c: *Checker, f: i64, m: i64, n: i64 -> i64) {
+    node := c.files[f].parsed.nodes[n]
+    builtin := builtin_type(node.string)
+    if builtin >= 0 then return builtin
+
+    bound := bound_type(c, node.string)
+    if bound >= 0 then return bound
+
+    if s := lookup(c, m, node.string, false) { return symbol_type_as_type(c, s) }
+    else if absent { return -1 }
+}
+
+// Module.Type (or field.type, an #unroll for's field's).
+member_type :: (c: *Checker, f: i64, m: i64, n: i64 -> i64) {
+    node := c.files[f].parsed.nodes[n]
+    owner := c.files[f].parsed.nodes[node.a]
+    if owner.kind != .IDENTIFIER then return -1
+
+    if node.string == "type" {
+        part := reflected_part(c, m, owner.string)
+        if part >= 0
+            return c.parts[part].type
+    }
+
+    if found := lookup(c, m, owner.string, false) {
+        // (Window.Mouse_Region: the module's, not its #global type's)
+        *o := found
+        if c.symbols[o].kind != .MODULE and c.symbols[o].kind != .LOCAL and c.symbols[o].kind != .PARAMETER {
+            over := module_over_global(c, m, owner.string, node.string)
+            if over >= 0 then o = over
+        }
+
+        if c.symbols[o].kind != .MODULE or c.symbols[o].imported < 0
+            return -1
+
+        if member := find_in_module(c, c.symbols[o].imported, node.string, true) { return symbol_type_as_type(c, member) }
+        else if absent { return -1 }
+    }
+    else if absent {
+        return -1
+    }
+}
+
+// The type a symbol names, if it's a type (-1 if it isn't).
+symbol_type_as_type :: (c: *Checker, s: i64 -> i64) {
+    if c.symbols[s].is_parameter and c.symbols[s].kind == .TYPE
+        return module_type_parameter(c, s)
+
+    if symbol_kind(c, s, 0) != .TYPE
+        return -1
+
+    return symbol_type(c, s)
+}
+
+// A module's parameter that takes a type, State: Type = u8: the type its
+// #import gives, else its default (-1: neither known).
+module_type_parameter :: (c: *Checker, s: i64 -> i64) {
+    sym := c.symbols[s]
+    given := parameter_value(c, s)
+    if given.kind == .TYPE
+        return given.number
+
+    declared := c.files[sym.file].parsed.nodes[sym.node]
+
+    return if declared.b != 0 then resolve_type(c, sym.file, sym.module, declared.b) else -1
+}
+
+// A struct written in place, as its name: struct #bits(u32) { a: u32
+// #width(3); b: bool }, its fields' types as they're written.
+// (check_struct_text)
+struct_text :: (c: *Checker, f: i64, n: i64 -> string) {
+    parsed := c.files[f].parsed
+    node := parsed.nodes[n]
+    e := extra_of(parsed, n)
+    *b: String.Builder
+    b.add("struct")
+    if node.flags.C_ABI then b.add(" #c")
+    if e.pack != 0 then b.add("(pack: «node_text(c, f, e.pack)»)")
+    if node.is_sealed then b.add(" #sealed")
+    if node.is_swizzles then b.add(" #swizzles")
+    if e.bits != 0 then b.add(" #bits(«node_text(c, f, e.bits)»)")
+    if node.b != 0 then b.add(" #align(«node_text(c, f, node.b)»)")
+    b.add(" {")
+    *first := true
+    for k: children(parsed, n) {
+        field := parsed.nodes[k]
+        if field.kind != .DECLARATION then continue
+
+        if first then b.add(" ") else b.add("; ")
+        first = false
+        b.add(field.string)
+        if field.a != 0 {
+            written := if parsed.nodes[field.a].kind == .STRUCT then `scratch struct_text(c, f, field.a) else node_text(c, f, field.a)
+            b.add(": «written»")
+        }
+        else if field.b != 0 {
+            b.add(" := «node_text(c, f, field.b)»")
+        }
+
+        fe := extra_of(parsed, k)
+        if fe.width != 0 then b.add(" #width(«node_text(c, f, fe.width)»)")
+        if fe.overlay != 0 then b.add(" #overlay(«parsed.nodes[fe.overlay].string»)")
+    }
+
+    if first then b.add("}") else b.add(" }")
+
+    return b.build_and_reset()
+}
+
+// A struct, union or enum written in place: a type of its own.
+anonymous_type :: (c: *Checker, f: i64, m: i64, n: i64, kind: Type_Kind, name: string -> i64) {
+    node := c.files[f].parsed.nodes[n]
+    return new_type(c, ⟨kind: kind, name: name, file: f, node: n, module: m, is_union: node.kind == .UNION, is_flags: node.flags.FLAGS⟩)
+}
+
+// Holder(f32, 5): a copy of a struct with parameters, named for its
+// arguments (one for each set of them).
+// (check_struct_instance)
+struct_instance_type :: (c: *Checker, f: i64, m: i64, n: i64 -> i64) {
+    node := c.files[f].parsed.nodes[n]
+    callee := c.files[f].parsed.nodes[node.a]
+    *generic: i64 = -1
+    if callee.kind == .IDENTIFIER {
+        if s := lookup(c, m, callee.string, false) is absent
+            return -1
+
+        generic = s
+    }
+    else if callee.kind == .MEMBER {
+        owner := c.files[f].parsed.nodes[callee.a]
+        if owner.kind != .IDENTIFIER then return -1
+
+        if o := lookup(c, m, owner.string, false) is absent
+            return -1
+
+        if c.symbols[o].imported < 0 then return -1
+
+        if member := find_in_module(c, c.symbols[o].imported, callee.string, true) is absent
+            return -1
+
+        generic = member
+    }
+    else {
+        return -1
+    }
+
+    if symbol_kind(c, generic, 0) != .TYPE
+        return -1
+
+    // its name: the struct's, with its arguments (types by name, values as written)
+    *temp := arena(reserve_size: LOCAL_LISTS)
+    *given: [..] Type_Part in temp
+    *texts: [..] string in temp
+    decl_of := c.files[c.symbols[generic].file].parsed.nodes[c.symbols[generic].node]
+    struct_of := c.files[c.symbols[generic].file].parsed.nodes[decl_of.b]
+    generic_file := c.symbols[generic].file
+    generic_parsed := c.files[generic_file].parsed
+
+    // (the k-th parameter's default, added: false where it hasn't one known)
+    add_default :: (k: i64 -> bool) {
+        if struct_of.a == 0 then return false
+
+        *at: i64 = 0
+        for p: children(generic_parsed, struct_of.a) {
+            param := generic_parsed.nodes[p]
+            if param.kind != .PARAM then continue
+
+            if at == k {
+                if param.b == 0 then return false
+
+                if is_type_parameter(generic_parsed, p) {
+                    d := resolve_type(c, generic_file, c.symbols[generic].module, param.b)
+                    if d < 0 then return false
+
+                    `temp given.add(⟨type: d⟩)
+                    `temp texts.add(String.copy(`scratch type_text(c, d)))
+                }
+                else {
+                    d := evaluate(c, generic_file, c.symbols[generic].module, param.b, 0)
+                    if d.kind == .UNKNOWN then return false
+
+                    `temp given.add(⟨value: d⟩)
+                    `temp texts.add(String.copy(`scratch copy_argument_text(c, generic, k, d)))
+                }
+
+                return true
+            }
+
+            at += 1
+        }
+
+        return false
+    }
+
+    *position: i64 = 0
+    for arg: children(c.files[f].parsed, n) {
+        a := c.files[f].parsed.nodes[arg]
+
+        // (a named one, Holder(label: "named"): in its parameter's place, the
+        // defaults before it written out, Holder(4, "named"))
+        if a.string.count > 0 and struct_of.a != 0 {
+            *target: i64 = -1
+            *at: i64 = 0
+            for p: children(generic_parsed, struct_of.a) {
+                if generic_parsed.nodes[p].kind != .PARAM then continue p
+
+                if generic_parsed.nodes[p].string == a.string then target = at
+                at += 1
+            }
+
+            if target < given.count then return -1
+
+            while given.count < target { if !add_default(given.count) then return -1 }
+            position = target
+        }
+
+        written := c.files[f].parsed.nodes[a.a]
+
+        // ($C bound to a value, in a copy: that value)
+        bound_to_value := written.kind == .POLY_TYPE and bound_value(c, written.string).kind != .UNKNOWN
+
+        // (T, in a copy, bound to a type: that type)
+        bound_to_type := written.kind == .IDENTIFIER and bound_type(c, written.string) >= 0 and bound_value(c, written.string).kind == .UNKNOWN
+        if !bound_to_value and (bound_to_type or names_type(c, f, m, a.a, 0) or written.kind == .POLY_TYPE) {
+            t := resolve_type(c, f, m, a.a)
+            if t < 0 then return -1
+
+            `temp given.add(⟨type: t⟩)
+            `temp texts.add(String.copy(`scratch type_text(c, t)))
+        }
+        else {
+            v := if bound_to_value then bound_value(c, written.string) else evaluate(c, f, m, a.a, 0)
+            if v.kind == .UNKNOWN then return -1
+
+            `temp given.add(⟨value: v⟩)
+            `temp texts.add(String.copy(`scratch copy_argument_text(c, generic, position, v)))
+        }
+
+        position += 1
+    }
+
+    // (its arguments that are their parameters' defaults, at its end, aren't
+    // its name's: Channel(T) and Channel(T, false) are one; but it has them,
+    // for what a pattern binds, Channel($T, $C))
+    if struct_of.a != 0 {
+        *k: i64 = 0
+        for p: children(generic_parsed, struct_of.a) {
+            param := generic_parsed.nodes[p]
+            if k >= given.count and param.b != 0 {
+                // (a type's default, T: Type = f32, or a value's)
+                if is_type_parameter(generic_parsed, p) {
+                    d := resolve_type(c, generic_file, c.symbols[generic].module, param.b)
+                    if d < 0 then break
+
+                    `temp given.add(⟨type: d⟩)
+                    `temp texts.add(String.copy(`scratch type_text(c, d)))
+                }
+                else {
+                    d := evaluate(c, generic_file, c.symbols[generic].module, param.b, 0)
+                    if d.kind == .UNKNOWN then break
+
+                    `temp given.add(⟨value: d⟩)
+                    `temp texts.add(String.copy(`scratch copy_argument_text(c, generic, k, d)))
+                }
+            }
+
+            k += 1
+        }
+    }
+
+    *shown := given.count
+
+    // (a type that's its default too, Texture_2D(f32): one name however it's
+    // written)
+    while shown > 0 {
+        last := given[shown - 1]
+        dropped := if last.type < 0 then is_parameter_default(c, generic, struct_of.a, shown - 1, last.value)
+        else is_type_default(c, generic, struct_of.a, shown - 1, last.type)
+        if !dropped then break
+
+        shown -= 1
+    }
+
+    // (bare when every one is a default: Arena, as the compiler names it)
+    if shown == 0
+        return struct_copy(c, generic, given, c.symbols[generic].name)
+
+    *b: String.Builder
+    b.add(c.symbols[generic].name, "(")
+    for k: 0 < shown {
+        if k > 0 then b.add(", ")
+        b.add(texts[k])
+    }
+
+    b.add(")")
+    name := b.build_and_reset()
+
+    return struct_copy(c, generic, given, name)
+}
+
+// Whether a struct's copy was made for these arguments: each type the same,
+// each value the same.
+same_args :: (parts: [] Type_Part, copy: Checked_Type, given: [] Type_Part -> bool) {
+    if copy.arg_count != given.count then return false
+
+    for g, k: given {
+        had := parts[copy.first_arg + k]
+        if g.type >= 0 or had.type >= 0 {
+            if g.type != had.type then return false
+        }
+        else if g.value.kind != had.value.kind or g.value.number != had.value.number or g.value.text != had.value.text {
+            return false
+        }
+    }
+
+    return true
+}
+
+// A struct with parameters' copy for its arguments, named (the one made
+// already, if it's been).
+struct_copy :: (c: *Checker, generic: i64, given: [] Type_Part, name: string -> i64) {
+    // (one copy for each set of arguments, named as it was first written,
+    // as the compiler's: Texture_2D and Texture_2D(f32) are one, and never
+    // the struct itself)
+    for i: 0 < c.types.count {
+        t := c.types[i]
+        if t.kind == .STRUCT and t.symbol == generic and t.first_arg >= 0 and same_args(c.parts[:], t, given)
+            return i
+    }
+
+    sym := c.symbols[generic]
+    decl := c.files[sym.file].parsed.nodes[sym.node]
+
+    // (its arguments, each named for its parameter)
+    first := c.parts.count
+    struct_node := c.files[sym.file].parsed.nodes[decl.b]
+    *p: i64 = 0
+    if struct_node.a != 0 {
+        for param: children(c.files[sym.file].parsed, struct_node.a) {
+            if p >= given.count then break
+
+            *part := given[p]
+            part.name = c.files[sym.file].parsed.nodes[param].string
+            c.parts.add(part)
+            p += 1
+        }
+    }
+
+    swizzles := c.files[sym.file].parsed.nodes[decl.b].is_swizzles
+
+    return new_type(c, ⟨kind: .STRUCT, name: name, symbol: generic, file: sym.file, node: decl.b, module: sym.module, first_arg: first, arg_count: p, is_swizzles: swizzles⟩)
+}
+
+// A struct with parameters, named without arguments, where each parameter
+// has a default (Shader.Texture_2D, T: Type = f32): the copy for its
+// defaults, named bare as the compiler names it (an argument not given is
+// left out of its name: Texture_2D); any other type as it is.
+defaults_copy :: (c: *Checker, t: i64 -> i64) {
+    if t < 0 then return t
+
+    ty := c.types[t]
+    if ty.kind != .STRUCT or ty.arg_count > 0 or ty.symbol < 0 or ty.file < 0 or ty.node == 0
+        return t
+
+    generic := ty.symbol
+    sym := c.symbols[generic]
+    parsed := c.files[sym.file].parsed
+    struct_node := parsed.nodes[ty.node]
+    if struct_node.kind != .STRUCT or struct_node.a == 0
+        return t
+
+    *temp := arena(reserve_size: LOCAL_LISTS)
+    *given: [..] Type_Part in temp
+    for p: children(parsed, struct_node.a) {
+        param := parsed.nodes[p]
+        if param.b == 0 then return t // (one with no default: the struct itself, as named)
+
+        written := if param.a != 0 then parsed.nodes[param.a] else Ast⟨⟩
+        is_type := written.kind == .IDENTIFIER and written.string == "Type"
+        if is_type {
+            d := resolve_type(c, sym.file, sym.module, param.b)
+            if d < 0 then return t
+
+            `temp given.add(⟨type: d⟩)
+        }
+        else {
+            v := evaluate(c, sym.file, sym.module, param.b, 0)
+            if v.kind == .UNKNOWN then return t
+
+            `temp given.add(⟨value: v⟩)
+        }
+    }
+
+    return struct_copy(c, generic, given, sym.name)
+}
+
+// A struct's copy's k-th argument, a value, as its name writes it: an
+// enum's value by its number, Image_2D(0) for Image_2D(.RGBA8), as the
+// compiler names it; the rest as constant_text.
+copy_argument_text :: (c: *Checker, generic: i64, k: i64, v: Constant -> string) {
+    if v.kind == .ENUM {
+        t := struct_parameter_type(c, generic, k)
+        if t >= 0 and c.types[underlying(c, t)].kind == .ENUM {
+            number := enum_number(c, t, v.text)
+            if number.kind == .INT
+                return `scratch "«number.number»"
+        }
+    }
+
+    return constant_text(v)
+}
+
+// A struct with parameters' k-th parameter's type, as written (-1: none).
+struct_parameter_type :: (c: *Checker, generic: i64, k: i64 -> i64) {
+    sym := c.symbols[generic]
+    if sym.file < 0 then return -1
+
+    parsed := c.files[sym.file].parsed
+    decl := parsed.nodes[sym.node]
+    if decl.kind != .DECLARATION or decl.b == 0 or parsed.nodes[decl.b].kind != .STRUCT or parsed.nodes[decl.b].a == 0
+        return -1
+
+    *at: i64 = 0
+    for p: children(parsed, parsed.nodes[decl.b].a) {
+        param := parsed.nodes[p]
+        if param.kind != .PARAM then continue
+
+        if at == k
+            return if param.a != 0 then resolve_type(c, sym.file, sym.module, param.a) else -1
+
+        at += 1
+    }
+
+    return -1
+}
+
+// A struct with parameters' parameter, the k-th, or the one named name when
+// it's given: its place among them (-1: none), and the type a value given
+// for it is (-1: it takes a type, or its type isn't written).
+struct_parameter :: (c: *Checker, generic: i64, k: i64, name := "" -> place: i64, given_type: i64) {
+    place = -1
+    given_type = -1
+    if generic < 0 then return
+
+    sym := c.symbols[generic]
+    if sym.file < 0 then return
+
+    parsed := c.files[sym.file].parsed
+    decl := parsed.nodes[sym.node]
+    if decl.kind != .DECLARATION or decl.b == 0 or parsed.nodes[decl.b].kind != .STRUCT or parsed.nodes[decl.b].a == 0
+        return
+
+    *at: i64 = 0
+    for p: children(parsed, parsed.nodes[decl.b].a) {
+        if parsed.nodes[p].kind != .PARAM then continue
+
+        if (name.count > 0 and parsed.nodes[p].string == name) or (name.count == 0 and at == k) {
+            place = at
+            written := parsed.nodes[p].a
+            if written != 0 and !is_type_parameter(parsed, p) then given_type = resolve_type(c, sym.file, sym.module, written)
+
+            return
+        }
+
+        at += 1
+    }
+}
+
+// What the compiler checks of a struct's parameters, in the struct's own
+// scope, as it makes a copy: each value's type as written (F:
+// Texel_Format), its default with that type, and a type's default; listed
+// once. (check_struct_arg_value)
+link_struct_parameters :: (c: *Checker, generic: i64) {
+    sym := c.symbols[generic]
+    if sym.file < 0 then return
+
+    // (in a peek, whose names are taken back, not marked)
+    if is_marked(c.made_structs, 0, generic) then return
+
+    if c.peeking_depth == 0 then c.made_structs.set(generic, true)
+    parsed := c.files[sym.file].parsed
+    decl := parsed.nodes[sym.node]
+    if decl.kind != .DECLARATION or decl.b == 0 or parsed.nodes[decl.b].kind != .STRUCT or parsed.nodes[decl.b].a == 0
+        return
+
+    w: Walk = ⟨sym.file, sym.module, false⟩
+    for p: children(parsed, parsed.nodes[decl.b].a) {
+        param := parsed.nodes[p]
+        if param.kind != .PARAM then continue
+
+        if is_type_parameter(parsed, p) {
+            walk_type(c, w, param.b)
+        }
+        else if param.a != 0 {
+            walk_type(c, w, param.a)
+            if param.b != 0 then _ := check_expr(c, w, param.b, resolve_type(c, sym.file, sym.module, param.a))
+        }
+    }
+}
+
+// A constant as a copy's name writes it: 4, true, .LINUX, "text".
+constant_text :: (v: Constant -> string) {
+    return if v.kind is {
+        case .INT: "«v.number»"
+        case .BOOL: if v.number != 0 then "true" else "false"
+        case .ENUM: ".«v.text»"
+        case .STRING: "\"«v.text»\""
+
+            // (a type's are written by the copy's name as types, type_text)
+        case .UNKNOWN, .TYPE: ""
+    }
+}
+
+// Whether a value is the default of a struct's k-th parameter (closes :=
+// false).
+is_parameter_default :: (c: *Checker, generic: i64, params: i64, k: i64, v: Constant -> bool) {
+    if params == 0 then return false
+
+    sym := c.symbols[generic]
+    parsed := c.files[sym.file].parsed
+    *i: i64 = 0
+    for p: children(parsed, params) {
+        if i == k {
+            param := parsed.nodes[p]
+            if param.b == 0 then return false
+
+            d := evaluate(c, sym.file, sym.module, param.b, 0)
+
+            return d.kind == v.kind and d.number == v.number and d.text == v.text
+        }
+
+        i += 1
+    }
+
+    return false
+}
+
+// Whether a struct's parameter takes a type: T: Type.
+is_type_parameter :: (parsed: Parsed, p: i64 -> bool) {
+    param := parsed.nodes[p]
+    if param.a == 0 then return false
+
+    written := parsed.nodes[param.a]
+
+    return written.kind == .IDENTIFIER and written.string == "Type"
+}
+
+// Whether a type given for a struct's k-th parameter is its default.
+is_type_default :: (c: *Checker, generic: i64, params: i64, k: i64, t: i64 -> bool) {
+    if params == 0 then return false
+
+    sym := c.symbols[generic]
+    parsed := c.files[sym.file].parsed
+    *i: i64 = 0
+    for p: children(parsed, params) {
+        if i == k {
+            param := parsed.nodes[p]
+            if param.b == 0 or !is_type_parameter(parsed, p)
+                return false
+
+            return resolve_type(c, sym.file, sym.module, param.b) == t
+        }
+
+        i += 1
+    }
+
+    return false
+}
+
+// How many values an enum has.
+enum_value_count :: (c: *Checker, t: i64 -> i64) {
+    if t < 0 or c.types[t].kind != .ENUM
+        return 0
+
+    ready_parts(c, t)
+
+    return c.types[t].part_count
+}
+
+////////////////////////////////
+// Procedure types
+
+// A procedure's type, from its Procedure node: its parameters (but $T's,
+// which an instance binds), C's .., results and fail states. `name` is
+// what an enum written in place among its parameters is named for.
+// (check_procedure_type)
+procedure_type :: (c: *Checker, f: i64, m: i64, n: i64, name: string -> i64) {
+    if n == 0 then return -1
+
+    parsed := c.files[f].parsed
+    node := parsed.nodes[n]
+    *ty: Checked_Type = ⟨kind: .PROCEDURE, size: 8, file: f, node: n, module: m⟩
+    ty.c_abi = node.d != 0 or node.flags.C_ABI
+    ty.any_thread = node.is_any_thread
+
+    // (#cpu(.AVX2): the features it needs, each its bit in CPU_FEATURES' order)
+    if node.extra != 0 and parsed.extras[node.extra].cpu != 0 {
+        for feature: children(parsed, parsed.extras[node.extra].cpu) {
+            value := parsed.nodes[feature]
+            if value.kind != .ENUM_VALUE then continue
+
+            for feature_name, k: CPU_FEATURES { if feature_name == value.string then ty.cpu_mask |= u64'1 << u64'k }
+        }
+    }
+
+    // its parameters (gathered apart: a parameter's type may add parts of its
+    // own)
+    *temp := arena(reserve_size: LOCAL_LISTS)
+    *params: [..] Type_Part in temp
+    for p: children(parsed, n) {
+        param := parsed.nodes[p]
+        if param.kind != .PARAM or param.flags.POLY
+            continue
+
+        // (a #for's reverse isn't its type's: for <x: list gives it)
+        if node.is_for and param.string == "reverse"
+            continue
+
+        // (a $$ parameter a copy's given a constant for is baked in: not its
+        // type's)
+        if param.is_auto_bake and bound_value(c, param.string).kind != .UNKNOWN
+            continue
+
+        if param.flags.VARIADIC and param.a == 0 {
+            ty.c_variadic = true
+            continue
+        }
+
+        anonymous := if name.count > 0 then `scratch "«name».«param.string»" else param.string
+        *t := -1
+        if param.a != 0 { t = resolve_type(c, f, m, param.a, String.copy(anonymous)) }
+        else if param.b != 0 { t = default_type(value_type(c, f, m, param.b, -1)) }
+        if param.flags.VARIADIC and t >= 0 then t = view_of(c, t, false)
+        `temp params.add(⟨name: param.string, type: t, is_reference: param.flags.MUTABLE, is_variadic: param.flags.VARIADIC, is_kept: param.is_kept, is_reference_mark: param.is_reference_mark, file: f, node: p⟩)
+    }
+
+    ty.first_part = c.parts.count
+    ty.part_count = params.count
+    for p: params { c.parts.add(p) }
+
+    // its results
+    if node.a != 0 {
+        returns := parsed.nodes[node.a]
+        *results: [..] Type_Part in temp
+        if returns.kind == .RETURN_LIST {
+            for r: children(parsed, node.a) {
+                result := parsed.nodes[r]
+                rt := resolve_type(c, f, m, result.a)
+                `temp results.add(⟨name: result.string, type: rt, file: f, node: r⟩)
+            }
+        }
+        else {
+            rt := resolve_type(c, f, m, node.a)
+            `temp results.add(⟨type: rt, file: f, node: node.a⟩)
+        }
+
+        ty.first_result = c.parts.count
+        ty.result_count = results.count
+        for r: results { c.parts.add(r) }
+    }
+
+    // its fail states (gathered apart too: a detail's type, a struct's copy
+    // made the first time it's named, may add parts of its own)
+    if node.b != 0 {
+        *fails: [..] Type_Part in temp
+        for s: children(parsed, node.b) {
+            state := parsed.nodes[s]
+            detail := if state.a != 0 then resolve_type(c, f, m, state.a) else -1
+            `temp fails.add(⟨name: state.string, type: detail, file: f, node: s⟩)
+        }
+
+        ty.first_fail = c.parts.count
+        ty.fail_count = fails.count
+        for s: fails { c.parts.add(s) }
+    }
+
+    return new_type(c, ty)
+}
+
+////////////////////////////////
+// Declarations' types
+
+// A symbol's type: a type's own, a value's (written, or its value's), a
+// procedure's (-1: none known, as a polymorphic procedure has none until
+// it's made for a call's types).
+// (check_resolve_symbol)
+symbol_type :: (c: *Checker, s: i64 -> i64) {
+    sym := c.symbols[s]
+    if sym.type_state == 2 or sym.type_state == 1
+        return sym.type
+
+    c.symbols[s].type_state = 1
+    t := resolve_symbol_type(c, s)
+    c.symbols[s].type = t
+    c.symbols[s].type_state = 2
+
+    return t
+}
+
+resolve_symbol_type :: (c: *Checker, s: i64 -> i64) {
+    sym := c.symbols[s]
+    if sym.file < 0 then return -1
+
+    parsed := c.files[sym.file].parsed
+    node := parsed.nodes[sym.node]
+    kind := symbol_kind(c, s, 0)
+    if kind is {
+        case .MODULE, .LIBRARY, .FAIL_STATE, .SHADER, .WITHHELD: return -1
+        case .TYPE:
+            if sym.role == .INTERFACE then return -1
+
+            if sym.is_parameter
+                return module_type_parameter(c, s)
+
+            return declared_type(c, s)
+        case .PROCEDURE:
+            value := if node.kind == .DECLARATION then node.b else 0
+            if value == 0 or is_polymorphic(parsed, value)
+                return -1
+
+            return procedure_type(c, sym.file, sym.module, value, sym.name)
+        case .PARAMETER, .LOCAL, .CONSTANT, .GLOBAL, .FIELD, .ENUM_VALUE, .VARIANT, .TYPE_PARAMETER:
+            return value_symbol_type(c, s)
+    }
+}
+
+// A value's type: its declaration's (x: T, x := value), a parameter's.
+value_symbol_type :: (c: *Checker, s: i64 -> i64) {
+    sym := c.symbols[s]
+    parsed := c.files[sym.file].parsed
+    node := parsed.nodes[sym.node]
+    if node.kind is {
+        case .DECLARATION:
+            if node.a != 0
+                return resolve_type(c, sym.file, sym.module, node.a)
+
+            if sym.is_parameter then return -1
+
+            // (a polymorphic procedure declared in a procedure: no type of its
+            // own, its copies have theirs, as a top-level one's)
+            if node.b != 0 and parsed.nodes[node.b].kind == .PROCEDURE and is_polymorphic(parsed, node.b)
+                return -1
+
+            // (its value's, worked out without cataloguing its names: they are
+            // as its declaration's walked) (a polymorphic call in it,
+            // icon(.PENCIL), made for its type)
+            *quiet: Walk = ⟨sym.file, sym.module, false, false⟩
+            quiet.peeking = c.unchosen == 0
+
+            return default_type(peek(c, quiet, node.b))
+        case .PARAM:
+            *t := -1
+            if node.a != 0 { t = resolve_type(c, sym.file, sym.module, node.a, sym.anonymous) }
+            else if node.b != 0 { t = default_type(value_type(c, sym.file, sym.module, node.b, -1)) }
+            if node.flags.VARIADIC and t >= 0 then t = view_of(c, t, false)
+
+            return t
+        case: return sym.type
+    }
+}
+
+// A type declaration's type: a struct's, enum's or union's of its own, or
+// one a constant's value names (Name :: u32, a distinct type of its own;
+// Name :: #alias T, T itself).
+// (check_resolve_type_symbol)
+declared_type :: (c: *Checker, s: i64 -> i64) {
+    sym := c.symbols[s]
+    parsed := c.files[sym.file].parsed
+    node := parsed.nodes[sym.node]
+    if node.kind != .DECLARATION or node.b == 0
+        return -1
+
+    value := parsed.nodes[node.b]
+    if value.kind is {
+        case .STRUCT: return new_type(c, ⟨kind: .STRUCT, name: sym.name, symbol: s, file: sym.file, node: node.b, module: sym.module, is_swizzles: value.is_swizzles⟩)
+        case .UNION: return new_type(c, ⟨kind: .STRUCT, name: sym.name, symbol: s, file: sym.file, node: node.b, module: sym.module, is_union: true⟩)
+        case .ENUM: return new_type(c, ⟨kind: .ENUM, name: sym.name, symbol: s, file: sym.file, node: node.b, module: sym.module, is_flags: value.flags.FLAGS⟩)
+        case .ALIAS: return resolve_type(c, sym.file, sym.module, value.a)
+        case .SIGNATURE: return procedure_type(c, sym.file, sym.module, value.a, "")
+
+            // (Name :: #signature_of f(...): the procedure type itself, as an
+            // alias)
+        case .SIGNATURE_OF: return signature_of_type(c, sym.file, sym.module, value.a)
+        case:
+            // Name :: T: a type of its own, as T is
+            base := resolve_type(c, sym.file, sym.module, node.b)
+            if base < 0 then return -1
+
+            *t := c.types[base]
+            t.is_distinct = true
+            t.name = sym.name
+            t.distinct_of = base
+            t.symbol = s
+            if node.is_swizzles then t.is_swizzles = true
+
+            return new_type(c, t)
+    }
+}
+
+// A struct's fields, an enum's values, a union's variants: in parts.
+ready_parts :: (c: *Checker, t: i64) {
+    if t < 0 or c.types[t].parts_ready
+        return
+
+    c.types[t].parts_ready = true
+    ty := c.types[t]
+    if ty.file < 0 or ty.node == 0
+        return
+
+    parsed := c.files[ty.file].parsed
+
+    // (a struct's copy: its parameters bound to its arguments)
+    mark := c.bindings.count
+    floor := c.bindings_floor
+    c.bindings_floor = mark
+    for k: 0 < ty.arg_count {
+        arg := c.parts[ty.first_arg + k]
+        c.bindings.add(⟨arg.name, arg.type, arg.value⟩)
+    }
+
+    *temp := arena()
+    *parts: [..] Type_Part in temp
+    for child: children(parsed, ty.node) {
+        member := parsed.nodes[child]
+        if member.kind != .DECLARATION then continue
+
+        *mt := -1
+        if ty.kind == .STRUCT and member.a != 0 then mt = resolve_type(c, ty.file, ty.module, member.a)
+
+        // (grouping := true: its default's type)
+        else if ty.kind == .STRUCT and member.b != 0 and !ty.is_union then mt = default_type(value_type(c, ty.file, ty.module, member.b, -1))
+        `temp parts.add(⟨name: member.string, type: mt, file: ty.file, node: child⟩)
+    }
+
+    drop_bindings(c, mark)
+    c.bindings_floor = floor
+    c.types[t].first_part = c.parts.count
+    c.types[t].part_count = parts.count
+    for p: parts { c.parts.add(p) }
+}
+
+// A struct's field by its name (-1: none), its own or a `_` field's.
+field_of :: (c: *Checker, t: i64, name: string, bases := true -> i64) {
+    if t < 0 then return -1
+
+    ready_parts(c, t)
+    ty := c.types[t]
+    for k: 0 < ty.part_count {
+        if c.parts[ty.first_part + k].name == name
+            return ty.first_part + k
+    }
+
+    for k: 0 < ty.part_count {
+        p := c.parts[ty.first_part + k]
+        if p.name != "_" or p.type < 0 or c.types[p.type].kind != .STRUCT
+            continue
+
+        inner := field_of(c, p.type, name, bases)
+        if inner >= 0 then return inner
+    }
+
+    if !bases then return -1
+
+    // (struct Base { ... }: the fields of the structs it extends)
+    if ty.file >= 0 and ty.node != 0 and c.files[ty.file].parsed.nodes[ty.node].kind == .STRUCT {
+        parsed := c.files[ty.file].parsed
+        *base := parsed.nodes[ty.node].c
+        while base != 0 {
+            bt := resolve_type(c, ty.file, ty.module, base)
+            if bt >= 0 and bt != t and c.types[underlying(c, bt)].kind == .STRUCT {
+                inner := field_of(c, underlying(c, bt), name)
+                if inner >= 0 then return inner
+            }
+
+            base = parsed.nodes[base].next
+        }
+    }
+
+    return -1
+}
+
+////////////////////////////////
+// Values' types (the start of what check_expr gives)
+
+// An untyped literal's type where nothing says otherwise.
+default_type :: (t: i64 -> i64) {
+    return if t == TYPE_UNTYPED_INT then TYPE_I64 else if t == TYPE_UNTYPED_FLOAT then TYPE_F64 else t
+}
+
+// A value's type, where `expected` says what it's given to (-1: nothing).
+value_type :: (c: *Checker, f: i64, m: i64, n: i64, expected: i64 -> i64) {
+    if n == 0 then return -1
+
+    node := c.files[f].parsed.nodes[n]
+
+    return if node.kind is {
+        case .INT_LITERAL: if expected >= 0 and is_number(c, expected) then expected else TYPE_I64
+        case .FLOAT_LITERAL: if expected >= 0 and c.types[expected].kind == .FLOAT then expected else TYPE_F64
+        case .STRING_LITERAL: TYPE_STRING
+        case .BOOL_LITERAL: TYPE_BOOL
+        case .STRUCT_LITERAL, .CAST: if node.a != 0 then resolve_type(c, f, m, node.a) else expected
+        case .ARRAY_LITERAL: expected
+        case .ENUM_VALUE: expected
+        case .IDENTIFIER: named_value_type(c, m, node.string)
+
+            // (Kind.NAME: an enum's value, written with its type)
+        case .MEMBER: enum_member_value_type(c, f, m, n)
+
+            // (-1, -0.5: a number's)
+        case .UNARY: if node.string == "-" then value_type(c, f, m, node.a, expected) else -1
+        case: -1
+    }
+}
+
+// Type.NAME, an enum's value written with its type: the enum (-1: not one).
+enum_member_value_type :: (c: *Checker, f: i64, m: i64, n: i64 -> i64) {
+    node := c.files[f].parsed.nodes[n]
+    if node.a == 0 or !names_type(c, f, m, node.a, 0)
+        return -1
+
+    t := resolve_type(c, f, m, node.a)
+    if t < 0 or c.types[underlying(c, t)].kind != .ENUM
+        return -1
+
+    if field_of(c, underlying(c, t), node.string) < 0
+        return -1
+
+    return t
+}
+
+is_number :: (c: *Checker, t: i64 -> bool) {
+    base := underlying(c, t)
+    return c.types[base].kind == .INT or c.types[base].kind == .FLOAT
+}
+
+// A type's size and alignment, as the compiler lays it out (size -1: not
+// known here). A struct's fields go most aligned first, so it has no gap
+// inside, only at its end; a #c struct's go in order, each at its alignment.
+// What's not worked out here: a union, #bits, #c(pack: N), #align, #overlay
+// and #width, and Wide's vectors, whose alignment may be the vector's.
+// (check_struct_layout)
+Type_Layout :: struct {
+    size: i64 = -1
+    align: i64 = 1
+}
+
+// An enum's integer type: kept, or written in its declaration (enum u32 {
+// ... }), or an i64.
+enum_backing :: (c: *Checker, t: i64 -> i64) {
+    ty := c.types[t]
+    if ty.element >= 0
+        return ty.element
+
+    if ty.file >= 0 and ty.node != 0 {
+        written := c.files[ty.file].parsed.nodes[ty.node]
+        if written.kind == .ENUM and written.a != 0 {
+            found := resolve_type(c, ty.file, ty.module, written.a)
+            if found >= 0 then return found
+        }
+    }
+
+    return TYPE_I64
+}
+
+type_layout :: (c: *Checker, t: i64, depth: i64 = 0 -> Type_Layout) {
+    if t < 0 or depth > 16
+        return ⟨⟩
+
+    *at := t
+    while at >= 0 and c.types[at].is_distinct and c.types[at].distinct_of >= 0 {
+        // (Wide's vectors may be aligned as a whole)
+        holder := c.types[at].symbol
+        if holder >= 0 and c.symbols[holder].module >= 0 and c.modules[c.symbols[holder].module].name == "Wide"
+            return ⟨⟩
+
+        at = c.types[at].distinct_of
+    }
+
+    if at < 0 then return ⟨⟩
+
+    ty := c.types[at]
+
+    return if ty.kind is {
+        case .INT, .FLOAT, .BOOL: if ty.size > 0 then Type_Layout⟨ty.size, ty.size⟩ else Type_Layout⟨⟩
+        case .POINTER, .PROCEDURE: Type_Layout⟨pointer_size(c), pointer_size(c)⟩
+        case .STRING, .VIEW: Type_Layout⟨16, 8⟩
+        case .DYNAMIC: Type_Layout⟨ty.size, 8⟩
+        case .ARRAY:
+            element := type_layout(c, ty.element, depth + 1)
+            if element.size < 0 or ty.count < 0 then Type_Layout⟨⟩ else Type_Layout⟨element.size * ty.count, element.align⟩
+        case .ENUM: if ty.is_flags and ty.element < 0 then Type_Layout⟨⟩ else type_layout(c, enum_backing(c, at), depth + 1)
+        case .STRUCT: if ty.is_union then union_layout(c, at, depth) else struct_layout(c, at, depth)
+        case .VOID, .MULTIPLE: Type_Layout⟨⟩
+    }
+}
+
+// A union's: its tag (a u8 for up to 256 variants, a u16, a u32), then the
+// largest variant's value, aligned as the most aligned is.
+// (check_union_type's layout)
+union_layout :: (c: *Checker, t: i64, depth: i64 -> Type_Layout) {
+    ready_parts(c, t)
+    count := c.types[t].part_count
+    if count == 0 then return ⟨⟩
+
+    *max_size: i64 = 0
+    *max_align: i64 = 1
+    for k: 0 < count {
+        part := c.parts[c.types[t].first_part + k]
+        if part.type < 0 {
+            // (a variant that carries nothing: none, if it was written so)
+            held := c.files[c.types[t].file].parsed.nodes[part.node]
+            if held.a != 0 then return ⟨⟩
+
+            continue
+        }
+
+        l := type_layout(c, part.type, depth + 1)
+        if l.size < 0 then return ⟨⟩
+
+        max_size = Math.max(max_size, l.size)
+        max_align = Math.max(max_align, l.align)
+    }
+
+    tag: i64 = if count <= 256 then 1 else if count <= 65536 then 2 else 4
+    payload := align_to(tag, max_align)
+    align := Math.max(tag, max_align)
+
+    return ⟨align_to(payload + max_size, align), align⟩
+}
+
+align_to :: (x: i64, a: i64 -> i64) { return (x + a - 1) / a * a }
+
+// A pointer's bytes, and a procedure value's, on the system the program's
+// checked for: a web program's (wasm32's) 4, the rest's 8. A string, a view
+// and a [..] are as big everywhere (their counts are i64s).
+// (rain_pointer_size)
+pointer_size :: (c: Checker -> i64) { return if c.os == "WEB" then 4 else 8 }
+
+struct_layout :: (c: *Checker, t: i64, depth: i64 -> Type_Layout) {
+    ty := c.types[t]
+    if ty.is_union or ty.file < 0 or ty.node == 0
+        return ⟨⟩
+
+    parsed := c.files[ty.file].parsed
+    node := parsed.nodes[ty.node]
+    if node.kind != .STRUCT or node.b != 0 or node.c != 0
+        return ⟨⟩ // (#align(N), or bases: not laid out here)
+
+    if node.extra != 0 and parsed.extras[node.extra].bits != 0
+        return ⟨⟩
+
+    // (#c(pack: N): each field aligned to the lesser of its own and N, as C's
+    // #pragma pack(N), where N's known here)
+    *pack: i64 = 0
+    if node.extra != 0 and parsed.extras[node.extra].pack != 0 {
+        given := evaluate(c, ty.file, ty.module, parsed.extras[node.extra].pack, 0)
+        if given.kind != .INT or given.number < 1
+            return ⟨⟩
+
+        pack = given.number
+    }
+
+    ready_parts(c, t)
+    count := c.types[t].part_count
+    *temp := arena()
+    *items: [count] Type_Layout in temp
+    *bases: [count] bool in temp // (_: Header, a struct's fields made its own: first)
+    *order: [count] i64 in temp
+    *align: i64 = 1
+    for k: 0 < count {
+        part := c.parts[c.types[t].first_part + k]
+        field := parsed.nodes[part.node]
+        if field.extra != 0 {
+            e := parsed.extras[field.extra]
+            if e.overlay != 0 or e.align != 0 or e.width != 0
+                return ⟨⟩
+        }
+
+        items[k] = type_layout(c, part.type, depth + 1)
+        if items[k].size < 0 then return ⟨⟩
+
+        if pack > 0 then items[k].align = Math.min(items[k].align, pack)
+        bases[k] = part.name == "_" and part.type >= 0 and c.types[underlying(c, part.type)].kind == .STRUCT
+        align = Math.max(align, items[k].align)
+        order[k] = k
+    }
+
+    // (a plain struct's: its bases first, then the most aligned, each as
+    // written among its equals; a #c struct's as written)
+    if !node.flags.C_ABI {
+        for i: 1 < count {
+            *j := i
+            while insertion: j > 0 {
+                a := order[j]
+                b := order[j - 1]
+                before := if bases[a] != bases[b] then bases[a] else items[a].align > items[b].align
+                if !before then break insertion
+
+                order[j] = b
+                order[j - 1] = a
+                j -= 1
+            }
+        }
+    }
+
+    *at: i64 = 0
+    for k: order {
+        at = (at + items[k].align - 1) / items[k].align * items[k].align
+        at += items[k].size
+    }
+
+    return ⟨(at + align - 1) / align * align, align⟩
+}
+
+// A distinct type's base, through any number of them.
+underlying :: (c: *Checker, t: i64 -> i64) {
+    *at := t
+    while at >= 0 and c.types[at].is_distinct and c.types[at].distinct_of >= 0 { at = c.types[at].distinct_of }
+
+    return at
+}
+
+named_value_type :: (c: *Checker, m: i64, name: string -> i64) {
+    if s := lookup(c, m, name, false) {
+        if symbol_kind(c, s, 0) == .TYPE
+            return -1
+
+        return symbol_type(c, s)
+    }
+    else if absent {
+        return -1
+    }
+}

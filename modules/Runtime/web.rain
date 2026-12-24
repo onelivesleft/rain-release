@@ -1,0 +1,396 @@
+// The Runtime on the web (TODO 135): the Windows calls the Runtime is written
+// with, made of what the page's loader gives the program (its JavaScript,
+// the imports below), so the rest of it is the same on each system.
+// Runtime.rain loads it with #if #program.os == .WEB. wasm32: a pointer is 4
+// bytes, and the address space is the program's one memory, 4 GB at most,
+// which only grows (there's no reserve apart from commit, and nothing's
+// given back to the browser): a reservation is the memory grown by its
+// size, and one released is kept for the next that fits.
+
+web :: #system_library "rain_web"
+
+// (the loader's: each in the page's JavaScript, given the program's memory)
+web_write :: (file: i32, data: ^u8, size: u32 -> i32) #foreign web "rain_web_write"
+web_exit :: (code: i32) #exits #foreign web "rain_web_exit"
+web_now :: (-> f64) #foreign web "rain_web_now" // milliseconds since 1970, to a microsecond or so, alike on every thread
+web_grow :: (pages: u32 -> i32) #foreign web "rain_web_grow" // memory.grow: the pages there were, or -1
+web_arguments_size :: (-> u32) #foreign web "rain_web_arguments_size" // the command line's bytes, each argument ended by a 0
+web_arguments :: (buffer: ^u8) #foreign web "rain_web_arguments"
+web_environment :: (name: ^u8, name_size: u32, value: ^u8, capacity: u32 -> i32) #foreign web "rain_web_environment" // its size, or -1
+web_wait :: (address: ^i32, expected: i32, milliseconds: f64) #foreign web "rain_web_wait" // Atomics.wait (a worker's)
+web_wake :: (address: ^i32, count: u32) #foreign web "rain_web_wake" // Atomics.notify
+// A thread: a worker on this memory, its stack pointer stack, its
+// thread-local block block, which runs entry(parameter), then sets done^ to
+// 1 and wakes who waits on it. Its number (2 on), or 0.
+web_thread :: (entry: Thread_Entry, parameter: ^void, stack: ^u8, block: ^u8, done: ^i64 -> i32) #foreign web "rain_web_thread"
+web_thread_id :: (-> u32) #foreign web "rain_web_thread_id" // 1 the main thread's, then each one's
+
+// (the compiler's: wasm-ld's thread-local block's size and alignment)
+rain_runtime :: #system_library "rain_runtime"
+rain_web_tls_size :: (-> u32) #foreign rain_runtime
+rain_web_tls_align :: (-> u32) #foreign rain_runtime
+
+WEB_PAGE : u64 : 65536 // Wasm's page, what memory grows by
+WEB_HEADER : u64 : 4096 // before each reservation: its size (a `COMMIT_PAGE`, so what follows is page-aligned)
+WEB_FREE_RANGES :: 1024
+
+// A reservation given back, for the next that fits (its header's address
+// and its whole size, header too).
+Web_Range :: struct {
+    base: u64
+    size: u64
+}
+
+web_free: [WEB_FREE_RANGES] Web_Range
+web_free_count: i64
+web_lock: i64
+
+// The command line, as the loader gives it.
+split_command_line :: (-> args: [] string) {
+    args = ⟨⟩
+    size := u64'web_arguments_size()
+    if size == 0 then return
+
+    *bytes: [size] u8 in arguments
+    web_arguments(^bytes[0])
+    *count := 0
+    for b: bytes { if b == 0 then count += 1 }
+    *strings: [count] string in arguments
+    *from := 0
+    *k := 0
+    for b, i: bytes {
+        if b != 0 then continue
+
+        strings[k] = string_from(^bytes[from], i - from)
+        k += 1
+        from = i + 1
+    }
+
+    args = strings
+}
+
+// A reservation (or an allocation: memory's always committed): the smallest
+// given back before that's big enough (what it has past the size asked for
+// kept, given back, where that's a page or more), else a range given back
+// at memory's end grown to it, else the memory grown by it. Committing part
+// of one changes nothing; `MEM_RESET` makes its whole pages zeros again. It's
+// zeros, or with `MEM_UNZEROED` whatever was there (for what gives each place
+// its value as it's made: zeroing what's never used costs far more than using
+// the rest, a [..] array's 4 MB for a few bytes).
+// (memory a page's can't be given back to the browser: freed ranges that
+// adjoin are joined, and one bigger than asked for is cut, so a program
+// whose big buffers change size (canvases as its window does) reuses them,
+// not growing for each)
+VirtualAlloc :: (lpAddress: ^void, dwSize: u64, flAllocationType: u32, flProtect: u32 -> ^void) {
+    if lpAddress != null and flAllocationType & MEM_RESET != 0 {
+        zero_bytes(^u8'lpAddress, dwSize)
+        return lpAddress
+    }
+
+    if lpAddress != null then return lpAddress
+
+    zeros := flAllocationType & MEM_UNZEROED == 0
+    *size := ((dwSize + WEB_PAGE - 1) & ~(WEB_PAGE - 1)) + WEB_HEADER
+    while compare_exchange(^web_lock, 0, 1) != 0 { _ := SwitchToThread() }
+    *base: u64 = 0
+    *best: i64 = -1
+    for k: 0 < web_free_count {
+        if web_free[k].size < size then continue
+
+        if best >= 0 and web_free[k].size >= web_free[best].size
+            continue
+
+        best = k
+    }
+
+    if best >= 0 {
+        base = web_free[best].base
+        whole := web_free[best].size
+        web_free[best] = web_free[web_free_count - 1]
+        web_free_count -= 1
+
+        // (what's past it, a range of its own, where it's room for one)
+        if whole - size >= WEB_PAGE + WEB_HEADER {
+            web_keep(base + size, whole - size)
+        }
+        else {
+            size = whole
+        }
+
+        if zeros then zero_bytes(^u8'base, size)
+    }
+
+    // (a range given back at memory's end, grown by what it lacks: only if
+    // what's grown follows it, as OS_Web grows memory too)
+    if base == 0 {
+        end := u64'web_grow(0) * WEB_PAGE
+        for k: 0 < web_free_count {
+            if web_free[k].base + web_free[k].size != end
+                continue
+
+            lacking := size - web_free[k].size
+            pages := (lacking + WEB_PAGE - 1) / WEB_PAGE
+            before := web_grow(u32'pages)
+            if before < 0 then break
+
+            if u64'before * WEB_PAGE == end {
+                base = web_free[k].base
+                web_free[k] = web_free[web_free_count - 1]
+                web_free_count -= 1
+                if zeros then zero_bytes(^u8'base, end - base)
+                grown := end - base + pages * WEB_PAGE
+                if grown - size >= WEB_PAGE + WEB_HEADER then web_keep(base + size, grown - size)
+                else size = grown
+            }
+            else {
+                // (another's growing came between: what was grown is kept)
+                web_keep(u64'before * WEB_PAGE, pages * WEB_PAGE)
+            }
+
+            break
+        }
+    }
+
+    if base == 0 {
+        pages := (size + WEB_PAGE - 1) / WEB_PAGE
+        before := web_grow(u32'pages)
+        if before >= 0 then base = u64'before * WEB_PAGE
+
+        // (all that was grown, so that what's grown next adjoins it, and the
+        // two are one as they're given back)
+        size = pages * WEB_PAGE
+    }
+
+    _ := exchange(^web_lock, 0)
+    if base == 0 then return null
+
+    (^u64'base)^ = size
+
+    return ^void'(base + WEB_HEADER)
+}
+
+// A range of memory given back (its header's address and its whole size,
+// header too), joined with those given back that adjoin it; lost where the
+// list is full. (web_lock held)
+web_keep :: (base: u64, size: u64) {
+    *from := base
+    *to := base + size
+    *k := 0
+    while k < web_free_count {
+        r := web_free[k]
+        if r.base + r.size == from or r.base == to {
+            if r.base < from then from = r.base
+            if r.base + r.size > to then to = r.base + r.size
+            web_free[k] = web_free[web_free_count - 1]
+            web_free_count -= 1
+            continue
+        }
+
+        k += 1
+    }
+
+    if web_free_count < WEB_FREE_RANGES {
+        web_free[web_free_count] = ⟨from, to - from⟩
+        web_free_count += 1
+    }
+}
+
+// A [..] array's address space: what was there before, as one the reuse cache
+// kept has.
+reserve_space :: (size: u64 -> ^void) {
+    return VirtualAlloc(null, size, MEM_RESERVE | MEM_UNZEROED, PAGE_READWRITE)
+}
+
+// A shared piece given back: as it is, for the next array, as no page can
+// be given back to the browser.
+empty_piece :: (base: ^void, size: u64) {
+}
+
+// How many bytes from a [..] array's piece's start are committed: all of
+// them, as memory's always committed.
+piece_committed :: (base: ^u8, size: u64 -> committed: u64, known: bool) {
+    committed = size
+    known = true
+}
+
+// Memory by call site's callers: none (Wasm's stack isn't the program's to
+// read).
+capture_callers :: (callers: *[SITE_CALLERS] u64) {
+    for i: 0 < SITE_CALLERS { callers[i] = 0 }
+}
+
+environment_value :: (name: string, value: *[8] u8 -> i64) {
+    return i64'web_environment(name.data, u32'name.count, ^value[0], 8)
+}
+
+// `MEM_RELEASE` keeps the whole of it for the next reservation that fits
+// (or, with none to keep it in, it's lost); `MEM_DECOMMIT` makes its pages
+// zeros.
+VirtualFree :: (lpAddress: ^void, dwSize: u64, dwFreeType: u32 -> i32) {
+    if dwFreeType != MEM_RELEASE {
+        zero_bytes(^u8'lpAddress, dwSize)
+        return 1
+    }
+
+    base := u64'lpAddress - WEB_HEADER
+    while compare_exchange(^web_lock, 0, 1) != 0 { _ := SwitchToThread() }
+    web_keep(base, (^u64'base)^)
+    _ := exchange(^web_lock, 0)
+
+    return 1
+}
+
+ExitProcess :: (uExitCode: u32) #exits {
+    web_exit(i32'uExitCode)
+}
+
+// Windows' handles -10, -11 and -12 are the descriptors 0, 1 and 2, which
+// the loader writes to the console (or Node's standard output and error).
+GetStdHandle :: (nStdHandle: u32 -> ^void) {
+    return ^void'u64'(0xFFFF_FFF6 - nStdHandle)
+}
+
+WriteFile :: (hFile: ^void, lpBuffer: ^void, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: ^u32, lpOverlapped: ^void -> i32) {
+    n := web_write(i32'u64'hFile, ^u8'lpBuffer, nNumberOfBytesToWrite)
+    if n < 0 then return 0
+
+    if lpNumberOfBytesWritten != null then lpNumberOfBytesWritten^ = u32'n
+
+    return 1
+}
+
+// The monotonic clock, in nanoseconds (the browser's is coarser, to a few
+// microseconds).
+QueryPerformanceCounter :: (lpPerformanceCount: ^i64 -> i32) {
+    lpPerformanceCount^ = i64'(web_now() * 1_000_000)
+    return 1
+}
+
+QueryPerformanceFrequency :: (lpFrequency: ^i64 -> i32) {
+    lpFrequency^ = 1_000_000_000
+    return 1
+}
+
+SwitchToThread :: (-> i32) {
+    return 1
+}
+
+// Sleeps while `value`^ is `expected`, until it's woken or `milliseconds`
+// pass (-1: until it's woken). It may wake for no reason: the caller looks
+// again. (Atomics.wait compares 32 bits, its low ones, as Linux's futex.)
+wait_on_address :: (value: ^i64, expected: i64, milliseconds: i64) {
+    if milliseconds == 0 then return
+
+    timeout: f64 = if milliseconds < 0 then -1 else f64'milliseconds
+    web_wait(^i32'value, i32'(expected & 0xFFFF_FFFF), timeout)
+}
+
+wake_address :: (value: ^i64, all: bool) {
+    count: u32 = if all then 0xFFFF_FFFF else 1
+    web_wake(^i32'value, count)
+}
+
+// A stack's overflow, and a bad access, are Wasm's traps, which the loader
+// hears as exceptions: there's no handler to add.
+SetThreadStackGuarantee :: (StackSizeInBytes: ^u32 -> i32) {
+    return 1
+}
+
+AddVectoredExceptionHandler :: (First: u32, Handler: Exception_Handler -> ^void) {
+    return null
+}
+
+// A thread's stack, unless it asks for more: 1 MB, as Windows gives one
+// (from the 4 GB, all of it spent whether it's touched or not).
+WEB_THREAD_STACK : u64 : 1024 * 1024
+
+// A thread, which its handle points at: a worker on this memory, its
+// stack and thread-local block one reservation (stack, below its top,
+// then the block).
+Web_Thread :: struct {
+    done: i64 // set to 1 by the loader once its entry has returned
+    memory: ^void
+    id: i32
+}
+
+CreateThread :: (lpThreadAttributes: ^void, dwStackSize: u64, lpStartAddress: Thread_Entry, lpParameter: ^void, dwCreationFlags: u32, lpThreadId: ^u32 -> ^void) {
+    thread := ^Web_Thread'VirtualAlloc(null, #size_of(Web_Thread), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if thread == null then return null
+
+    asked: u64 = if dwStackSize > WEB_THREAD_STACK then dwStackSize else WEB_THREAD_STACK
+    stack_size := (asked + 15) & ~u64'15
+    tls_align := u64'rain_web_tls_align()
+    align: u64 = if tls_align > 16 then tls_align else 16
+    size := stack_size + u64'rain_web_tls_size() + align
+    thread.memory = VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if thread.memory == null {
+        _ := VirtualFree(thread, 0, MEM_RELEASE)
+        return null
+    }
+
+    top := u64'thread.memory + stack_size
+    block := (top + align - 1) & ~(align - 1)
+    thread.id = web_thread(lpStartAddress, lpParameter, ^u8'top, ^u8'block, ^thread.done)
+    if thread.id == 0 {
+        _ := VirtualFree(thread.memory, 0, MEM_RELEASE)
+        _ := VirtualFree(thread, 0, MEM_RELEASE)
+
+        return null
+    }
+
+    return thread
+}
+
+// Waits until the thread has ended (or milliseconds have passed: 258,
+// WAIT_TIMEOUT, as Windows says it).
+WaitForSingleObject :: (hHandle: ^void, dwMilliseconds: u32 -> u32) {
+    thread := ^Web_Thread'hHandle
+    if dwMilliseconds == 0
+        return if load(^thread.done) != 0 then 0 else 258
+
+    while load(^thread.done) == 0 { wait_on_address(^thread.done, 0, -1) }
+
+    return 0
+}
+
+// A thread that has ended: its stack, block and record freed.
+CloseHandle :: (hObject: ^void -> i32) {
+    thread := ^Web_Thread'hObject
+    _ := WaitForSingleObject(thread, 0xFFFF_FFFF)
+    _ := VirtualFree(thread.memory, 0, MEM_RELEASE)
+    _ := VirtualFree(thread, 0, MEM_RELEASE)
+
+    return 1
+}
+
+// rain -profile, rain -watch, -coverage's file and dumps aren't the web's
+// yet (the browser's own profiler serves): each does nothing.
+start_profile :: () { }
+profile_thread_started :: () { }
+profile_timing :: (-> ^Profile_Timing) { return null }
+profile_thread_id :: (-> u32) { return web_thread_id() }
+finish_profile :: () { }
+make_watch_block :: (size: u64 -> ^u8) { return null }
+watch_pid :: (-> u32) { return 0 }
+watch_image_base :: (-> u64) { return 0 }
+forget_watch_name :: () { }
+map_coverage_file :: (path: string, size: u64 -> ^u8) { return null }
+
+// A debug run's usage record isn't the web's yet (USAGE is never on there).
+Recording_File :: i64
+recording_write :: (file: Recording_File, data: ^u8, size: u64) { }
+
+usage_open :: (path: string -> file: Recording_File, opened: bool) {
+    file = 0
+    opened = false
+}
+
+usage_close :: (file: Recording_File) { }
+own_thread_id :: (-> u64) { return u64'web_thread_id() }
+debugger_attached :: (-> bool) { return false }
+keep_fault_place :: (entry: ^void) { }
+forget_fault_place :: () { }
+write_dump :: (kind: Dump_Kind, hang: bool, given: ^Exception_Pointers) { }
+catch_crashes :: () { }
+name_thread :: (name: string) { }
+arm_watchdog :: () { }

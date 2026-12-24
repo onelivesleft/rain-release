@@ -1,0 +1,611 @@
+// Tests and benchmarks for LWC (rain -test:LWC, rain -bench:LWC -release).
+
+#import Atomics
+#import Intrinsics
+#import Shader
+#import Software_Pipeline
+
+close_f64 :: (a: f64, b: f64, eps: f64 = 1e-9 -> bool) {
+    return Math.abs(a - b) <= eps
+}
+
+close_f32 :: (a: f32, b: f32, eps: f32 = 1e-4 -> bool) {
+    return Math.abs(a - b) <= eps
+}
+
+close_world :: (a: World_Point, b: World_Point, eps: f64 = 1e-9 -> bool) {
+    return close_f64(a.x, b.x, eps) and close_f64(a.y, b.y, eps) and close_f64(a.z, b.z, eps)
+}
+
+close_local :: (a: Local_Point, b: Local_Point, eps: f32 = 1e-4 -> bool) {
+    return close_f32(a.x, b.x, eps) and close_f32(a.y, b.y, eps) and close_f32(a.z, b.z, eps)
+}
+
+////////////////////////////////
+// Rebasing and transforms
+
+planetary_rebasing_keeps_millimetre_precision :: () #test {
+    // 10,000 km from the world's origin, f32 alone is about a metre a step;
+    // rebased to the camera, it's well under a millimetre.
+    camera := World_Point⟨10_000_000.125, -7_654_321.5, 4_200_000.875⟩
+    offset := World_Point⟨3.14159, -0.0025, 12.75⟩
+    target := camera + offset
+
+    frame := make_origin(camera)
+    rel := to_relative(target, frame)
+    assert(close_local(rel, ⟨3.14159, -0.0025, 12.75⟩, 1e-5))
+
+    back := to_world(rel, frame)
+    assert(close_world(back, target, 1e-5))
+}
+
+tile_snapped_origin_and_interframe_delta :: () #test {
+    // Moving within a 1024 m tile keeps the frame origin; crossing to
+    // another snaps cleanly, and origin_delta maps old relative positions to
+    // new.
+    p_world := World_Point⟨5_000_120.5, 12.25, -8_000_040.75⟩
+    cam_a := World_Point⟨5_000_100.0, 10.0, -8_000_050.0⟩
+    cam_b := World_Point⟨5_000_400.0, 10.0, -8_000_050.0⟩
+    cam_c := World_Point⟨5_001_200.0, 10.0, -8_000_050.0⟩
+
+    origin_a := make_origin(cam_a, tile_size: 1024)
+    origin_b := make_origin(cam_b, tile_size: 1024)
+    origin_c := make_origin(cam_c, tile_size: 1024)
+
+    assert(origin_a.origin == origin_b.origin)
+    assert(origin_delta(origin_b, origin_a) == ⟨0, 0, 0⟩)
+    assert(origin_c.origin.x - origin_a.origin.x == 1024)
+
+    rel_a := to_relative(p_world, origin_a)
+    rel_c := to_relative(p_world, origin_c)
+    shifted := rel_a + origin_delta(origin_c, origin_a)
+    assert(close_local(shifted, rel_c, 1e-4))
+}
+
+snapped_origin_is_the_nearest_grid_corner :: () #test {
+    // Rebasing rounds (the camera within half a tile of its origin) where
+    // the grid floors: the origin is a grid corner, but not always the
+    // camera's own cell's.
+    camera := World_Point⟨1600, -1500, 100⟩
+    origin := make_origin(camera, tile_size: 1024)
+    assert(origin.origin == ⟨2048, -1024, 0⟩)
+
+    if cell := cell_at(camera, 1024) {
+        assert(cell == ⟨1, -2, 0⟩)
+        assert(lower_corner(cell, 1024) == ⟨1024, -2048, 0⟩)
+    }
+    else if out_of_range {
+        assert(false)
+    }
+}
+
+relative_view_at_planetary_distance :: () #test {
+    eye := World_Point⟨12_345_678.25, -4_567_890.125, 9_876_543.5⟩
+    target := eye + World_Point⟨0, 0, -10⟩
+    frame := make_origin(eye)
+
+    view := relative_view(eye, target, ⟨0, 1, 0⟩, frame)
+    rel_target := to_relative(target, frame)
+    in_view := view * Math.Vector4(f32)⟨rel_target, 1⟩
+    assert(close_local(in_view.xyz, ⟨0, 0, -10⟩, 1e-4))
+}
+
+world_transforms_compose_invert_and_rebase :: () #test {
+    base := World_Point⟨8_500_000.5, 1_200.25, -6_300_000.75⟩
+    parent := make_transform(base, rotation_axis: ⟨0, 1, 0⟩, angle: Math.PI / 2, scale: ⟨2, 2, 2⟩)
+    child := make_transform(⟨5, 1, 0⟩, rotation_axis: ⟨0, 0, 1⟩, angle: Math.PI / 2, scale: ⟨1, 3, 1⟩)
+    combined := compose(parent, child)
+
+    local := Math.Vector3(f64)⟨1, 0, 0⟩
+    via_composed := transform_point(combined, local)
+    via_chain := transform_point(parent, transform_point(child, local))
+    assert(close_world(via_composed, via_chain, 1e-9))
+
+    // The world matrix agrees with transform_point.
+    wm := to_world_matrix(combined)
+    wm_p := wm * Math.Vector4(f64)⟨local, 1⟩
+    assert(close_world(wm_p.xyz, via_composed, 1e-9))
+
+    // The inverse goes back, at planetary coordinates.
+    if inverse := inverse_transform(combined) {
+        round_trip := transform_point(inverse, via_composed)
+        assert(close_world(round_trip, local, 1e-9))
+
+        id := compose(inverse, combined)
+        assert(close_world(id.position, ⟨0, 0, 0⟩, 1e-8))
+        assert(close_world(transform_direction(id, ⟨1, 2, 3⟩), ⟨1, 2, 3⟩, 1e-9))
+    }
+    else if invalid {
+        assert(false)
+    }
+
+    // A singular basis fails with invalid.
+    singular := make_transform(base, scale: ⟨1, 0, 1⟩)
+    if _ := inverse_transform(singular) is not invalid {
+        assert(false)
+    }
+
+    // The camera-relative matrix agrees with the f64 transform, rebased.
+    frame := make_origin(base + ⟨2, 0, 2⟩)
+    rm := relative_matrix(combined, frame)
+    gpu_pos := rm * Math.Vector4(f32)⟨f32'local.x, f32'local.y, f32'local.z, 1⟩
+    cpu_pos := to_relative(via_composed, frame)
+    assert(close_local(gpu_pos.xyz, cpu_pos, 1e-4))
+}
+
+////////////////////////////////
+// Bounds
+
+world_bounds_operations :: () #test {
+    p := World_Point⟨25_000_000.0, -3_000_000.0, 9_000_000.0⟩
+    a := bounds_from_centre(p, ⟨2, 4, 6⟩)
+    assert(close_world(centre(a), p, 1e-9))
+    assert(close_world(extents(a), ⟨2, 4, 6⟩, 1e-9))
+    assert(contains(a, p + ⟨2, -4, 6⟩))
+    assert(!contains(a, p + ⟨2.01, 0, 0⟩))
+    assert(!contains(a, p + ⟨0, 0, -6.01⟩))
+
+    b := expand(bounds_from_point(p + ⟨1, 0, 0⟩), p + ⟨5, 1, 1⟩)
+    assert(overlaps(a, b))
+    assert(!overlaps(a, bounds_from_point(p + ⟨0, 4.5, 0⟩)))
+    u := union_with(a, b)
+    assert(contains(u, p + ⟨5, 1, 1⟩))
+    assert(contains(u, p - ⟨2, 4, 6⟩))
+
+    frame := make_origin(p)
+    rb := relative_bounds(a, frame)
+    assert(close_local(rb.min, ⟨-2, -4, -6⟩, 1e-4))
+    assert(close_local(rb.max, ⟨2, 4, 6⟩, 1e-4))
+}
+
+relative_bounds_round_outward :: () #test {
+    // 0.1 and 0.3 aren't f32s: the nearest f32 to 0.1 is above it, to 0.3
+    // below it, so a box rounded to the nearest would shrink.
+    frame := make_origin(World_Point⟨1_000_000, -2_000_000, 0⟩)
+    box := World_Bounds⟨frame.origin + ⟨0.1, -0.3, 0.1⟩, frame.origin + ⟨0.3, -0.1, 0.3⟩⟩
+    relative := relative_bounds(box, frame)
+    assert(Math.all(Math.less_or_equal(to_double(relative.min), box.min - frame.origin)), "«relative.min»")
+    assert(Math.all(Math.less_or_equal(box.max - frame.origin, to_double(relative.max))), "«relative.max»")
+
+    // Each a step out at most: the f32 next to the nearest.
+    assert(close_local(relative.min, ⟨0.1, -0.3, 0.1⟩, 1e-7) and close_local(relative.max, ⟨0.3, -0.1, 0.3⟩, 1e-7))
+
+    // What's an f32 already stays as it is, 0 too.
+    whole := relative_bounds(World_Bounds⟨frame.origin, frame.origin + ⟨1, 2, 0.5⟩⟩, frame)
+    assert(whole.min == ⟨0, 0, 0⟩ and whole.max == ⟨1, 2, 0.5⟩)
+}
+
+centre_of_huge_bounds_does_not_overflow :: () #test {
+    huge := World_Bounds⟨⟨1e308, 1e308, 1e308⟩, ⟨1.5e308, 1.5e308, 1.5e308⟩⟩
+    middle := centre(huge)
+    assert(Math.is_finite(middle.x))
+    assert(close_f64(middle.x / 1e308, 1.25, 1e-12))
+}
+
+transformed_bounds_hold_every_corner :: () #test {
+    p := World_Point⟨25_000_000.0, -3_000_000.0, 9_000_000.0⟩
+    local_box := bounds_from_centre(World_Point⟨0, 0, 0⟩, ⟨1, 2, 3⟩)
+    t := make_transform(p, rotation_axis: ⟨0, 1, 0⟩, angle: Math.PI / 4, scale: ⟨2, 1, 1⟩)
+    world_box := transform_bounds(local_box, t)
+    as_matrix := transform_bounds(local_box, to_world_matrix(t))
+    assert(close_world(world_box.min, as_matrix.min, 1e-6) and close_world(world_box.max, as_matrix.max, 1e-6))
+
+    // The f32 form, a box placed by its relative matrix (Scene_GPU's).
+    frame := make_origin(p + ⟨3, 0, 0⟩)
+    relative := transform_bounds(Local_Bounds⟨⟨-1, -2, -3⟩, ⟨1, 2, 3⟩⟩, relative_matrix(t, frame))
+    expected := relative_bounds(world_box, frame)
+    assert(close_local(relative.min, expected.min, 1e-3) and close_local(relative.max, expected.max, 1e-3))
+
+    for sx: 0 < 2 {
+        for sy: 0 < 2 {
+            for sz: 0 < 2 {
+                corner := Math.Vector3(f64)⟨
+                    if sx == 0 then local_box.min.x else local_box.max.x,
+                    if sy == 0 then local_box.min.y else local_box.max.y,
+                    if sz == 0 then local_box.min.z else local_box.max.z,
+                ⟩
+
+                assert(contains(world_box, transform_point(t, corner)))
+            }
+        }
+    }
+}
+
+validity_of_bounds :: () #test {
+    assert(is_valid(Local_Bounds⟨⟨0, 0, 0⟩, ⟨1, 1, 1⟩⟩))
+    assert(is_valid(bounds_from_point(World_Point⟨5, 5, 5⟩)))
+    assert(!is_valid(Local_Bounds⟨⟨0, 2, 0⟩, ⟨1, 1, 1⟩⟩))
+    big := 1e300
+    infinity := big * big
+    assert(!is_valid(World_Bounds⟨⟨0, 0, 0⟩, ⟨infinity, 1, 1⟩⟩))
+    nan := infinity - infinity
+    assert(!is_valid(World_Bounds⟨⟨nan, 0, 0⟩, ⟨1, 1, 1⟩⟩))
+}
+
+sphere_and_box_distance :: () #test {
+    box := World_Bounds⟨⟨0, 0, 0⟩, ⟨10, 10, 10⟩⟩
+    assert(distance_squared(box, ⟨5, 5, 5⟩) == 0)
+    assert(distance_squared(box, ⟨13, 14, 5⟩) == 25)
+    assert(distance_squared(box, ⟨-1, -1, -1⟩) == 3)
+    assert(overlaps(box, ⟨13, 14, 5⟩, 5))
+    assert(!overlaps(box, ⟨13, 14, 5⟩, 4.99))
+}
+
+rays_hit_and_miss_boxes :: () #test {
+    box := World_Bounds⟨⟨1, -1, -1⟩, ⟨3, 1, 1⟩⟩
+    along_x := Math.reciprocal(Math.Vector3(f64)⟨1, 0, 0⟩)
+    assert(along_x.y == 1e30)
+
+    if enters, leaves := ray_hit(box, ⟨0, 0, 0⟩, along_x) {
+        assert(enters == 1 and leaves == 3)
+    }
+    else if absent {
+        assert(false)
+    }
+
+    // Started inside, it enters at the range's start.
+    if inside, out := ray_hit(box, ⟨2, 0, 0⟩, along_x) {
+        assert(inside == 0 and out == 1)
+    }
+    else if absent {
+        assert(false)
+    }
+
+    // Missing, behind, and beyond the range's end.
+    assert(misses(box, ⟨0, 2, 0⟩, along_x))
+    assert(misses(box, ⟨4, 0, 0⟩, along_x))
+    assert(misses(box, ⟨0, 0, 0⟩, along_x, to: 0.5))
+    assert(!misses(box, ⟨0, 0, 0⟩, along_x, to: 1))
+
+    // A 0 lane is no NaN: off the axis, and in a face's own plane (which
+    // may hit or miss).
+    if off_axis, _ := ray_hit(box, ⟨0, 0.5, -0.25⟩, along_x) {
+        assert(off_axis == 1)
+    }
+    else if absent {
+        assert(false)
+    }
+
+    in_plane, out_of_plane := ray_span(box, ⟨0, 1, 0⟩, along_x)
+    assert(!Math.is_nan(in_plane) and !Math.is_nan(out_of_plane))
+
+    // A slanted ray, at planetary distance.
+    p := World_Point⟨10_000_000, 0, -4_000_000⟩
+    far_box := World_Bounds⟨p + ⟨10, 10, 10⟩, p + ⟨12, 12, 12⟩⟩
+    if slanted, _ := ray_hit(far_box, p, Math.reciprocal(Math.Vector3(f64)⟨1, 1, 1⟩)) {
+        assert(close_f64(slanted, 10, 1e-6))
+    }
+    else if absent {
+        assert(false)
+    }
+
+    // The span a shader uses agrees.
+    near, far := ray_span(box, ⟨0, 2, 0⟩, along_x)
+    assert(near > far)
+}
+
+// Whether a ray misses `box`.
+misses :: (box: World_Bounds, origin: World_Point, inverse_direction: World_Point, to: f64 = 1e30 -> bool) {
+    if _, _ := ray_hit(box, origin, inverse_direction, to: to) is absent
+        return true
+
+    return false
+}
+
+////////////////////////////////
+// The world's grid
+
+cells_floor_at_edges :: () #test {
+    // A point on an edge is in the cell above it; just below, the one under.
+    if cell := cell_at(⟨1024, -1024, 0⟩, 1024) {
+        assert(cell == ⟨1, -1, 0⟩)
+    }
+    else if out_of_range {
+        assert(false)
+    }
+
+    if below := cell_at(⟨1023.999999, -1024.000001, -0.000001⟩, 1024) {
+        assert(below == ⟨0, -2, -1⟩)
+    }
+    else if out_of_range {
+        assert(false)
+    }
+
+    if column := cell_xz_at(⟨-0.5, 1e300, 2047.5⟩, 1024) {
+        assert(column == ⟨-1, 1⟩)
+        assert(lower_corner(column, 1024) == ⟨-1024, 0, 1024⟩)
+    }
+    else if out_of_range {
+        assert(false)
+    }
+}
+
+cells_agree_with_their_edges :: () #test {
+    // Where value / size rounds across an edge, the cell still agrees with
+    // lower_corner: 0.3 / 0.1 is 2.9999999999999996, but 3 * 0.1 rounds to
+    // 0.30000000000000004, above 0.3, so 0.3 is in cell 2 by the edges.
+    size := 0.1
+    if tricky := cell_at(⟨0.3, 0, 0⟩, size) {
+        assert(tricky.x == 2)
+    }
+    else if out_of_range {
+        assert(false)
+    }
+
+    for k: -50 < 50 {
+        value := f64'k * size
+        if cell := cell_at(⟨value, value + size * 0.5, value - 1e-12⟩, size) {
+            assert(lower_corner(cell, size).x <= value)
+            assert(lower_corner(Cell⟨cell.x + 1, 0, 0⟩, size).x > value)
+            assert(lower_corner(cell, size).y <= value + size * 0.5 and value + size * 0.5 < lower_corner(Cell⟨0, cell.y + 1, 0⟩, size).y)
+        }
+        else if out_of_range {
+            assert(false)
+        }
+    }
+}
+
+cells_out_of_range :: () #test {
+    assert(out_of_range_at(⟨0, 0, 0⟩, 0))
+    assert(out_of_range_at(⟨0, 0, 0⟩, -1))
+    assert(out_of_range_at(⟨1e300, 0, 0⟩, 1))
+    assert(out_of_range_at(⟨0, 0, -4_503_599_627_370_496.0⟩, 1))
+    assert(!out_of_range_at(⟨0, 0, 4_503_599_627_370_495.0⟩, 1))
+    big := 1e300
+    infinity := big * big
+    assert(out_of_range_at(⟨infinity - infinity, 0, 0⟩, 1))
+    assert(out_of_range_at(⟨0, infinity, 0⟩, 1))
+    assert(out_of_range_at(⟨0, 0, 0⟩, infinity))
+
+    // Past what an i32 holds.
+    if cell := cell_at(⟨3e9 * 1024, 0, 0⟩, 1024) {
+        assert(cell.x == 3_000_000_000)
+    }
+    else if out_of_range {
+        assert(false)
+    }
+}
+
+// Whether `cell_at` and `cell_xz_at` both fail for `point`, or neither (they
+// mustn't disagree).
+out_of_range_at :: (point: World_Point, size: f64 -> bool) {
+    cell_fails := { if _ := cell_at(point, size) is out_of_range then true else false }
+    column_fails := { if _ := cell_xz_at(⟨point.x, 0, point.z⟩, size) is out_of_range then true else false }
+    if point.y == 0 then assert(cell_fails == column_fails)
+
+    return cell_fails
+}
+
+////////////////////////////////
+// Two-f32 values
+
+emulated_double_float_precision :: () #test {
+    // Plain f32 drops 0.001 added to 10,000,000; a Double_Float keeps it.
+    big := split(10_000_000.0)
+    sum := big + widen(f32'0.001)
+    assert(close_f32(to_relative(sum, big), 0.001, 1e-6))
+    assert(close_f32(to_relative(sum - big, widen(f32'0)), 0.001, 1e-6))
+    assert(close_f32(to_relative(-sum + big, widen(f32'0)), -0.001, 1e-6))
+    assert(close_f32(to_relative(big + f32'0.001, big), 0.001, 1e-6))
+
+    // A product against f64's.
+    a_value := 12345.6789
+    b_value := -9876.5432
+    product := split(a_value) * split(b_value)
+    assert(Math.abs(to_f64(product) - a_value * b_value) < 1e-4)
+
+    // Vectors: add, subtract, scale.
+    v_a := split(World_Point⟨10_000_000.125, -20_000_000.25, 5_000_000.5⟩)
+    v_b := split(World_Point⟨10_000_003.375, -19_999_998.75, 4_999_990.25⟩)
+    assert(close_local(to_relative(v_b, v_a), ⟨3.25, 1.5, -10.25⟩, 1e-5))
+    assert(close_world(to_world(v_b - v_a), ⟨3.25, 1.5, -10.25⟩, 1e-5))
+    assert(close_world(to_world(v_a + v_b), ⟨20_000_003.5, -39_999_999.0, 9_999_990.75⟩, 1e-3))
+
+    moved := v_a + Local_Point⟨0.0025, -0.005, 0.01⟩
+    assert(close_local(to_relative(moved, v_a), ⟨0.0025, -0.005, 0.01⟩, 1e-6))
+    assert(close_local(to_relative(moved, v_a + widen(Local_Point⟨0.0025, -0.005, 0.01⟩)), ⟨0, 0, 0⟩, 1e-7))
+
+    scaled := split(World_Point⟨1000.25, -2000.5, 3000.75⟩) * 3.0
+    assert(close_world(to_world(scaled), ⟨3000.75, -6001.5, 9002.25⟩, 1e-3))
+}
+
+// An f32's bits.
+bits_of :: (x: f32 -> u32) {
+    *own := x
+
+    return (^u32'^own)^
+}
+
+exact_steps_as_built :: () #test {
+    // The error-free steps hold only if the backend reorders and fuses
+    // nothing: run with -tests_as_built (and -optimization:speed for LLVM's)
+    // to check what each backend made. A fused multiply-add of Veltkamp's
+    // `c - (c - a)` gives back `a` whole, so its high half isn't 12 bits;
+    // a reordered TwoSum loses its error term.
+    a := f32'0.1
+    b := f32'0.7
+
+    high, low := veltkamp_split(a)
+    assert(high + low == a)
+    assert((bits_of(high) & 0xFFF) == 0)
+    assert(low != 0)
+
+    // What fusing the split's last step, `c - (c - a)` with `c` the product
+    // `4097 a`, would make of it: a high half of more than 12 bits, which
+    // the check above catches. (Fusing `c - a` instead leaves a split
+    // that's still exact, and TwoSum has no product to fuse: only
+    // reordering breaks it.)
+    c := VELTKAMP_SPLIT * a
+    fused_high := Intrinsics.fma(VELTKAMP_SPLIT, a, -(c - a))
+    assert((bits_of(fused_high) & 0xFFF) != 0)
+
+    p := two_product(a, b)
+    assert(f64'p.high + f64'p.low == f64'a * f64'b)
+    assert(p.low != 0)
+
+    big := f32'10_000_000.0
+    small := f32'3.3
+    s := two_sum(big, small)
+    assert(f64's.high + f64's.low == f64'big + f64'small)
+    assert(s.low != 0)
+}
+
+////////////////////////////////
+// Shaders: every target but WGSL (its arithmetic can't be kept #exact),
+// and run on the CPU
+
+Shader_Frame :: struct {
+    camera: Double_Vector3
+}
+
+Shader_Input :: struct {
+    transform: Double_Matrix
+    local_point: Math.Vector4(f32)
+}
+
+lwc_rebase_kernel :: (frame: Shader.Uniforms(Shader_Frame), items: Shader.Storage(Shader_Input), results: *Shader.Storage(Math.Vector4(f32))) {
+    i := i32'Shader.global_id().x
+    item := items[i]
+    rel := transform_to_relative(item.transform, item.local_point.xyz, frame.camera)
+    results[i] = ⟨rel, 1⟩
+}
+
+Lwc_Rebase :: shader { compute: lwc_rebase_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+LWC_REBASE_SPIRV :: Lwc_Rebase(.SPIRV)
+LWC_REBASE_HLSL :: Lwc_Rebase(.HLSL_5_0)
+LWC_REBASE_GLSL :: Lwc_Rebase(.GLSL_430)
+LWC_REBASE_MSL :: Lwc_Rebase(.MSL)
+LWC_REBASE_CPU :: Lwc_Rebase(.CPU)
+
+shader_compiles_all_targets_and_executes_on_cpu :: () #test {
+    // Every GPU target made code, each saying it's #exact's (Metal's
+    // compiled so).
+    assert(LWC_REBASE_SPIRV.code.compute.count > 0)
+    assert(LWC_REBASE_HLSL.code.compute.count > 0)
+    assert(LWC_REBASE_GLSL.code.compute.count > 0)
+    assert(LWC_REBASE_MSL.code.compute.count > 0)
+    assert(LWC_REBASE_SPIRV.code.exact and LWC_REBASE_HLSL.code.exact and LWC_REBASE_GLSL.code.exact and LWC_REBASE_MSL.code.exact)
+
+    // The same shader run by Software_Pipeline, at 10,000 km.
+    camera := World_Point⟨10_000_000.25, -5_000_000.5, 8_000_000.75⟩
+    actor_pos := camera + World_Point⟨15.5, -2.25, -40.125⟩
+    actor := make_transform(actor_pos, rotation_axis: ⟨0, 1, 0⟩, angle: Math.PI / 2, scale: ⟨1, 1, 1⟩)
+    local_pt := Math.Vector3(f64)⟨2, 3, 0⟩
+
+    frame := Shader_Frame⟨camera: split(camera)⟩
+    *inputs := [1] Shader_Input⟦
+        ⟨transform: make_gpu_matrix(actor), local_point: ⟨2, 3, 0, 1⟩⟩,
+    ⟧
+    *outputs := [1] Math.Vector4(f32)⟦⟨⟩⟧
+
+    *resources: Shader.Cpu_Resources
+    resources.uniforms[LWC_REBASE_CPU.bindings.frame.slot] = ^frame
+    resources.storage[LWC_REBASE_CPU.bindings.items.slot] = [] *u8''inputs
+    resources.storage[LWC_REBASE_CPU.bindings.results.slot] = [] *u8''outputs
+
+    Software_Pipeline.dispatch(LWC_REBASE_CPU.code, ^resources, ⟦1, 1, 1⟧)
+
+    expected := to_relative(transform_point(actor, local_pt), make_origin(camera))
+    assert(close_local(outputs[0].xyz, expected, 1e-4))
+}
+
+// A box and a ray, as a shader reads them (vec4s, for std430).
+Bounds_Query :: struct {
+    low: Math.Vector4(f32)
+    high: Math.Vector4(f32)
+    origin: Math.Vector4(f32)
+    direction: Math.Vector4(f32)
+}
+
+bounds_kernel :: (queries: Shader.Storage(Bounds_Query), results: *Shader.Storage(Math.Vector4(f32))) {
+    i := i32'Shader.global_id().x
+    q := queries[i]
+    box := Local_Bounds⟨q.low.xyz, q.high.xyz⟩
+    inside: f32 = if contains(box, q.origin.xyz) then 1 else 0
+    valid: f32 = if is_valid(box) and overlaps(box, q.origin.xyz, 100) then 1 else 0
+    near, far := ray_span(box, q.origin.xyz, Math.reciprocal(q.direction.xyz))
+    hit: f32 = if near <= far then near else -1
+    results[i] = ⟨hit, inside, distance_squared(box, q.origin.xyz), valid⟩
+}
+
+Bounds_Kernel :: shader { compute: bounds_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+BOUNDS_SPIRV :: Bounds_Kernel(.SPIRV)
+BOUNDS_HLSL :: Bounds_Kernel(.HLSL_5_0)
+BOUNDS_GLSL :: Bounds_Kernel(.GLSL_430)
+BOUNDS_MSL :: Bounds_Kernel(.MSL)
+BOUNDS_WGSL :: Bounds_Kernel(.WGSL)
+BOUNDS_CPU :: Bounds_Kernel(.CPU)
+
+bounds_in_shaders :: () #test {
+    assert(BOUNDS_SPIRV.code.compute.count > 0)
+    assert(BOUNDS_HLSL.code.compute.count > 0)
+    assert(BOUNDS_GLSL.code.compute.count > 0)
+    assert(BOUNDS_MSL.code.compute.count > 0)
+    assert(BOUNDS_WGSL.code.compute.count > 0)
+
+    *queries := [2] Bounds_Query⟦
+        ⟨low: ⟨1, -1, -1, 0⟩, high: ⟨3, 1, 1, 0⟩, origin: ⟨0, 0, 0, 0⟩, direction: ⟨1, 0, 0, 0⟩⟩,
+        ⟨low: ⟨1, -1, -1, 0⟩, high: ⟨3, 1, 1, 0⟩, origin: ⟨0, 2, 0, 0⟩, direction: ⟨1, 0, 0, 0⟩⟩,
+    ⟧
+    *outputs := [2] Math.Vector4(f32)⟦⟨⟩, ⟨⟩⟧
+
+    *resources: Shader.Cpu_Resources
+    resources.storage[BOUNDS_CPU.bindings.queries.slot] = [] *u8''queries
+    resources.storage[BOUNDS_CPU.bindings.results.slot] = [] *u8''outputs
+
+    Software_Pipeline.dispatch(BOUNDS_CPU.code, ^resources, ⟦2, 1, 1⟧)
+
+    assert(outputs[0] == ⟨1, 0, 1, 1⟩)
+    assert(outputs[1] == ⟨-1, 0, 2, 1⟩)
+}
+
+////////////////////////////////
+// Benchmarks
+
+BENCH_COUNT :: 10_000
+
+bench_transforms: [BENCH_COUNT] World_Transform
+bench_gpu_mats: [BENCH_COUNT] Double_Matrix
+bench_ready := false
+bench_sink: u64 = 0
+
+bench_keep :: (x: f64) { Atomics.store(^bench_sink, u64''x) }
+
+bench_setup :: () {
+    if !bench_ready {
+        for *t, i: bench_transforms {
+            f := f64'i
+            t = make_transform(⟨10_000_000.0 + f * 1.25, -5_000_000.0 + f * 0.5, 8_000_000.0 - f⟩, angle: f * 0.001)
+            bench_gpu_mats[i] = make_gpu_matrix(t)
+        }
+
+        bench_ready = true
+    }
+}
+
+bench_relative_matrices :: () #benchmark {
+    bench_setup()
+    origin := make_origin(⟨10_005_000.0, -4_997_500.0, 7_995_000.0⟩)
+    *sum := 0.0
+    for t: bench_transforms {
+        m := relative_matrix(t, origin)
+        sum += f64'm.columns[3].x
+    }
+
+    bench_keep(sum)
+}
+
+bench_gpu_double_matrix_rebase :: () #benchmark {
+    bench_setup()
+    camera := split(World_Point⟨10_005_000.0, -4_997_500.0, 7_995_000.0⟩)
+    local := Local_Point⟨1, 2, 3⟩
+    *sum: f32 = 0
+    for m: bench_gpu_mats {
+        p := transform_to_relative(m, local, camera)
+        sum += p.x
+    }
+
+    bench_keep(f64'sum)
+}

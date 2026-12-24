@@ -1,0 +1,490 @@
+// Video on macOS: AVFoundation's AVAssetWriter, an MP4 of an H.264 stream
+// fed 32BGRA pixel buffers (from its adaptor's pool: a frame's pixels,
+// 0xAARRGGBB, are those bytes as they are) and an AAC one fed 16-bit PCM
+// sample buffers (CoreMedia's), each encoded by VideoToolbox (the
+// hardware's). The inputs are real-time ones (a program makes its frames
+// as it goes), so each is ready for more while its encoder keeps up, not
+// only when the writer's ideal interleaving wants it (which, for a source
+// that isn't real-time, wants about a second of sound past the video before
+// it takes more frames: a deadlock for a program writing each frame's sound
+// after it). A frame or sound its input isn't ready for waits in a queue
+// of its stream's, handed over as it becomes ready (at each write, and as
+// the block ends), and a write waits only while its queue is full, so
+// memory stays flat. AVFoundation's messages go through Cocoa's
+// objc_msgSend; CoreMedia's and CoreVideo's are C.
+
+#import Audio_Files
+#import Cocoa
+#import File
+
+objc :: #system_library "libobjc.dylib"
+av :: #system_library "AVFoundation.framework"
+core_media :: #system_library "CoreMedia.framework"
+core_video :: #system_library "CoreVideo.framework"
+core_foundation :: #system_library "CoreFoundation.framework"
+
+Id :: #alias Cocoa.Id
+
+// A time, as CoreMedia's: value / timescale seconds.
+CM_Time :: struct #c { // CMTime
+    value: i64
+    timescale: i32
+    flags: u32 // (kCMTimeFlags_Valid)
+    epoch: i64
+}
+
+Stream_Format :: struct #c { // AudioStreamBasicDescription
+    sample_rate: f64
+    format_id: u32
+    format_flags: u32
+    bytes_per_packet: u32
+    frames_per_packet: u32
+    bytes_per_frame: u32
+    channels_per_frame: u32
+    bits_per_channel: u32
+    reserved: u32
+}
+
+Channel_Layout :: struct #c { // AudioChannelLayout, with its one AudioChannelDescription unused
+    tag: u32
+    bitmap: u32
+    descriptions: u32
+    unused: [5] u32
+}
+
+msg_id_id_pointer :: (r: Id, m: Cocoa.Selector, a: Id, b: Id, c: ^Id -> Id) #foreign objc "objc_msgSend"
+msg_bool_id :: (r: Id, m: Cocoa.Selector, a: Id -> u64) #foreign objc "objc_msgSend"
+msg_bool_id_time :: (r: Id, m: Cocoa.Selector, a: Id, b: CM_Time -> u64) #foreign objc "objc_msgSend"
+msg_time :: (r: Id, m: Cocoa.Selector, a: CM_Time -> Id) #foreign objc "objc_msgSend"
+msg_i64_of :: (r: Id, m: Cocoa.Selector -> i64) #foreign objc "objc_msgSend"
+
+// (one of AVFoundation's functions, called once, so it's linked: its
+// classes are found by name alone)
+AVMakeRectWithAspectRatioInsideRect :: (aspect: Cocoa.Size, bounds: Cocoa.Rect -> Cocoa.Rect) #foreign av
+
+CMBlockBufferCreateWithMemoryBlock :: (allocator: ^void, memory: ^void, length: u64, block_allocator: ^void, source: ^void, offset: u64, data_length: u64, flags: u32, out: ^^void -> i32) #foreign core_media
+CMBlockBufferReplaceDataBytes :: (source: ^void, buffer: ^void, offset: u64, length: u64 -> i32) #foreign core_media
+CMAudioFormatDescriptionCreate :: (allocator: ^void, format: ^Stream_Format, layout_size: u64, layout: ^Channel_Layout, cookie_size: u64, cookie: ^void, extensions: ^void, out: ^^void -> i32) #foreign core_media
+CMAudioSampleBufferCreateReadyWithPacketDescriptions :: (allocator: ^void, data: ^void, format: ^void, samples: i64, at: CM_Time, packets: ^void, out: ^^void -> i32) #foreign core_media
+CVPixelBufferPoolCreatePixelBuffer :: (allocator: ^void, pool: ^void, out: ^^void -> i32) #foreign core_video
+CVPixelBufferLockBaseAddress :: (buffer: ^void, flags: u64 -> i32) #foreign core_video
+CVPixelBufferUnlockBaseAddress :: (buffer: ^void, flags: u64 -> i32) #foreign core_video
+CVPixelBufferGetBaseAddress :: (buffer: ^void -> ^u8) #foreign core_video
+CVPixelBufferGetBytesPerRow :: (buffer: ^void -> u64) #foreign core_video
+CVPixelBufferRelease :: (buffer: ^void) #foreign core_video
+CFRelease :: (object: ^void) #foreign core_foundation
+CFRunLoopRunInMode :: (mode: ^void, seconds: f64, return_after_source: bool -> i32) #foreign core_foundation
+
+// kCFRunLoopDefaultMode.
+default_mode :: (-> ^void) { return ^void'Cocoa.global_object("kCFRunLoopDefaultMode") }
+
+PIXELS_BGRA : i64 : 0x4247_5241 // kCVPixelFormatType_32BGRA ('BGRA')
+AAC : i64 : 0x6161_6320 // kAudioFormatMPEG4AAC ('aac ')
+LINEAR_PCM : u32 : 0x6C70_636D // kAudioFormatLinearPCM ('lpcm')
+SIGNED_PACKED : u32 : 4 | 8 // kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked
+ASSURE_MEMORY : u32 : 1 // kCMBlockBufferAssureMemoryNowFlag
+WRITING :: 1 // AVAssetWriterStatusWriting
+COMPLETED :: 2 // AVAssetWriterStatusCompleted
+// (an NSError's code for what has none: AVErrorUnknown)
+UNKNOWN_ERROR :: -11800
+// How many of a stream's frames (or pieces of sound) wait for its input at
+// most, and how long a write (or the end) waits for its queue to move
+// before it fails: a program that writes one stream far ahead of the
+// other, which the writer waits for to interleave them, fails so rather
+// than growing without end.
+QUEUED :: 16
+WAIT_MILLISECONDS :: 10_000
+
+// A frame or a piece of sound its input wasn't ready for: a CVPixelBuffer
+// and its time, or a CMSampleBuffer (each held until it's handed over).
+Queued :: struct {
+    buffer: ^void
+    at: CM_Time
+}
+
+// A stream's queue, oldest first.
+Queue :: struct {
+    items: [QUEUED] Queued
+    first: i64
+    count: i64
+}
+
+// What the #with keeps for the with's block (a Writer's `Writer.state`
+// points at it, a local of its own, which lasts until the block's end).
+Writer_State :: struct {
+    writer: Id
+    video_input: Id
+    adaptor: Id
+    audio_input: Id
+    audio_format: ^void // (CMAudioFormatDescription)
+    video_queue: Queue
+    audio_queue: Queue
+    failed: bool
+    error: Video_Error
+}
+
+create :: #with (path: string, settings: Settings -> video: Writer) [os_error: Video_Error, unsupported] {
+    video = ⟨⟩
+    *state: Writer_State = ⟨⟩
+    if !writable(settings) then fail: unsupported
+
+    if open_writer(path, settings, ^state) is os_error {
+        made := state.writer != null
+        close_state(^state)
+        if made { if File.delete_file(path) is { case absent, os_error: _ } }
+        fail: os_error
+    }
+
+    video.settings = settings
+    video.state = ^void'^state
+
+    // (as the block ends: finished, or, if a write failed, cancelled and
+    // deleted; then the failure, the with's else if's)
+    defer {
+        pool := Cocoa.push_pool()
+        if !state.failed and !drain(^state) {
+            state.failed = true
+            state.error = UNKNOWN_ERROR
+        }
+
+        if !state.failed {
+            finish(state.writer)
+            if i64'Cocoa.u64_of(state.writer, Cocoa.selector("status")) != COMPLETED {
+                state.failed = true
+                state.error = writer_error(state.writer)
+            }
+        }
+        else {
+            _ := Cocoa.send(state.writer, Cocoa.selector("cancelWriting"))
+        }
+
+        Cocoa.pop_pool(pool)
+        let_go(^state.video_queue, true)
+        let_go(^state.audio_queue, false)
+        close_state(^state)
+        if state.failed {
+            if File.delete_file(path) is { case absent, os_error: _ } // (one never made: nothing more to do)
+            fail: os_error = state.error
+        }
+    }
+}
+
+// What the state holds, let go.
+close_state :: (state: ^Writer_State) {
+    Cocoa.release(state.adaptor)
+    Cocoa.release(state.video_input)
+    Cocoa.release(state.audio_input)
+    Cocoa.release(state.writer)
+    if state.audio_format != null then CFRelease(state.audio_format)
+}
+
+// The writer's error's code (AVError's), or AVErrorUnknown's if it has none.
+writer_error :: (writer: Id -> Video_Error) {
+    error := Cocoa.send(writer, Cocoa.selector("error"))
+    if error == null then return UNKNOWN_ERROR
+
+    return msg_i64_of(error, Cocoa.selector("code"))
+}
+
+number :: (n: i64 -> Id) {
+    return Cocoa.send_i64(Cocoa.class_named("NSNumber"), Cocoa.selector("numberWithLongLong:"), n)
+}
+
+// An autoreleased NSMutableDictionary.
+dictionary :: (-> Id) {
+    return Cocoa.send(Cocoa.class_named("NSMutableDictionary"), Cocoa.selector("dictionary"))
+}
+
+put :: (into: Id, key: Id, value: Id) {
+    _ := Cocoa.send_id_id(into, Cocoa.selector("setObject:forKey:"), value, key)
+}
+
+// The writer for `path` (replaced if it's there), its inputs added and
+// writing begun.
+open_writer :: (path: string, settings: Settings, state: ^Writer_State) [os_error: Video_Error] {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    _ := AVMakeRectWithAspectRatioInsideRect(⟨1, 1⟩, ⟨⟨0, 0⟩, ⟨1, 1⟩⟩)
+    if File.delete_file(path) is { case absent, os_error: _ } // (AVAssetWriter won't replace a file)
+    text := Cocoa.string_object(path)
+    defer Cocoa.release(text)
+    url := Cocoa.send_id(Cocoa.class_named("NSURL"), Cocoa.selector("fileURLWithPath:"), text)
+    *error: Id = null
+    made := Cocoa.send(Cocoa.class_named("AVAssetWriter"), Cocoa.selector("alloc"))
+    state.writer = msg_id_id_pointer(made, Cocoa.selector("initWithURL:fileType:error:"), url, Cocoa.global_object("AVFileTypeMPEG4"), ^error)
+    if state.writer == null {
+        code := if error != null then msg_i64_of(error, Cocoa.selector("code")) else UNKNOWN_ERROR
+        fail: os_error = code
+    }
+
+    // its video: H.264, High profile, at its bitrate
+    width := i64'settings.size[0]
+    height := i64'settings.size[1]
+    compression := dictionary()
+    put(compression, Cocoa.global_object("AVVideoAverageBitRateKey"), number(video_bitrate(settings)))
+    put(compression, Cocoa.global_object("AVVideoProfileLevelKey"), Cocoa.global_object("AVVideoProfileLevelH264HighAutoLevel"))
+    put(compression, Cocoa.global_object("AVVideoExpectedSourceFrameRateKey"), number(i64'settings.frame_rate))
+    output := dictionary()
+    put(output, Cocoa.global_object("AVVideoCodecKey"), Cocoa.global_object("AVVideoCodecTypeH264"))
+    put(output, Cocoa.global_object("AVVideoWidthKey"), number(width))
+    put(output, Cocoa.global_object("AVVideoHeightKey"), number(height))
+    put(output, Cocoa.global_object("AVVideoCompressionPropertiesKey"), compression)
+    if added := add_input(state.writer, Cocoa.global_object("AVMediaTypeVideo"), output) is os_error
+        fail: os_error
+
+    state.video_input = added
+    attributes := dictionary()
+    put(attributes, Cocoa.global_object("kCVPixelBufferPixelFormatTypeKey"), number(PIXELS_BGRA))
+    put(attributes, Cocoa.global_object("kCVPixelBufferWidthKey"), number(width))
+    put(attributes, Cocoa.global_object("kCVPixelBufferHeightKey"), number(height))
+    adaptor := Cocoa.send(Cocoa.class_named("AVAssetWriterInputPixelBufferAdaptor"), Cocoa.selector("alloc"))
+    state.adaptor = Cocoa.send_id_id(adaptor, Cocoa.selector("initWithAssetWriterInput:sourcePixelBufferAttributes:"), state.video_input, attributes)
+    if state.adaptor == null then fail: os_error = UNKNOWN_ERROR
+
+    // its sound: AAC, from 16-bit PCM of its channels' layout
+    audio := settings.audio
+    if audio.channels > 0 {
+        *layout := layout_of(audio.channels)
+        layout_data := Cocoa.data_object(view_from(^u8'^layout, #size_of(Channel_Layout)))
+        defer Cocoa.release(layout_data)
+        sound := dictionary()
+        put(sound, Cocoa.global_object("AVFormatIDKey"), number(AAC))
+        put(sound, Cocoa.global_object("AVSampleRateKey"), number(i64'audio.sample_rate))
+        put(sound, Cocoa.global_object("AVNumberOfChannelsKey"), number(i64'audio.channels))
+        put(sound, Cocoa.global_object("AVEncoderBitRateKey"), number(audio.bitrate))
+        put(sound, Cocoa.global_object("AVChannelLayoutKey"), layout_data)
+        if sound_input := add_input(state.writer, Cocoa.global_object("AVMediaTypeAudio"), sound) is os_error
+            fail: os_error
+
+        state.audio_input = sound_input
+        block := u32'audio.channels * 2
+        *format := Stream_Format⟨sample_rate: f64'audio.sample_rate, format_id: LINEAR_PCM, format_flags: SIGNED_PACKED, bytes_per_packet: block, frames_per_packet: 1, bytes_per_frame: block, channels_per_frame: u32'audio.channels, bits_per_channel: 16⟩
+        status := CMAudioFormatDescriptionCreate(null, ^format, #size_of(Channel_Layout), ^layout, 0, null, null, ^state.audio_format)
+        if status != 0 then fail: os_error = i64'status
+    }
+
+    if Cocoa.bool_of(state.writer, Cocoa.selector("startWriting")) == false
+        fail: os_error = writer_error(state.writer)
+
+    _ := msg_time(state.writer, Cocoa.selector("startSessionAtSourceTime:"), ⟨0, 1, 1, 0⟩)
+}
+
+// An input of `media` with its output's settings, added to the writer:
+// the caller's to release.
+add_input :: (writer: Id, media: Id, settings: Id -> input: Id) [os_error: Video_Error] {
+    made := Cocoa.send(Cocoa.class_named("AVAssetWriterInput"), Cocoa.selector("alloc"))
+    input = Cocoa.send_id_id(made, Cocoa.selector("initWithMediaType:outputSettings:"), media, settings)
+    if input == null then fail: os_error = UNKNOWN_ERROR
+
+    _ := Cocoa.send_bool(input, Cocoa.selector("setExpectsMediaDataInRealTime:"), true)
+    if msg_bool_id(writer, Cocoa.selector("canAddInput:"), input) & 0xFF == 0 {
+        Cocoa.release(input)
+        input = null
+        fail: os_error = UNKNOWN_ERROR
+    }
+
+    _ := Cocoa.send_id(writer, Cocoa.selector("addInput:"), input)
+}
+
+// The channels' layout, as Media Foundation's AAC takes them (WAVE's
+// order: 5.1 is left, right, centre, LFE, the surrounds).
+layout_of :: (channels: i32 -> Channel_Layout) {
+    *tag: u32 = (121 << 16) | 6 // kAudioChannelLayoutTag_MPEG_5_1_A
+    if channels == 1 then tag = (100 << 16) | 1 // kAudioChannelLayoutTag_Mono
+    if channels == 2 then tag = (101 << 16) | 2 // kAudioChannelLayoutTag_Stereo
+
+    return ⟨tag: tag⟩
+}
+
+// Whether the input takes more now.
+ready :: (input: Id -> bool) {
+    return Cocoa.bool_of(input, Cocoa.selector("isReadyForMoreMediaData"))
+}
+
+// A millisecond's wait, the thread's run loop turning (for what the writer
+// gives it to do).
+pause :: () {
+    _ := CFRunLoopRunInMode(default_mode(), 0.001, true)
+}
+
+// What each input is ready for handed over from its queue, oldest first;
+// false if one wouldn't take it (the writer failed).
+hand_over :: (state: ^Writer_State -> bool) {
+    video := ^state.video_queue
+    while video.count > 0 and ready(state.video_input) {
+        q := video.items[video.first]
+        taken := msg_bool_id_time(state.adaptor, Cocoa.selector("appendPixelBuffer:withPresentationTime:"), Id'q.buffer, q.at) & 0xFF != 0
+        CVPixelBufferRelease(q.buffer)
+        video.first = (video.first + 1) % QUEUED
+        video.count -= 1
+        if !taken then return false
+    }
+
+    audio := ^state.audio_queue
+    while audio.count > 0 and ready(state.audio_input) {
+        q := audio.items[audio.first]
+        taken := msg_bool_id(state.audio_input, Cocoa.selector("appendSampleBuffer:"), Id'q.buffer) & 0xFF != 0
+        CFRelease(q.buffer)
+        audio.first = (audio.first + 1) % QUEUED
+        audio.count -= 1
+        if !taken then return false
+    }
+
+    return true
+}
+
+// A frame or a piece of sound put in its queue, waiting while the queue's
+// full for the inputs to take some; false if they never do, or the writer
+// failed.
+enqueue :: (state: ^Writer_State, queue: ^Queue, item: Queued -> bool) {
+    if !hand_over(state) then return false
+
+    *waited: i64 = 0
+    while queue.count == QUEUED {
+        if waited >= WAIT_MILLISECONDS then return false
+
+        pause()
+        waited += 1
+        if !hand_over(state) then return false
+    }
+
+    queue.items[(queue.first + queue.count) % QUEUED] = item
+    queue.count += 1
+
+    return hand_over(state)
+}
+
+// Both queues handed over as the block ends, waiting for the inputs to
+// take them, each input marked finished as its queue empties (so the
+// writer, interleaving, stops waiting for more of it); false if they don't
+// take them, or the writer failed.
+drain :: (state: ^Writer_State -> bool) {
+    *waited: i64 = 0
+    *video_done := false
+    *audio_done := state.audio_input == null
+    loop {
+        if !hand_over(state) then return false
+
+        if !video_done and state.video_queue.count == 0 {
+            _ := Cocoa.send(state.video_input, Cocoa.selector("markAsFinished"))
+            video_done = true
+        }
+
+        if !audio_done and state.audio_queue.count == 0 {
+            _ := Cocoa.send(state.audio_input, Cocoa.selector("markAsFinished"))
+            audio_done = true
+        }
+
+        if video_done and audio_done
+            return true
+
+        if waited >= WAIT_MILLISECONDS then return false
+
+        pause()
+        waited += 1
+    }
+}
+
+// What's left in a queue let go: pixel buffers or sample buffers.
+let_go :: (queue: ^Queue, pixels: bool) {
+    for k: 0 < queue.count {
+        b := queue.items[(queue.first + k) % QUEUED].buffer
+        if pixels then CVPixelBufferRelease(b) else CFRelease(b)
+    }
+
+    queue.count = 0
+}
+
+// The writer finished: finishWritingWithCompletionHandler:, its status
+// watched until it's done (its handler, a block that does nothing, may be
+// called later, so it's in memory never let go: one a thread).
+finish :: (writer: Id) {
+    if finished_block == null {
+        if memory := OS_MacOS.allocate_memory(#size_of(Cocoa.Block)) is os_error
+            return
+
+        finished_block = ^Cocoa.Block'memory
+        Cocoa.make_block(finished_block, finished, null)
+    }
+
+    _ := Cocoa.send_pointer(writer, Cocoa.selector("finishWritingWithCompletionHandler:"), ^void'finished_block)
+    while i64'Cocoa.u64_of(writer, Cocoa.selector("status")) == WRITING { pause() }
+}
+
+finished_block: ^Cocoa.Block #thread_local
+
+finished :: (block: ^Cocoa.Block, a: bool) #c {
+}
+
+write_frame :: (video: *Writer, pixels: [] u32) {
+    if !takes_frame(video, pixels) then return
+
+    state := ^Writer_State'video.state
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    buffers := Cocoa.send(state.adaptor, Cocoa.selector("pixelBufferPool"))
+    *buffer: ^void = null
+    if buffers == null or CVPixelBufferPoolCreatePixelBuffer(null, buffers, ^buffer) != 0 or buffer == null {
+        record(video, state, writer_error(state.writer))
+        return
+    }
+
+    _ := CVPixelBufferLockBaseAddress(buffer, 0)
+    base := CVPixelBufferGetBaseAddress(buffer)
+    row := i64'CVPixelBufferGetBytesPerRow(buffer)
+    width := i64'video.settings.size[0]
+    for y: 0 < i64'video.settings.size[1] {
+        copy_bytes(base ++ y * row, ^u8'(pixels.data ++ y * width), u64'(width * 4))
+    }
+
+    _ := CVPixelBufferUnlockBaseAddress(buffer, 0)
+
+    // (the queue holds it now, and lets it go)
+    if !enqueue(state, ^state.video_queue, ⟨buffer, ⟨video.frames, video.settings.frame_rate, 1, 0⟩⟩) {
+        record(video, state, writer_error(state.writer))
+        return
+    }
+
+    video.frames += 1
+}
+
+write_audio :: (video: *Writer, samples: [] f32) {
+    if !takes_sound(video, samples) then return
+
+    state := ^Writer_State'video.state
+    frames := samples.count / i64'video.settings.audio.channels
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    with scratch.rewind() {
+        *pcm: [samples.count] i16 in scratch
+        for s, i: samples { pcm[i] = Audio_Files.sixteen_bits(s) }
+        bytes := u64'(samples.count * 2)
+        *data: ^void = null
+        if CMBlockBufferCreateWithMemoryBlock(null, null, bytes, null, null, 0, bytes, ASSURE_MEMORY, ^data) != 0 or data == null {
+            record(video, state, UNKNOWN_ERROR)
+            return
+        }
+
+        defer CFRelease(data)
+        if CMBlockBufferReplaceDataBytes(^void'pcm.data, data, 0, bytes) != 0 {
+            record(video, state, UNKNOWN_ERROR)
+            return
+        }
+
+        *sample: ^void = null
+        at := CM_Time⟨video.audio_frames, video.settings.audio.sample_rate, 1, 0⟩
+        status := CMAudioSampleBufferCreateReadyWithPacketDescriptions(null, data, state.audio_format, frames, at, null, ^sample)
+        if status != 0 or sample == null {
+            record(video, state, i64'status)
+            return
+        }
+
+        // (the queue holds it now, and lets it go; it holds its data)
+        if !enqueue(state, ^state.audio_queue, ⟨sample, at⟩) {
+            record(video, state, writer_error(state.writer))
+            return
+        }
+    }
+
+    video.audio_frames += frames
+}

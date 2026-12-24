@@ -1,0 +1,244 @@
+// Vehicles on suspension springs, and pre-fractured boxes that break into
+// pieces.
+
+////////////////////////////////
+// Vehicles
+
+add_vehicle :: (world: *World, chassis: Body_Desc, wheels: [] Wheel -> Vehicle_Handle) [too_many_wheels] {
+    if wheels.count > MAX_WHEELS then fail: too_many_wheels
+
+    *vehicle := Vehicle⟨chassis: add_body(world, chassis), wheel_count: i32'wheels.count⟩
+    for wheel, i: wheels {
+        vehicle.wheels[i] = wheel
+        vehicle.wheels[i].grounded = false
+        vehicle.wheels[i].compression = 0
+    }
+
+    return world.vehicles.add(vehicle)
+}
+
+add_sedan :: (world: *World, position: LWC.World_Point, mass: f64 = 1400.0 -> Vehicle_Handle) {
+    chassis := Body_Desc⟨
+        kind: .DYNAMIC,
+        shape: .box(⟨half_extents: ⟨0.9, 0.45, 2.2⟩⟩),
+        position: position,
+        mass: mass,
+        friction: 0.4,
+        restitution: 0.05,
+        linear_damping: 0.08,
+        angular_damping: 0.4,
+    ⟩
+    wheels := [4] Wheel⟦
+        ⟨attach: ⟨-0.8, -0.25, -1.35⟩, steerable: true, driven: false⟩, // front left
+        ⟨attach: ⟨0.8, -0.25, -1.35⟩, steerable: true, driven: false⟩, // front right
+        ⟨attach: ⟨-0.8, -0.25, 1.35⟩⟩, // back left
+        ⟨attach: ⟨0.8, -0.25, 1.35⟩⟩, // back right
+    ⟧
+
+    if car := add_vehicle(world, chassis, wheels) is too_many_wheels then unreachable "a sedan has four wheels"
+
+    return car
+}
+
+set_controls :: (world: *World, vehicle: Vehicle_Handle, throttle: f64, steer_angle: f64, brake: f64) [stale] {
+    if *v: in world.vehicles[vehicle] is not stale {
+        v.throttle = throttle
+        v.steer_angle = steer_angle
+        v.brake = brake
+
+        return
+    }
+
+    fail: stale
+}
+
+find_vehicle :: (world: World, handle: Vehicle_Handle -> Vehicle) [stale] {
+    if v := world.vehicles.look_up(handle) is stale
+        fail: stale
+
+    return v
+}
+
+// Each vehicle's wheels' forces on its chassis for a step of `dt` seconds,
+// in slot order. A vehicle's driven as a copy, put back after, as its
+// driving changes the world (and its tree, which grows in the caller's
+// arena, so the list of vehicles is in an arena of this call's).
+drive_vehicles :: (world: *World, dt: f64) {
+    *work := arena()
+    *handles: [world.vehicles.count] Vehicle_Handle in work
+    *at: i64 = 0
+    for _, h: world.vehicles {
+        handles[at] = h
+        at += 1
+    }
+
+    for h: handles {
+        if found := find_vehicle(world, h) is stale
+            continue
+
+        *vehicle := found
+        drive(world, vehicle, dt)
+        if *kept: in world.vehicles[h] is not stale then kept = vehicle
+    }
+}
+
+// Each wheel cast down from its mount: where it meets the ground (or a
+// body), its spring and damper push the chassis up, and its tyre pushes it
+// along (drive and brake) and holds it from sliding sideways, no harder
+// than the spring presses it down.
+drive :: (world: *World, vehicle: *Vehicle, dt: f64) {
+    if chassis := find_body(world, vehicle.chassis) is stale
+        return
+
+    if chassis.inv_mass == 0 then return
+
+    down := chassis.orientation * V3⟨0, -1, 0⟩
+    for *wheel: vehicle.wheels[0:vehicle.wheel_count] {
+        mount := chassis.position + chassis.orientation * wheel.attach
+        reach := wheel.rest_length + wheel.radius
+        if hit := raycast(world, mount, down, max_distance: reach, ignore: vehicle.chassis) is absent {
+            wheel.grounded = false
+            wheel.compression = 0
+            wheel.contact_normal = -down
+            continue wheel
+        }
+
+        compression := Math.clamp(reach - hit.distance, 0.0, wheel.rest_length)
+        spring := Math.max(0.0, wheel.stiffness * compression + wheel.damping * (compression - wheel.compression) / dt)
+
+        // The wheel's forward and right, turned by its steering.
+        steer := if wheel.steerable then vehicle.steer_angle else 0.0
+        forward := Math.normalize(chassis.orientation * V3⟨-Math.sin(steer), 0, -Math.cos(steer)⟩)
+        right := Math.normalize(chassis.orientation * V3⟨Math.cos(steer), 0, -Math.sin(steer)⟩)
+        at := hit.point - chassis.position
+        speed := chassis.linear_velocity + Math.cross(chassis.angular_velocity, at)
+        sideways := Math.dot(speed, right)
+        ahead := Math.dot(speed, forward)
+
+        grip := spring * 1.15
+        lateral := Math.clamp(-sideways * wheel.lateral_grip * (spring / 9.81), -grip, grip)
+        drive_force := if wheel.driven then vehicle.throttle * wheel.drive_force else 0.0
+        against := if ahead > 0 then -1.0 else 1.0
+        braking := if vehicle.brake > 0 and Math.abs(ahead) > 0.05 then against * vehicle.brake * wheel.brake_force else 0.0
+        along := Math.clamp(drive_force + braking, -grip, grip)
+        force := hit.normal * spring + right * lateral + forward * along
+        if *b: in world.bodies[vehicle.chassis] is not stale then push(b, force, Math.cross(at, force))
+
+        wheel.grounded = true
+        wheel.compression = compression
+        wheel.contact_point = hit.point
+        wheel.contact_normal = hit.normal
+    }
+}
+
+////////////////////////////////
+// Pre-fractured destruction
+
+add_fracture_box :: (world: *World, centre: LWC.World_Point, half_extents: V3, orientation: Quat = ⟨⟩, subdivisions: Math.Vector3(i32) = ⟨2, 2, 2⟩, piece_mass: f64 = 25.0, strain_threshold: f64 = 100.0 -> Fracture_Handle) {
+    counts := Math.max(subdivisions, 1)
+    facing := Math.normalize(orientation)
+    anchor := add_body(world, ⟨
+        kind: .STATIC,
+        shape: .box(⟨half_extents: half_extents⟩),
+        position: centre,
+        orientation: facing,
+    ⟩)
+    piece_half := half_extents / Math.Vector3(f64)⟨f64'counts.x, f64'counts.y, f64'counts.z⟩
+    first := world.pieces.count
+    for z: 0 < counts.z {
+        for y: 0 < counts.y {
+            for x: 0 < counts.x {
+                place := V3⟨f64'x, f64'y, f64'z⟩ * 2.0 + 1.0
+                world.pieces.add(⟨
+                    local_offset: place * piece_half - half_extents,
+                    half_extents: piece_half,
+                    mass: piece_mass,
+                    strain_threshold: strain_threshold,
+                ⟩)
+            }
+        }
+    }
+
+    return world.clusters.add(⟨
+        origin: centre,
+        orientation: facing,
+        anchor: anchor,
+        first_piece: first,
+        piece_count: world.pieces.count - first,
+    ⟩)
+}
+
+apply_strain_field :: (world: *World, cluster: Fracture_Handle, epicentre: LWC.World_Point, radius: f64, strain: f64, blast_impulse: f64 -> newly_detached: i64) [stale] {
+    newly_detached = 0
+    if found := find_cluster(world, cluster) is stale
+        fail: stale
+
+    if radius <= 0 then return
+
+    *whole := found
+    pieces := whole.first_piece
+    for k: pieces < pieces + whole.piece_count {
+        *piece := world.pieces[k]
+        if piece.detached then continue
+
+        place := whole.origin + whole.orientation * piece.local_offset
+        out := place - epicentre
+        distance := Math.length(out)
+        if distance > radius then continue
+
+        falloff := 1.0 - distance / radius
+        if strain * falloff < piece.strain_threshold
+            continue
+
+        // Thrown straight out by the blast: its impulse over its mass.
+        away := if distance > 1e-6 then out / distance else V3⟨0, 1, 0⟩
+        remove_body(world, piece.body)
+        piece.body = add_body(world, ⟨
+            kind: .DYNAMIC,
+            shape: .box(⟨half_extents: piece.half_extents⟩),
+            position: place,
+            orientation: whole.orientation,
+            linear_velocity: away * (blast_impulse * falloff / piece.mass),
+            mass: piece.mass,
+            friction: 0.6,
+            restitution: 0.15,
+        ⟩)
+        piece.detached = true
+        world.pieces[k] = piece
+        newly_detached += 1
+    }
+
+    // Once a piece breaks away the whole is no longer one: the anchor goes,
+    // and each piece still in place stands as a static body of its own,
+    // still blocking traffic until a later blast frees it.
+    if newly_detached > 0 and world.bodies.contains(whole.anchor) {
+        remove_body(world, whole.anchor)
+        for k: pieces < pieces + whole.piece_count {
+            if world.pieces[k].detached then continue
+
+            world.pieces[k].body = add_body(world, ⟨
+                kind: .STATIC,
+                shape: .box(⟨half_extents: world.pieces[k].half_extents⟩),
+                position: whole.origin + whole.orientation * world.pieces[k].local_offset,
+                orientation: whole.orientation,
+            ⟩)
+        }
+    }
+
+    whole.detached_count += newly_detached
+    if *kept: in world.clusters[cluster] is not stale then kept = whole
+}
+
+find_cluster :: (world: World, handle: Fracture_Handle -> Fracture_Cluster) [stale] {
+    if c := world.clusters.look_up(handle) is stale
+        fail: stale
+
+    return c
+}
+
+cluster_pieces :: (world: World #reference, handle: Fracture_Handle -> [] Fracture_Piece) [stale] {
+    if c := find_cluster(world, handle) is stale
+        fail: stale
+
+    return world.pieces[c.first_piece:c.first_piece + c.piece_count]
+}

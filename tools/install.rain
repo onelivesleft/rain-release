@@ -1,0 +1,524 @@
+// tools/install.rain: installs this 'rain release for the current user.
+//
+// On Windows:
+//   .\bin\rain.exe -run tools/install.rain
+//   - builds nephos (`bin/nephos.exe`) from `nephos/nephos.rain`
+//   - adds `<release>\bin` to the user PATH (HKCU\Environment\Path)
+//   - with `-associate`, runs `bin/nephos.exe --install` to register `.rain`
+//     and `.csv` files in Explorer
+//
+// On Linux / macOS:
+//   ./bin/rain-linux -run tools/install.rain
+//   - ensures the compiler binary is executable
+//   - links `~/.local/bin/rain` to `<release>/bin/rain-linux` (or `rain-macos`)
+//   - leaves other files and links alone, including on uninstall
+//
+// Pass `-dry-run` to preview without changing anything, `-no-nephos` or
+// `-no-path` to skip a step, or `-uninstall` to undo the PATH / link change.
+
+
+Install :: program {
+    rain: "0.0.1"
+    systems: .WINDOWS | .LINUX | .MACOS
+}
+
+
+#import Arguments
+#import Console
+#import File
+#import String
+#import System
+
+#if #program.os == .WINDOWS {
+    #import OS_Windows
+
+    user32 :: #system_library "user32"
+
+    SendMessageTimeoutW :: (
+        hwnd: OS_Windows.Window_Handle,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        flags: u32,
+        timeout: u32,
+        result: ^u64,
+        -> i64
+    ) #foreign user32
+}
+
+Options :: struct {
+    dry_run: bool ⌈help: "print what would be done without changing anything"⌋
+    no_nephos: bool ⌈help: "skip building nephos (Windows)"⌋
+    no_path: bool ⌈help: "skip adding 'rain to PATH"⌋
+    associate: bool ⌈help: "register nephos for .rain and .csv files in Explorer (Windows)"⌋
+    uninstall: bool ⌈help: "remove 'rain from PATH (or remove ~/.local/bin/rain on Unix)"⌋
+}
+
+// Normalises one Windows PATH entry for comparison (forward slashes turned
+// into backslashes, surrounding spaces and trailing slashes trimmed).
+normalize_windows_entry :: (entry: string -> string) {
+    trimmed := String.trim(entry)
+    slashed := String.replace(trimmed, "/", "\\")
+    if slashed.count <= 3 and slashed.ends_with(":\\")
+        return slashed
+
+    return String.trim_end(slashed, "\\")
+}
+
+// Adds `dir` to a Windows semicolon-separated PATH string if not already
+// present (case-insensitive). Returns the updated PATH and whether it changed.
+windows_path_add :: (current: string, dir: string -> updated: string, changed: bool) {
+    want := `scratch normalize_windows_entry(dir)
+    *entries: [..] string
+    for part: `scratch String.split(current, ";", skip_empty: true) {
+        cleaned := String.trim(part)
+        if cleaned == "" then continue
+
+        if (`scratch normalize_windows_entry(cleaned)).equals(want, .IGNORING_CASE)
+            return current, false
+
+        `scratch entries.add(cleaned)
+    }
+
+    `scratch entries.add(want)
+
+    return String.join(entries, ";"), true
+}
+
+// Removes `dir` from a Windows semicolon-separated PATH string
+// (case-insensitive).
+windows_path_remove :: (current: string, dir: string -> updated: string, changed: bool) {
+    want := `scratch normalize_windows_entry(dir)
+    *entries: [..] string
+    *removed := false
+    for part: `scratch String.split(current, ";", skip_empty: true) {
+        cleaned := String.trim(part)
+        if cleaned == "" then continue
+
+        if (`scratch normalize_windows_entry(cleaned)).equals(want, .IGNORING_CASE) {
+            removed = true
+            continue
+        }
+
+        `scratch entries.add(cleaned)
+    }
+
+    if !removed
+        return current, false
+
+    return String.join(entries, ";"), true
+}
+
+// Whether a Unix colon-separated PATH string already contains `dir`.
+unix_path_contains :: (path_env: string, dir: string -> bool) {
+    want := String.trim_end(dir, "/")
+    for part: `scratch String.split(path_env, ":", skip_empty: true) {
+        if String.trim_end(part, "/") == want
+            return true
+    }
+
+    return false
+}
+
+// Locates the 'rain release root by walking up from the current folder until
+// `modules/Runtime/Runtime.rain` and `bin/` are found.
+find_release_root :: (-> root: string) [problem: string] {
+    *at := ""
+    if full := File.full_path(`scratch System.current_folder()) is os_error
+        fail: problem = "cannot resolve current folder"
+
+    at = String.trim_end(full, "/")
+
+    loop {
+        if File.file_exists(`scratch File.join_path(at, "modules/Runtime/Runtime.rain")) and File.folder_exists(`scratch File.join_path(at, "bin"))
+            return at
+
+        parent := File.folder_of(at)
+        if parent == at then fail: problem = "run this from inside the 'rain release folder (couldn't find bin/ and modules/)"
+
+        at = parent
+    }
+}
+
+#if #program.os == .WINDOWS {
+    broadcast_environment_change :: () {
+        with scratch.rewind()
+
+        env := `scratch OS_Windows.wide_text("Environment")
+        *res: u64 = 0
+        HWND_BROADCAST :: OS_Windows.Window_Handle'^void'0xFFFF
+        SMTO_ABORTIFHUNG :: 0x0002
+        _ := SendMessageTimeoutW(HWND_BROADCAST, u32'OS_Windows.Message.SETTINGCHANGE, 0, u64'env.data, SMTO_ABORTIFHUNG, 5000, ^res)
+    }
+
+    read_user_path :: (key: OS_Windows.Registry_Key -> text: string, kind: OS_Windows.Registry_Type) [problem: string] {
+        if bytes, reg_type := `scratch OS_Windows.registry_value(key, "Path") {
+            units := bytes.count / 2
+            if units == 0
+                return "", reg_type
+
+            wide := [] u16''bytes[:units * 2]
+
+            return OS_Windows.text_of(wide.data), reg_type
+        }
+        else if absent {
+            return "", .EXPAND_TEXT
+        }
+        else if os_error {
+            fail: problem = "cannot read HKCU\\Environment\\Path: «os_error»"
+        }
+    }
+
+    write_user_path :: (key: OS_Windows.Registry_Key, value: string, kind: OS_Windows.Registry_Type) [problem: string] {
+        units := `scratch OS_Windows.wide_text(value)
+        target_kind := if kind == .TEXT or kind == .EXPAND_TEXT then kind else OS_Windows.Registry_Type.EXPAND_TEXT
+        if OS_Windows.set_registry_value(key, "Path", target_kind, [] u8''units) is os_error
+            fail: problem = "cannot write HKCU\\Environment\\Path: «os_error»"
+    }
+
+    install_windows :: (root: string, options: Options) [problem: string] {
+        bin_dir := `scratch File.join_path(root, "bin")
+        bin_win := `scratch String.replace(bin_dir, "/", "\\")
+        compiler := `scratch File.join_path(bin_dir, "rain.exe")
+        nephos_src := `scratch File.join_path(root, "nephos/nephos.rain")
+        nephos_exe := `scratch File.join_path(bin_dir, "nephos.exe")
+
+        if options.uninstall {
+            if options.dry_run {
+                echo("[dry-run] remove «bin_win» from user PATH (HKCU\\Environment\\Path)")
+                return
+            }
+
+            if key := OS_Windows.create_registry_key(OS_Windows.CURRENT_USER, "Environment") {
+                defer OS_Windows.close_registry_key(key)
+                if existing, kind := `scratch read_user_path(key) is problem
+                    fail: problem
+
+                updated, changed := `scratch windows_path_remove(existing, bin_win)
+                if changed {
+                    if write_user_path(key, updated, kind) is problem
+                        fail: problem
+
+                    broadcast_environment_change()
+                    echo("Removed «bin_win» from user PATH.")
+                }
+                else {
+                    echo("«bin_win» was not in user PATH.")
+                }
+            }
+            else if os_error {
+                fail: problem = "cannot open HKCU\\Environment: «os_error»"
+            }
+
+            return
+        }
+
+        if !File.file_exists(compiler) then fail: problem = "missing compiler: «compiler»"
+
+        if !options.no_nephos and File.file_exists(nephos_src) {
+            if options.dry_run {
+                echo("[dry-run] build nephos: «compiler» -publish nephos/nephos.rain")
+            }
+            else {
+                echo("Building nephos into bin/nephos.exe...")
+                if code, output, errors, timed_out, _ := `scratch System.run_with(⟨folder: root⟩, compiler, "-publish", "nephos/nephos.rain") is absent or os_error
+                    fail: problem = "cannot run «compiler»"
+
+                if code != 0 or timed_out
+                    fail: problem = "failed to build nephos (exit «code»):\n«output»«errors»"
+
+                echo("Built «bin_win»\\nephos.exe")
+            }
+        }
+
+        if !options.no_path {
+            if options.dry_run {
+                echo("[dry-run] add «bin_win» to user PATH (HKCU\\Environment\\Path)")
+            }
+            else {
+                if key := OS_Windows.create_registry_key(OS_Windows.CURRENT_USER, "Environment") {
+                    defer OS_Windows.close_registry_key(key)
+                    if existing, kind := `scratch read_user_path(key) is problem
+                        fail: problem
+
+                    updated, changed := `scratch windows_path_add(existing, bin_win)
+                    if changed {
+                        if write_user_path(key, updated, kind) is problem
+                            fail: problem
+
+                        broadcast_environment_change()
+                        echo("Added «bin_win» to user PATH (open a new terminal to use `rain` and `nephos`).")
+                    }
+                    else {
+                        echo("«bin_win» is already in user PATH.")
+                    }
+                }
+                else if os_error {
+                    fail: problem = "cannot open HKCU\\Environment: «os_error»"
+                }
+            }
+        }
+
+        if options.associate and File.file_exists(nephos_exe) {
+            if options.dry_run {
+                echo("[dry-run] register file types: «nephos_exe» --install")
+            }
+            else {
+                echo("Registering nephos for .rain and .csv files...")
+                if code, output, errors, timed_out, _ := `scratch System.run_with(⟨folder: root⟩, nephos_exe, "--install") is absent or os_error
+                    fail: problem = "cannot run «nephos_exe»"
+
+                if code != 0 or timed_out
+                    fail: problem = "nephos --install failed (exit «code»):\n«output»«errors»"
+
+                if output != "" then write(output)
+            }
+        }
+        else if !options.no_nephos and File.file_exists(nephos_src) and !options.dry_run {
+            echo("Tip: run `bin\\nephos.exe --install` (or pass `-associate`) to register nephos for .rain files in Explorer.")
+        }
+    }
+}
+#elseif POSIX {
+    #if #program.os == .LINUX {
+        OS :: #import OS_Linux
+    }
+    #elseif #program.os == .MACOS {
+        OS :: #import OS_MacOS
+    }
+
+    compiler_name :: (-> string) {
+        #if #program.os == .MACOS {
+            return "rain-macos"
+        }
+        #else {
+            return "rain-linux"
+        }
+    }
+
+    // Inspect the link itself, including a dangling one. Only the exact
+    // absolute target we install belongs to this copy of 'rain.
+    installed_link :: (path: string, compiler: string -> bool) [problem: string] {
+        if info := OS.status(path, follow_links: false) is os_error {
+            if os_error == .ENOENT then return false
+
+            fail: problem = "cannot inspect «path»: «os_error»"
+        }
+
+        if info.mode & OS.S_IFMT == OS.S_IFLNK {
+            if code, target, errors := `scratch System.run("readlink", path) is absent or os_error
+                fail: problem = "cannot run readlink"
+
+            if code != 0 then fail: problem = "cannot read «path»: «errors»"
+            if target == "«compiler»\n" then return true
+        }
+
+        fail: problem = "Left «path» untouched. It already exists and isn't a link to «compiler»."
+    }
+
+    install_unix :: (root: string, options: Options) [problem: string] {
+        if found := `scratch System.environment("HOME") is absent or os_error
+            fail: problem = "HOME environment variable is not set"
+
+        if !found.starts_with("/") then fail: problem = "HOME must be an absolute path"
+
+        home := String.trim_end(found, "/")
+        if install_in(root, home, options) is problem
+            fail: problem
+    }
+
+    install_in :: (root: string, home: string, options: Options) [problem: string] {
+        local_bin := `scratch "«home»/.local/bin"
+        link_path := `scratch "«local_bin»/rain"
+        compiler := `scratch File.join_path(root, "bin/«compiler_name()»")
+
+        *linked := false
+        if options.uninstall or !options.no_path {
+            if present := installed_link(link_path, compiler) is problem
+                fail: problem
+
+            linked = present
+        }
+
+        if options.uninstall {
+            if !linked {
+                echo("«link_path» was not present.")
+                return
+            }
+
+            if options.dry_run {
+                echo("[dry-run] remove «link_path»")
+                return
+            }
+
+            if File.delete_file(link_path) {
+                echo("Removed «link_path».")
+            }
+            else if absent {
+                echo("«link_path» was not present.")
+            }
+            else if os_error {
+                fail: problem = "cannot remove «link_path»"
+            }
+
+            return
+        }
+
+        if !File.file_exists(compiler) then fail: problem = "missing compiler: «compiler»"
+
+        if options.dry_run {
+            echo("[dry-run] chmod +x «compiler»")
+        }
+        else {
+            if code, _, errors, timed_out, _ := `scratch System.run_with(⟨folder: root⟩, "chmod", "+x", compiler) is absent or os_error
+                fail: problem = "cannot run chmod"
+
+            if code != 0 or timed_out
+                fail: problem = "chmod +x «compiler» failed: «errors»"
+        }
+
+        if !options.no_path {
+            if linked {
+                echo("«link_path» already links to «compiler».")
+            }
+            else if options.dry_run {
+                echo("[dry-run] link «link_path» -> «compiler»")
+            }
+            else {
+                if File.create_folder(local_bin) is os_error
+                    fail: problem = "cannot create «local_bin»"
+
+                // Never force replacement if the path appears after the check.
+                flags := if #program.os == .LINUX then "-sT" else "-sh"
+                if code, _, errors, timed_out, _ := `scratch System.run_with(⟨folder: root⟩, "ln", flags, compiler, link_path) is absent or os_error
+                    fail: problem = "cannot run ln"
+
+                if code != 0 or timed_out
+                    fail: problem = "cannot link «link_path»: «errors»"
+
+                echo("Linked «link_path» -> «compiler».")
+                if path_env := `scratch System.environment("PATH") {
+                    if !unix_path_contains(path_env, local_bin) then echo("Add «local_bin» to your PATH: export PATH=\"$HOME/.local/bin:$PATH\"")
+                }
+                else if absent or os_error {
+                    echo("Add «local_bin» to your PATH: export PATH=\"$HOME/.local/bin:$PATH\"")
+                }
+            }
+        }
+
+        if !options.no_nephos and File.file_exists(`scratch File.join_path(root, "nephos/nephos.rain")) {
+            echo("Note: nephos desktop currently builds on Windows; on Linux you can build its WebGPU viewer with `rain preset=web -run nephos/nephos.rain OWNER/NAME`.")
+        }
+    }
+}
+
+////////////////////////////////
+// Tests
+
+windows_path_helpers :: () #test {
+    with scratch.rewind()
+
+    assert(normalize_windows_entry(" C:/rain/bin/ ") == "C:\\rain\\bin")
+    assert(normalize_windows_entry("C:\\") == "C:\\")
+
+    a, ca := windows_path_add("C:\\Windows;C:\\Tools\\", "C:/rain/bin/")
+    assert(ca and a == "C:\\Windows;C:\\Tools\\;C:\\rain\\bin", a)
+
+    b, cb := windows_path_add(a, "c:\\RAIN\\bin")
+    assert(!cb and b == a, b)
+
+    c, cc := windows_path_add("", "C:/rain/bin")
+    assert(cc and c == "C:\\rain\\bin", c)
+
+    r, cr := windows_path_remove("C:\\Windows;C:\\RAIN\\bin\\;C:\\Tools", "C:/rain/bin")
+    assert(cr and r == "C:\\Windows;C:\\Tools", r)
+
+    r2, cr2 := windows_path_remove("C:\\Windows;C:\\Tools", "C:/rain/bin")
+    assert(!cr2 and r2 == "C:\\Windows;C:\\Tools", r2)
+}
+
+unix_path_helpers :: () #test {
+    with scratch.rewind()
+
+    assert(unix_path_contains("/usr/bin:/home/ada/.local/bin/:/bin", "/home/ada/.local/bin"))
+    assert(!unix_path_contains("/usr/bin:/bin", "/home/ada/.local/bin"))
+}
+
+#if POSIX {
+    // Exercise both operations with a disposable home, even when the
+    // compiler running the test already has a link on the user's PATH.
+    unix_installer_preserves_other_commands :: () #test {
+        with scratch.rewind()
+
+        if code, name, errors := `scratch System.run("mktemp", "-d", "/tmp/rain-install.XXXXXXXX") is absent or os_error {
+            assert(false)
+            return
+        }
+
+        assert(code == 0, errors)
+        root := String.trim_end(name, "\n")
+        assert(root.starts_with("/tmp/rain-install."))
+        defer if File.delete_folder(root, everything: true) is { case absent, os_error: _ }
+        if File.create_folder("«root»/bin") is os_error then assert(false)
+        compiler := `scratch "«root»/bin/«compiler_name()»"
+        path := `scratch "«root»/.local/bin/rain"
+        if File.write_file(compiler, "sample") is absent or os_error then assert(false)
+
+        if install_in(root, root, ⟨dry_run: true⟩) is problem then assert(false, problem)
+        assert(!File.file_exists(path))
+        if install_in(root, root, ⟨⟩) is problem then assert(false, problem)
+        if install_in(root, root, ⟨⟩) is problem then assert(false, problem)
+        if install_in(root, root, ⟨uninstall: true, dry_run: true⟩) is problem then assert(false, problem)
+        if contents := `scratch File.read_file(path) { assert(contents == "sample") }
+        else if absent or os_error { assert(false) }
+        if install_in(root, root, ⟨uninstall: true⟩) is problem then assert(false, problem)
+        assert(!File.file_exists(path))
+        if install_in(root, root, ⟨uninstall: true⟩) is problem then assert(false, problem)
+
+        if File.write_file(path, "keep me") is absent or os_error then assert(false)
+        if install_in(root, root, ⟨⟩) is not problem then assert(false)
+        if install_in(root, root, ⟨uninstall: true⟩) is not problem then assert(false)
+        if preserved := `scratch File.read_file(path) { assert(preserved == "keep me") }
+        else if absent or os_error { assert(false) }
+        if File.delete_file(path) is absent or os_error then assert(false)
+
+        other := `scratch "«root»/another rain"
+        if linked, _, _ := `scratch System.run("ln", "-s", other, path) { assert(linked == 0) }
+        else if absent or os_error { assert(false) }
+        if install_in(root, root, ⟨⟩) is not problem then assert(false)
+        if File.write_file(other, "another installation") is absent or os_error then assert(false)
+        if install_in(root, root, ⟨uninstall: true⟩) is not problem then assert(false)
+        if intact := `scratch File.read_file(path) { assert(intact == "another installation") }
+        else if absent or os_error { assert(false) }
+        if File.delete_file(path) is absent or os_error then assert(false)
+
+        if File.create_folder(path) is os_error then assert(false)
+        if install_in(root, root, ⟨⟩) is not problem then assert(false)
+        if install_in(root, root, ⟨uninstall: true⟩) is not problem then assert(false)
+        assert(File.folder_exists(path))
+    }
+}
+
+main :: (args: [] string) [usage: string] {
+    if options := args.parse(Options, "Installs 'rain (builds nephos on Windows and puts 'rain on PATH).") {
+        `scratch {
+            if root := find_release_root() is problem
+                fail: usage = problem
+
+            #if #program.os == .WINDOWS {
+                if install_windows(root, options) is problem
+                    fail: usage = problem
+            }
+            #elseif POSIX {
+                if install_unix(root, options) is problem
+                    fail: usage = problem
+            }
+        }
+    }
+    else if help {
+        write(help)
+    }
+    else if bad_arguments {
+        fail: usage = bad_arguments
+    }
+}

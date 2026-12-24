@@ -1,0 +1,1031 @@
+// Parsing a pattern into parts (nodes), then compiling the parts into a
+// Regex's instructions.
+
+// How many parts a pattern can have, how deep its groups can be in one
+// another, and how often x{n} can repeat x (an x in several of them, by all
+// of them together).
+MAX_NODES :: 512
+MAX_DEPTH :: 200
+MAX_REPEAT :: 1000
+
+Node_Kind :: enum u8 {
+    EMPTY
+    CODE_POINT
+    ANY
+    CLASS
+    CONCAT
+    ALTERNATE
+    REPEAT
+    GROUP
+    ASSERT
+}
+
+// A part of a pattern. A CONCAT's or ALTERNATE's parts are a list, from
+// child through each one's next.
+Node :: struct {
+    kind: Node_Kind
+    ignoring_case: bool // CODE_POINT (its code point is folded), CLASS
+    newline_too: bool // ANY: . reads \n too
+    negated: bool // CLASS
+    greedy: bool // REPEAT
+    assertion: Assertion // ASSERT
+    code_point: u32 // CODE_POINT
+    min: i32 // REPEAT
+    max: i32 // REPEAT: -1 for no limit
+    group: i32 // GROUP: its number, or -1 for one that doesn't capture
+    child: i32 // REPEAT, GROUP: what's repeated or grouped; CONCAT, ALTERNATE: the first
+    next: i32 // the next in a list, or -1
+    range_first: i32 // CLASS: its ranges (ignoring case, its code points' folds too)
+    range_count: i32
+}
+
+Parser :: struct {
+    pattern: string
+    at: i64
+    nodes: [MAX_NODES] Node
+    node_count: i64
+    depth: i64 // how many groups p.at is in
+    ignoring_case: bool // the flags: (?i)
+    multiline: bool // (?m)
+    newline_too: bool // (?s)
+    lazy: bool // (?U)
+    failed: bool
+    error: Pattern_Error
+}
+
+// The first error is the one kept.
+fail_at :: (p: *Parser, at: i64, why: string) {
+    if p.failed then return
+
+    p.failed = true
+    p.error = ⟨at, why⟩
+}
+
+at_byte :: (p: *Parser, c: u8 -> bool) {
+    return p.at < p.pattern.count and p.pattern[p.at] == c
+}
+
+new_node :: (p: *Parser, kind: Node_Kind -> node: i64) {
+    node = 0
+    if p.node_count >= MAX_NODES {
+        fail_at(p, p.at, "the pattern has more than «MAX_NODES» parts: split it into simpler patterns")
+        return
+    }
+
+    node = p.node_count
+    p.nodes[node] = ⟨⟩
+    p.nodes[node].kind = kind
+    p.nodes[node].group = -1
+    p.nodes[node].child = -1
+    p.nodes[node].next = -1
+    p.node_count += 1
+}
+
+code_point_node :: (p: *Parser, code_point: u32 -> node: i64) {
+    node = new_node(p, .CODE_POINT)
+    if p.failed then return
+
+    p.nodes[node].ignoring_case = p.ignoring_case
+    p.nodes[node].code_point = if p.ignoring_case then Unicode.fold_case(code_point) else code_point
+}
+
+assertion_node :: (p: *Parser, assertion: Assertion -> node: i64) {
+    node = new_node(p, .ASSERT)
+    if p.failed then return
+
+    p.nodes[node].assertion = assertion
+}
+
+// x|y|...: the alternatives, or the one there is.
+parse_alternation :: (p: *Parser, r: *Regex -> node: i64) {
+    node = parse_concat(p, r)
+    if p.failed or !at_byte(p, "|")
+        return
+
+    alternate := new_node(p, .ALTERNATE)
+    if p.failed then return
+
+    p.nodes[alternate].child = i32'node
+    *last := node
+    while !p.failed and at_byte(p, "|") {
+        p.at += 1
+        branch := parse_concat(p, r)
+        if p.failed then return
+
+        p.nodes[last].next = i32'branch
+        last = branch
+    }
+
+    node = alternate
+}
+
+// xyz...: the parts one after another, up to a | or ), or the end.
+parse_concat :: (p: *Parser, r: *Regex -> node: i64) {
+    node = 0
+    *first: i64 = -1
+    *last: i64 = -1
+    *count: i64 = 0
+    while !p.failed and p.at < p.pattern.count and !at_byte(p, "|") and !at_byte(p, ")") {
+        part := parse_repeat(p, r)
+        if p.failed then return
+        if p.nodes[part].kind == .EMPTY then continue
+
+        if first < 0 {
+            first = part
+        }
+        else {
+            p.nodes[last].next = i32'part
+        }
+
+        last = part
+        count += 1
+    }
+
+    if count is {
+        case 0:
+            node = new_node(p, .EMPTY)
+        case 1:
+            node = first
+        case:
+            node = new_node(p, .CONCAT)
+            if p.failed then return
+
+            p.nodes[node].child = i32'first
+    }
+}
+
+// A part, and how it's repeated: x*, x+, x?, x{n,m}, each with a ? after
+// to repeat it as seldom as it can be.
+parse_repeat :: (p: *Parser, r: *Regex -> node: i64) {
+    node = parse_atom(p, r)
+    if p.failed then return
+
+    *repeated := false
+    while p.at < p.pattern.count {
+        c := p.pattern[p.at]
+        operator_at := p.at
+        *min: i64 = 0
+        *max: i64 = 0
+        if c is {
+            case "*":
+                max = -1
+                p.at += 1
+            case "+":
+                min = 1
+                max = -1
+                p.at += 1
+            case "?":
+                max = 1
+                p.at += 1
+            case "{":
+                is_count, low, high := parse_count(p)
+                if p.failed then return
+                if !is_count then break // a { that isn't a count is itself
+
+                min = low
+                max = high
+            case:
+                break
+        }
+
+        if repeated {
+            fail_at(p, operator_at, "a repeat can't be repeated (x** or x+{2}): group it first, (?:x*)*")
+            return
+        }
+
+        if p.nodes[node].kind == .EMPTY {
+            fail_at(p, operator_at, "flags, (?i), can't be repeated: put the repeat after a part that matches")
+            return
+        }
+
+        times := if max < 0 then min else max
+        if times > 1 and times * copies_in(p, node) > MAX_REPEAT {
+            fail_at(p, operator_at, "repeats in a repeat, (?:x{n}){m}, make at most «MAX_REPEAT» of x between them")
+            return
+        }
+
+        *greedy := !p.lazy
+        if at_byte(p, "?") {
+            p.at += 1
+            greedy = p.lazy
+        }
+        else if at_byte(p, "+") {
+            fail_at(p, p.at, "a possessive repeat (x*+, x++, x?+) isn't supported, as in RE2: write x* (or x+, x?)")
+            return
+        }
+
+        repeat := new_node(p, .REPEAT)
+        if p.failed then return
+
+        p.nodes[repeat].child = i32'node
+        p.nodes[repeat].min = i32'min
+        p.nodes[repeat].max = i32'max
+        p.nodes[repeat].greedy = greedy
+        node = repeat
+        repeated = true
+    }
+}
+
+// How many copies of itself the part most repeated under the node is: 10 for
+// x{10}, 100 for (?:x{10}y){10}.
+copies_in :: (p: *Parser, node: i64 -> count: i64) {
+    count = 1
+    *child := i64'p.nodes[node].child
+    while child >= 0 {
+        inner := copies_in(p, child)
+        if inner > count then count = inner
+        child = i64'p.nodes[child].next
+    }
+
+    if p.nodes[node].kind == .REPEAT {
+        max := i64'p.nodes[node].max
+        times := if max < 0 then i64'p.nodes[node].min else max
+        if times > 1 then count *= times
+    }
+}
+
+// Can the node match nothing?
+can_be_empty :: (p: *Parser, node: i64 -> bool) {
+    if p.nodes[node].kind is {
+        case .EMPTY, .ASSERT: return true
+        case .CODE_POINT, .ANY, .CLASS: return false
+        case .GROUP: return can_be_empty(p, i64'p.nodes[node].child)
+        case .REPEAT: return p.nodes[node].min == 0 or can_be_empty(p, i64'p.nodes[node].child)
+        case .CONCAT, .ALTERNATE: _
+    }
+
+    // Every part of a CONCAT has to be able to, or one branch of an ALTERNATE.
+    every := p.nodes[node].kind == .CONCAT
+    *part := i64'p.nodes[node].child
+    while part >= 0 {
+        if can_be_empty(p, part) != every
+            return !every
+
+        part = i64'p.nodes[part].next
+    }
+
+    return every
+}
+
+// {n}, {n,} or {n,m} at `p.at`; with `is_count` false, and nothing read, for a
+// { that isn't one of them.
+parse_count :: (p: *Parser -> is_count: bool, low: i64, high: i64) {
+    is_count = false
+    low = 0
+    high = 0
+    open := p.at
+    *at := p.at + 1
+    first, first_end := read_number(p.pattern, at)
+    if first_end == at then return
+
+    at = first_end
+    *second := first
+    if at < p.pattern.count and p.pattern[at] == "," {
+        at += 1
+        number, number_end := read_number(p.pattern, at)
+        if number_end == at {
+            second = -1
+        }
+        else {
+            second = number
+            at = number_end
+        }
+    }
+
+    if at >= p.pattern.count or p.pattern[at] != "}"
+        return
+
+    p.at = at + 1
+    is_count = true
+    low = first
+    high = second
+    if first > MAX_REPEAT or second > MAX_REPEAT {
+        fail_at(p, open, "a repeat's count is at most «MAX_REPEAT»")
+    }
+    else if second >= 0 and second < first {
+        fail_at(p, open, "x{n,m} repeats x from n to m times, so m can't be less than n")
+    }
+}
+
+// The decimal number at `at`, and where its digits end. One past `MAX_REPEAT`
+// is just MAX_REPEAT + 1, however long it is.
+read_number :: (text: string, at: i64 -> number: i64, end: i64) {
+    number = 0
+    end = at
+    while end < text.count and text[end] >= "0" and text[end] <= "9" {
+        number = number * 10 + i64'(text[end] - "0")
+        if number > MAX_REPEAT then number = MAX_REPEAT + 1
+        end += 1
+    }
+}
+
+// One part: a group, a class, ., ^, $, an escape or a code point.
+parse_atom :: (p: *Parser, r: *Regex -> node: i64) {
+    node = 0
+    c := p.pattern[p.at]
+    if c is {
+        case "(":
+            node = parse_group(p, r)
+        case "[":
+            node = parse_class(p, r)
+        case "*", "+", "?":
+            operator:= p.pattern[p.at:p.at + 1]
+            fail_at(p, p.at, "a «operator» with nothing before it to repeat: write \\«operator» for a «operator»")
+        case ".":
+            node = new_node(p, .ANY)
+            if p.failed then return
+
+            p.nodes[node].newline_too = p.newline_too
+            p.at += 1
+        case "^":
+            p.at += 1
+            node = if p.multiline then assertion_node(p, .LINE_START) else assertion_node(p, .TEXT_START)
+        case "$":
+            p.at += 1
+            node = if p.multiline then assertion_node(p, .LINE_END) else assertion_node(p, .TEXT_END)
+        case "\\":
+            node = parse_escape(p, r)
+        case:
+            code_point, length := Unicode.decode_utf8(p.pattern, p.at)
+            p.at += length
+            node = code_point_node(p, code_point)
+    }
+}
+
+// (x), (?:x), (?<name>x), (?P<name>x), (?flags:x), or (?flags), which sets
+// them to the end of the group it's in.
+parse_group :: (p: *Parser, r: *Regex -> node: i64) {
+    node = 0
+    open := p.at
+    p.at += 1
+    *capture := true
+    *name := ""
+
+    // The flags as they were, for after the group.
+    ignoring_case := p.ignoring_case
+    multiline := p.multiline
+    newline_too := p.newline_too
+    lazy := p.lazy
+    if at_byte(p, "?") {
+        p.at += 1
+        if p.at >= p.pattern.count {
+            fail_at(p, open, "a ( with no ) to close it")
+            return
+        }
+
+        c := p.pattern[p.at]
+        after: u8 = if p.at + 1 < p.pattern.count then p.pattern[p.at + 1] else 0
+        if c == ":" {
+            capture = false
+            p.at += 1
+        }
+        else if (c == "P" and after == "<") or (c == "<" and after != "=" and after != "!") {
+            if c == "P" { p.at += 2 } else { p.at += 1 }
+            name = parse_name(p, open)
+            if p.failed then return
+        }
+        else if c == "=" or c == "!" or c == "<" {
+            fail_at(p, open, "lookahead and lookbehind ((?=x), (?!x), (?<=x), (?<!x)) can't be matched in linear time, so patterns here don't have them, as RE2's don't: match more, and check the rest in code")
+            return
+        }
+        else if c == ">" {
+            fail_at(p, open, "an atomic group, (?>x), isn't supported, as in RE2: write (?:x)")
+            return
+        }
+        else if c == "P" and (after == "=" or after == ">") {
+            fail_at(p, open, "a backreference, (?P=name), can't be matched in linear time, so patterns here don't have them, as RE2's don't: capture the group, and compare its text in code")
+            return
+        }
+        else {
+            ends_group := parse_flags(p, open)
+            if p.failed then return
+
+            if ends_group {
+                // (?flags): they hold to the end of the group this is in.
+                node = new_node(p, .EMPTY)
+
+                return
+            }
+
+            capture = false
+        }
+    }
+
+    *number: i64 = -1
+    if capture {
+        if r.group_count >= MAX_GROUPS {
+            fail_at(p, open, "more than «MAX_GROUPS» groups capture: make the ones you don't read (?:x)")
+            return
+        }
+
+        r.group_count += 1
+        number = r.group_count
+        if name.count > 0 then keep_name(p, r, number, name, open)
+        if p.failed then return
+    }
+
+    if p.depth >= MAX_DEPTH {
+        fail_at(p, open, "groups are at most «MAX_DEPTH» deep in one another")
+        return
+    }
+
+    p.depth += 1
+    inner := parse_alternation(p, r)
+    p.depth -= 1
+    if p.failed then return
+
+    if !at_byte(p, ")") {
+        fail_at(p, open, "a ( with no ) to close it")
+        return
+    }
+
+    p.at += 1
+    p.ignoring_case = ignoring_case
+    p.multiline = multiline
+    p.newline_too = newline_too
+    p.lazy = lazy
+    node = new_node(p, .GROUP)
+    if p.failed then return
+
+    p.nodes[node].child = i32'inner
+    p.nodes[node].group = i32'number
+}
+
+// The flags after (? up to a ) (ends_group: they hold to the group's end) or
+// a : (they hold for the group this starts): i, m, s and U, and those after a
+// - turned off.
+parse_flags :: (p: *Parser, open: i64 -> ends_group: bool) {
+    ends_group = false
+    *negated := false
+    *count: i64 = 0
+    loop {
+        if p.at >= p.pattern.count {
+            fail_at(p, open, "a ( with no ) to close it")
+            return
+        }
+
+        c := p.pattern[p.at]
+        p.at += 1
+        if c == ")" or c == ":" {
+            if negated and count == 0 {
+                fail_at(p, open, "the - in (?i-s) turns off the flags after it, and there are none: write (?-i), or leave the - out")
+                return
+            }
+
+            if count == 0 {
+                fail_at(p, open, "(?) sets no flags: write (?i), (?m), (?s) or (?U), or (?:x) for a group that doesn't capture")
+                return
+            }
+
+            ends_group = (c == ")")
+
+            return
+        }
+
+        if c == "-" and !negated {
+            negated = true
+            count = 0 // (some must follow the -)
+            continue
+        }
+
+        if c is {
+            case "i":
+                p.ignoring_case = !negated
+            case "m":
+                p.multiline = !negated
+            case "s":
+                p.newline_too = !negated
+            case "U":
+                p.lazy = !negated
+            case:
+                fail_at(p, open, "(?«p.pattern[p.at - 1:p.at]» isn't a group a pattern has: (?:x) doesn't capture, (?<name>x) names its group, and (?i), (?m), (?s) and (?U) set flags")
+
+                return
+        }
+
+        count += 1
+    }
+}
+
+// A group's name, up to its >: letters, digits and _, not starting with a
+// digit.
+parse_name :: (p: *Parser, open: i64 -> name: string) {
+    name = ""
+    start := p.at
+    while p.at < p.pattern.count and is_word_byte(p.pattern[p.at]) { p.at += 1 }
+    text := p.pattern[start:p.at]
+    if !at_byte(p, ">") or text.count == 0 or (text[0] >= "0" and text[0] <= "9") {
+        fail_at(p, open, "a group's name is letters, digits and _, not starting with a digit, between < and >: (?<name>x)")
+        return
+    }
+
+    p.at += 1
+    name = text
+}
+
+keep_name :: (p: *Parser, r: *Regex, number: i64, name: string, open: i64) {
+    for k: 0 < number - 1 {
+        g := k + 1
+        length := i64'r.name_lengths[g]
+        start := i64'r.name_starts[g]
+        if length > 0 and string'(r.names[start:start + length]) == name {
+            fail_at(p, open, "two groups are named «name»: give each its own name")
+            return
+        }
+    }
+
+    *used: i64 = 0
+    for k: 0 < number {
+        used += i64'r.name_lengths[k]
+    }
+
+    if name.count > 255 or used + name.count > MAX_NAME_BYTES {
+        fail_at(p, open, "the groups' names are more than «MAX_NAME_BYTES» bytes together: give them shorter names")
+        return
+    }
+
+    for i: 0 < name.count { r.names[used + i] = name[i] }
+    r.name_starts[number] = u16'used
+    r.name_lengths[number] = u8'name.count
+}
+
+// [abc], [a-z], [^...]: code points, ranges of them, \d and the like, and
+// [:alpha:] and the like. A ] first is itself.
+parse_class :: (p: *Parser, r: *Regex -> node: i64) {
+    node = 0
+    open := p.at
+    p.at += 1
+    negated := at_byte(p, "^")
+    if negated then p.at += 1
+    first := r.range_count
+    *items: i64 = 0
+    loop {
+        if p.at >= p.pattern.count {
+            fail_at(p, open, "a [ with no ] to close it: write \\[ for a [")
+            return
+        }
+
+        if at_byte(p, "]") and items > 0 {
+            p.at += 1
+            break
+        }
+
+        items += 1
+        if String.starts_with(p.pattern[p.at:], "[:") {
+            parse_posix_class(p, r, first)
+            if p.failed then return
+
+            continue
+        }
+
+        item_at := p.at
+        low, is_set := parse_class_item(p, r, first)
+        if p.failed then return
+        if is_set then continue
+
+        *high := low
+        if at_byte(p, "-") and p.at + 1 < p.pattern.count and p.pattern[p.at + 1] != "]" {
+            p.at += 1
+            end, end_is_set := parse_class_item(p, r, first)
+            if p.failed then return
+
+            if end_is_set {
+                fail_at(p, item_at, #"a range's ends are code points, not classes like \d: write [a-z\d] for both"#)
+                return
+            }
+
+            if end < low {
+                fail_at(p, item_at, "the range «p.pattern[item_at:p.at]» runs backwards: write its lower end first")
+                return
+            }
+
+            high = end
+        }
+
+        add_range(p, r, first, low, high)
+        if p.failed then return
+    }
+
+    node = new_node(p, .CLASS)
+    if p.failed then return
+
+    p.nodes[node].range_first = i32'first
+    p.nodes[node].range_count = i32'(r.range_count - first)
+    p.nodes[node].negated = negated
+    p.nodes[node].ignoring_case = p.ignoring_case
+}
+
+// One code point of a class, or (is_set) a set like \d, whose ranges are
+// added to the class's, which start at `first`.
+parse_class_item :: (p: *Parser, r: *Regex, first: i64 -> code_point: u32, is_set: bool) {
+    code_point = 0
+    is_set = false
+    if !at_byte(p, "\\") {
+        c, length := Unicode.decode_utf8(p.pattern, p.at)
+        p.at += length
+        code_point = c
+
+        return
+    }
+
+    escape_at := p.at
+    p.at += 1
+    if p.at >= p.pattern.count {
+        fail_at(p, escape_at, #"a \ at the end of the pattern escapes nothing: write \\ for a \"#)
+        return
+    }
+
+    c := p.pattern[p.at]
+    if set := set_ranges(c) is not absent {
+        p.at += 1
+        add_ranges(p, r, first, set, c >= "A" and c <= "Z")
+        is_set = true
+
+        return
+    }
+
+    if escaped := parse_code_point_escape(p, escape_at) {
+        code_point = escaped
+    }
+    else if absent {
+        if !p.failed then fail_at(p, escape_at, #"\«p.pattern[p.at:p.at + 1]» isn't an escape a class has: write \\ for a \"#)
+    }
+}
+
+// [:name:] or [:^name:] in a class: ASCII's classes, as RE2 has them.
+parse_posix_class :: (p: *Parser, r: *Regex, first: i64) {
+    open := p.at
+    p.at += 2
+    negated := at_byte(p, "^")
+    if negated then p.at += 1
+    start := p.at
+    while p.at < p.pattern.count and p.pattern[p.at] >= "a" and p.pattern[p.at] <= "z" { p.at += 1 }
+    name := p.pattern[start:p.at]
+    if !String.starts_with(p.pattern[p.at:], ":]") {
+        fail_at(p, open, "a [: in a class starts a class like [:alpha:]: write \\[: for a [ and a :")
+        return
+    }
+
+    p.at += 2
+    if pairs := posix_ranges(if name == "upper" and p.ignoring_case then "lower" else name) {
+        add_ranges(p, r, first, pairs, negated)
+    }
+    else if absent {
+        fail_at(p, open, "[:«name»:] isn't a class: they're alnum, alpha, ascii, blank, cntrl, digit, graph, lower, print, punct, space, upper, word and xdigit")
+    }
+}
+
+// The ranges of ASCII's classes, as pairs of bytes: each pair a range's low
+// and high.
+posix_ranges :: (name: string -> pairs: string) [absent] {
+    pairs = if name is {
+        case "alnum": "09AZaz"
+        case "alpha": "AZaz"
+        case "ascii": "\x00\x7f"
+        case "blank": "\t\t  "
+        case "cntrl": "\x00\x1f\x7f\x7f"
+        case "digit": "09"
+        case "graph": "!~"
+        case "lower": "az"
+        case "print": " ~"
+        case "punct": "!/:@[`{~"
+        case "space": "\t\r  "
+        case "upper": "AZ"
+        case "word": "09AZ__az"
+        case "xdigit": "09AFaf"
+        case: fail: absent
+    }
+}
+
+// \d, \w and \s (and \D, \W and \S, the same, negated): their ranges, as
+// pairs of bytes.
+set_ranges :: (c: u8 -> pairs: string) [absent] {
+    pairs = if c is {
+        case "d", "D": "09"
+        case "w", "W": "09AZ__az"
+        case "s", "S": "\t\n\x0c\r  "
+        case: fail: absent
+    }
+}
+
+// Adds the pairs' ranges to the class whose ranges start at `first`, or
+// (negated) every code point they leave out. The pairs are in order. Ignoring
+// case, what's left out is what matches none of them, so it's added without
+// its folds: \W has ſ in it as ranges go, and s is no part of it.
+add_ranges :: (p: *Parser, r: *Regex, first: i64, pairs: string, negated: bool) {
+    if !negated {
+        *i: i64 = 0
+        while i + 1 < pairs.count {
+            add_range(p, r, first, u32'pairs[i], u32'pairs[i + 1])
+            i += 2
+        }
+
+        return
+    }
+
+    *from: u32 = 0
+    *i: i64 = 0
+    while i + 1 < pairs.count {
+        low := u32'pairs[i]
+        if low > from then append_range(p, r, from, low - 1)
+        from = u32'pairs[i + 1] + 1
+        i += 2
+    }
+
+    append_range(p, r, from, 0x10FFFF)
+}
+
+// Adds a range to the class whose ranges start at `first`, and, ignoring
+// case, its code points' folds (but those the class has already): a code
+// point is in the class when its fold is.
+add_range :: (p: *Parser, r: *Regex, first: i64, low: u32, high: u32) {
+    append_range(p, r, low, high)
+    if !p.ignoring_case then return
+
+    for fold_low, fold_high: Unicode.folds_between(low, high) {
+        *there := false
+        for range: r.ranges[first:r.range_count] {
+            if fold_low >= range.low and fold_high <= range.high then there = true
+        }
+
+        if !there then append_range(p, r, fold_low, fold_high)
+    }
+}
+
+append_range :: (p: *Parser, r: *Regex, low: u32, high: u32) {
+    if p.failed then return
+
+    if r.range_count >= MAX_RANGES {
+        fail_at(p, p.at, "the pattern's classes hold more than «MAX_RANGES» ranges: split it into simpler patterns")
+        return
+    }
+
+    r.ranges[r.range_count] = ⟨low, high⟩
+    r.range_count += 1
+}
+
+// An escape outside a class: a set like \d, an assertion like \b, or a code
+// point.
+parse_escape :: (p: *Parser, r: *Regex -> node: i64) {
+    node = 0
+    escape_at := p.at
+    p.at += 1
+    if p.at >= p.pattern.count {
+        fail_at(p, escape_at, #"a \ at the end of the pattern escapes nothing: write \\ for a \"#)
+        return
+    }
+
+    c := p.pattern[p.at]
+    if set := set_ranges(c) is not absent {
+        p.at += 1
+        first := r.range_count
+        add_ranges(p, r, first, set, false)
+        node = new_node(p, .CLASS)
+        if p.failed then return
+
+        p.nodes[node].ignoring_case = p.ignoring_case
+
+        p.nodes[node].range_first = i32'first
+        p.nodes[node].range_count = i32'(r.range_count - first)
+        p.nodes[node].negated = (c >= "A" and c <= "Z")
+
+        return
+    }
+
+    if c == "b" or c == "B" or c == "A" or c == "z" {
+        p.at += 1
+        assertion := if c is {
+            case "b": Assertion.WORD_EDGE
+            case "B": .NOT_WORD_EDGE
+            case "A": .TEXT_START
+            case: .TEXT_END
+        }
+
+        node = assertion_node(p, assertion)
+
+        return
+    }
+
+    if c == "Z" {
+        fail_at(p, escape_at, #"\Z is the end of the text in Python, but before a last line break too in Perl: write \z for the end of the text (or \n?\z)"#)
+        return
+    }
+
+    if c >= "1" and c <= "9" {
+        fail_at(p, escape_at, "a backreference, \\«p.pattern[p.at:p.at + 1]», can't be matched in linear time, so patterns here don't have them, as RE2's don't: capture the group, and compare its text in code")
+        return
+    }
+
+    if c == "Q" {
+        fail_at(p, escape_at, #"\Q...\E isn't supported: escape each character with \, or make the pattern with escape_pattern(text)"#)
+        return
+    }
+
+    if escaped := parse_code_point_escape(p, escape_at) {
+        node = code_point_node(p, escaped)
+    }
+    else if absent {
+        if !p.failed then fail_at(p, escape_at, #"\«p.pattern[p.at:p.at + 1]» isn't an escape a pattern has: write \\ for a \"#)
+    }
+}
+
+// The code point an escape stands for, with p.at at the character after the
+// \: \n, \t, \r, \f, \v, \a, \0, \x41, \x{1F600}, or punctuation as itself.
+// Fails (absent) for one that isn't any of them, saying why if it can.
+parse_code_point_escape :: (p: *Parser, escape_at: i64 -> code_point: u32) [absent] {
+    code_point = 0
+    c := p.pattern[p.at]
+    if c is {
+        case "p", "P":
+            fail_at(p, escape_at, "Unicode's classes (\\p{L}) aren't here yet: write the code points as a class, [α-ω]")
+            fail: absent
+        case "x":
+            p.at += 1
+            braced := at_byte(p, "{")
+            if braced then p.at += 1
+            digits := if braced then 6 else 2
+            *value: u32 = 0
+            *count: i64 = 0
+            while count < digits and p.at < p.pattern.count {
+                digit := String.hex_digit(p.pattern[p.at])
+                if digit < 0 then break
+
+                value = value * 16 + u32'digit
+                count += 1
+                p.at += 1
+            }
+
+            if count == 0 or (!braced and count < 2) or (braced and !at_byte(p, "}")) {
+                fail_at(p, escape_at, #"\x is followed by two hex digits (\x41), or up to six in braces (\x{1F600})"#)
+                fail: absent
+            }
+
+            if braced then p.at += 1
+            if value > 0x10FFFF {
+                fail_at(p, escape_at, "\\x{«p.pattern[escape_at + 3:p.at - 1]»} is past U+10FFFF, the last code point")
+                fail: absent
+            }
+
+            code_point = value
+
+            return
+        case: _
+    }
+
+    p.at += 1
+    code_point = if c is {
+        case "n": "\n"
+        case "t": "\t"
+        case "r": "\r"
+        case "f": 0x0C
+        case "v": 0x0B
+        case "a": 0x07
+        case "0": 0
+        case:
+            if c < 0x80 and !is_word_byte(c) {
+                u32'c
+            }
+            else {
+                p.at -= 1
+                fail: absent
+            }
+    }
+}
+
+////////////////////////////////
+// Compiling the parts
+
+emit :: (p: *Parser, r: *Regex, op: Op, x: i64 = 0, y: i64 = 0, code_point: u32 = 0, ignoring_case: bool = false, negated: bool = false) {
+    if p.failed then return
+
+    if r.instruction_count >= MAX_INSTRUCTIONS {
+        fail_at(p, 0, "the pattern compiles to more than «MAX_INSTRUCTIONS» instructions (x{n} is n copies of x): split it into simpler patterns")
+        return
+    }
+
+    r.instructions[r.instruction_count] = ⟨op, ignoring_case, negated, u16'x, u16'y, code_point⟩
+    r.instruction_count += 1
+}
+
+// Where an instruction emitted next goes.
+here :: (r: *Regex -> i64) {
+    return r.instruction_count
+}
+
+// Points a SPLIT at its two ways, the preferred first.
+aim :: (p: *Parser, r: *Regex, at: i64, preferred: i64, other: i64) {
+    if p.failed then return
+
+    r.instructions[at].x = u16'preferred
+    r.instructions[at].y = u16'other
+}
+
+compile_node :: (p: *Parser, r: *Regex, node: i64) {
+    if p.failed then return
+
+    n := p.nodes[node]
+    if n.kind is {
+        case .EMPTY: _
+        case .CODE_POINT:
+            emit(p, r, .CODE_POINT, x: 0, y: 0, code_point: n.code_point, ignoring_case: n.ignoring_case)
+        case .ANY:
+            if n.newline_too { emit(p, r, .ANY) } else { emit(p, r, .ANY_BUT_NEWLINE) }
+        case .CLASS:
+            emit(p, r, .CLASS, x: i64'n.range_first, y: i64'n.range_count, code_point: 0, ignoring_case: n.ignoring_case, negated: n.negated)
+        case .ASSERT:
+            emit(p, r, .ASSERT, x: i64'n.assertion)
+        case .CONCAT:
+            *part := i64'n.child
+            while part >= 0 and !p.failed {
+                compile_node(p, r, part)
+                part = i64'p.nodes[part].next
+            }
+        case .GROUP:
+            if n.group >= 0 then emit(p, r, .SAVE, x: 2 * i64'n.group)
+            compile_node(p, r, i64'n.child)
+            if n.group >= 0 then emit(p, r, .SAVE, x: 2 * i64'n.group + 1)
+        case .ALTERNATE:
+            compile_branches(p, r, i64'n.child)
+        case .REPEAT:
+            compile_repeat(p, r, n)
+    }
+}
+
+// x|y|...: a SPLIT to x or the rest, x, then a JUMP past the rest.
+compile_branches :: (p: *Parser, r: *Regex, branch: i64) {
+    rest := i64'p.nodes[branch].next
+    if rest < 0 {
+        compile_node(p, r, branch)
+        return
+    }
+
+    fork := here(r)
+    emit(p, r, .SPLIT)
+    compile_node(p, r, branch)
+    jump := here(r)
+    emit(p, r, .JUMP)
+    second := here(r)
+    compile_branches(p, r, rest)
+    if p.failed then return
+
+    aim(p, r, fork, fork + 1, second)
+    r.instructions[jump].x = u16'here(r)
+}
+
+compile_repeat :: (p: *Parser, r: *Regex, n: Node) {
+    child := i64'n.child
+    min := i64'n.min
+    max := i64'n.max
+    if max < 0 and min == 0 and can_be_empty(p, child) {
+        // x* of an x that can match nothing is (x+)?, as RE2's is. With one
+        // SPLIT, a turn that matches nothing would come back to a SPLIT its
+        // step has been through, and be dropped, not tried before the ways
+        // that follow it: (|a)* on "aa" is "", as | tries nothing first.
+        fork := here(r)
+        emit(p, r, .SPLIT)
+        *once_or_more := n
+        once_or_more.min = 1
+        compile_repeat(p, r, once_or_more)
+        if n.greedy { aim(p, r, fork, fork + 1, here(r)) } else { aim(p, r, fork, here(r), fork + 1) }
+
+        return
+    }
+
+    if max < 0 and min == 0 {
+        // x*: a SPLIT into x or past it, x, and a JUMP back.
+        fork := here(r)
+        emit(p, r, .SPLIT)
+        compile_node(p, r, child)
+        emit(p, r, .JUMP, x: fork)
+        if n.greedy { aim(p, r, fork, fork + 1, here(r)) } else { aim(p, r, fork, here(r), fork + 1) }
+
+        return
+    }
+
+    if max < 0 {
+        // x{n,}: n - 1 of x, then x and a SPLIT back to it, or on.
+        for 1 <= min - 1 { compile_node(p, r, child) }
+        again := here(r)
+        compile_node(p, r, child)
+        fork := here(r)
+        emit(p, r, .SPLIT)
+        if n.greedy { aim(p, r, fork, again, fork + 1) } else { aim(p, r, fork, fork + 1, again) }
+
+        return
+    }
+
+    // x{n,m}: n of x, then m - n each with a SPLIT past the rest.
+    for 1 <= min { compile_node(p, r, child) }
+    compile_optional(p, r, child, max - min, n.greedy)
+}
+
+compile_optional :: (p: *Parser, r: *Regex, child: i64, count: i64, greedy: bool) {
+    if count <= 0 or p.failed
+        return
+
+    fork := here(r)
+    emit(p, r, .SPLIT)
+    compile_node(p, r, child)
+    compile_optional(p, r, child, count - 1, greedy)
+    if greedy { aim(p, r, fork, fork + 1, here(r)) } else { aim(p, r, fork, here(r), fork + 1) }
+}

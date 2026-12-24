@@ -1,0 +1,290 @@
+// GPU compute shaders & Render_Graph pass builders for Scene_GPU:
+// 1. Hierarchical-Z (HZB) min/max pyramid init + conservative 2x2 downsample
+//    (handles odd dimensions cleanly by reducing 3rd column/row).
+// 2. Frustum-Clustered Light Grid culling pass using push constants + set 0.
+
+hzb_init_kernel :: (
+    pc: Shader.Push_Constants(Hzb_Pass_Params),
+    src: Shader.Texture_2D(f32),
+    dst: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= pc.dst_width or gid.y >= pc.dst_height
+        return
+
+    c := Shader.load(src, ⟨i32'gid.x, i32'gid.y⟩, 0)
+    Shader.store(dst, ⟨i32'gid.x, i32'gid.y⟩, ⟨c.x, c.x, 0, 1⟩)
+}
+
+
+Hzb_Init_Shader :: shader {
+    compute: hzb_init_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+hzb_downsample_kernel :: (
+    pc: Shader.Push_Constants(Hzb_Pass_Params),
+    src: Shader.Texture_2D(f32),
+    dst: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= pc.dst_width or gid.y >= pc.dst_height
+        return
+
+    sx := i32'(gid.x * 2)
+    sy := i32'(gid.y * 2)
+    max_x := i32'pc.src_width - 1
+    max_y := i32'pc.src_height - 1
+
+    sx1 := Math.min(sx + 1, max_x)
+    sy1 := Math.min(sy + 1, max_y)
+
+    s00 := Shader.load(src, ⟨sx, sy⟩, 0)
+    s10 := Shader.load(src, ⟨sx1, sy⟩, 0)
+    s01 := Shader.load(src, ⟨sx, sy1⟩, 0)
+    s11 := Shader.load(src, ⟨sx1, sy1⟩, 0)
+
+    *min_d := Math.min(Math.min(s00.x, s10.x), Math.min(s01.x, s11.x))
+    *max_d := Math.max(Math.max(s00.y, s10.y), Math.max(s01.y, s11.y))
+
+    // Conservative extra column/row when the source dimension is odd and this
+    // is the last destination texel along that axis.
+    extra_x := (pc.src_width & 1) == 1 and gid.x + 1 == pc.dst_width and sx + 2 <= max_x
+    extra_y := (pc.src_height & 1) == 1 and gid.y + 1 == pc.dst_height and sy + 2 <= max_y
+    if extra_x {
+        s20 := Shader.load(src, ⟨sx + 2, sy⟩, 0)
+        s21 := Shader.load(src, ⟨sx + 2, sy1⟩, 0)
+        min_d = Math.min(min_d, Math.min(s20.x, s21.x))
+        max_d = Math.max(max_d, Math.max(s20.y, s21.y))
+    }
+
+    if extra_y {
+        s02 := Shader.load(src, ⟨sx, sy + 2⟩, 0)
+        s12 := Shader.load(src, ⟨sx1, sy + 2⟩, 0)
+        min_d = Math.min(min_d, Math.min(s02.x, s12.x))
+        max_d = Math.max(max_d, Math.max(s02.y, s12.y))
+    }
+
+    if extra_x and extra_y {
+        s22 := Shader.load(src, ⟨sx + 2, sy + 2⟩, 0)
+        min_d = Math.min(min_d, s22.x)
+        max_d = Math.max(max_d, s22.y)
+    }
+
+    Shader.store(dst, ⟨i32'gid.x, i32'gid.y⟩, ⟨min_d, max_d, 0, 1⟩)
+}
+
+
+Hzb_Downsample_Shader :: shader {
+    compute: hzb_downsample_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+// Before the clusters are gone through: each light's place in view space and
+// how far it reaches (-1: everywhere), worked out once, as every cluster asks
+// it of every light; and nothing listed yet.
+light_grid_prepare_kernel :: (
+    pc: Shader.Push_Constants(Light_Grid_Params),
+    view: Shader.Uniforms(View_Uniforms),
+    lights: Shader.Storage(Gpu_Light),
+    reaches: *Shader.Storage(V4),
+    listed: *Shader.Storage(u32),
+) {
+    li := Shader.global_id().x
+    if li == 0 then listed[0] = 0
+    if li >= pc.light_count then return
+
+    l := lights[li]
+    in_view := (view.view_from_world * V4⟨l.position_radius.xyz, 1⟩).xyz
+    reach := if l.kind == .DIRECTIONAL then -1 else light_reach(l)
+    reaches[li] = ⟨in_view, reach⟩
+}
+
+
+Light_Grid_Prepare_Shader :: shader {
+    compute: light_grid_prepare_kernel
+    workgroup: ⟨64, 1, 1⟩
+}
+
+
+// Whether a light reaches into a cluster's box, both in view space.
+light_reaches :: (light: V4, bmin: V3, bmax: V3 -> bool) #pure {
+    return light.w < 0 or sphere_intersects_aabb(light.xyz, light.w, bmin, bmax)
+}
+
+// How many lights a cluster has a place of its own for: all it may list, where
+// there's room for that, or half its part of the room, the rest shared.
+light_grid_own :: (cfg: Light_Grid_Params -> u32) #pure {
+    part := cfg.room / light_grid_cluster_count(cfg)
+
+    return if part >= cfg.max_per_cluster then part else part / 2
+}
+
+// A cluster's lights are written in its own place as they're found, so most go
+// through the lights once. One with more takes a place for the rest alone in
+// what's shared (listed[0]: how much is taken), or for as many as are left, so
+// none of it's wasted.
+light_grid_cull_kernel :: (
+    pc: Shader.Push_Constants(Light_Grid_Params),
+    reaches: Shader.Storage(V4),
+    listed: *Shader.Storage(u32),
+    headers: *Shader.Storage(Light_Cluster_Header),
+    indices: *Shader.Storage(u32),
+) {
+    gid := Shader.global_id()
+    if gid.x >= pc.cluster_x or gid.y >= pc.cluster_y or gid.z >= pc.cluster_z
+        return
+
+    cluster_idx := (gid.z * pc.cluster_y + gid.y) * pc.cluster_x + gid.x
+    bmin, bmax := light_grid_cluster_aabb(gid.x, gid.y, gid.z, pc.value)
+
+    own := light_grid_own(pc.value)
+    place := cluster_idx * own
+    *found: u32 = 0
+    *beyond: u32 = 0 // the first light its own place has no room for
+    for li: u32'0 < pc.light_count {
+        if found >= pc.max_per_cluster then break
+
+        if light_reaches(reaches[li], bmin, bmax) {
+            if found < own then indices[place + found] = li
+            if found == own then beyond = li
+            found += 1
+        }
+    }
+
+    if found <= own {
+        headers[cluster_idx] = ⟨offset: place, count: found⟩
+        return
+    }
+
+    rest := found - own
+    more := light_grid_cluster_count(pc.value) * own + Shader.atomic_add(listed[0], rest)
+    *fits: u32 = 0
+    if more < pc.room then fits = Math.min(rest, pc.room - more)
+
+    *written: u32 = 0
+    for li: beyond < pc.light_count {
+        if written >= fits then break
+
+        if light_reaches(reaches[li], bmin, bmax) {
+            indices[more + written] = li
+            written += 1
+        }
+    }
+
+    headers[cluster_idx] = ⟨offset: place, count: own + fits, own: own, more: more⟩
+}
+
+
+Light_Grid_Cull_Shader :: shader {
+    compute: light_grid_cull_kernel
+    workgroup: ⟨4, 4, 1⟩
+}
+
+
+HZB_INIT_CODE :: Hzb_Init_Shader(Render_Graph.TARGET)
+HZB_DOWN_CODE :: Hzb_Downsample_Shader(Render_Graph.TARGET)
+LIGHT_GRID_PREPARE_CODE :: Light_Grid_Prepare_Shader(Render_Graph.TARGET)
+LIGHT_GRID_CODE :: Light_Grid_Cull_Shader(Render_Graph.TARGET)
+
+create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    pipelines = ⟨⟩
+    codes := [4] Render_Graph.Code⟦HZB_INIT_CODE.code, HZB_DOWN_CODE.code, LIGHT_GRID_PREPARE_CODE.code, LIGHT_GRID_CODE.code⟧
+    *made: [4] Render_Graph.Pipeline
+    for code, i: codes {
+        // Those made before one that fails are destroyed.
+        if pipeline := Render_Graph.create_compute_pipeline(device, code) is compile_error {
+            for *done: made[:i] { Render_Graph.destroy_pipeline(device, done) }
+            fail: compile_error
+        }
+        else if os_error {
+            for *done: made[:i] { Render_Graph.destroy_pipeline(device, done) }
+            fail: os_error
+        }
+
+        made[i] = pipeline
+    }
+
+    pipelines = ⟨hzb_init: made[0], hzb_downsample: made[1], light_grid_prepare: made[2], light_grid_cull: made[3]⟩
+}
+
+create_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_pipelines(device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    pipelines = made
+    defer destroy_pipelines(device, pipelines)
+}
+
+destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines) {
+    Render_Graph.destroy_pipeline(device, pipelines.hzb_init)
+    Render_Graph.destroy_pipeline(device, pipelines.hzb_downsample)
+    Render_Graph.destroy_pipeline(device, pipelines.light_grid_prepare)
+    Render_Graph.destroy_pipeline(device, pipelines.light_grid_cull)
+    pipelines = ⟨⟩
+}
+
+add_hzb_passes :: (g: *Render_Graph.Graph, pipelines: Pipelines, depth_src: Render_Graph.Texture_Handle, width: i32, height: i32 -> Hzb_Pyramid) {
+    level_count := hzb_level_count(width, height)
+    *pyr: Hzb_Pyramid = ⟨level_count: level_count, base_width: width, base_height: height⟩
+
+    // Level 0: copy source depth into RGBA32F (min=d, max=d). The source is
+    // only loaded, never sampled, so it binds by the slot's numbers, with no
+    // sampler.
+    l0 := g.create_texture(⟨name: "hzb_0", format: .RGBA32F, width: width, height: height⟩)
+    pyr.levels[0] = l0
+    pass0 := g.add_pass("hzb_init", .COMPUTE)
+    g.read_texture(pass0, depth_src, HZB_INIT_CODE.bindings.src)
+    g.write_texture(pass0, l0, HZB_INIT_CODE.bindings.dst)
+    g.set_push_constants(pass0, HZB_INIT_CODE.bindings.pc, ⟨src_width: u32'width, src_height: u32'height, dst_width: u32'width, dst_height: u32'height⟩)
+    g.set_compute(pass0, pipelines.hzb_init, ⟦div_up_i32(width, 8), div_up_i32(height, 8), 1⟧)
+
+    for lvl: 1 < level_count {
+        before := hzb_level_size(width, height, lvl - 1)
+        sz := hzb_level_size(width, height, lvl)
+        cur := g.create_texture(⟨name: "hzb_mip", format: .RGBA32F, width: sz.x, height: sz.y⟩)
+        pyr.levels[lvl] = cur
+        p := g.add_pass("hzb_down", .COMPUTE)
+        g.read_texture(p, pyr.levels[lvl - 1], HZB_DOWN_CODE.bindings.src)
+        g.write_texture(p, cur, HZB_DOWN_CODE.bindings.dst)
+        g.set_push_constants(p, HZB_DOWN_CODE.bindings.pc, ⟨src_width: u32'before.x, src_height: u32'before.y, dst_width: u32'sz.x, dst_height: u32'sz.y⟩)
+        g.set_compute(p, pipelines.hzb_downsample, ⟦div_up_i32(sz.x, 8), div_up_i32(sz.y, 8), 1⟧)
+    }
+
+    return pyr
+}
+
+add_light_grid_pass :: (g: *Render_Graph.Graph, pipelines: Pipelines, lights: Render_Graph.Buffer_Handle, view: View_Uniforms, cfg: Light_Grid_Params -> Light_Grid) {
+    total_clusters := i64'light_grid_cluster_count(cfg)
+    header_bytes := total_clusters * #size_of(Light_Cluster_Header)
+    index_bytes := i64'cfg.room * #size_of(u32)
+
+    headers := g.create_buffer(⟨name: "light_grid_headers", bytes: header_bytes⟩)
+    indices := g.create_buffer(⟨name: "light_grid_indices", bytes: index_bytes⟩)
+    listed := g.create_buffer(⟨name: "light_grid_listed", bytes: #size_of(u32)⟩)
+
+    // (its size by the thousand, so that it seldom changes as the lights do)
+    light_count := i32'cfg.light_count
+    reach_bytes := i64'Math.max(div_up_i32(light_count, 1024), 1) * 1024 * #size_of(V4)
+    reaches := g.create_buffer(⟨name: "light_grid_reaches", bytes: reach_bytes⟩)
+
+    prepare := g.add_pass("light_grid_prepare", .ASYNC_COMPUTE)
+    g.set_push_constants(prepare, LIGHT_GRID_PREPARE_CODE.bindings.pc, cfg)
+    g.set_uniforms(prepare, LIGHT_GRID_PREPARE_CODE.bindings.view, view)
+    g.read_buffer(prepare, lights, LIGHT_GRID_PREPARE_CODE.bindings.lights)
+    g.write_buffer(prepare, reaches, LIGHT_GRID_PREPARE_CODE.bindings.reaches, discards: true)
+    g.write_buffer(prepare, listed, LIGHT_GRID_PREPARE_CODE.bindings.listed, discards: true)
+    g.set_compute(prepare, pipelines.light_grid_prepare, ⟦Math.max(div_up_i32(light_count, 64), 1), 1, 1⟧)
+
+    p := g.add_pass("light_grid_cull", .ASYNC_COMPUTE)
+    g.set_push_constants(p, LIGHT_GRID_CODE.bindings.pc, cfg)
+    g.read_buffer(p, reaches, LIGHT_GRID_CODE.bindings.reaches)
+    g.read_write_buffer(p, listed, LIGHT_GRID_CODE.bindings.listed)
+    g.write_buffer(p, headers, LIGHT_GRID_CODE.bindings.headers)
+    g.write_buffer(p, indices, LIGHT_GRID_CODE.bindings.indices)
+    g.set_compute(p, pipelines.light_grid_cull, ⟦div_up_i32(i32'cfg.cluster_x, 4), div_up_i32(i32'cfg.cluster_y, 4), i32'cfg.cluster_z⟧)
+
+    return ⟨headers: headers, indices: indices, config: cfg⟩
+}

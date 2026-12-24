@@ -1,0 +1,622 @@
+// Virtual_Geometry: Nanite-style virtualized micropolygon geometry (UE5
+// Nanite, SIGGRAPH 2021).
+//
+// On the CPU it splits a mesh into clusters of at most 128 triangles and
+// 192 vertices, then groups them four at a time and simplifies each group
+// to half its triangles by edge collapses ordered by a quadric error metric
+// (Garland & Heckbert 1997), its border's vertices kept where they are, so
+// the coarser clusters meet their neighbours' with no crack: a DAG of
+// levels, each group's error the most its simplification moved the surface
+// plus its children's, so it only grows toward the root. A group's clusters
+// can be quantized into a page (`encode_page`, `decode_page`, and
+// `Page_Residency` for which pages a pool would keep), but nothing streams
+// yet: the GPU's passes read the whole DAG's buffers, uploaded by the
+// caller. A cut of the DAG at an error in the mesh's own units is its
+// fallback mesh (Unreal's), made once, which rays are traced against in its
+// clusters' place (`fallback_mesh`, `fallback_ray_mesh`).
+//
+// On the GPU (Render_Graph), a cull pass picks each instance's clusters
+// whose own error is small enough on the screen and whose parent's isn't
+// (the cut), drops those outside the frustum or behind the Hierarchical-Z
+// pyramid (Scene_GPU's, one pass of it: the caller's last frame's or this
+// one's), and lists the rest; a software rasterizer draws their triangles
+// into a 64-bit visibility buffer by atomic max of a depth and an id, small
+// triangles a triangle an invocation and a cluster with long edges a
+// triangle a workgroup (there's no hardware raster: Render_Graph has no
+// indirect draws), each clipped at the near plane; and a resolve pass
+// writes Scene_GPU's visibility buffer, the depth and a shaded colour from
+// it (and a surface pass each pixel's place, normal and motion, as a
+// G-buffer has them). Every instance is of one mesh: the DAG whose clusters
+// the passes are given (an instance's mesh id and cluster root offset
+// aren't read). A shadow map's views take their own cut, the texel cut
+// (`add_texel_cut_pass`), each view's clusters listed once for all its
+// texels.
+//
+//     if dag := Virtual_Geometry.cluster_dag(vertices, indices) {
+//         ... upload dag.clusters, dag.vertices, dag.indices
+//     }
+//     else if bad_mesh { ... }
+//     ...
+//     Virtual_Geometry.add_cull_pass(g, pipelines, view, cull, instances, clusters, hzb, visible, stats)
+//     Virtual_Geometry.add_raster_pass(g, pipelines, view, raster, instances, clusters, vertices, indices, visible, stats, vis64)
+//     Virtual_Geometry.add_resolve_shade_pass(g, pipelines, view, shade, instances, clusters, vertices, indices, visible, vis64, ...)
+//
+// The declarations in its module block are the interface.
+
+
+Virtual_Geometry :: module {
+    #import Math
+    #import Page_Cache
+    #import Render_Graph
+    #import Scene_GPU
+    #import Shader
+
+    V2 :: #alias Math.Vector2(f32)
+    V3 :: #alias Math.Vector3(f32)
+    V4 :: #alias Math.Vector4(f32)
+    M4 :: #alias Math.Matrix4(f32)
+
+    ////////////////////////////////
+    // Limits
+
+    // The most triangles a cluster has (the visibility buffer's 7 bits of
+    // triangle id).
+    CLUSTER_MAX_TRIANGLES :: 128
+
+    // The most vertices a cluster uses: a run of triangles over it is split.
+    CLUSTER_MAX_VERTICES :: 192
+
+    // How many clusters of a level are simplified together, as a group.
+    GROUP_TARGET_CLUSTERS :: 4
+
+    // The bits a page keeps of each of a vertex's position's and its UV's
+    // numbers, over the page's own range.
+    PAGE_QUANT_BITS :: 16
+
+    // The most vertices a page holds: its indexes are 16 bits.
+    PAGE_MAX_VERTICES :: 65536
+
+    // The most workgroups a dispatch has along an axis (Vulkan's least
+    // maxComputeWorkGroupCount): a pass's work past it goes on the next axis.
+    MAX_GROUPS_ACROSS :: 65535
+
+    ////////////////////////////////
+    // Ids
+
+    // A cluster's place in `Cluster_Dag.clusters`, and a group's in
+    // `Cluster_Dag.groups` (a page's too: a page is a group's). The GPU's
+    // structs keep them as u32s, as a shader's stage takes them.
+    Cluster_Id :: u32
+    Group_Id :: u32
+
+    ////////////////////////////////
+    // A mesh and its DAG of clusters (CPU)
+
+    // What a cluster is in the DAG: a leaf (the mesh's own triangles), a root
+    // (no coarser one above it), or neither.
+    Cluster_Flags :: enum flags u32 {
+        LEAF :: 1 << 0
+        ROOT :: 1 << 1
+    }
+
+    // A vertex of the mesh given to cluster_dag.
+    Mesh_Vertex :: struct {
+        position: V3
+        normal: V3
+        uv: V2
+    }
+
+    // A vertex as the GPU reads it, 32 bytes (std430): its position and u,
+    // its normal (of length 1) and v.
+    Gpu_Vertex :: struct {
+        pos_u: V4
+        norm_v: V4
+    }
+
+    // A cluster as the GPU reads it, 96 bytes (std430): its bounding sphere,
+    // its own group's LOD sphere and error (what it was simplified with, the
+    // same as its children's parent's) and its parent group's (what it's
+    // simplified into), so a cut takes a cluster where its own error is small
+    // enough on the screen and its parent's isn't, and its siblings agree. A
+    // root (its ROOT flag) has no parent: its parent's sphere and error are
+    // its own group's (the roots', its error the greatest of theirs), which
+    // no cut reads. Its
+    // triangles are 3 indexes each from `triangle_offset` in the index
+    // buffer, each the vertex buffer's from `vertex_offset`.
+    Gpu_Cluster :: struct {
+        bounds_center_radius: V4 // xyz = the cluster's bounding sphere's centre, w = its radius
+        self_lod_bounds: V4 // xyz, w = its own group's LOD sphere
+        parent_lod_bounds: V4 // xyz, w = its parent group's LOD sphere
+        lod_errors: V4 // x = its own error, y = its parent's (a root's, its own group's), z = its longest edge, w = its mip
+        vertex_offset: u32
+        triangle_offset: u32 // in indexes (3 a triangle)
+        triangle_count: u32
+        group_id: u32 // a Group_Id: the group it's simplified in (a root's, its own)
+        flags: Cluster_Flags
+        pad_a: u32
+        pad_b: u32
+        pad_c: u32
+    }
+
+    // A group of a level's clusters simplified together: its clusters (one
+    // run of ids), the LOD sphere holding theirs, and the error of the
+    // clusters made from it. The roots are a group of their own (`root`),
+    // simplified into nothing: its error is the greatest of theirs.
+    Cluster_Group :: struct {
+        group_id: Group_Id
+        mip_level: i32
+        cluster_start: Cluster_Id
+        cluster_count: u32
+        lod_center: V3
+        lod_radius: f32
+        error: f32
+        root: bool
+    }
+
+    // A mesh's DAG: every level's clusters, from the leaves (mip 0) to the
+    // roots, the groups between them, and the vertices and indexes the
+    // clusters' triangles use (the mesh's own vertices, as simplifying
+    // collapses edges onto vertices that are there, moving none).
+    Cluster_Dag :: struct {
+        clusters: [..] Gpu_Cluster
+        groups: [..] Cluster_Group
+        vertices: [] Gpu_Vertex
+        indices: [..] u32
+        mip_count: i32
+        source_triangle_count: i64
+        triangle_materials: [..] i32 // per-triangle material IDs parallel to indices/3 (empty unless supplied)
+        protected_vertices: [] bool // caller-protected vertex mask parallel to vertices (empty unless supplied)
+    }
+
+    // Per-level simplification diagnostics for one mip of a `Cluster_Dag`.
+    Level_Diagnostic :: struct {
+        mip_level: i32
+        cluster_count: i32
+        group_count: i32
+        triangle_count: i64
+        vertex_count: i64
+        min_error: f32
+        max_error: f32
+        max_parent_error: f32
+        border_edges: i32
+        crack_edges: i32
+        non_manifold_edges: i32
+        protected_vertices_kept: i32
+        protected_vertices_lost: i32
+        material_boundary_edges: i32
+        material_boundary_lost: i32
+    }
+
+    // Full diagnostic summary of a `Cluster_Dag`, combining `Dag_Check` with
+    // per-level error, protected-boundary, and material-discontinuity metrics.
+    Simplification_Report :: struct {
+        check: Dag_Check
+        protected_vertex_count: i32
+        material_boundary_edges_mip0: i32
+        levels: [] Level_Diagnostic
+    }
+
+    // What verify_dag_invariants found: the DAG keeps its promises where
+    // `check.passed()`, every count of what's wrong 0 and each cluster within
+    // its limits.
+    Dag_Check :: struct {
+        cluster_count: i64
+        max_cluster_triangles: u32
+        max_cluster_vertices: u32
+        empty_clusters: i32 // clusters with no triangle
+        monotonic_violations: i32 // clusters whose parent's error isn't above their own
+        sibling_mismatches: i32 // a group's clusters disagreeing on their parent
+        cut_coverage_errors: i32 // cuts that took no cluster, or the wrong ones
+        crack_edges: i32 // a level's edges with one triangle that were the mesh's with two, or the reverse
+        non_manifold_edges: i32 // a level's edges with three or more triangles the mesh's had fewer
+    }
+
+    // Whether a check found the DAG keeps every promise: it has clusters,
+    // each within CLUSTER_MAX_TRIANGLES and CLUSTER_MAX_VERTICES, and none
+    // of its counts of what's wrong is more than 0.
+    passed :: (check: Dag_Check -> bool) #pure
+
+    // The clusters of a mesh, `vertices` and `indices` (3 a triangle), in a
+    // DAG of levels: at most `max_tris_per_cluster` triangles a cluster (4 to
+    // CLUSTER_MAX_TRIANGLES), in the current arena. A triangle whose indexes
+    // repeat one draws nothing and is left out. Optional `material_ids` (one
+    // per input triangle) locks material-discontinuity edges and vertices so
+    // simplification preserves material seams; optional `protected_vertices`
+    // (one bool per vertex) locks caller-selected boundary/landmark vertices.
+    // Fails with bad_mesh, the triangle's index, where an index is past the
+    // vertices, the indexes aren't whole triangles (their count / 3),
+    // `material_ids` length disagrees with triangle count (count / 3), or
+    // `protected_vertices` length disagrees with `vertices.count` (-1).
+    cluster_dag :: (
+        vertices: [] Mesh_Vertex,
+        indices: [] u32,
+        max_tris_per_cluster: i32 = CLUSTER_MAX_TRIANGLES,
+        material_ids: [] i32 = ⟦⟧,
+        protected_vertices: [] bool = ⟦⟧,
+        -> dag: Cluster_Dag) [bad_mesh: i64]
+
+    // Checks what cluster_dag promises: clusters within their limits; each
+    // cluster's parent error above its own, and a group's clusters agreeing
+    // on their parent; cuts at a range of thresholds taking the leaves at 0,
+    // the roots at the largest, and something at each; and each level's mesh
+    // as whole as the mesh (an edge with two triangles in it has two at every
+    // level, and its border stays its border).
+    verify_dag_invariants :: (dag: Cluster_Dag -> check: Dag_Check)
+
+    // Extract all triangles of one mip level `mip` (`0 .. dag.mip_count - 1`)
+    // in the current arena (with original vertex positions/normals/UVs,
+    // triangle indices, and per-triangle material IDs when present) so callers
+    // can audit topology before and after simplification (e.g. via
+    // `Mesh.inspect`). Fails `absent` if `mip` is out of range.
+    level_mesh :: (dag: Cluster_Dag, mip: i32 -> vertices: [] Mesh_Vertex, indices: [] u32, material_ids: [] i32) [absent]
+
+    // Compute per-level simplification diagnostics for `dag`: cluster/group/
+    // triangle/vertex counts, error ranges, border cracks, non-manifold edges,
+    // caller-protected vertex retention, and material-discontinuity edge
+    // preservation across every mip level.
+    diagnose_dag :: (dag: Cluster_Dag -> report: Simplification_Report)
+
+    // Whether `report.check` passes and no mip level lost a protected vertex
+    // or material-discontinuity edge.
+    passed :: (report: Simplification_Report -> bool) #pure
+
+    // How many pixels an `error` (a distance) at the LOD sphere's nearest
+    // point is on a screen `screen_height` pixels high, with
+    // cot(fov_y / 2) = `cot_half_fov`: 0 for no error.
+    projected_error_px :: (
+        lod_center: V3,
+        lod_radius: f32,
+        error: f32,
+        camera_pos: V3,
+        screen_height: f32,
+        cot_half_fov: f32,
+        -> f32) #pure
+
+    // Whether the cut at `threshold_px` takes cluster `c` of an instance
+    // placed by `world_from_local`: its own error at most the threshold on
+    // the screen, and its parent's over it (or it's a root). Usable in a
+    // shader's stage.
+    should_render_cluster :: (
+        c: Gpu_Cluster,
+        world_from_local: M4,
+        camera_pos: V3,
+        screen_height: f32,
+        cot_half_fov: f32,
+        threshold_px: f32,
+        -> bool) #pure
+
+    // The most a transform scales a length by: its longest axis's.
+    max_scale :: (m: M4 -> f32) #pure
+
+    // Whether the cut at `threshold` (an error in the mesh's own units) takes
+    // cluster `c`: its own error at most the threshold, and its parent's more
+    // (or it's a root). The fallback's cut, and a shadow map's. Usable in a
+    // shader's stage.
+    cut_at :: (c: Gpu_Cluster, threshold: f32 -> bool) #pure
+
+    // Whether the cut for an orthographic view whose texels are
+    // `texel_world_size` across (a shadow map's page, a cascade) takes
+    // cluster `c` of an instance whose transform scales lengths by at most
+    // `scale` (max_scale): the cut at `threshold_texels` of those texels in
+    // the mesh's units (cut_at's). An orthographic view sees an error the
+    // same size wherever it is, so its cut is one error in the mesh's units,
+    // as the fallback's is. Usable in a shader's stage.
+    in_texel_cut :: (c: Gpu_Cluster, scale: f32, texel_world_size: f32, threshold_texels: f32 -> bool) #pure
+
+    ////////////////////////////////
+    // The fallback mesh (what rays meet)
+
+    // A mesh's fallback (Unreal's Nanite fallback mesh): the triangles of one
+    // cut of its DAG, coarse enough for rays to be traced against in place of
+    // its clusters (in a ray-tracing acceleration structure), made once
+    // beside the DAG. Its vertices are the mesh's own, in its own space,
+    // those the cut's triangles use (simplifying moves none), and its indexes
+    // into them are 3 a triangle; `error` is the greatest error of a cluster
+    // it took (in the mesh's units: how far simplifying may have moved its
+    // surface, 0 for the mesh's own triangles), and `threshold` the error
+    // the cut was made at, which `error` is no more than.
+    Fallback_Mesh :: struct {
+        vertices: [] V3
+        indices: [] u32
+        error: f32
+        threshold: f32
+    }
+
+    // How much of a mesh's size (the diagonal of its vertices' box) its
+    // fallback's error may be, unless given: Unreal's default, 1%.
+    FALLBACK_RELATIVE_ERROR : f32 : 0.01
+
+    // The mask for a fallback's instances in an acceleration structure: a
+    // ray whose cull mask leaves it out passes through them (a camera's ray,
+    // where the clusters are drawn already).
+    FALLBACK_RAY_MASK : u32 : 0x80
+
+    // The fallback of `dag`, in the current arena: its cut at
+    // `relative_error` times the mesh's size (each cluster whose own error is
+    // at most that and whose parent's is more, or that is a root), or, where
+    // `max_triangles` isn't 0 and that cut has more triangles, the finest
+    // coarser cut that has no more (the roots', where none has). Being a cut
+    // of the DAG, it's as whole as the mesh: no crack where clusters of two
+    // levels meet.
+    fallback_mesh :: (dag: Cluster_Dag, relative_error: f32 = FALLBACK_RELATIVE_ERROR, max_triangles: i64 = 0 -> fallback: Fallback_Mesh)
+
+    // How many triangles a fallback has.
+    fallback_triangle_count :: (fallback: Fallback_Mesh -> i64) #pure
+
+    // The fallback's triangles in the mesh's own space, in the current
+    // arena, in its order (a hit's primitive its place in the fallback): a
+    // ray mesh's (Render_Graph.create_ray_mesh's), made once, each instance
+    // of the mesh placing it by its world_from_local (frame-relative), with
+    // FALLBACK_RAY_MASK as its mask.
+    fallback_ray_mesh :: (fallback: Fallback_Mesh -> [] Shader.Ray_Triangle)
+
+    ////////////////////////////////
+    // Pages (quantized groups, for streaming to come)
+
+    // A group's clusters' vertices and triangles quantized: each vertex's
+    // position and UV in PAGE_QUANT_BITS over the page's own range, its
+    // normal octahedral in two 16-bit numbers (14 bytes a vertex), then the
+    // triangles' indexes into the page's vertices, 16 bits each. A page is
+    // its group's: `group_id` names both.
+    Quantized_Page :: struct {
+        group_id: Group_Id
+        bounds_min: V3
+        bounds_extent: V3
+        uv_min: V2
+        uv_extent: V2
+        vertex_count: u32
+        index_count: u32
+        bytes: [] u8
+    }
+
+    // The pages resident in a streaming pool's slots, and which to put out
+    // when another is wanted (Page_Cache's, keyed by group).
+    Page_Residency :: #alias Page_Cache.Page_Cache(Group_Id)
+
+    // The page of group `group_id`, its bytes in the current arena; absent
+    // where the DAG has no such group, and too_big (how many vertices it
+    // has) where its vertices are more than PAGE_MAX_VERTICES, past its 16-bit
+    // indexes (the roots' group of a big mesh can be).
+    encode_page :: (dag: Cluster_Dag, group_id: Group_Id -> page: Quantized_Page) [absent, too_big: i64]
+
+    // A page's vertices and indexes (into those vertices), in the current
+    // arena; bad_page where its bytes are fewer than its counts need.
+    decode_page :: (page: Quantized_Page -> vertices: [] Gpu_Vertex, indices: [] u32) [bad_page]
+
+    // A grid of `rows` × `cols` quads (2 triangles each), `size` across,
+    // its height a wave of `height_amp`, in the current arena: for tests and
+    // demos.
+    make_grid_mesh :: (
+        rows: i32,
+        cols: i32,
+        size: f32 = 4.0,
+        height_amp: f32 = 0.25,
+        -> vertices: [] *Mesh_Vertex, indices: [] *u32)
+
+    ////////////////////////////////
+    // The GPU's passes' buffers (std430) and parameters
+
+    // A cluster the cull took, of an instance.
+    Visible_Cluster :: struct {
+        instance_id: u32
+        cluster_id: u32
+    }
+
+    // What the cull did: the clusters it listed, small (from the visible
+    // list's start, a triangle an invocation) and big (from its end, a
+    // triangle a workgroup), and those it dropped behind the HZB and outside
+    // the frustum. The caller clears it before the cull.
+    Cull_Stats :: struct {
+        small_cluster_count: u32
+        big_cluster_count: u32
+        occluded_count: u32
+        frustum_culled_count: u32
+    }
+
+    // The cull's push constants: every instance's every cluster is a work
+    // item; the cut's threshold in pixels; clusters whose longest edge is
+    // more than `big_edge_px` pixels are big, each triangle rasterized by a
+    // workgroup; the HZB test on where `enable_hzb` isn't 0 (add_cull_pass
+    // sets the pyramid's size and levels, and `row_items`).
+    Cull_Params :: struct {
+        cluster_count: u32
+        instance_count: u32
+        error_threshold_px: f32
+        big_edge_px: f32 = 32
+        screen_width: f32
+        screen_height: f32
+        cot_half_fov: f32
+        enable_hzb: u32
+        hzb_width: u32
+        hzb_height: u32
+        hzb_levels: u32
+        row_items: u32 // the work items a row of the dispatch's workgroups holds
+    }
+
+    // The rasterizer's push constants (and the surface pass's): the screen,
+    // and the most clusters the visible list holds (its count of
+    // Visible_Clusters). Whether the depth is reversed is the view's
+    // (Scene_GPU.View_Flags.REVERSE_Z).
+    Raster_Params :: struct {
+        screen_width: u32
+        screen_height: u32
+        max_clusters: u32
+        pad: u32
+    }
+
+    // The resolve's push constants: one light and an ambient term, the
+    // surface's material and the screen.
+    Shade_Params :: struct {
+        light_dir_intensity: V4 // xyz = unit direction toward the light, w = intensity
+        light_color_ambient: V4 // xyz = linear RGB, w = ambient term
+        albedo_roughness: V4 // xyz = base albedo, w = roughness
+        screen_width: u32
+        screen_height: u32
+        metallic: f32
+        pad: u32
+    }
+
+    // The texel cut's push constants: the instances and clusters, how many
+    // views (`view_count`, each a texel width in the texel sizes' buffer),
+    // the most clusters each view's list holds, and the cut's threshold in
+    // the views' texels.
+    Texel_Cut_Params :: struct {
+        cluster_count: u32
+        instance_count: u32
+        view_count: u32
+        capacity: u32
+        threshold_texels: f32
+        row_items: u32 // set by add_texel_cut_pass
+        pad_a: u32
+        pad_b: u32
+    }
+
+    // Virtual_Geometry's compute pipelines.
+    Pipelines :: struct {
+        cull: Render_Graph.Pipeline
+        raster_arguments: Render_Graph.Pipeline
+        small_raster: Render_Graph.Pipeline
+        big_raster: Render_Graph.Pipeline
+        resolve_shade: Render_Graph.Pipeline
+        surface: Render_Graph.Pipeline
+        texel_cut: Render_Graph.Pipeline
+    }
+
+    ////////////////////////////////
+    // The GPU's passes
+
+    // The pipelines on `device`, destroyed by destroy_pipelines, or by the
+    // `with` form as its block ends (none made, where one fails).
+    create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines)
+
+    // The workgroups of `group_size` invocations a dispatch of `items` work
+    // items takes, at most MAX_GROUPS_ACROSS along x, then rows of those
+    // along y (and z), and the work items a row holds: item k is the
+    // invocation at x = k % row_items, y = k / row_items (an assert where
+    // it's more than the three axes hold).
+    dispatch_groups :: (items: i64, group_size: i64 -> groups: [3] i32, row_items: u32) #pure
+
+    // The cull: each instance's clusters the cut takes, in the frustum and
+    // (with `params.enable_hzb`) not behind `hzb`, listed in `visible_buf`
+    // (small ones from its start, big ones from its end) and counted in
+    // `stats_buf` (cleared before). The HZB test is conservative: a sphere is
+    // dropped only where the pyramid's farthest depth over its whole
+    // rectangle on the screen is nearer than its nearest. Instances × clusters
+    // is less than 2^32.
+    add_cull_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        view: Scene_GPU.View_Uniforms,
+        params: Cull_Params,
+        instances_buf: Render_Graph.Buffer_Handle,
+        clusters_buf: Render_Graph.Buffer_Handle,
+        hzb: Scene_GPU.Hzb_Pyramid,
+        visible_buf: Render_Graph.Buffer_Handle,
+        stats_buf: Render_Graph.Buffer_Handle,
+        -> Render_Graph.Pass_Handle)
+
+    // The rasterizer, in software: the clusters the cull listed in
+    // `visible_buf` (dispatched indirectly, by the counts in `stats_buf`, at
+    // most `params.max_clusters` in all), a small cluster's triangles an
+    // invocation each and a big one's a workgroup each, each triangle
+    // clipped at the view's near plane and its pixels written to `vis_buf64`
+    // (a u64 a pixel, cleared to 0 before) by atomic max of its depth (the
+    // nearest the greatest) and its id. Gives the last of its passes.
+    add_raster_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        view: Scene_GPU.View_Uniforms,
+        params: Raster_Params,
+        instances_buf: Render_Graph.Buffer_Handle,
+        clusters_buf: Render_Graph.Buffer_Handle,
+        vertices_buf: Render_Graph.Buffer_Handle,
+        indices_buf: Render_Graph.Buffer_Handle,
+        visible_buf: Render_Graph.Buffer_Handle,
+        stats_buf: Render_Graph.Buffer_Handle,
+        vis_buf64: Render_Graph.Buffer_Handle,
+        -> Render_Graph.Pass_Handle)
+
+    // The resolve: each pixel of `vis_buf64` written to Scene_GPU's
+    // visibility buffer (`out_vis_lo`, `out_vis_hi`), its depth (the
+    // projection's; the far plane's where nothing was drawn, which
+    // `out_vis_hi` says too: 0 where the view's depth is reversed, else 1)
+    // and its colour, the surface's normal interpolated perspective-correctly
+    // and shaded by Materials' Substrate slab.
+    add_resolve_shade_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        view: Scene_GPU.View_Uniforms,
+        params: Shade_Params,
+        instances_buf: Render_Graph.Buffer_Handle,
+        clusters_buf: Render_Graph.Buffer_Handle,
+        vertices_buf: Render_Graph.Buffer_Handle,
+        indices_buf: Render_Graph.Buffer_Handle,
+        visible_buf: Render_Graph.Buffer_Handle,
+        vis_buf64: Render_Graph.Buffer_Handle,
+        out_vis_lo: Render_Graph.Texture_Handle,
+        out_vis_hi: Render_Graph.Texture_Handle,
+        out_depth: Render_Graph.Texture_Handle,
+        out_color: Render_Graph.Texture_Handle,
+        width: i32,
+        height: i32,
+        -> Render_Graph.Pass_Handle)
+
+    // Each pixel's surface of `vis_buf64` (the raster's, on its screen,
+    // `params`'), found as the resolve finds it: its place (`out_place`,
+    // RGBA32F: xyz frame-relative, w its linear depth along the view's axis,
+    // all 0 where nothing was drawn), its normal (`out_normal`, RGBA32F: xyz
+    // of length 1) and its motion (`out_motion`, RGBA32F: xy Temporal's
+    // motion vector, its module's comment's, from where the same point of
+    // its triangle was last frame, by its instance's
+    // `Scene_GPU.Gpu_Instance.prev_world_from_local`, on the view's last
+    // screen, `Scene_GPU.View_Uniforms.prev_clip_from_world`; z 0; w its
+    // linear depth last frame less now, Temporal's). What a G-buffer has of
+    // the clusters, for passes that read surfaces (a renderer's lighting, a
+    // GI's probes and screen trace, an upscaler's history).
+    add_surface_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        view: Scene_GPU.View_Uniforms,
+        params: Raster_Params,
+        instances_buf: Render_Graph.Buffer_Handle,
+        clusters_buf: Render_Graph.Buffer_Handle,
+        vertices_buf: Render_Graph.Buffer_Handle,
+        indices_buf: Render_Graph.Buffer_Handle,
+        visible_buf: Render_Graph.Buffer_Handle,
+        vis_buf64: Render_Graph.Buffer_Handle,
+        out_place: Render_Graph.Texture_Handle,
+        out_normal: Render_Graph.Texture_Handle,
+        out_motion: Render_Graph.Texture_Handle,
+        -> Render_Graph.Pass_Handle)
+
+    // The texel cut of each of `params.view_count` orthographic views (a
+    // shadow map's levels or cascades), each a texel `texel_sizes_buf`'s f32
+    // across: of each instance that casts shadows
+    // (Scene_GPU.Instance_Flags.CAST_SHADOW), the clusters in_texel_cut takes
+    // at `params.threshold_texels`, listed in `lists_buf` (view v's from
+    // v × `params.capacity`, at most that many) and counted in `counts_buf`
+    // (a u32 a view, cleared to 0 before; a count past the capacity says the
+    // list lost some). So a pass that draws a view's texels reads its list
+    // once for them all, rather than cutting every cluster at every texel.
+    add_texel_cut_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        params: Texel_Cut_Params,
+        instances_buf: Render_Graph.Buffer_Handle,
+        clusters_buf: Render_Graph.Buffer_Handle,
+        texel_sizes_buf: Render_Graph.Buffer_Handle,
+        lists_buf: Render_Graph.Buffer_Handle,
+        counts_buf: Render_Graph.Buffer_Handle,
+        -> Render_Graph.Pass_Handle)
+}
+
+
+#import Array
+#import Bytes
+#import Materials
+#import Virtual_Shadows
+
+#include "dag.rain"
+#include "passes.rain"

@@ -1,0 +1,527 @@
+// Denoise: light gathered by a few rays a pixel, the noise taken out of it.
+// Each pixel's is averaged with what its surface had in the frames before,
+// found where the motion vectors say it was, then spread over its neighbours
+// on the same surface, as far as it's still uncertain and no further (an
+// à-trous filter guided by the variance, as SVGF's: Schied et al. 2017), so
+// the edges of things and of light that's settled stay sharp.
+//
+// It takes light, not colour: what falls on a surface with its albedo left
+// out, so a texture's detail is never blurred, and multiplied in after. Two
+// images at once: the diffuse light, and what a surface mirrors, which is
+// reused less the smoother the surface is, as a mirror's image isn't where its
+// surface was.
+//
+//     if Denoise.fit_history(history, device, width, height) is os_error { }
+//     before := history.images_before()      // bound as the graph's imports
+//     after := history.images_after()
+//     out := graph.add_passes(pipelines, settings, frame, inputs)
+//     ... light := albedo × out.diffuse + out.mirrored × the surface's f0 ...
+//     history.turn()                         // once the graph's run
+//
+// Renderer_3D does so for its traced sky light (GI: .SKY_TRACED).
+//
+// The declarations in its module block are the interface.
+
+
+Denoise :: module {
+    #import Math
+    #import Render_Graph
+    #import Shader
+
+    // How many frames a pixel's light is averaged over at most (1: none
+    // before this one; more is smoother, and slower to follow light that
+    // changes), and how many times it's spread over its neighbours, each time
+    // twice as far (0 for none, MAX_PASSES at most: 4 reaches 15 pixels).
+    Settings :: struct {
+        frames: i32 = 24
+        passes: i32 = 4
+    }
+
+    MAX_PASSES :: 6
+
+    // A frame: the images' size, the height of the view at a distance of 1
+    // (2 × the tangent of half its angle), the camera's place, as the
+    // surfaces' are measured, and whether the history is let go (a cut).
+    Frame :: struct {
+        width: i32
+        height: i32
+        view_height: f32
+        camera: Math.Vector3(f32)
+        reset: bool = false
+    }
+
+    // What's kept from frame to frame, an image a pixel each: its diffuse light
+    // and how many frames it's of; what it mirrors, and the root of the mean of
+    // its diffuse light's luminance squared (a night's is too dim for a half
+    // float to hold squared); its normal and its linear depth.
+    Images :: enum { DIFFUSE; MIRRORED; SURFACE }
+
+    // Two sets of them, the frame before's and this one's, each the other in
+    // turn.
+    History :: struct {
+        sets: [2] [Images] Render_Graph.External_Texture
+        width: i32
+        height: i32
+        newest: i32 // the set the last frame wrote
+        filled: bool // whether one has
+    }
+
+    // The history made for images of this size, where it isn't already (what it
+    // held is let go then).
+    fit_history :: (history: *History, device: *Render_Graph.Device, width: i32, height: i32) [os_error: Render_Graph.Graph_Error]
+
+    // What the history holds given back.
+    destroy_history :: (history: *History, device: *Render_Graph.Device)
+
+    // The set the last frame wrote, and the one this frame writes.
+    images_before :: (history: History -> [Images] Render_Graph.External_Texture) #pure
+    images_after :: (history: History -> [Images] Render_Graph.External_Texture) #pure
+
+    // What format an image of the history is: half floats for light, whole
+    // ones for a surface, whose depth needs them. The outputs' is the light's.
+    image_format :: (image: Images -> Shader.Texel_Format) #pure
+
+    // This frame's set is the last's from now: once its graph's been submitted.
+    turn :: (history: *History) #pure
+
+    // The passes' pipelines, made once for the graph's backend.
+    Pipelines :: struct {
+        gather: Render_Graph.Pipeline
+        spread: Render_Graph.Pipeline
+    }
+
+    create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines)
+
+    // What the passes read, each an image of a texel a pixel: the light as the
+    // rays found it (xyz), diffuse and mirrored; the surfaces' normals (xyz)
+    // and roughness (w); their places (xyz) and linear depths (w, 0 where
+    // there's none); the motion vectors, Temporal's (⟨⟩ where there are none:
+    // then nothing's kept from frame to frame); and the history's two sets, as
+    // the graph imported them.
+    Inputs :: struct {
+        diffuse: Render_Graph.Texture_Handle
+        mirrored: Render_Graph.Texture_Handle
+        normal_rough: Render_Graph.Texture_Handle
+        place: Render_Graph.Texture_Handle
+        motion: Render_Graph.Buffer_Handle
+        before: [Images] Render_Graph.Texture_Handle
+        after: [Images] Render_Graph.Texture_Handle
+    }
+
+    // The light with its noise out (xyz), as the inputs' is.
+    Outputs :: struct {
+        diffuse: Render_Graph.Texture_Handle
+        mirrored: Render_Graph.Texture_Handle
+    }
+
+    // The passes added to the graph: one that averages over the frames, and
+    // each that spreads. `fresh` says the history holds nothing yet
+    // (`!history.filled`).
+    add_passes :: (graph: *Render_Graph.Graph, pipelines: Pipelines, settings: Settings, frame: Frame, inputs: Inputs, fresh: bool -> Outputs)
+}
+
+
+V2 :: #alias Math.Vector2(f32)
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+I2 :: #alias Math.Vector2(i32)
+
+////////////////////////////////
+// The history
+
+fit_history :: (history: *History, device: *Render_Graph.Device, width: i32, height: i32) [os_error: Render_Graph.Graph_Error] {
+    if history.width == width and history.height == height
+        return
+
+    destroy_history(history, device)
+    history.width = width
+    history.height = height
+    for *set: history.sets {
+        for *image, name: set {
+            if made := Render_Graph.create_texture(device, ⟨name: "denoise_history", format: image_format(name), width: width, height: height⟩) is os_error {
+                destroy_history(history, device)
+                fail: os_error
+            }
+
+            image = made
+        }
+    }
+}
+
+destroy_history :: (history: *History, device: *Render_Graph.Device) {
+    for *set: history.sets {
+        for *image: set {
+            if image.width > 0 then Render_Graph.destroy_texture(device, image)
+        }
+    }
+
+    history = ⟨⟩
+}
+
+images_before :: (history: History -> [Images] Render_Graph.External_Texture) #pure { return history.sets[history.newest] }
+images_after :: (history: History -> [Images] Render_Graph.External_Texture) #pure { return history.sets[1 - history.newest] }
+
+image_format :: (image: Images -> Shader.Texel_Format) #pure {
+    return if image is {
+        case .DIFFUSE, .MIRRORED: .RGBA16F
+        case .SURFACE: .RGBA32F
+    }
+}
+
+// The most light half floats are given (they hold 65504).
+MOST_LIGHT : f32 : 60000
+
+turn :: (history: *History) #pure {
+    history.newest = 1 - history.newest
+    history.filled = true
+}
+
+////////////////////////////////
+// Over the frames
+
+Gather_Params :: struct {
+    width: u32
+    height: u32
+    frames: f32
+    has_history: u32
+    camera: V4 // w = how much of a surface a pixel covers, across, at a distance of 1
+}
+
+luma :: (light: V3 -> f32) #pure {
+    return Math.dot(light, V3⟨0.2126, 0.7152, 0.0722⟩)
+}
+
+// How far apart in depth two pixels of one surface may be: what its slope
+// makes of a pixel's width, and a little for the depths' own rounding.
+depth_tolerance :: (normal: V3, toward_eye: V3, depth: f32, pixel: f32 -> f32) #pure {
+    facing := Math.max(Math.abs(Math.dot(normal, toward_eye)), 0.05)
+    slope := Math.sqrt(1 - Math.min(facing * facing, 1)) / facing
+
+    return depth * (pixel * (1 + slope * 2) + 0.0005)
+}
+
+gather_kernel :: (
+    p: Shader.Uniforms(Gather_Params),
+    diffuse: Shader.Texture_2D(f32),
+    mirrored: Shader.Texture_2D(f32),
+    normals: Shader.Texture_2D(f32),
+    places: Shader.Texture_2D(f32),
+    motion: Shader.Storage(V4),
+    old_diffuse: Shader.Texture_2D(f32),
+    old_mirrored: Shader.Texture_2D(f32),
+    old_surface: Shader.Texture_2D(f32),
+    out_diffuse: *Shader.Image_2D(.RGBA16F),
+    out_mirrored: *Shader.Image_2D(.RGBA16F),
+    out_surface: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    coord := I2⟨i32'gid.x, i32'gid.y⟩
+    at := Shader.load(places, coord, 0)
+    if at.w <= 0 {
+        Shader.store(out_diffuse, coord, ⟨0, 0, 0, 0⟩)
+        Shader.store(out_mirrored, coord, ⟨0, 0, 0, 0⟩)
+        Shader.store(out_surface, coord, ⟨0, 0, 0, 0⟩)
+
+        return
+    }
+
+    surface := Shader.load(normals, coord, 0)
+    light := Math.min(Shader.load(diffuse, coord, 0).xyz, V3⟨MOST_LIGHT, MOST_LIGHT, MOST_LIGHT⟩)
+    glint := Math.min(Shader.load(mirrored, coord, 0).xyz, V3⟨MOST_LIGHT, MOST_LIGHT, MOST_LIGHT⟩)
+    brightness := luma(light)
+
+    // What the surface had last frame: of the four pixels about where it was,
+    // those that were it.
+    *was := V4⟨0, 0, 0, 0⟩
+    *was_glint := V4⟨0, 0, 0, 0⟩
+    *found := f32'0
+    if p.has_history != 0 {
+        moved := motion[i32'(gid.y * p.width + gid.x)]
+        old := V2⟨f32'gid.x + moved.x * f32'p.width, f32'gid.y + moved.y * f32'p.height⟩
+        was_depth := at.w + moved.w
+        toward_eye := Math.normalize(p.camera.xyz - at.xyz)
+        tolerance := depth_tolerance(surface.xyz, toward_eye, at.w, p.camera.w)
+        base := Math.floor(old)
+        part := old - base
+        for y: i32'0 < 2 {
+            for x: i32'0 < 2 {
+                tap := I2⟨i32'base.x + x, i32'base.y + y⟩
+                if tap.x >= 0 and tap.y >= 0 and tap.x < i32'p.width and tap.y < i32'p.height {
+                    old_at := Shader.load(old_surface, tap, 0)
+                    if old_at.w > 0 and Math.abs(old_at.w - was_depth) < tolerance and Math.dot(old_at.xyz, surface.xyz) > 0.9 {
+                        across := if x == 0 then 1 - part.x else part.x
+                        down := if y == 0 then 1 - part.y else part.y
+                        weight := across * down
+                        was += Shader.load(old_diffuse, tap, 0) * weight
+                        was_glint += Shader.load(old_mirrored, tap, 0) * weight
+                        found += weight
+                    }
+                }
+            }
+        }
+    }
+
+    *frames := f32'1
+    *mean := light
+    *mean_glint := glint
+    *squares := brightness * brightness
+    if found > 0.01 {
+        was /= found
+        was_glint /= found
+        frames = Math.min(Math.floor(was.w + 0.5) + 1, p.frames)
+        share := 1 / Math.max(frames, 1)
+        mean = Math.mix(was.xyz, light, share)
+        squares = Math.mix(was_glint.w * was_glint.w, squares, share)
+
+        // (a mirror's image slides over its surface: the smoother it is, the
+        // more of it is this frame's alone)
+        glint_share := Math.max(share, 1 - Math.smoothstep(0, 0.35, surface.w))
+        mean_glint = Math.mix(was_glint.xyz, glint, glint_share)
+    }
+
+    Shader.store(out_diffuse, coord, ⟨mean, frames⟩)
+    Shader.store(out_mirrored, coord, ⟨mean_glint, Math.sqrt(squares)⟩)
+    Shader.store(out_surface, coord, ⟨surface.xyz, at.w⟩)
+}
+
+
+Gather :: shader {
+    compute: gather_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+GATHER :: Gather(Render_Graph.TARGET)
+
+////////////////////////////////
+// Over the neighbours
+
+Spread_Params :: struct {
+    width: u32
+    height: u32
+    step: i32
+    first: u32 // not 0: the light's w is its frames, and what's mirrored's its root mean square
+    pixel: f32
+    pad_a: u32
+    pad_b: u32
+    pad_c: u32
+}
+
+// How uncertain a pixel's mean light still is (its luminance's variance): what
+// its samples' is, over how many there are.
+variance_of :: (light: V4, glint: V4 -> f32) #pure {
+    mean := luma(light.xyz)
+    return Math.max(glint.w * glint.w - mean * mean, 0) / Math.max(light.w, 1)
+}
+
+// Fewer frames than this can agree by chance: how uncertain they are is what
+// the light about them says.
+FEW_FRAMES : f32 : 4
+
+// The same for a pixel of few frames: how its surface's light varies within 2
+// pixels of it.
+variance_about :: (
+    coord: I2,
+    size: I2,
+    surface: V4,
+    at: V4,
+    apart: f32,
+    diffuse: Shader.Texture_2D(f32),
+    normals: Shader.Texture_2D(f32),
+    places: Shader.Texture_2D(f32),
+    -> f32) {
+    *sum := f32'0
+    *squares := f32'0
+    *count := f32'0
+    for y: i32'-2 <= 2 {
+        for x: i32'-2 <= 2 {
+            tap := I2⟨coord.x + x, coord.y + y⟩
+            if tap.x >= 0 and tap.y >= 0 and tap.x < size.x and tap.y < size.y {
+                there := Shader.load(places, tap, 0)
+                other := Shader.load(normals, tap, 0)
+                if there.w > 0 and Math.dot(surface.xyz, other.xyz) > 0.9 and Math.abs(Math.dot(surface.xyz, there.xyz - at.xyz)) < apart * 2 {
+                    brightness := luma(Shader.load(diffuse, tap, 0).xyz)
+                    sum += brightness
+                    squares += brightness * brightness
+                    count += 1
+                }
+            }
+        }
+    }
+
+    mean := sum / Math.max(count, 1)
+
+    return Math.max(squares / Math.max(count, 1) - mean * mean, 0)
+}
+
+spread_kernel :: (
+    p: Shader.Push_Constants(Spread_Params),
+    diffuse: Shader.Texture_2D(f32),
+    mirrored: Shader.Texture_2D(f32),
+    normals: Shader.Texture_2D(f32),
+    places: Shader.Texture_2D(f32),
+    out_diffuse: *Shader.Image_2D(.RGBA16F),
+    out_mirrored: *Shader.Image_2D(.RGBA16F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    coord := I2⟨i32'gid.x, i32'gid.y⟩
+    at := Shader.load(places, coord, 0)
+    if at.w <= 0 {
+        Shader.store(out_diffuse, coord, ⟨0, 0, 0, 0⟩)
+        Shader.store(out_mirrored, coord, ⟨0, 0, 0, 0⟩)
+
+        return
+    }
+
+    surface := Shader.load(normals, coord, 0)
+    light := Shader.load(diffuse, coord, 0)
+    glint := Shader.load(mirrored, coord, 0)
+    apart := at.w * p.pixel * 1.5
+    *variance := light.w * light.w
+    *about := f32'0
+    if p.first != 0 {
+        variance = variance_of(light, glint)
+        if light.w < FEW_FRAMES {
+            about = variance_about(coord, ⟨i32'p.width, i32'p.height⟩, surface, at, apart, diffuse, normals, places)
+            variance = Math.max(variance, about)
+        }
+    }
+
+    brightness := luma(light.xyz)
+    differs := 4 * Math.sqrt(Math.max(variance, 0)) + 0.000001
+    reach := 1 + 40 * surface.w * surface.w
+    *sum := V3⟨0, 0, 0⟩
+    *sum_glint := V3⟨0, 0, 0⟩
+    *weights := f32'0
+    *weights_glint := f32'0
+    *varies := f32'0
+    for y: i32'-1 <= 1 {
+        for x: i32'-1 <= 1 {
+            tap := I2⟨coord.x + x * p.step, coord.y + y * p.step⟩
+            if tap.x >= 0 and tap.y >= 0 and tap.x < i32'p.width and tap.y < i32'p.height {
+                there := Shader.load(places, tap, 0)
+                if there.w > 0 {
+                    across := if x == 0 then f32'0.5 else 0.25
+                    down := if y == 0 then f32'0.5 else 0.25
+                    other := Shader.load(normals, tap, 0)
+                    alike := Math.max(Math.dot(surface.xyz, other.xyz), 0)
+                    off_plane := Math.abs(Math.dot(surface.xyz, there.xyz - at.xyz))
+                    same := across * down * Math.pow(alike, 32) * Math.exp(-off_plane / apart)
+
+                    tap_light := Shader.load(diffuse, tap, 0)
+                    tap_glint := Shader.load(mirrored, tap, 0)
+                    *tap_variance := tap_light.w * tap_light.w
+                    if p.first != 0 then tap_variance = Math.max(variance_of(tap_light, tap_glint), about)
+
+                    weight := same * Math.exp(-Math.abs(luma(tap_light.xyz) - brightness) / differs)
+                    sum += tap_light.xyz * weight
+                    varies += tap_variance * weight * weight
+                    weights += weight
+
+                    away := Math.sqrt(f32'(x * x + y * y)) * f32'p.step
+                    weight_glint := same * Math.exp(-away / reach - Math.abs(surface.w - other.w) * 8)
+                    sum_glint += tap_glint.xyz * weight_glint
+                    weights_glint += weight_glint
+                }
+            }
+        }
+    }
+
+    // (its variance's root, as a half float holds a dim light's so)
+    Shader.store(out_diffuse, coord, ⟨sum / weights, Math.sqrt(varies) / weights⟩)
+    Shader.store(out_mirrored, coord, ⟨sum_glint / weights_glint, 0⟩)
+}
+
+
+Spread :: shader {
+    compute: spread_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+SPREAD :: Spread(Render_Graph.TARGET)
+
+////////////////////////////////
+// The passes
+
+create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    pipelines = ⟨⟩
+    if gather := Render_Graph.create_compute_pipeline(device, GATHER.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.gather = gather
+    if spread := Render_Graph.create_compute_pipeline(device, SPREAD.code) is compile_error {
+        Render_Graph.destroy_pipeline(device, pipelines.gather)
+        fail: compile_error
+    }
+    else if os_error {
+        Render_Graph.destroy_pipeline(device, pipelines.gather)
+        fail: os_error
+    }
+
+    pipelines.spread = spread
+}
+
+destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines) {
+    Render_Graph.destroy_pipeline(device, pipelines.gather)
+    Render_Graph.destroy_pipeline(device, pipelines.spread)
+}
+
+add_passes :: (graph: *Render_Graph.Graph, pipelines: Pipelines, settings: Settings, frame: Frame, inputs: Inputs, fresh: bool -> Outputs) {
+    groups := [3] i32⟦(frame.width + 7) / 8, (frame.height + 7) / 8, 1⟧
+    pixel := frame.view_height / f32'frame.height
+    has_motion := inputs.motion != ⟨⟩
+
+    // (with no motion vectors a buffer of nothing stands in, never read)
+    *motion := inputs.motion
+    if !has_motion then motion = graph.create_buffer(⟨name: "denoise_no_motion", bytes: 16⟩)
+
+    b := GATHER.bindings
+    gather := graph.add_pass("denoise_gather", .COMPUTE)
+    graph.set_uniforms(gather, b.p, Gather_Params⟨
+        width: u32'frame.width,
+        height: u32'frame.height,
+        frames: f32'Math.max(settings.frames, 1),
+        has_history: if has_motion and !fresh and !frame.reset and settings.frames > 1 then 1 else 0,
+        camera: ⟨frame.camera, pixel⟩,
+    ⟩)
+    graph.read_texture(gather, inputs.diffuse, b.diffuse)
+    graph.read_texture(gather, inputs.mirrored, b.mirrored)
+    graph.read_texture(gather, inputs.normal_rough, b.normals)
+    graph.read_texture(gather, inputs.place, b.places)
+    graph.read_buffer(gather, motion, b.motion)
+    graph.read_texture(gather, inputs.before[.DIFFUSE], b.old_diffuse)
+    graph.read_texture(gather, inputs.before[.MIRRORED], b.old_mirrored)
+    graph.read_texture(gather, inputs.before[.SURFACE], b.old_surface)
+    graph.write_texture(gather, inputs.after[.DIFFUSE], b.out_diffuse)
+    graph.write_texture(gather, inputs.after[.MIRRORED], b.out_mirrored)
+    graph.write_texture(gather, inputs.after[.SURFACE], b.out_surface)
+    graph.set_compute(gather, pipelines.gather, groups)
+
+    *out := Outputs⟨inputs.after[.DIFFUSE], inputs.after[.MIRRORED]⟩
+    s := SPREAD.bindings
+    for i: 0 < Math.clamp(i64'settings.passes, 0, MAX_PASSES) {
+        next := Outputs⟨
+            graph.create_texture(⟨name: "denoised_diffuse", format: image_format(.DIFFUSE), width: frame.width, height: frame.height⟩),
+            graph.create_texture(⟨name: "denoised_mirrored", format: image_format(.MIRRORED), width: frame.width, height: frame.height⟩),
+        ⟩
+        spread := graph.add_pass("denoise_spread", .COMPUTE)
+        graph.set_push_constants(spread, s.p, Spread_Params⟨width: u32'frame.width, height: u32'frame.height, step: i32'(i64'1 << i), first: if i == 0 then 1 else 0, pixel: pixel⟩)
+        graph.read_texture(spread, out.diffuse, s.diffuse)
+        graph.read_texture(spread, out.mirrored, s.mirrored)
+        graph.read_texture(spread, inputs.normal_rough, s.normals)
+        graph.read_texture(spread, inputs.place, s.places)
+        graph.write_texture(spread, next.diffuse, s.out_diffuse)
+        graph.write_texture(spread, next.mirrored, s.out_mirrored)
+        graph.set_compute(spread, pipelines.spread, groups)
+        out = next
+    }
+
+    return out
+}

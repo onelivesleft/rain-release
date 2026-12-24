@@ -1,0 +1,470 @@
+// Linux's and Android's requests (Windows' are WinHTTP's, macOS's
+// NSURLSession's): HTTP/1.1 written here, over Tls's sessions for https and
+// Network's connections for http, redirects followed (to 10), a chunked
+// body read as it comes. A failure that isn't the system's own (an errno,
+// positive) is NSURLErrorDomain's code for it, negative, as macOS's are.
+
+URL_TIMED_OUT : System_Error : -1001
+URL_CANNOT_FIND_HOST : System_Error : -1003
+URL_CONNECTION_LOST : System_Error : -1005
+URL_TOO_MANY_REDIRECTS : System_Error : -1007
+URL_BAD_SERVER_RESPONSE : System_Error : -1011
+URL_SECURE_CONNECTION_FAILED : System_Error : -1200
+URL_CERTIFICATE_UNTRUSTED : System_Error : -1202
+
+// The most a response's status line and headers may be.
+MAX_HEAD :: 64 * 1024
+
+// A way to the server: a TLS session, or a connection as it is, and what's
+// come on it and not been taken yet (from `start` to `end`).
+Stream :: struct {
+    secure: bool
+    session: Tls.Session
+    connection: Network.Connection
+    open: bool
+    input: [PIECE_SIZE] u8
+    start: i64
+    end: i64
+}
+
+PIECE_SIZE :: 16384
+
+// What a response's status line and headers say.
+Head :: struct {
+    status: i32
+    length: i64 = -1 // Content-Length's (-1: none)
+    chunked: bool // Transfer-Encoding: chunked
+    location: string // where a redirect goes
+}
+
+// How long a server's given to connect, or to say anything more, in
+// milliseconds: NSURLSession's minute.
+TIMEOUT :: 60_000
+
+// The system's error, as Http's os_error.
+system_error :: (e: Network.System_Error -> System_Error) {
+    if Network.is_timeout(e) then return URL_TIMED_OUT
+
+    return System_Error'i32'e
+}
+
+// A URL's host as it's connected to: an IPv6 address without its brackets.
+bare_host :: (host: string -> string) #pure {
+    return if host.starts_with("[") and host.ends_with("]") then host[1:# - 1] else host
+}
+
+open_stream :: (stream: *Stream, parts: Url) [os_error: System_Error] {
+    stream.secure = parts.secure
+    stream.start = 0
+    stream.end = 0
+    if parts.secure {
+        if session := Tls.connect(bare_host(parts.host), parts.port, timeout: TIMEOUT) is absent { fail: os_error = URL_CANNOT_FIND_HOST }
+        else if untrusted { fail: os_error = URL_CERTIFICATE_UNTRUSTED }
+        else if unsupported or protocol_error { fail: os_error = URL_SECURE_CONNECTION_FAILED }
+        else if os_error { fail: os_error = system_error(os_error) }
+
+        stream.session = session
+    }
+    else {
+        if connection := Network.connect(bare_host(parts.host), parts.port, TIMEOUT) is absent { fail: os_error = URL_CANNOT_FIND_HOST }
+        else if unsupported { fail: os_error = URL_SECURE_CONNECTION_FAILED }
+        else if os_error { fail: os_error = system_error(os_error) }
+
+        stream.connection = connection
+    }
+
+    stream.open = true
+}
+
+close_stream :: (stream: *Stream) {
+    if !stream.open then return
+
+    if stream.secure {
+        Tls.close(stream.session)
+    }
+    else {
+        Network.close(stream.connection)
+    }
+
+    stream.open = false
+}
+
+send_bytes :: (stream: *Stream, bytes: [] u8) [os_error: System_Error] {
+    if stream.secure {
+        if Tls.send(stream.session, bytes) is os_error
+            fail: os_error = system_error(os_error)
+    }
+    else {
+        if Network.send(stream.connection, bytes) is os_error
+            fail: os_error = system_error(os_error)
+    }
+}
+
+// More received into the input (what's not taken moved to its start
+// first). It fails with `ended` where nothing more will come.
+more :: (stream: *Stream) [ended, os_error: System_Error] {
+    if stream.start > 0 {
+        kept := stream.end - stream.start
+        for i: 0 < kept { stream.input[i] = stream.input[stream.start + i] }
+        stream.start = 0
+        stream.end = kept
+    }
+
+    if stream.end == stream.input.count then fail: os_error = URL_BAD_SERVER_RESPONSE
+
+    room := stream.input[stream.end:]
+    if stream.secure {
+        if n := Tls.receive(stream.session, room) is ended { fail: ended }
+        else if protocol_error { fail: os_error = URL_SECURE_CONNECTION_FAILED }
+        else if os_error { fail: os_error = system_error(os_error) }
+
+        stream.end += n
+    }
+    else {
+        if plain := Network.receive(stream.connection, room) is ended { fail: ended }
+        else if os_error { fail: os_error = system_error(os_error) }
+
+        stream.end += plain
+    }
+}
+
+// The next line (to its LF, without its CR LF), in the current arena.
+take_line :: (stream: *Stream -> line: string) [os_error: System_Error] {
+    line = ""
+    loop {
+        for i: stream.start < stream.end {
+            if stream.input[i] == "\n" {
+                *end := i
+                if end > stream.start and stream.input[end - 1] == "\r" then end -= 1
+                line = String.copy(string'stream.input[stream.start:end])
+                stream.start = i + 1
+
+                return
+            }
+        }
+
+        if more(stream) is {
+            case ended: fail: os_error = URL_CONNECTION_LOST
+            case os_error: fail: os_error
+        }
+    }
+}
+
+// Up to `out.count` bytes that have come (waiting for some): how many, 0
+// where the connection's ended.
+take_bytes :: (stream: *Stream, out: [] *u8 -> count: i64) [os_error: System_Error] {
+    count = 0
+    if stream.end == stream.start {
+        if more(stream) is {
+            case ended: return
+            case os_error: fail: os_error
+        }
+    }
+
+    *n := stream.end - stream.start
+    if n > out.count then n = out.count
+    for i: 0 < n { out[i] = stream.input[stream.start + i] }
+    stream.start += n
+    count = n
+}
+
+// The request's text but what it sends: its method, its Host, the agent, the
+// `headers` (`elsewhere`, redirected to another server, without the private
+// ones), and Connection: close (one request a connection), in the current
+// arena.
+request_text :: (method: string, parts: Url, headers: [] string, content_size: i64, agent: string, elsewhere: bool -> string) {
+    *b: String.Builder
+    default_port: u16 = if parts.secure then 443 else 80
+    host := if parts.port == default_port then parts.host else "«parts.host»:«parts.port»"
+    b.add("«method» «parts.path» HTTP/1.1\r\nHost: «host»\r\nUser-Agent: «agent»\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+    if method != "GET" then b.add("Content-Length: «content_size»\r\n")
+    for line: headers {
+        if elsewhere and is_private(line)
+            continue
+
+        b.add(line, "\r\n")
+    }
+
+    b.add("\r\n")
+
+    return b.build_and_reset()
+}
+
+// A response's status line and headers (after any 1xx's).
+read_head :: (stream: *Stream -> head: Head) [os_error: System_Error] {
+    head = ⟨⟩
+    *read := 0
+    loop {
+        if status_line := `scratch take_line(stream) is os_error
+            fail: os_error
+
+        read += status_line.count
+        if !String.starts_with(status_line, "HTTP/1.") or status_line.count < 12
+            fail: os_error = URL_BAD_SERVER_RESPONSE
+
+        *code: i32 = 0
+        for c: [] u8'status_line[9:12] {
+            if c < "0" or c > "9"
+                fail: os_error = URL_BAD_SERVER_RESPONSE
+
+            code = code * 10 + i32'(c - "0")
+        }
+
+        head = ⟨status: code⟩
+        loop fields: {
+            *field := ""
+            if got := take_line(stream) is os_error { fail: os_error }
+            else { field = got }
+            read += field.count
+            if read > MAX_HEAD then fail: os_error = URL_BAD_SERVER_RESPONSE
+
+            if field.count == 0 then break fields
+
+            if colon := String.first_index(field, ":") is absent
+                continue fields
+
+            name := field[:colon]
+            value := String.trim(field[colon + 1:])
+            if String.equals(name, "Content-Length", .IGNORING_CASE) {
+                if n := String.to_i64(value) is not invalid or too_big then head.length = n
+            }
+            else if String.equals(name, "Transfer-Encoding", .IGNORING_CASE) {
+                head.chunked = String.contains(value, "chunked", .IGNORING_CASE)
+            }
+            else if String.equals(name, "Location", .IGNORING_CASE) {
+                head.location = value
+            }
+        }
+
+        // (100 Continue and the like come before the response itself)
+        if code >= 200 or code == 101
+            return
+    }
+}
+
+// The request sent, redirects followed: the stream left open on the last
+// response's body, and its head.
+exchange :: (method: string, url: string, headers: [] string, content: [] u8, agent: string, stream: *Stream -> head: Head) [bad_url, os_error: System_Error] {
+    // (what it works with in scratch: an arena of its own would reserve
+    // address space, of which a program a host runs (a CGI's) may have
+    // little)
+    with scratch.rewind()
+
+    head = ⟨⟩
+    if *way := `scratch begin_way(method, url, content) is bad_url
+        fail: bad_url
+
+    loop {
+        if open_stream(stream, way.parts) is os_error
+            fail: os_error
+
+        // (a server that won't take all of it may answer, why, and close:
+        // its answer's read, where there's one)
+        request := `scratch request_text(way.method, way.parts, headers, way.content.count, agent, way.elsewhere)
+        *unsent: System_Error = 0
+        if send_bytes(stream, [] u8'request) is os_error then unsent = os_error
+        if unsent == 0 and way.content.count > 0 {
+            if send_bytes(stream, way.content) is os_error then unsent = os_error
+        }
+
+        if got_head := `scratch read_head(stream) is os_error {
+            close_stream(stream)
+            fail: os_error = if unsent != 0 then unsent else os_error
+        }
+
+        // (its Location is scratch's: the head given back is without it)
+        head = ⟨status: got_head.status, length: got_head.length, chunked: got_head.chunked⟩
+        if `scratch follow(way, head.status, got_head.location) is {
+            case arrived: return
+            case too_many:
+                close_stream(stream)
+                fail: os_error = URL_TOO_MANY_REDIRECTS
+            case bad_location:
+                close_stream(stream)
+                fail: os_error = URL_BAD_SERVER_RESPONSE
+        }
+
+        close_stream(stream)
+    }
+}
+
+// The body a response's head says it has (a 204's and a 304's none, whatever
+// length that says: what the file has).
+body_of :: (head: Head -> Body) {
+    return ⟨head: head, remaining: head.length, done: head.status == 204 or head.status == 304⟩
+}
+
+// What's left of a response's body to read.
+Body :: struct {
+    head: Head
+    remaining: i64 // a Content-Length's bytes not yet read
+    chunk_left: i64 // the current chunk's
+    done: bool
+}
+
+// The body's next bytes into `out`: how many, 0 once it's all been read.
+read_body :: (stream: *Stream, body: *Body, out: [] *u8 -> count: i64) [os_error: System_Error] {
+    with scratch.rewind()
+
+    count = 0
+    if body.done then return
+
+    if !body.head.chunked {
+        *wanted := out.count
+        if body.head.length >= 0 {
+            if body.remaining == 0 {
+                body.done = true
+                return
+            }
+
+            if wanted > body.remaining then wanted = body.remaining
+        }
+
+        if n := take_bytes(stream, out[:wanted]) is os_error { fail: os_error }
+        else { count = n }
+        if count == 0 {
+            body.done = true
+            if body.head.length >= 0 then fail: os_error = URL_CONNECTION_LOST
+
+            return
+        }
+
+        if body.head.length >= 0 then body.remaining -= count
+
+        return
+    }
+
+    if body.chunk_left == 0 {
+        *size_line := ""
+        if line := `scratch take_line(stream) is os_error { fail: os_error }
+        else { size_line = line }
+        *size: i64 = 0
+        *digits := 0
+        for c: size_line {
+            value := String.hex_digit(c)
+            if value < 0 then break
+
+            if size > 0xFFFFFFFFFFFF then fail: os_error = URL_BAD_SERVER_RESPONSE
+
+            size = size * 16 + value
+            digits += 1
+        }
+
+        if digits == 0 then fail: os_error = URL_BAD_SERVER_RESPONSE
+
+        if size == 0 {
+            // (the trailer's lines, to the empty one)
+            loop {
+                if trailer := `scratch take_line(stream) is os_error {
+                    fail: os_error
+                }
+                else {
+                    if trailer.count == 0 then break
+                }
+            }
+
+            body.done = true
+
+            return
+        }
+
+        body.chunk_left = size
+    }
+
+    *wanted := out.count
+    if wanted > body.chunk_left then wanted = body.chunk_left
+    if n := take_bytes(stream, out[:wanted]) is os_error { fail: os_error }
+    else { count = n }
+    if count == 0 then fail: os_error = URL_CONNECTION_LOST
+
+    body.chunk_left -= count
+    if body.chunk_left == 0 {
+        // (the CR LF after a chunk)
+        if _ := `scratch take_line(stream) is os_error
+            fail: os_error
+    }
+}
+
+fetch :: (method: string, url: string, headers: [] string, content: [] u8, agent: string -> status: i32, body: [] u8) [bad_url, unsupported, os_error: System_Error] {
+    status = 0
+    body = ⟨⟩
+    *stream: Stream
+    if head := exchange(method, url, headers, content, agent, stream) is bad_url { fail: bad_url }
+    else if os_error { fail: os_error }
+
+    defer close_stream(stream)
+    status = head.status
+    *left := body_of(head)
+    *all: [..] u8
+    loop {
+        *piece: [PIECE_SIZE] u8
+        if n := read_body(stream, left, piece) is os_error {
+            fail: os_error
+        }
+        else {
+            if n == 0 then break
+
+            all.append(piece[:n])
+        }
+    }
+
+    body = all
+
+    return
+
+    unreachable unsupported
+}
+
+download :: (url: string, path: string, headers: [] string = ⟨⟩, progress: Progress = null, agent := "rain" -> status: i32) [bad_url, unsupported, os_error: System_Error] {
+    status = 0
+    *stream: Stream
+    if head := exchange("GET", url, headers, ⟨⟩, agent, stream) is bad_url { fail: bad_url }
+    else if os_error { fail: os_error }
+
+    defer close_stream(stream)
+    status = head.status
+    if status < 200 or status > 299
+        return
+
+    total := if head.chunked then -1 else head.length
+    *file: i64 = -1
+    if opened := Linux.open(path, Linux.O_WRONLY | Linux.O_CREAT | Linux.O_TRUNC | Linux.O_CLOEXEC) is os_error { fail: os_error = system_error(os_error) }
+    else { file = opened }
+    *written: i64 = 0
+    *failed: System_Error = 0
+    *left := body_of(head)
+    {
+        defer Linux.close(file)
+        loop {
+            *piece: [PIECE_SIZE] u8
+            *n: i64 = 0
+            if got := read_body(stream, left, piece) is os_error {
+                failed = os_error
+                break
+            }
+            else {
+                n = got
+            }
+
+            if n == 0 then break
+
+            if Linux.write_all(file, piece[:n]) is os_error {
+                failed = system_error(os_error)
+                break
+            }
+
+            written += n
+            if progress != null then progress(written, total)
+        }
+    }
+
+    // (cut short: what was written isn't kept)
+    if failed != 0 {
+        if Linux.unlink(path) is { case os_error: _ }
+        fail: os_error = failed
+    }
+
+    return
+
+    unreachable unsupported
+}

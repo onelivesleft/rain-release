@@ -1,0 +1,1802 @@
+// The Runtime on macOS: the Windows calls the Runtime is written with, made
+// of libSystem's (macOS's system calls aren't a stable interface: every
+// program calls them through libSystem, which dyld loads), so the rest of
+// it is the same on each system; and the command line, from libSystem's
+// copy of it. Runtime.rain loads it with #if #program.os == .MACOS. Apple's
+// arm64 alone so far: its pages are 16 KB, and its numbers below are its
+// SDK's (<sys/mman.h>, <signal.h>, <sys/_types/...>).
+
+libsystem :: #system_library "libSystem.B.dylib"
+
+mac_mmap :: (address: ^void, size: u64, protection: i32, flags: i32, file: i32, offset: i64 -> ^void) #foreign libsystem "mmap"
+mac_munmap :: (address: ^void, size: u64 -> i32) #foreign libsystem "munmap"
+mac_mprotect :: (address: ^void, size: u64, protection: i32 -> i32) #foreign libsystem "mprotect"
+mac_write :: (file: i32, data: ^void, size: u64 -> i64) #foreign libsystem "write"
+mac_close :: (file: i32 -> i32) #foreign libsystem "close"
+mac_ftruncate :: (file: i32, size: i64 -> i32) #foreign libsystem "ftruncate"
+mac_open :: (path: ^u8, flags: i32, .. -> i32) #foreign libsystem "open"
+mac_unlink :: (path: ^u8 -> i32) #foreign libsystem "unlink"
+mac_exit :: (code: i32) #exits #foreign libsystem "exit"
+mac_getpid :: (-> i32) #foreign libsystem "getpid"
+mac_sched_yield :: (-> i32) #foreign libsystem "sched_yield"
+mac_clock_gettime_nsec_np :: (clock: u32 -> u64) #foreign libsystem "clock_gettime_nsec_np"
+mac_NSGetArgc :: (-> ^i32) #foreign libsystem "_NSGetArgc"
+mac_NSGetArgv :: (-> ^^^u8) #foreign libsystem "_NSGetArgv"
+mac_NSGetEnviron :: (-> ^^^u8) #foreign libsystem "_NSGetEnviron"
+// The kernel's compare-and-wait, which libSystem's own locks are made of
+// (Linux's futex, as macOS has it; os_sync_wait_on_address is its public
+// name from macOS 14.4).
+mac_ulock_wait :: (operation: u32, address: ^void, value: u64, timeout_us: u32 -> i32) #foreign libsystem "__ulock_wait"
+mac_ulock_wake :: (operation: u32, address: ^void, wake_value: u64 -> i32) #foreign libsystem "__ulock_wake"
+
+MAC_PAGE : u64 : 16384 // PAGE_SIZE
+PROT_NONE :: 0
+PROT_READ_WRITE :: 3 // PROT_READ | PROT_WRITE
+MAP_SHARED :: 0x0001
+MAP_PRIVATE_ANONYMOUS :: 0x1002 // MAP_PRIVATE | MAP_ANON
+MAP_FIXED :: 0x0010
+CLOCK_UPTIME_RAW : u32 : 8 // the monotonic clock, not counting sleep (as Linux's CLOCK_MONOTONIC)
+UL_COMPARE_AND_WAIT : u32 : 1
+ULF_WAKE_ALL : u32 : 0x100
+ULF_NO_ERRNO : u32 : 0x0100_0000
+O_RDWR_CREAT_TRUNC :: 0x602 // O_RDWR | O_CREAT | O_TRUNC
+FILE_MODE :: 0x1A4 // S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH
+
+// libSystem's copy of the command line, as main was given it.
+split_command_line :: (-> args: [] string) {
+    args = ⟨⟩
+    count := i64'mac_NSGetArgc()^
+    argv := mac_NSGetArgv()^
+    if count <= 0 or argv == null
+        return
+
+    *strings: [count] string in arguments
+    for i: 0 < count {
+        p := (argv ++ i)^
+        *n := 0
+        while (p ++ n)^ != 0 { n += 1 }
+        strings[i] = string_from(p, n)
+    }
+
+    args = strings
+}
+
+// A range's whole pages: from rounded down, to rounded up (`outward`), or
+// both rounded in.
+page_range :: (address: ^void, size: u64, outward: bool -> from: u64, to: u64) {
+    if outward {
+        from = u64'address & ~(MAC_PAGE - 1)
+        to = (u64'address + size + MAC_PAGE - 1) & ~(MAC_PAGE - 1)
+    }
+    else {
+        from = (u64'address + MAC_PAGE - 1) & ~(MAC_PAGE - 1)
+        to = (u64'address + size) & ~(MAC_PAGE - 1)
+    }
+}
+
+// Fresh pages in place of a range's (zeros, as they come again on Linux),
+// readable and writable or with no access.
+remap :: (from: u64, to: u64, protection: i32) {
+    if to <= from then return
+
+    _ := mac_mmap(^void'from, to - from, protection, MAP_PRIVATE_ANONYMOUS | MAP_FIXED, -1, 0)
+}
+
+// A reservation (or an allocation, committed at once) starts a page into
+// its mapping: that page holds the mapping's size, which munmap needs and
+// VirtualFree isn't given. Committing part of a reservation makes its
+// pages readable and writable. (macOS commits a page as it's first
+// written, so a reservation readable and writable from the start costs
+// nothing until it's used.)
+VirtualAlloc :: (lpAddress: ^void, dwSize: u64, flAllocationType: u32, flProtect: u32 -> ^void) {
+    if lpAddress != null and flAllocationType & MEM_RESET != 0 {
+        // Its contents aren't wanted: its whole pages are made again, zeros
+        // when they're next read, its protection unchanged.
+        from, to := page_range(lpAddress, dwSize, false)
+        remap(from, to, PROT_READ_WRITE)
+
+        return lpAddress
+    }
+
+    if lpAddress != null {
+        from, to := page_range(lpAddress, dwSize, true)
+        if mac_mprotect(^void'from, to - from, PROT_READ_WRITE) != 0
+            return null
+
+        return lpAddress
+    }
+
+    size := ((dwSize + MAC_PAGE - 1) & ~(MAC_PAGE - 1)) + MAC_PAGE
+    protection: i32 = if flAllocationType & (MEM_COMMIT | MEM_WRITABLE) != 0 then PROT_READ_WRITE else PROT_NONE
+    p := mac_mmap(null, size, protection, MAP_PRIVATE_ANONYMOUS, -1, 0)
+    if i64'p == -1
+        return null
+
+    if protection == PROT_NONE and mac_mprotect(p, MAC_PAGE, PROT_READ_WRITE) != 0
+        return null
+
+    (^u64'p)^ = size
+
+    return p + MAC_PAGE
+}
+
+// A [..] array's address space: readable and writable from the start
+// (`MEM_WRITABLE`), as on Linux, so committing part of one changes no
+// protection.
+reserve_space :: (size: u64 -> ^void) {
+    return VirtualAlloc(null, size, MEM_RESERVE | MEM_WRITABLE, PAGE_READWRITE)
+}
+
+// A shared piece given back: its pages are made again (zeros when they're
+// next read), its protection unchanged.
+empty_piece :: (base: ^void, size: u64) {
+    _ := VirtualAlloc(base, size, MEM_RESET, PAGE_READWRITE)
+}
+
+// How many bytes from a [..] array's piece's start are committed: not
+// known, as on Linux (one this large is mapped writable from the start).
+piece_committed :: (base: ^u8, size: u64 -> committed: u64, known: bool) {
+    committed = 0
+    known = false
+}
+
+// Memory by call site's callers (sites.rain): the return addresses above
+// the Runtime's own two frames (this and its caller), by libSystem's
+// backtrace (the frame pointers' chain), the program's as its file has
+// them (its symbols', less dyld's slide, as the profiler writes them).
+capture_callers :: (callers: *[SITE_CALLERS] u64) {
+    *found: [SITE_CALLERS + 2] ^void
+    count := mac_backtrace(^found[0], i32'(SITE_CALLERS + 2))
+    if mac_program_text_size == 0 {
+        low, size := mac_text_segment(mac_dyld_get_image_header(0))
+        mac_program_slide = u64'mac_dyld_get_image_vmaddr_slide(0)
+        mac_program_text_low = low
+        mac_program_text_size = size
+    }
+
+    for i: 2 < i64'count {
+        address := u64'found[i]
+        own := address >= mac_program_text_low + mac_program_slide and address < mac_program_text_low + mac_program_slide + mac_program_text_size
+        callers[i - 2] = if own then address - mac_program_slide else address
+    }
+}
+
+mac_backtrace :: (addresses: ^^void, size: i32 -> i32) #foreign libsystem "backtrace"
+mac_program_text_low: u64 // the program's __TEXT, as its file has it (capture_callers' own)
+mac_program_text_size: u64
+mac_program_slide: u64
+
+// (Dumps and the hang watchdog: at the end, after the profiler's sampler.)
+
+// The environment the program started with, libSystem's copy of it.
+starting_entries :: (-> ^^u8) { return mac_NSGetEnviron()^ }
+
+// `MEM_RELEASE` unmaps the whole of it; `MEM_DECOMMIT` makes its whole pages
+// again with no access (their contents dropped).
+VirtualFree :: (lpAddress: ^void, dwSize: u64, dwFreeType: u32 -> i32) {
+    if dwFreeType == MEM_RELEASE {
+        base := lpAddress - MAC_PAGE
+        if mac_munmap(base, (^u64'base)^) != 0
+            return 0
+
+        return 1
+    }
+
+    from, to := page_range(lpAddress, dwSize, false)
+    remap(from, to, PROT_NONE)
+
+    return 1
+}
+
+ExitProcess :: (uExitCode: u32) #exits {
+    if PROFILE then finish_profile()
+    if USAGE then finish_usage()
+    forget_watch_name()
+    mac_exit(i32'uExitCode)
+}
+
+// Windows' handles -10, -11 and -12 are the descriptors 0, 1 and 2.
+GetStdHandle :: (nStdHandle: u32 -> ^void) {
+    return ^void'u64'(0xFFFF_FFF6 - nStdHandle)
+}
+
+WriteFile :: (hFile: ^void, lpBuffer: ^void, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: ^u32, lpOverlapped: ^void -> i32) {
+    n := mac_write(i32'u64'hFile, lpBuffer, u64'nNumberOfBytesToWrite)
+    if n < 0 then return 0
+
+    if lpNumberOfBytesWritten != null then lpNumberOfBytesWritten^ = u32'n
+
+    return 1
+}
+
+// The monotonic clock, in nanoseconds.
+QueryPerformanceCounter :: (lpPerformanceCount: ^i64 -> i32) {
+    lpPerformanceCount^ = i64'mac_clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    return 1
+}
+
+QueryPerformanceFrequency :: (lpFrequency: ^i64 -> i32) {
+    lpFrequency^ = 1_000_000_000
+    return 1
+}
+
+SwitchToThread :: (-> i32) {
+    _ := mac_sched_yield()
+    return 1
+}
+
+// Sleeps while `value`^ is `expected`, until it's woken or `milliseconds` pass
+// (-1: until it's woken). It may wake for no reason: the caller looks again.
+// (The kernel compares the low 32 bits, as Linux's futex does.)
+wait_on_address :: (value: ^i64, expected: i64, milliseconds: i64) {
+    low := u64'expected & 0xFFFF_FFFF
+    timeout: u32 = if milliseconds < 0 then 0 else if milliseconds >= 4_000_000 then 0xFFFF_FFFF else u32'(milliseconds * 1000)
+    if milliseconds == 0 then return
+
+    _ := mac_ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, value, low, timeout)
+}
+
+// Wakes one sleeping on `value` (or each, `all`).
+wake_address :: (value: ^i64, all: bool) {
+    *operation := UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
+    if all then operation |= ULF_WAKE_ALL
+    _ := mac_ulock_wake(operation, value, 0)
+}
+
+////////////////////////////////
+// Hearing of a stack overflow. A bad access is SIGSEGV (or SIGBUS), handled
+// on an alternate stack (each thread's own), and given to the exception
+// handler as Windows would give it: STATUS_STACK_OVERFLOW when it's at the
+// stack pointer, otherwise STATUS_ACCESS_VIOLATION. If the handler doesn't
+// end the program, the signal's handling goes back to macOS's own, and the
+// access, made again, ends it.
+
+mac_sigaction :: (signal: i32, action: ^Signal_Action, old: ^Signal_Action -> i32) #foreign libsystem "sigaction"
+mac_sigaltstack :: (stack: ^Signal_Stack, old: ^Signal_Stack -> i32) #foreign libsystem "sigaltstack"
+
+SIGBUS :: 10
+SIGSEGV :: 11
+SA_ONSTACK : i32 : 0x0001
+SA_SIGINFO : i32 : 0x0040
+SS_DISABLE :: 4
+SIGINFO_ADDRESS_AT :: 24 // offsetof(siginfo_t, si_addr)
+CONTEXT_MCONTEXT_AT :: 48 // offsetof(ucontext_t, uc_mcontext)
+MCONTEXT_SP_AT :: 264 // offsetof(struct __darwin_mcontext64, __ss.__sp)
+
+Signal_Stack :: struct #c { // stack_t: ss_sp, ss_size, ss_flags
+    sp: ^void
+    size: u64
+    flags: i32
+}
+
+Signal_Action :: struct #c { // struct sigaction: __sigaction_u, sa_mask, sa_flags
+    handler: Signal_Handler // (null: macOS's own handling)
+    mask: u32
+    flags: i32
+}
+
+// The calling thread's alternate stack, if it hasn't one.
+SetThreadStackGuarantee :: (StackSizeInBytes: ^u32 -> i32) {
+    *current: Signal_Stack
+    if mac_sigaltstack(null, ^current) == 0 and current.flags & SS_DISABLE == 0
+        return 1
+
+    size := if u64'StackSizeInBytes^ > ALTERNATE_STACK then u64'StackSizeInBytes^ else ALTERNATE_STACK
+    stack := VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if stack == null then return 0
+
+    *alternate := Signal_Stack⟨sp: stack, size: size⟩
+    if mac_sigaltstack(^alternate, null) != 0
+        return 0
+
+    return 1
+}
+
+AddVectoredExceptionHandler :: (First: u32, Handler: Exception_Handler -> ^void) {
+    exception_handler = Handler
+    *action := Signal_Action⟨handler: on_signal, flags: SA_SIGINFO | SA_ONSTACK⟩
+    if mac_sigaction(SIGSEGV, ^action, null) != 0
+        return null
+
+    if mac_sigaction(SIGBUS, ^action, null) != 0
+        return null
+
+    return ^void'^exception_handler
+}
+
+// A bad access, on the alternate stack: `info` is the siginfo (with the
+// address), and `context` the ucontext, whose mcontext has the stack pointer.
+on_signal :: (signal: i32, info: ^u8, context: ^u8) #c {
+    mcontext := (^^u8'(context ++ CONTEXT_MCONTEXT_AT))^
+    hear_bad_access((^u64'(info ++ SIGINFO_ADDRESS_AT))^, (^u64'(mcontext ++ MCONTEXT_SP_AT))^)
+    on_crash(signal, info, context) // (a crash the Runtime doesn't check: its dump, if they're caught)
+    *own := Signal_Action⟨⟩
+    _ := mac_sigaction(signal, ^own, null)
+}
+
+////////////////////////////////
+// Threads, libSystem's pthreads (which make the thread-local storage dyld
+// and LLVM's code use): each with its own alternate stack.
+
+mac_pthread_attr_init :: (attributes: ^Thread_Attributes -> i32) #foreign libsystem "pthread_attr_init"
+mac_pthread_attr_setstacksize :: (attributes: ^Thread_Attributes, size: u64 -> i32) #foreign libsystem "pthread_attr_setstacksize"
+mac_pthread_attr_destroy :: (attributes: ^Thread_Attributes -> i32) #foreign libsystem "pthread_attr_destroy"
+mac_pthread_create :: (thread: ^^void, attributes: ^Thread_Attributes, entry: Pthread_Entry, parameter: ^void -> i32) #foreign libsystem "pthread_create"
+mac_pthread_join :: (thread: ^void, result: ^^void -> i32) #foreign libsystem "pthread_join"
+mac_pthread_threadid_np :: (thread: ^void, id: ^u64 -> i32) #foreign libsystem "pthread_threadid_np"
+
+Pthread_Entry :: #signature (parameter: ^void -> ^void) #c
+
+Thread_Attributes :: struct #c { // pthread_attr_t: __sig, __opaque
+    signature: i64
+    opaque: [56] u8
+}
+
+THREAD_STACK :: 8 * 1024 * 1024
+
+// A thread, which its handle points at.
+Mac_Thread :: struct {
+    thread: ^void // its pthread_t
+    joined: bool
+    alternate: ^void // its alternate stack
+    entry: Thread_Entry
+    parameter: ^void
+}
+
+CreateThread :: (lpThreadAttributes: ^void, dwStackSize: u64, lpStartAddress: Thread_Entry, lpParameter: ^void, dwCreationFlags: u32, lpThreadId: ^u32 -> ^void) {
+    thread := ^Mac_Thread'VirtualAlloc(null, #size_of(Mac_Thread), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if thread == null then return null
+
+    thread.alternate = VirtualAlloc(null, ALTERNATE_STACK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    thread.entry = lpStartAddress
+    thread.parameter = lpParameter
+    stack_size: u64 = if dwStackSize > THREAD_STACK then dwStackSize else THREAD_STACK
+    *attributes: Thread_Attributes
+    _ := mac_pthread_attr_init(^attributes)
+    _ := mac_pthread_attr_setstacksize(^attributes, (stack_size + MAC_PAGE - 1) & ~(MAC_PAGE - 1))
+    started := mac_pthread_create(^thread.thread, ^attributes, mac_thread_start, thread)
+    _ := mac_pthread_attr_destroy(^attributes)
+    if started != 0 {
+        thread.joined = true
+        CloseHandle(thread)
+
+        return null
+    }
+
+    return thread
+}
+
+// A new thread's first act: its alternate stack, then what it was started
+// to do.
+mac_thread_start :: (parameter: ^void -> ^void) #c {
+    thread := ^Mac_Thread'parameter
+    if thread.alternate != null {
+        *alternate := Signal_Stack⟨sp: thread.alternate, size: ALTERNATE_STACK⟩
+        _ := mac_sigaltstack(^alternate, null)
+    }
+
+    _ := thread.entry(thread.parameter)
+
+    return null
+}
+
+// Waits until the thread has ended.
+WaitForSingleObject :: (hHandle: ^void, dwMilliseconds: u32 -> u32) {
+    thread := ^Mac_Thread'hHandle
+    if !thread.joined {
+        _ := mac_pthread_join(thread.thread, null)
+        thread.joined = true
+    }
+
+    return 0
+}
+
+// A thread that has ended: its alternate stack and record freed.
+CloseHandle :: (hObject: ^void -> i32) {
+    thread := ^Mac_Thread'hObject
+    if !thread.joined then _ := WaitForSingleObject(thread, 0xFFFF_FFFF)
+    if thread.alternate != null then _ := VirtualFree(thread.alternate, 0, MEM_RELEASE)
+    _ := VirtualFree(thread, 0, MEM_RELEASE)
+
+    return 1
+}
+
+////////////////////////////////
+// rain -profile's sampler, as linux.rain's and windows.rain's: a thread of
+// its own that, each millisecond, suspends each thread that ran since the
+// tick before (each, with RAIN_PROFILE_WALL), reads where it is, walks its
+// stack by its frame pointers (Apple's ABI keeps them, and rain's LLVM
+// code keeps them in leaves too) and lets it go; then the recording,
+// written as the program ends. Mach's calls, libSystem's: the threads are
+// the task's, each a port.
+
+mac_task_self_trap :: (-> u32) #foreign libsystem "task_self_trap"
+mac_mach_thread_self :: (-> u32) #foreign libsystem "mach_thread_self"
+mac_task_threads :: (task: u32, threads: ^^u32, count: ^u32 -> i32) #foreign libsystem "task_threads"
+mac_thread_info :: (thread: u32, flavor: u32, info: ^i32, count: ^u32 -> i32) #foreign libsystem "thread_info"
+mac_thread_suspend :: (thread: u32 -> i32) #foreign libsystem "thread_suspend"
+mac_thread_resume :: (thread: u32 -> i32) #foreign libsystem "thread_resume"
+mac_thread_get_state :: (thread: u32, flavor: i32, state: ^u32, count: ^u32 -> i32) #foreign libsystem "thread_get_state"
+mac_mach_port_deallocate :: (task: u32, name: u32 -> i32) #foreign libsystem "mach_port_deallocate"
+mac_vm_deallocate :: (task: u32, address: u64, size: u64 -> i32) #foreign libsystem "vm_deallocate"
+mac_pthread_from_mach_thread_np :: (port: u32 -> ^void) #foreign libsystem "pthread_from_mach_thread_np"
+mac_pthread_get_stackaddr_np :: (thread: ^void -> ^void) #foreign libsystem "pthread_get_stackaddr_np"
+mac_nanosleep :: (request: ^Mac_Time_Spec, remaining: ^Mac_Time_Spec -> i32) #foreign libsystem "nanosleep"
+mac_getrusage :: (who: i32, usage: ^u8 -> i32) #foreign libsystem "getrusage"
+mac_dyld_image_count :: (-> u32) #foreign libsystem "_dyld_image_count"
+mac_dyld_get_image_header :: (image: u32 -> ^u8) #foreign libsystem "_dyld_get_image_header"
+mac_dyld_get_image_vmaddr_slide :: (image: u32 -> i64) #foreign libsystem "_dyld_get_image_vmaddr_slide"
+mac_dyld_get_image_name :: (image: u32 -> ^u8) #foreign libsystem "_dyld_get_image_name"
+
+Mac_Time_Spec :: struct #c { // struct timespec: tv_sec, tv_nsec
+    seconds: i64
+    nanoseconds: i64
+}
+
+THREAD_BASIC_INFO : u32 : 3 // <mach/thread_info.h>: user_time, system_time (each seconds, microseconds), then 6 more
+THREAD_BASIC_INFO_COUNT : u32 : 10
+THREAD_IDENTIFIER_INFO : u32 : 4 // thread_id (pthread_threadid_np's), thread_handle, dispatch_qaddr
+THREAD_IDENTIFIER_INFO_COUNT : u32 : 6
+ARM_THREAD_STATE64 : i32 : 6 // <mach/arm/thread_status.h>: x0-x28, fp, lr, sp, pc, cpsr, flags
+ARM_THREAD_STATE64_COUNT : u32 : 68
+STATE_FP_AT : i64 : 232 // offsetof(arm_thread_state64_t, __fp)
+STATE_LR_AT : i64 : 240 // offsetof(arm_thread_state64_t, __lr)
+STATE_SP_AT : i64 : 248 // offsetof(arm_thread_state64_t, __sp)
+STATE_PC_AT : i64 : 256 // offsetof(arm_thread_state64_t, __pc)
+LC_SEGMENT_64 : u32 : 0x19 // <mach-o/loader.h>
+// (ru_maxrss is bytes on macOS, not Linux's kilobytes)
+RUSAGE_MAXRSS_AT : i64 : 32 // offsetof(struct rusage, ru_maxrss)
+ADDRESS_BITS : u64 : 0x7FFF_FFFF_FFFF // a user address's (what's above it, a signature's)
+O_WRONLY_CREAT_TRUNC :: 0x601 // O_WRONLY | O_CREAT | O_TRUNC
+
+PROFILE_MAX_FRAMES : u64 : 64
+PROFILE_MAX_THREADS :: 256
+PROFILE_RESERVE : u64 : 1024 * 1024 * 1024
+PROFILE_COMMIT : u64 : 1024 * 1024
+PROFILE_IDLE_NS : u64 : 50_000 // less CPU time between ticks is only the sampling's own: it waited
+PROFILE_MOST_FRAME : u64 : 256 * 1024 * 1024 // a frame bigger than this is a walk gone wrong
+PROFILE_TEXT : u64 : 1024 * 1024 // room for the modules' entries
+
+Profile_State :: struct #c {
+    stop: i64 // 1 as the program ends
+    stopped: i64 // 1 once the sampler has
+    wall: u32
+    ticks: u32
+    task: u32 // the task's port
+    sampler: u32 // the sampler's own thread's port
+    start: i64
+    end: i64
+    data: ^u8 // the samples: reserved, committed as they grow
+    size: u64
+    committed: u64
+    samples: u64
+    dropped: u64
+    text_low: u64 // the program's __TEXT, as its file says (where its symbols are)
+    text_size: u64
+    slide: u64 // where dyld put it, past that
+    thread_count: i64
+    thread_ports: [256] u32
+    thread_ids: [256] u32 // profile_thread_id's, for each
+    thread_cpu: [256] u64 // each one's CPU time (ns) at the tick before
+    thread_top: [256] u64 // each one's stack's top (its highest address), or 0 if not known
+    path: [1024] u8 // RAIN_PROFILE's value, with a zero after it
+    timing: Profile_Timing // the frames and timed procedures' events (timing.rain)
+}
+
+#include "recording.rain"
+
+// The profiler's state, or null.
+profile_mac: ^Profile_State
+
+// A loaded image's __TEXT, as its header says (before dyld's slide).
+mac_text_segment :: (header: ^u8 -> low: u64, size: u64) {
+    low = 0
+    size = 0
+    if header == null then return
+
+    commands := (^u32'(header + 16))^
+    *at := header + 32 // (after a mach_header_64)
+    for 1 <= i64'commands {
+        command := (^u32'at)^
+        if command == LC_SEGMENT_64 and (at + 8)^ == 0x5F and (at + 9)^ == 0x5F and (at + 10)^ == 0x54 and (at + 11)^ == 0x45 and (at + 12)^ == 0x58 and (at + 13)^ == 0x54 and (at + 14)^ == 0 { // __TEXT
+            low = (^u64'(at + 24))^
+            size = (^u64'(at + 32))^
+
+            return
+        }
+
+        at = at + u64'(^u32'(at + 4))^
+    }
+}
+
+start_profile :: () {
+    path, found := starting_variable("RAIN_PROFILE")
+    if !found or path.count == 0 or path.count >= 1024
+        return
+
+    s := ^Profile_State'VirtualAlloc(null, #size_of(Profile_State), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if s == null then return
+
+    for c, i: path { s.path[i] = c }
+    _, wall := starting_variable("RAIN_PROFILE_WALL")
+    if wall then s.wall = 1
+    s.task = mac_task_self_trap()
+    s.text_low, s.text_size = mac_text_segment(mac_dyld_get_image_header(0)) // (the first image is the program)
+    s.slide = u64'mac_dyld_get_image_vmaddr_slide(0)
+    QueryPerformanceCounter(^s.start)
+    s.data = ^u8'VirtualAlloc(null, PROFILE_RESERVE, MEM_RESERVE, PAGE_READWRITE)
+    if s.data == null or !start_timing(^s.timing)
+        return
+
+    profile_mac = s
+    if CreateThread(null, 0, profile_sampler, ^void's, 0, null) == null then profile_mac = null
+}
+
+profile_thread_started :: () { } // (the sampler lists the threads each tenth tick)
+
+// The frames and timed procedures' state, or null (timing.rain's).
+profile_timing :: (-> ^Profile_Timing) {
+    s := profile_mac
+    if s == null then return null
+
+    return ^s.timing
+}
+
+profile_thread_id :: (-> u32) {
+    *id: u64
+    _ := mac_pthread_threadid_np(null, ^id)
+
+    return u32'id
+}
+
+profile_sampler :: (block: ^void -> u32) #c {
+    s := ^Profile_State'block
+    s.sampler = mac_mach_thread_self()
+    *next: i64 = 0
+    QueryPerformanceCounter(^next)
+    period: i64 = 1_000_000
+    profile_find_threads(s)
+    *tick: u32 = 0
+    while load(^s.stop) == 0 {
+        next += period
+        *now: i64 = 0
+        QueryPerformanceCounter(^now)
+        if next > now {
+            *due := Mac_Time_Spec⟨0, next - now⟩
+            _ := mac_nanosleep(^due, null)
+            QueryPerformanceCounter(^now)
+        }
+
+        if now > next + period then next = now // (fallen behind: don't hurry to catch up)
+        tick += 1
+        s.ticks = tick
+        if tick % 10 == 0 then profile_find_threads(s)
+        profile_sample_threads(s)
+    }
+
+    store(^s.stopped, 1)
+    wake_address(^s.stopped, true)
+
+    return 0
+}
+
+// A thread's CPU time (user and system) in nanoseconds; false once it's ended.
+profile_cpu_time :: (port: u32 -> ns: u64, alive: bool) {
+    *info: [10] i32
+    *count := THREAD_BASIC_INFO_COUNT
+    alive = mac_thread_info(port, THREAD_BASIC_INFO, ^info[0], ^count) == 0
+    ns = 0
+    if alive then ns = u64'(info[0] + info[2]) * 1_000_000_000 + u64'(info[1] + info[3]) * 1000
+}
+
+// The task's threads, but the sampler: each new one added, from its CPU
+// time now. (Each port task_threads gives is a reference of the caller's:
+// one already held is let go.)
+profile_find_threads :: (s: ^Profile_State) {
+    *list: ^u32 = null
+    *count: u32 = 0
+    if mac_task_threads(s.task, ^list, ^count) != 0
+        return
+
+    for i: 0 < i64'count {
+        port := (list ++ i)^
+        if port == s.sampler or !profile_add_thread(s, port) then _ := mac_mach_port_deallocate(s.task, port)
+    }
+
+    _ := mac_vm_deallocate(s.task, u64'list, u64'count * 4)
+}
+
+// A thread added (true), or not (it's there already, there's no room, or
+// it's ended).
+profile_add_thread :: (s: ^Profile_State, port: u32 -> bool) {
+    for k: 0 < s.thread_count { if s.thread_ports[k] == port then return false }
+    if s.thread_count >= PROFILE_MAX_THREADS then return false
+
+    ns, alive := profile_cpu_time(port)
+    if !alive then return false
+
+    *identifier: [6] i32
+    *count := THREAD_IDENTIFIER_INFO_COUNT
+    if mac_thread_info(port, THREAD_IDENTIFIER_INFO, ^identifier[0], ^count) != 0
+        return false
+
+    k := s.thread_count
+    s.thread_ports[k] = port
+    s.thread_ids[k] = u32'(^u64'^identifier[0])^
+    s.thread_cpu[k] = ns // (from here: its first sample isn't all its life's)
+    thread := mac_pthread_from_mach_thread_np(port)
+    s.thread_top[k] = if thread != null then u64'mac_pthread_get_stackaddr_np(thread) else 0
+    s.thread_count += 1
+
+    return true
+}
+
+// Room for a sample, committed (false: there's none).
+profile_room :: (s: ^Profile_State -> bool) {
+    room := 24 + 8 * PROFILE_MAX_FRAMES
+    if s.size + room <= s.committed
+        return true
+
+    if s.committed + PROFILE_COMMIT > PROFILE_RESERVE
+        return false
+
+    if VirtualAlloc(^void'(s.data + s.committed), PROFILE_COMMIT, MEM_COMMIT, PAGE_READWRITE) == null
+        return false
+
+    s.committed += PROFILE_COMMIT
+
+    return true
+}
+
+// Each thread, sampled: one that's ended is let go. (While one's suspended
+// the sampler takes no lock it might hold: no allocation, nothing but
+// reading its registers and its stack.)
+profile_sample_threads :: (s: ^Profile_State) {
+    *k: i64 = 0
+    while k < s.thread_count {
+        port := s.thread_ports[k]
+        ns, alive := profile_cpu_time(port)
+        if !alive {
+            _ := mac_mach_port_deallocate(s.task, port)
+            last := s.thread_count - 1
+            s.thread_ports[k] = s.thread_ports[last]
+            s.thread_ids[k] = s.thread_ids[last]
+            s.thread_cpu[k] = s.thread_cpu[last]
+            s.thread_top[k] = s.thread_top[last]
+            s.thread_count -= 1
+            continue
+        }
+
+        used := ns - s.thread_cpu[k]
+        s.thread_cpu[k] = ns
+        ran := used > PROFILE_IDLE_NS
+        if !ran and s.wall == 0 {
+            k += 1 // (CPU time: a thread that waited isn't counted, so it isn't disturbed)
+            continue
+        }
+
+        if !profile_room(s) {
+            s.dropped += 1
+            k += 1
+            continue
+        }
+
+        if mac_thread_suspend(port) == 0 {
+            *state: [68] u32
+            *count := ARM_THREAD_STATE64_COUNT
+            if mac_thread_get_state(port, ARM_THREAD_STATE64, ^state[0], ^count) == 0 {
+                registers := ^u8'^state[0]
+                pc := (^u64'(registers ++ STATE_PC_AT))^
+                sp := (^u64'(registers ++ STATE_SP_AT))^
+                fp := (^u64'(registers ++ STATE_FP_AT))^
+                profile_walk(s, s.thread_ids[k], ran, used, pc & ADDRESS_BITS, sp, fp, s.thread_top[k])
+            }
+
+            _ := mac_thread_resume(port)
+        }
+
+        k += 1
+    }
+}
+
+// An address as the recording keeps it: the program's own as its file has
+// it (its symbols'), less dyld's slide; another image's as it's loaded.
+profile_own :: (s: ^Profile_State, address: u64 -> u64) {
+    if address >= s.text_low + s.slide and address < s.text_low + s.slide + s.text_size
+        return address - s.slide
+
+    return address
+}
+
+// A sample: its thread, its depth, whether it ran, the CPU time it ran
+// since the tick before (ns), its time, then its stack, the innermost frame
+// first, by the frame records' chain (each a caller's frame pointer, then
+// its return address), each above the one before, within the stack.
+profile_walk :: (s: ^Profile_State, id: u32, ran: bool, used: u64, pc: u64, sp: u64, fp: u64, top: u64) {
+    record := s.data + s.size
+    frames := ^u64'(record + 24)
+    *depth: u64 = 0
+    if pc >= 0x10000 {
+        frames^ = profile_own(s, pc)
+        depth = 1
+    }
+
+    *at := fp
+    *low := sp
+    while depth > 0 and depth < PROFILE_MAX_FRAMES and at != 0 {
+        if at & 7 != 0 or at < low or at - sp > PROFILE_MOST_FRAME
+            break
+
+        if top != 0 and at + 16 > top
+            break
+
+        back := (^u64'(at + 8))^ & ADDRESS_BITS
+        caller := (^u64'at)^
+        if back < 0x10000 then break
+
+        (frames ++ i64'depth)^ = profile_own(s, back)
+        depth += 1
+        if caller <= at then break // (a stack grows down: each caller's above)
+
+        low = at + 16
+        at = caller
+    }
+
+    (^u32'record)^ = id
+    (^u16'(record + 4))^ = u16'depth
+    (^u8'(record + 6))^ = if ran then 1 else 0
+    (^u8'(record + 7))^ = 0
+    (^u64'(record + 8))^ = used
+    *now: i64 = 0
+    QueryPerformanceCounter(^now)
+    (^i64'(record + 16))^ = now
+    s.size += 24 + 8 * depth
+    s.samples += 1
+}
+
+Recording_File :: i32 // a descriptor
+
+// All of the bytes written, however the kernel takes them.
+recording_write :: (file: Recording_File, data: ^u8, size: u64) {
+    *at: u64 = 0
+    while at < size {
+        wrote := mac_write(i32'file, ^void'(data + at), size - at)
+        if wrote <= 0 then return
+
+        at += u64'wrote
+    }
+}
+
+// The sampling stopped, and the recording written: the header, the memory,
+// each image dyld loaded (its __TEXT's address, its size and its path: the
+// program's as its file has it), then the samples.
+finish_profile :: () {
+    s := profile_mac
+    if s == null then return
+
+    *sites := sites_header_now() // (as the program ends: not the recording's own time)
+    profile_mac = null
+    store(^s.stop, 1)
+    *waited := 0
+    while load(^s.stopped) == 0 and waited < 500 {
+        wait_on_address(^s.stopped, 0, 10)
+        waited += 1
+    }
+
+    QueryPerformanceCounter(^s.end)
+    modules := ^u8'VirtualAlloc(null, PROFILE_TEXT, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if modules == null then return
+
+    *modules_size: u64 = 0
+    *module_count: u32 = 0
+    images := mac_dyld_image_count()
+    for i: 0 < i64'images {
+        low, size := mac_text_segment(mac_dyld_get_image_header(u32'i))
+        name := mac_dyld_get_image_name(u32'i)
+        if size == 0 or name == null
+            continue
+
+        *name_size: u64 = 0
+        while (name + name_size)^ != 0 { name_size += 1 }
+        if modules_size + 16 + name_size + 8 > PROFILE_TEXT
+            break
+
+        at := modules + modules_size
+        (^u64'at)^ = if i == 0 then low else low + u64'mac_dyld_get_image_vmaddr_slide(u32'i)
+        (^u32'(at + 8))^ = u32'size
+        (^u32'(at + 12))^ = u32'name_size
+        for k: 0 < i64'name_size { (at + 16 + u64'k)^ = (name + u64'k)^ }
+        modules_size += (16 + name_size + 7) & ~u64'7
+        module_count += 1
+    }
+
+    file := mac_open(^s.path[0], O_WRONLY_CREAT_TRUNC, i32'FILE_MODE)
+    if file < 0 then return
+
+    *most_resident: u64 = 0
+    *usage: [144] u8 // struct rusage
+    if mac_getrusage(0, ^usage[0]) == 0 then most_resident = (^u64'^usage[RUSAGE_MAXRSS_AT])^
+
+    // (a sample's CPU time is in nanoseconds)
+    write_recording(Recording_File'file, s, ^sites, s.text_low, 1_000_000_000, most_resident, 1_000_000_000, modules, modules_size, module_count)
+    _ := mac_close(file)
+}
+
+////////////////////////////////
+// Files, for -coverage's and rain -watch's (posix.rain). The block's is in
+// /tmp, as macOS has no /dev/shm, and its shm_open's names can't be listed, as
+// -watch lists the programs running.
+
+WATCH_PREFIX :: "/tmp/rain-memory-"
+O_CLOEXEC :: 0x100_0000
+OWNER_MODE :: 0x180 // S_IRUSR | S_IWUSR
+
+open_path :: (path: ^u8, flags: i64, mode: i64 -> i64) { return i64'mac_open(path, i32'flags, i32'mode) }
+set_file_size :: (file: i64, size: i64 -> bool) { return mac_ftruncate(i32'file, size) == 0 }
+close_file :: (file: i64) { _ := mac_close(i32'file) }
+remove_path :: (path: ^u8) { _ := mac_unlink(path) }
+
+// A debug run's usage record (usage.rain's), made.
+usage_open :: (path: string -> file: Recording_File, opened: bool) {
+    *name: [path.count + 1] u8 in scratch
+    for c, i: path { name[i] = c }
+    descriptor := mac_open(^name[0], O_WRONLY_CREAT_TRUNC, i32'FILE_MODE)
+    file = Recording_File'descriptor
+    opened = descriptor >= 0
+}
+
+usage_close :: (file: Recording_File) {
+    _ := mac_close(i32'file)
+}
+
+map_file :: (file: i64, size: u64 -> ^u8) {
+    view := mac_mmap(null, size, PROT_READ_WRITE, MAP_SHARED, i32'file, 0)
+    return if i64'view == -1 then null else ^u8'view
+}
+
+watch_pid :: (-> u32) { return u32'mac_getpid() }
+
+// The program's __TEXT, as its file has it.
+watch_image_base :: (-> u64) {
+    low, _ := mac_text_segment(mac_dyld_get_image_header(0))
+    return low
+}
+
+#include "posix.rain"
+
+////////////////////////////////
+// Dumps (TODO 113, 1462; 114): a Mach-O core the Runtime writes itself (as
+// 1470 decided Linux's ELF one would be), beside the program as Windows'
+// minidump is, name-YYYYMMDD-HHMMSS.dmp: lldb opens it (lldb -c path), and
+// rain -dump reads it. It holds each thread's registers (the faulting
+// thread's first: where its fault's entry was called, or a crash's, from
+// its signal), the memory a SMALL dump keeps (each thread's stack, from its
+// stack pointer up, and the program's own writable segments, its globals)
+// or a FULL one's (every mapping but dyld's shared cache, whose code lldb
+// reads from the system), each as runs of the pages that were touched; and
+// notes: lldb's "load binary" for each image (where it was loaded) and
+// "addrable bits" (how much of a signed return address is its address),
+// and rain's own, "rain dump" (the fault's text, which thread faulted, each
+// thread's id and name) and "rain modules" (each image's text and slide,
+// to name the module an address is in). The faulting thread writes it,
+// the others suspended meanwhile, with memory of its own mapped for it (no
+// arena: it may be one of theirs that broke).
+
+mac_unw_getcontext :: (context: ^u8 -> i32) #foreign libsystem "unw_getcontext"
+mac_unw_init_local :: (cursor: ^u8, context: ^u8 -> i32) #foreign libsystem "unw_init_local"
+mac_unw_step :: (cursor: ^u8 -> i32) #foreign libsystem "unw_step"
+mac_unw_get_reg :: (cursor: ^u8, register: i32, value: ^u64 -> i32) #foreign libsystem "unw_get_reg"
+mac_mach_vm_region :: (task: u32, address: ^u64, size: ^u64, flavor: i32, info: ^i32, count: ^u32, object: ^u32 -> i32) #foreign libsystem "mach_vm_region"
+mac_mincore :: (address: ^void, size: u64, pages: ^u8 -> i32) #foreign libsystem "mincore"
+mac_sysctl :: (name: ^i32, name_count: u32, old: ^void, old_size: ^u64, new: ^void, new_size: u64 -> i32) #foreign libsystem "sysctl"
+mac_time :: (out: ^i64 -> i64) #foreign libsystem "time"
+mac_localtime_r :: (time: ^i64, out: ^Mac_Tm -> ^Mac_Tm) #foreign libsystem "localtime_r"
+mac_pthread_getname_np :: (thread: ^void, name: ^u8, size: u64 -> i32) #foreign libsystem "pthread_getname_np"
+mac_pthread_setname_np :: (name: ^u8 -> i32) #foreign libsystem "pthread_setname_np"
+mac_opendir :: (path: ^u8 -> ^void) #foreign libsystem "opendir"
+mac_readdir :: (folder: ^void -> ^u8) #foreign libsystem "readdir"
+mac_closedir :: (folder: ^void -> i32) #foreign libsystem "closedir"
+
+Mac_Tm :: struct #c { // struct tm: tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst, tm_gmtoff, tm_zone
+    second: i32
+    minute: i32
+    hour: i32
+    day: i32
+    month: i32 // from 0
+    year: i32 // since 1900
+    weekday: i32
+    year_day: i32
+    daylight: i32
+    offset: i64
+    zone: ^u8
+}
+
+UNW_CONTEXT_SIZE :: 1336 // sizeof(unw_context_t)
+UNW_CURSOR_SIZE :: 1632 // sizeof(unw_cursor_t)
+UNW_REG_IP : i32 : -1 // UNW_REG_IP
+UNW_REG_SP : i32 : -2 // UNW_REG_SP
+UNW_AARCH64_X29 : i32 : 29 // UNW_AARCH64_X29
+VM_REGION_BASIC_INFO_64 : i32 : 9
+VM_REGION_BASIC_INFO_COUNT_64 : u32 : 9
+VM_PROT_READ : i32 : 1
+VM_PROT_WRITE : i32 : 2
+SHARED_REGION_BASE_ARM64 : u64 : 0x1_8000_0000
+SHARED_REGION_SIZE_ARM64 : u64 : 0xE_4000_0000
+CTL_KERN : i32 : 1
+KERN_PROC : i32 : 14
+KERN_PROC_PID : i32 : 1
+KINFO_PROC_SIZE :: 648 // sizeof(struct kinfo_proc)
+KINFO_PROC_FLAG_AT :: 32 // offsetof(struct kinfo_proc, kp_proc.p_flag)
+P_TRACED : i32 : 0x800
+MH_MAGIC_64 : u32 : 0xFEED_FACF
+CPU_TYPE_ARM64 : u32 : 0x100_000C
+MH_CORE : u32 : 4
+LC_THREAD : u32 : 4
+LC_UUID : u32 : 0x1B
+LC_NOTE : u32 : 0x31
+MACH_HEADER_SIZE :: 32 // sizeof(struct mach_header_64)
+NOTE_COMMAND_SIZE :: 40 // sizeof(struct note_command)
+SEGMENT_COMMAND_SIZE :: 72 // sizeof(struct segment_command_64)
+SEGMENT_INITPROT_AT :: 60 // offsetof(struct segment_command_64, initprot)
+MCONTEXT_STATE_AT :: 16 // offsetof(struct __darwin_mcontext64, __ss)
+THREAD_STATE_SIZE :: 272 // sizeof(arm_thread_state64_t)
+THREAD_COMMAND_SIZE :: 288 // a thread_command, then a flavor, its count and its state
+DIRENT_NAME_LENGTH_AT :: 18 // offsetof(struct dirent, d_namlen)
+DIRENT_NAME_AT :: 21 // offsetof(struct dirent, d_name)
+SIGILL :: 4
+SIGTRAP :: 5
+SIGABRT :: 6
+SIGFPE :: 8
+SA_RESETHAND : i32 : 0x0004
+ADDRESSABLE_BITS : u32 : 47 // (ADDRESS_BITS's)
+
+DUMP_MOST_THREADS :: 256
+DUMP_MOST_SEGMENTS :: 16384
+DUMP_NOTES_SIZE : u64 : 4 * 1024 * 1024
+DUMP_PATH_SIZE :: 1100
+DUMP_NAME_END :: 20 // -20261127-153012.dmp
+DUMP_THREAD_NAME :: 64
+DUMP_VERSION : u32 : 1
+
+// A thread as the dump has it.
+Dump_Thread :: struct #c {
+    port: u32
+    suspended: u32
+    id: u64
+    state: [68] u32 // its arm_thread_state64_t
+    name: [64] u8
+}
+
+// A run of touched pages the dump holds.
+Dump_Segment :: struct #c {
+    address: u64
+    size: u64
+    protection: i32
+    unused: u32
+}
+
+// What a dump is made of, in memory mapped for it.
+Dump_Plan :: struct #c {
+    thread_count: i64
+    segment_count: i64
+    notes_size: u64
+    metadata_size: u64 // the process metadata note's
+    pages: [4096] u8 // mincore's, for a run of pages
+    path: [1100] u8
+    threads: [256] Dump_Thread
+    segments: [16384] Dump_Segment
+}
+
+// The fault's place (dumps.rain's fault_entered): its caller's registers,
+// as an arm_thread_state64_t, for the thread `fault_place_thread` (0: none
+// kept). One thread's at a time, the first to fault; libunwind's context and
+// cursor (as Windows' RtlCaptureContext and RtlVirtualUnwind) are kept here
+// for it, under its lock.
+fault_place: [68] u32
+fault_place_thread: u64
+fault_place_lock: i64
+fault_unwind_context: [UNW_CONTEXT_SIZE] u8
+fault_unwind_cursor: [UNW_CURSOR_SIZE] u8
+dump_lock: i64
+crashes_caught: bool
+
+// This thread's id (pthread_threadid_np's).
+own_thread_id :: (-> u64) {
+    *id: u64 = 0
+    _ := mac_pthread_threadid_np(null, ^id)
+
+    return id
+}
+
+// Whether a debugger has the process (P_TRACED): it has its faults already.
+debugger_attached :: (-> bool) {
+    *name := [4] i32⟦CTL_KERN, KERN_PROC, KERN_PROC_PID, mac_getpid()⟧
+    *info: [648] u8
+    *size: u64 = KINFO_PROC_SIZE
+    if mac_sysctl(^name[0], 4, ^void'^info[0], ^size, null, 0) != 0
+        return false
+
+    return (^i32'^info[KINFO_PROC_FLAG_AT])^ & P_TRACED != 0
+}
+
+// The registers where a fault's entry was called: unwound out of the
+// entry's frame (`entry`, its first instruction). That frame is the one
+// whose place is least past the entry: a procedure after it in the program
+// is past its end, and one before it isn't past it at all. (libunwind's
+// start of a frame's procedure won't do: the linker merges neighbours whose
+// unwind is alike.) Only where a dump could be written.
+keep_fault_place :: (entry: ^void) {
+    if dump_kind() == .NONE
+        return
+
+    if compare_exchange(^fault_place_lock, 0, 1) != 0
+        return
+
+    context := ^fault_unwind_context[0]
+    cursor := ^fault_unwind_cursor[0]
+    *found := -1
+    if mac_unw_getcontext(context) == 0 and mac_unw_init_local(cursor, context) == 0 {
+        *least: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        for k: 0 < 4 {
+            *pc: u64 = 0
+            _ := mac_unw_get_reg(cursor, UNW_REG_IP, ^pc)
+            if pc >= u64'entry and pc - u64'entry < least {
+                least = pc - u64'entry
+                found = k
+            }
+
+            if mac_unw_step(cursor) <= 0
+                break
+        }
+    }
+
+    if found >= 0 and mac_unw_init_local(cursor, context) == 0 {
+        *stepped := true
+        for 0 <= found { if mac_unw_step(cursor) <= 0 then stepped = false }
+        if stepped {
+            state_from_cursor(cursor, ^u8'^fault_place[0])
+            fault_place_thread = own_thread_id()
+
+            return
+        }
+    }
+
+    _ := exchange(^fault_place_lock, 0)
+}
+
+forget_fault_place :: () {
+    if fault_place_thread == 0 or fault_place_thread != own_thread_id()
+        return
+
+    fault_place_thread = 0
+    _ := exchange(^fault_place_lock, 0)
+}
+
+// A cursor's frame's registers as an arm_thread_state64_t (its lr unknown,
+// as its place is a return address).
+state_from_cursor :: (cursor: ^u8, state: ^u8) {
+    for k: 0 < 29 {
+        *value: u64 = 0
+        _ := mac_unw_get_reg(cursor, i32'k, ^value)
+        (^u64'(state + u64'(k * 8)))^ = value
+    }
+
+    *fp: u64 = 0
+    *sp: u64 = 0
+    *pc: u64 = 0
+    _ := mac_unw_get_reg(cursor, UNW_AARCH64_X29, ^fp)
+    _ := mac_unw_get_reg(cursor, UNW_REG_SP, ^sp)
+    _ := mac_unw_get_reg(cursor, UNW_REG_IP, ^pc)
+    (^u64'(state + u64'STATE_FP_AT))^ = fp
+    (^u64'(state + u64'STATE_LR_AT))^ = 0
+    (^u64'(state + u64'STATE_SP_AT))^ = sp
+    (^u64'(state + u64'STATE_PC_AT))^ = pc
+}
+
+// This thread's registers in the first frame whose stack is above `above`
+// (a local of write_dump's): a frame that's still there as the dump's
+// memory is written, for a fault whose place wasn't kept.
+capture_state :: (state: ^u8, above: u64) {
+    *context_bytes: [UNW_CONTEXT_SIZE] u8
+    *cursor_bytes: [UNW_CURSOR_SIZE] u8
+    context := ^context_bytes[0]
+    cursor := ^cursor_bytes[0]
+    if mac_unw_getcontext(context) != 0 or mac_unw_init_local(cursor, context) != 0
+        return
+
+    for 1 <= 16 {
+        *sp: u64 = 0
+        _ := mac_unw_get_reg(cursor, UNW_REG_SP, ^sp)
+        if sp > above then break
+
+        if mac_unw_step(cursor) <= 0
+            break
+    }
+
+    state_from_cursor(cursor, state)
+}
+
+// A dump, of the faulting thread's state (`given`, a crash's, its context
+// the signal's mcontext; or, for a fault, its registers where its entry was
+// called) and every other thread's, or, for a hang, of every thread but
+// this one (the watchdog's); then the line saying where it is.
+write_dump :: (kind: Dump_Kind, hang: bool, given: ^Exception_Pointers) {
+    if kind == .NONE or debugger_attached()
+        return
+
+    if compare_exchange(^dump_lock, 0, 1) != 0
+        return // (another thread's is being written)
+
+    defer _ := exchange(^dump_lock, 0)
+    plan := ^Dump_Plan'VirtualAlloc(null, #size_of(Dump_Plan), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if plan == null then return
+
+    defer _ := VirtualFree(^void'plan, 0, MEM_RELEASE)
+    notes := ^u8'VirtualAlloc(null, DUMP_NOTES_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if notes == null then return
+
+    defer _ := VirtualFree(^void'notes, 0, MEM_RELEASE)
+    if !dump_path(plan) then return
+
+    prune_dumps(plan)
+    at_return := dump_threads(plan, hang, given)
+    defer resume_threads(plan)
+    collecting_dump_text = false
+    if kind == .FULL { full_segments(plan) } else { small_segments(plan) }
+    dump_notes(plan, notes, hang, at_return)
+    if !write_core(plan, notes) then return
+
+    path := string'plan.path[:c_length(^plan.path[0])]
+    write_error("dump: ")
+    write_error(path)
+    write_error(" (lldb opens it, lldb -c with its path, the program's .dSYM beside the program; rain -dump reads it)\n")
+
+    // (what a module keeps beside it: Record's last seconds of play)
+    tell_dump_hooks(path)
+}
+
+// A C string's length.
+c_length :: (text: ^u8 -> i64) {
+    *n := 0
+    while (text ++ n)^ != 0 { n += 1 }
+
+    return n
+}
+
+// The threads, each's registers and name, the others suspended: the
+// faulting one (this, but for a hang) first. Whether its first frame's
+// place is a return address (its fault's entry's kept place).
+dump_threads :: (plan: ^Dump_Plan, hang: bool, given: ^Exception_Pointers -> at_return: bool) {
+    at_return = false
+    task := mac_task_self_trap()
+    self := mac_mach_thread_self()
+    if !hang {
+        t := ^plan.threads[0]
+        t.port = self
+        t.id = own_thread_id()
+        state := ^u8'^t.state[0]
+        if given != null and given.context != null {
+            from := ^u8'given.context + u64'MCONTEXT_STATE_AT
+            for k: 0 < THREAD_STATE_SIZE { (state ++ k)^ = (from ++ k)^ }
+        }
+        else if fault_place_thread != 0 and fault_place_thread == t.id {
+            for k: 0 < 68 { t.state[k] = fault_place[k] }
+            at_return = true
+        }
+        else {
+            *here: u64 = 0
+            capture_state(state, u64'^here)
+            at_return = true
+        }
+
+        dump_thread_name(t)
+        plan.thread_count = 1
+    }
+
+    *list: ^u32 = null
+    *count: u32 = 0
+    if mac_task_threads(task, ^list, ^count) != 0 {
+        _ := mac_mach_port_deallocate(task, self)
+        return
+    }
+
+    for k: 0 < i64'count {
+        port := (list ++ k)^
+        if port == self or plan.thread_count == DUMP_MOST_THREADS {
+            _ := mac_mach_port_deallocate(task, port)
+            continue
+        }
+
+        t := ^plan.threads[plan.thread_count]
+        t.port = port
+        if mac_thread_suspend(port) != 0 {
+            _ := mac_mach_port_deallocate(task, port)
+            continue
+        }
+
+        t.suspended = 1
+        *state_count := ARM_THREAD_STATE64_COUNT
+        _ := mac_thread_get_state(port, ARM_THREAD_STATE64, ^t.state[0], ^state_count)
+        *identifier: [6] i32
+        *info_count := THREAD_IDENTIFIER_INFO_COUNT
+        if mac_thread_info(port, THREAD_IDENTIFIER_INFO, ^identifier[0], ^info_count) == 0 then t.id = (^u64'^identifier[0])^
+        dump_thread_name(t)
+        plan.thread_count += 1
+    }
+
+    _ := mac_vm_deallocate(task, u64'list, u64'count * 4)
+    if hang then _ := mac_mach_port_deallocate(task, self)
+}
+
+// A thread's name, as pthread_setname_np gave it ("" if none).
+dump_thread_name :: (t: ^Dump_Thread) {
+    thread := mac_pthread_from_mach_thread_np(t.port)
+    if thread != null then _ := mac_pthread_getname_np(thread, ^t.name[0], DUMP_THREAD_NAME)
+}
+
+// The others let go again, and each port given back.
+resume_threads :: (plan: ^Dump_Plan) {
+    task := mac_task_self_trap()
+    for k: 0 < plan.thread_count {
+        t := ^plan.threads[k]
+        if t.suspended != 0 then _ := mac_thread_resume(t.port)
+        _ := mac_mach_port_deallocate(task, t.port)
+    }
+}
+
+// A SMALL dump's memory: each thread's stack, from its stack pointer to its
+// mapping's end, and the program's own writable segments (its globals).
+small_segments :: (plan: ^Dump_Plan) {
+    task := mac_task_self_trap()
+    for k: 0 < plan.thread_count {
+        sp := (^u64'(^u8'^plan.threads[k].state[0] + u64'STATE_SP_AT))^
+        if sp == 0 then continue
+
+        *address := sp & ~(MAC_PAGE - 1)
+        *size: u64 = 0
+        *info: [9] i32
+        *info_count := VM_REGION_BASIC_INFO_COUNT_64
+        *object: u32 = 0
+        if mac_mach_vm_region(task, ^address, ^size, VM_REGION_BASIC_INFO_64, ^info[0], ^info_count, ^object) != 0
+            continue
+
+        if address > sp then continue
+
+        from := sp & ~(MAC_PAGE - 1)
+        add_touched(plan, from, address + size - from, info[0])
+    }
+
+    header := mac_dyld_get_image_header(0)
+    if header == null then return
+
+    slide := u64'mac_dyld_get_image_vmaddr_slide(0)
+    commands := (^u32'(header + 16))^
+    *at := header + 32
+    for 1 <= i64'commands {
+        if (^u32'at)^ == LC_SEGMENT_64 {
+            protection := (^i32'(at + u64'SEGMENT_INITPROT_AT))^
+            if protection & VM_PROT_WRITE != 0 then add_touched(plan, (^u64'(at + 24))^ + slide, (^u64'(at + 32))^, protection)
+        }
+
+        at = at + u64'(^u32'(at + 4))^
+    }
+}
+
+// A FULL dump's: every readable mapping but dyld's shared cache.
+full_segments :: (plan: ^Dump_Plan) {
+    task := mac_task_self_trap()
+    *address: u64 = 0
+    loop {
+        *size: u64 = 0
+        *info: [9] i32
+        *info_count := VM_REGION_BASIC_INFO_COUNT_64
+        *object: u32 = 0
+        if mac_mach_vm_region(task, ^address, ^size, VM_REGION_BASIC_INFO_64, ^info[0], ^info_count, ^object) != 0
+            return
+
+        shared := address >= SHARED_REGION_BASE_ARM64 and address < SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64
+        if !shared and info[0] & VM_PROT_READ != 0 then add_touched(plan, address, size, info[0])
+        address += size
+    }
+}
+
+// The runs of pages in a mapping that have been touched (resident, or
+// paged out), as segments: those never touched are zeros, and left out.
+add_touched :: (plan: ^Dump_Plan, from: u64, size: u64, protection: i32) {
+    *at := from
+    end := from + size
+    *run_from: u64 = 0
+    *in_run := false
+    while at < end {
+        pages := least_u64((end - at) / MAC_PAGE, 4096)
+        if pages == 0 then break
+
+        if mac_mincore(^void'at, pages * MAC_PAGE, ^plan.pages[0]) != 0 {
+            // (it can't say: the whole of it)
+            if !in_run then run_from = at
+            in_run = true
+            at += pages * MAC_PAGE
+            continue
+        }
+
+        for k: 0 < i64'pages {
+            page := at + u64'k * MAC_PAGE
+            touched := plan.pages[k] != 0
+            if touched and !in_run {
+                run_from = page
+                in_run = true
+            }
+            else if !touched and in_run {
+                add_segment(plan, run_from, page - run_from, protection)
+                in_run = false
+            }
+        }
+
+        at += pages * MAC_PAGE
+    }
+
+    if in_run then add_segment(plan, run_from, end - run_from, protection)
+}
+
+least_u64 :: (a: u64, b: u64 -> u64) { return if a < b then a else b }
+
+add_segment :: (plan: ^Dump_Plan, address: u64, size: u64, protection: i32) {
+    if size == 0 or plan.segment_count == DUMP_MOST_SEGMENTS
+        return
+
+    plan.segments[plan.segment_count] = ⟨address, size, protection, 0⟩
+    plan.segment_count += 1
+}
+
+// The notes' data, one after another in `notes`: lldb's "addrable bits",
+// a "load binary" for each image, rain's "rain modules" and "rain dump".
+// Each note's place is found again by dump_note_places, as they're written.
+dump_notes :: (plan: ^Dump_Plan, notes: ^u8, hang: bool, at_return: bool) {
+    *at: u64 = 0
+
+    put_u32 :: (value: u32) {
+        if at + 4 <= DUMP_NOTES_SIZE then (^u32'(notes + at))^ = value
+        at += 4
+    }
+
+    put_u64 :: (value: u64) {
+        put_u32(u32'(value & 0xFFFF_FFFF))
+        put_u32(u32'(value >> 32))
+    }
+
+    put_bytes :: (bytes: ^u8, count: u64) {
+        for k: 0 < i64'count {
+            if at < DUMP_NOTES_SIZE then (notes + at)^ = (bytes ++ k)^
+            at += 1
+        }
+    }
+
+    // addrable bits (version 3: the bits of an address)
+    put_u32(3)
+    put_u32(ADDRESSABLE_BITS)
+
+    // load binary (version 1: uuid, load address, slide, name), each image
+    images := mac_dyld_image_count()
+    for i: 0 < images {
+        header := mac_dyld_get_image_header(i)
+        name := mac_dyld_get_image_name(i)
+        put_u32(1)
+        put_bytes(image_uuid(header), 16)
+        put_u64(u64'header)
+        put_u64(u64'mac_dyld_get_image_vmaddr_slide(i))
+        if name != null then put_bytes(name, u64'c_length(name))
+        put_bytes(^NO_UUID[0], 1) // (its name's zero)
+    }
+
+    // process metadata (JSON: each thread's id, as the threads are, for lldb)
+    metadata_from := at
+    put_text :: (text: string) { put_bytes(text.data, u64'text.count) }
+    put_text(#"{"threads":["#)
+    for k: 0 < plan.thread_count {
+        *digits: [64] u8
+        if k > 0 then put_text(",")
+        put_text(#"{"thread_id":"#)
+        put_text(digits_in(plan.threads[k].id, 10, "0123456789", digits))
+        put_text("}")
+    }
+
+    put_text("]}")
+    put_bytes(^NO_UUID[0], 1)
+    plan.metadata_size = at - metadata_from
+
+    // rain modules (version 1, a count, then each image's load address, its
+    // text's size, its slide, its name's length and name)
+    put_u32(DUMP_VERSION)
+    put_u32(images)
+    for i: 0 < images {
+        header := mac_dyld_get_image_header(i)
+        name := mac_dyld_get_image_name(i)
+        _, text_size := mac_text_segment(header)
+        put_u64(u64'header)
+        put_u64(text_size)
+        put_u64(u64'mac_dyld_get_image_vmaddr_slide(i))
+        length := if name != null then c_length(name) else 0
+        put_u32(u32'length)
+        if length > 0 then put_bytes(name, u64'length)
+    }
+
+    // rain dump (version 1: the faulting thread's index, or ~0 for a hang's;
+    // when; whether a hang's; whether the first frame's place is a return
+    // address; the threads' ids and names; the fault's text)
+    *now: i64 = 0
+    _ := mac_time(^now)
+    faulted: u32 = if hang then 0xFFFF_FFFF else 0
+    hung: u32 = if hang then 1 else 0
+    returned: u32 = if at_return then 1 else 0
+    put_u32(DUMP_VERSION)
+    put_u32(faulted)
+    put_u64(u64'now)
+    put_u32(hung)
+    put_u32(returned)
+    put_u32(u32'plan.thread_count)
+    put_u32(u32'dump_text_count)
+    for k: 0 < plan.thread_count {
+        put_u64(plan.threads[k].id)
+        put_bytes(^plan.threads[k].name[0], DUMP_THREAD_NAME)
+    }
+
+    if dump_text_count > 0 then put_bytes(^dump_text[0], u64'dump_text_count)
+    plan.notes_size = if at < DUMP_NOTES_SIZE then at else DUMP_NOTES_SIZE
+}
+
+// An image's UUID (LC_UUID's), or zeros.
+image_uuid :: (header: ^u8 -> ^u8) {
+    if header != null {
+        commands := (^u32'(header + 16))^
+        *at := header + 32
+        for 1 <= i64'commands {
+            if (^u32'at)^ == LC_UUID
+                return at + 8
+
+            at = at + u64'(^u32'(at + 4))^
+        }
+    }
+
+    return ^u8'^NO_UUID[0]
+}
+
+NO_UUID: [16] u8
+
+DUMP_NOTE_OWNER_SIZE :: 16 // sizeof(((struct note_command *)0)->data_owner)
+
+// The core written: its header, its load commands (the notes, each thread,
+// each segment), the notes' data, then each segment's memory.
+write_core :: (plan: ^Dump_Plan, notes: ^u8 -> bool) {
+    images := i64'mac_dyld_image_count()
+    note_count := images + 4
+    commands_size := u64'(note_count * NOTE_COMMAND_SIZE + plan.thread_count * THREAD_COMMAND_SIZE + plan.segment_count * SEGMENT_COMMAND_SIZE)
+    commands := ^u8'VirtualAlloc(null, commands_size + 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if commands == null then return false
+
+    defer _ := VirtualFree(^void'commands, 0, MEM_RELEASE)
+    notes_at := (u64'MACH_HEADER_SIZE + commands_size + 15) & ~u64'15
+    data_at := (notes_at + plan.notes_size + MAC_PAGE - 1) & ~(MAC_PAGE - 1)
+    *c := commands
+
+    // the notes: their places in the notes' data, as dump_notes laid it out
+    // (each image's "load binary" is 37 bytes and its name's)
+    *note_at := notes_at
+
+    put_note :: (owner: string, size: u64) {
+        (^u32'c)^ = LC_NOTE
+        (^u32'(c + 4))^ = u32'NOTE_COMMAND_SIZE
+        for k: 0 < DUMP_NOTE_OWNER_SIZE { (c + 8 + u64'k)^ = if k < owner.count then owner[k] else 0 }
+        (^u64'(c + 24))^ = note_at
+        (^u64'(c + 32))^ = size
+        c = c + u64'NOTE_COMMAND_SIZE
+        note_at += size
+    }
+
+    put_note("addrable bits", 8)
+    *modules_size: u64 = 8
+    for i: 0 < images {
+        name := mac_dyld_get_image_name(u32'i)
+        length := if name != null then u64'c_length(name) else 0
+        put_note("load binary", 37 + length)
+        modules_size += 28 + length
+    }
+
+    put_note("process metadata", plan.metadata_size)
+    put_note("rain modules", modules_size)
+    put_note("rain dump", notes_at + plan.notes_size - note_at)
+
+    // the threads
+    for k: 0 < plan.thread_count {
+        (^u32'c)^ = LC_THREAD
+        (^u32'(c + 4))^ = u32'THREAD_COMMAND_SIZE
+        (^u32'(c + 8))^ = u32'ARM_THREAD_STATE64
+        (^u32'(c + 12))^ = ARM_THREAD_STATE64_COUNT
+        state := ^u8'^plan.threads[k].state[0]
+        for b: 0 < THREAD_STATE_SIZE { (c + 16 + u64'b)^ = (state ++ b)^ }
+        c = c + u64'THREAD_COMMAND_SIZE
+    }
+
+    // the segments
+    *file_at := data_at
+    for k: 0 < plan.segment_count {
+        segment := plan.segments[k]
+        for b: 0 < SEGMENT_COMMAND_SIZE { (c + u64'b)^ = 0 }
+        (^u32'c)^ = LC_SEGMENT_64
+        (^u32'(c + 4))^ = u32'SEGMENT_COMMAND_SIZE
+        (^u64'(c + 24))^ = segment.address
+        (^u64'(c + 32))^ = segment.size
+        (^u64'(c + 40))^ = file_at
+        (^u64'(c + 48))^ = segment.size
+        (^i32'(c + 56))^ = segment.protection
+        (^i32'(c + 60))^ = segment.protection
+        c = c + u64'SEGMENT_COMMAND_SIZE
+        file_at += segment.size
+    }
+
+    file := mac_open(^plan.path[0], O_WRONLY_CREAT_TRUNC, i32'FILE_MODE)
+    if file < 0 then return false
+
+    *header: [8] u32
+    header[0] = MH_MAGIC_64
+    header[1] = CPU_TYPE_ARM64
+    header[2] = 0
+    header[3] = MH_CORE
+    header[4] = u32'(note_count + plan.thread_count + plan.segment_count)
+    header[5] = u32'commands_size
+    *ok := write_fully(file, ^u8'^header[0], u64'MACH_HEADER_SIZE)
+    ok = ok and write_fully(file, commands, commands_size)
+    ok = ok and write_zeros(file, notes_at - u64'MACH_HEADER_SIZE - commands_size)
+    ok = ok and write_fully(file, notes, plan.notes_size)
+    ok = ok and write_zeros(file, data_at - notes_at - plan.notes_size)
+    for k: 0 < plan.segment_count {
+        if !ok then break
+
+        segment := plan.segments[k]
+        ok = write_memory(file, segment.address, segment.size)
+    }
+
+    _ := mac_close(file)
+    if !ok then _ := mac_unlink(^plan.path[0])
+
+    return ok
+}
+
+write_fully :: (file: i32, data: ^u8, size: u64 -> bool) {
+    *at: u64 = 0
+    while at < size {
+        wrote := mac_write(file, ^void'(data + at), size - at)
+        if wrote <= 0 then return false
+
+        at += u64'wrote
+    }
+
+    return true
+}
+
+DUMP_ZEROS: [4096] u8
+
+write_zeros :: (file: i32, size: u64 -> bool) {
+    *left := size
+    while left > 0 {
+        n := least_u64(left, 4096)
+        if !write_fully(file, ^DUMP_ZEROS[0], n)
+            return false
+
+        left -= n
+    }
+
+    return true
+}
+
+// A segment's memory, a page at a time: a page that can't be read (gone
+// since it was looked at) is zeros, so each segment keeps its size.
+write_memory :: (file: i32, address: u64, size: u64 -> bool) {
+    *at: u64 = 0
+    while at < size {
+        n := least_u64(size - at, MAC_PAGE)
+        wrote := mac_write(file, ^void'(address + at), n)
+        if wrote < 0 {
+            if !write_zeros(file, n) then return false
+
+            at += n
+            continue
+        }
+
+        if wrote == 0 then return false
+
+        at += u64'wrote
+    }
+
+    return true
+}
+
+// The dump's path: the program's own, -YYYYMMDD-HHMMSS.dmp after it (so
+// it's beside the program and its .dSYM). False if it's too long.
+dump_path :: (plan: ^Dump_Plan -> bool) {
+    program := mac_dyld_get_image_name(0)
+    if program == null then return false
+
+    n := c_length(program)
+    if n + DUMP_NAME_END + 1 >= DUMP_PATH_SIZE
+        return false
+
+    for k: 0 < n { plan.path[k] = (program ++ k)^ }
+    *now: i64 = 0
+    _ := mac_time(^now)
+    *time: Mac_Tm
+    if mac_localtime_r(^now, ^time) == null
+        return false
+
+    *at := n
+
+    put :: (value: i64, width: i64) {
+        *v := value
+        for k: 0 < width {
+            plan.path[at + width - 1 - k] = u8'(0x30 + v % 10)
+            v /= 10
+        }
+
+        at += width
+    }
+
+    plan.path[at] = 0x2D // -
+    at += 1
+    put(i64'time.year + 1900, 4)
+    put(i64'time.month + 1, 2)
+    put(i64'time.day, 2)
+    plan.path[at] = 0x2D
+    at += 1
+    put(i64'time.hour, 2)
+    put(i64'time.minute, 2)
+    put(i64'time.second, 2)
+    for b: ".dmp" {
+        plan.path[at] = b
+        at += 1
+    }
+
+    plan.path[at] = 0
+
+    return true
+}
+
+// The older dumps beside the program deleted, the oldest first, so with
+// the one about to be written there are `DUMPS_KEPT` (their names' dates and
+// times sort them).
+prune_dumps :: (plan: ^Dump_Plan) {
+    length := c_length(^plan.path[0])
+    *folder_end := 0 // its folder's, past the last /
+    for k: 0 < length { if plan.path[k] == 0x2F then folder_end = k + 1 }
+    stem := length - DUMP_NAME_END
+    name_size := length - folder_end
+    *folder: [1100] u8
+    for k: 0 < folder_end { folder[k] = plan.path[k] }
+    folder[folder_end] = 0
+    if folder_end == 0 {
+        folder[0] = 0x2E // .
+        folder[1] = 0
+    }
+
+    for 1 <= 64 {
+        *count := 0
+        *oldest: [1100] u8
+        oldest[0] = 0
+        listing := mac_opendir(^folder[0])
+        if listing == null then return
+
+        loop entries: {
+            entry := mac_readdir(listing)
+            if entry == null then break entries
+
+            size := i64'(^u16'(entry + u64'DIRENT_NAME_LENGTH_AT))^
+            name := entry + u64'DIRENT_NAME_AT
+            if size != name_size then continue entries
+
+            *same := true
+            for k: 0 < stem - folder_end { if (name ++ k)^ != plan.path[folder_end + k] then same = false }
+            if !same or (name ++ (stem - folder_end))^ != 0x2D
+                continue entries
+
+            if (name ++ (size - 4))^ != 0x2E
+                continue entries
+
+            count += 1
+            if oldest[0] == 0 or bytes_before(name, ^oldest[0], size) {
+                for k: 0 < size { oldest[k] = (name ++ k)^ }
+                oldest[size] = 0
+            }
+        }
+
+        _ := mac_closedir(listing)
+        if count < DUMPS_KEPT or oldest[0] == 0
+            return
+
+        *doomed: [1100] u8
+        for k: 0 < folder_end { doomed[k] = plan.path[k] }
+        for k: 0 <= name_size { doomed[folder_end + k] = oldest[k] }
+        if mac_unlink(^doomed[0]) != 0
+            return
+    }
+}
+
+bytes_before :: (a: ^u8, b: ^u8, size: i64 -> bool) {
+    for k: 0 < size {
+        x := (a ++ k)^
+        y := (b ++ k)^
+        if x != y
+            return x < y
+    }
+
+    return false
+}
+
+// A crash the Runtime doesn't check: a bad access (SIGSEGV, SIGBUS, heard
+// by on_signal), a trap, an illegal instruction, an abort (an Objective-C
+// exception nothing caught, say) or an arithmetic one: dumped as macOS
+// ends the program, which it then does (each handler runs once: the signal
+// again is macOS's own).
+catch_crashes :: () {
+    crashes_caught = true
+    *action := Signal_Action⟨handler: on_crash_signal, flags: SA_SIGINFO | SA_ONSTACK | SA_RESETHAND⟩
+    _ := mac_sigaction(SIGILL, ^action, null)
+    _ := mac_sigaction(SIGTRAP, ^action, null)
+    _ := mac_sigaction(SIGABRT, ^action, null)
+    _ := mac_sigaction(SIGFPE, ^action, null)
+}
+
+on_crash_signal :: (signal: i32, info: ^u8, context: ^u8) #c {
+    on_crash(signal, info, context)
+}
+
+// A crash's message and dump: the signal, where (its pc), and the address
+// it was about.
+on_crash :: (signal: i32, info: ^u8, context: ^u8) {
+    if !crashes_caught or testing or dumps_turned_off()
+        return
+
+    address := (^u64'(info ++ SIGINFO_ADDRESS_AT))^
+    mcontext := (^^u8'(context ++ CONTEXT_MCONTEXT_AT))^
+    pc := (^u64'(mcontext + u64'(MCONTEXT_STATE_AT + STATE_PC_AT)))^
+    *digits: [64] u8
+    begin_dump_text()
+    what := if signal is {
+        case SIGSEGV: "SIGSEGV (a bad access)"
+        case SIGBUS: "SIGBUS (a bad access)"
+        case SIGILL: "SIGILL (an illegal instruction)"
+        case SIGTRAP: "SIGTRAP (a trap)"
+        case SIGABRT: "SIGABRT (an abort)"
+        case SIGFPE: "SIGFPE (an arithmetic exception)"
+        case: "a signal"
+    }
+
+    write_error("fatal: the program crashed: ")
+    write_error(what)
+    write_error(" at 0x")
+    write_error(digits_in(pc & ADDRESS_BITS, 16, "0123456789ABCDEF", digits))
+    if signal == SIGSEGV or signal == SIGBUS {
+        write_error(", of 0x")
+        write_error(digits_in(address, 16, "0123456789ABCDEF", digits))
+    }
+
+    write_error("\n")
+    *record := Exception_Record⟨code: u32'signal, address: ^void'address⟩
+    *pointers := Exception_Pointers⟨record: ^record, context: ^void'mcontext⟩
+    write_dump(dump_kind(), false, ^pointers)
+}
+
+// The Runtime's own thread named, so a dump says which it is.
+name_thread :: (name: string) {
+    *text: [64] u8
+    n := if name.count < 63 then name.count else 63
+    for i: 0 < n { text[i] = name[i] }
+    text[n] = 0
+    _ := mac_pthread_setname_np(^text[0])
+}
+
+WATCHDOG_STACK : u64 : 256 * 1024
+
+sleep_a_second :: () {
+    *second := Mac_Time_Spec⟨1, 0⟩
+    _ := mac_nanosleep(^second, null)
+}
+
+#include "watchdog.rain"

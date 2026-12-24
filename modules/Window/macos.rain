@@ -1,0 +1,1292 @@
+// Window on macOS: each window an NSWindow, its content an NSView of the
+// module's own (its handle), through AppKit's Objective-C (Cocoa, by the
+// Objective-C runtime's calls). The application is started as the first
+// window's made: a regular one, with a Dock icon, as a program run from a
+// terminal isn't otherwise. Each update_windows takes every event AppKit has
+// waiting, reads what's the program's from it (keys, the mouse, text) and
+// passes it on to AppKit (which moves and sizes windows, and asks the
+// window's delegate before its close button closes it); then it reads each
+// window's size, scale, place and focus as they are.
+//
+// Sizes are pixels, as everywhere: a window's points times its screen's
+// backing scale (2 on a Retina screen), which is its scale. Its place is
+// its content's top-left from the primary screen's, in pixels at its own
+// scale. Command is META, Option ALT. Text is each key's characters (its
+// layout's), without dead keys or an input method's composing yet.
+//
+// The menu bar is the application's: its own menu (Hide, Hide Others, Show
+// All, and Quit, Command+Q, which asks every window to close, as each's
+// close button does), then the menus set_menu gave the window with the
+// keyboard. There's no tray yet; the clipboard is the system's
+// (NSPasteboard), its text and images.
+
+#import String
+#import System
+
+app: Cocoa.Id // NSApp, once started
+run_loop_mode: Cocoa.Id // NSDefaultRunLoopMode, kept
+distant_past: Cocoa.Id // [NSDate distantPast], kept
+window_class: Cocoa.Class // RainWindow (an NSWindow that can take the keyboard without a frame)
+view_class: Cocoa.Class // RainView (takes the keyboard, its keys the program's)
+delegate_class: Cocoa.Class // RainWindowDelegate (the close button asks the program)
+target_class: Cocoa.Class // RainTarget (what the menus' items and the timer call)
+target: Cocoa.Id // the one RainTarget
+cursor_hidden: bool // [NSCursor hide] is in force
+menu_window: ^Window // the window whose menus the menu bar shows (the one with the keyboard), or null
+menu_changed: bool // the menu bar's to be made again, at the end of the update
+popup_chosen: i64 // show_menu's item chosen, by its id...
+popup_picked: bool // ...if one was
+
+NS_EVENT_MASK_ANY : u64 : 0xFFFF_FFFF_FFFF_FFFF
+
+// NSEventType
+LEFT_MOUSE_DOWN :: 1
+LEFT_MOUSE_UP :: 2
+RIGHT_MOUSE_DOWN :: 3
+RIGHT_MOUSE_UP :: 4
+MOUSE_MOVED :: 5
+LEFT_MOUSE_DRAGGED :: 6
+RIGHT_MOUSE_DRAGGED :: 7
+KEY_DOWN :: 10
+KEY_UP :: 11
+FLAGS_CHANGED :: 12
+SCROLL_WHEEL :: 22
+OTHER_MOUSE_DOWN :: 25
+OTHER_MOUSE_UP :: 26
+OTHER_MOUSE_DRAGGED :: 27
+
+// NSEventModifierFlags
+COMMAND_HELD : u64 : 1 << 20
+CONTROL_HELD : u64 : 1 << 18
+
+// NSWindowStyleMask
+STYLE_TITLED : u64 : 1
+STYLE_CLOSABLE : u64 : 2
+STYLE_MINIATURIZABLE : u64 : 4
+STYLE_RESIZABLE : u64 : 8
+
+// The application, started once: AppKit's NSApp, a regular application's,
+// and the classes of the module's own.
+start_app :: () {
+    if app != null then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    app = Cocoa.send(Cocoa.class_named("NSApplication"), Cocoa.selector("sharedApplication"))
+    _ := Cocoa.send_i64(app, Cocoa.selector("setActivationPolicy:"), 0) // NSApplicationActivationPolicyRegular
+    run_loop_mode = Cocoa.string_object("kCFRunLoopDefaultMode")
+    distant_past = Cocoa.retain(Cocoa.send(Cocoa.class_named("NSDate"), Cocoa.selector("distantPast")))
+
+    window_class = Cocoa.make_class("RainWindow", Cocoa.class_named("NSWindow"))
+    Cocoa.add_method(window_class, Cocoa.selector("canBecomeKeyWindow"), yes, "B@:")
+    Cocoa.add_method(window_class, Cocoa.selector("canBecomeMainWindow"), yes, "B@:")
+    Cocoa.register_class(window_class)
+
+    view_class = Cocoa.make_class("RainView", Cocoa.class_named("NSView"))
+    Cocoa.add_method(view_class, Cocoa.selector("acceptsFirstResponder"), yes, "B@:")
+    Cocoa.add_method(view_class, Cocoa.selector("acceptsFirstMouse:"), yes_to, "B@:@")
+
+    // (its keys read from the events already: taken here, so AppKit doesn't
+    // beep at them)
+    Cocoa.add_method(view_class, Cocoa.selector("keyDown:"), ignore, "v@:@")
+    Cocoa.add_method(view_class, Cocoa.selector("keyUp:"), ignore, "v@:@")
+    Cocoa.add_method(view_class, Cocoa.selector("flagsChanged:"), ignore, "v@:@")
+    Cocoa.register_class(view_class)
+
+    delegate_class = Cocoa.make_class("RainWindowDelegate", Cocoa.class_named("NSObject"))
+    Cocoa.add_method(delegate_class, Cocoa.selector("windowShouldClose:"), should_close, "B@:@")
+    Cocoa.add_method(delegate_class, Cocoa.selector("windowDidResize:"), resized_in_loop, "v@:@")
+    Cocoa.register_class(delegate_class)
+
+    target_class = Cocoa.make_class("RainTarget", Cocoa.class_named("NSObject"))
+    Cocoa.add_method(target_class, Cocoa.selector("rainQuit:"), quit_chosen, "v@:@")
+    Cocoa.add_method(target_class, Cocoa.selector("rainMenu:"), menu_chosen, "v@:@")
+    Cocoa.add_method(target_class, Cocoa.selector("rainPopup:"), popup_item_chosen, "v@:@")
+    Cocoa.add_method(target_class, Cocoa.selector("rainTick:"), tick, "v@:@")
+    Cocoa.register_class(target_class)
+    target = Cocoa.send(Cocoa.send(target_class, Cocoa.selector("alloc")), Cocoa.selector("init"))
+
+    // (a tick every 10 ms in AppKit's own loops, a window's moving or sizing
+    // or a menu's tracking: the frames that go on meanwhile)
+    timer := Cocoa.send_f64_id_selector_id_bool(Cocoa.class_named("NSTimer"), Cocoa.selector("timerWithTimeInterval:target:selector:userInfo:repeats:"), 0.01, target, Cocoa.selector("rainTick:"), null, true)
+    run_loop := Cocoa.send(Cocoa.class_named("NSRunLoop"), Cocoa.selector("currentRunLoop"))
+    _ := Cocoa.send_id_id(run_loop, Cocoa.selector("addTimer:forMode:"), timer, autoreleased("NSEventTrackingRunLoopMode"))
+
+    _ := Cocoa.send(app, Cocoa.selector("finishLaunching"))
+    make_menu_bar()
+}
+
+////////////////////////////////
+// Frames while a window's moved or sized
+//
+// Moving or sizing a window by its frame runs a loop of AppKit's own
+// (sendEvent: keeps the thread until the mouse is let go), so a program
+// whose loop sent the event would draw nothing until then. So the events
+// are taken and sent on a fiber of the module's own, the pump:
+// update_windows switches to it, and it sends what's waiting and switches
+// back. While a loop of AppKit's runs on the pump, it switches back to the
+// program at each size (windowDidResize:) and each tick of a timer, so
+// update_windows returns a frame at a time as usual; the program's next
+// update_windows switches to the pump again, back into AppKit's loop.
+// Nothing the pump does keeps scratch across a switch, so the program's
+// resets don't take anything of its.
+
+program_fiber: OS_MacOS.Fiber
+pump_fiber: OS_MacOS.Fiber
+pump_made: bool
+pump_failed: bool // a fiber couldn't be had: events are sent on the program's stack
+sending: bool // the pump is sending an event (AppKit may be in a loop of its own)
+in_pump: bool // it's the pump that's running, not the program
+
+// The pump made the first time: whether there is one.
+start_pump :: (-> bool) {
+    if pump_made then return true
+    if pump_failed then return false
+
+    if OS_MacOS.make_fiber(^pump_fiber, pump) is os_error {
+        pump_failed = true
+        return false
+    }
+
+    pump_made = true
+
+    return true
+}
+
+// The pump: what's waiting taken and sent, then back to the program, each
+// time it's switched to.
+pump :: () #c {
+    loop {
+        send_waiting()
+        back_to_program()
+    }
+}
+
+// From the pump to the program, which goes on from its update_windows;
+// the pump goes on from here when it's next switched to.
+back_to_program :: () {
+    in_pump = false
+    OS_MacOS.switch_fiber(^pump_fiber, ^program_fiber)
+    in_pump = true
+}
+
+// Every event waiting, read for what's the program's and sent on to AppKit.
+send_waiting :: () {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    next := Cocoa.selector("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    loop {
+        event := Cocoa.send_u64_id_id_bool(app, next, NS_EVENT_MASK_ANY, distant_past, run_loop_mode, true)
+        if event == null then break
+
+        handle_event(event)
+        sending = true
+        _ := Cocoa.send_id(app, Cocoa.selector("sendEvent:"), event)
+        sending = false
+    }
+
+    _ := Cocoa.send(app, Cocoa.selector("updateWindows"))
+}
+
+// A window sized: inside AppKit's loop for it, a frame for the program. (Not
+// where it's the program that sized it, in a frame of that loop's.)
+resized_in_loop :: (object: Cocoa.Id, message: Cocoa.Selector, a: Cocoa.Id) #c {
+    if sending and in_pump then back_to_program()
+}
+
+// The timer: inside one of AppKit's loops, a frame for the program.
+tick :: (object: Cocoa.Id, message: Cocoa.Selector, a: Cocoa.Id) #c {
+    if sending and in_pump then back_to_program()
+}
+
+////////////////////////////////
+// The menu bar, and show_menu's menus
+
+// Quit (Command+Q): every window asked to close.
+quit_chosen :: (object: Cocoa.Id, message: Cocoa.Selector, a: Cocoa.Id) #c {
+    for w: windows { if w.is_open then w.request_close() }
+}
+
+// One of set_menu's items: its id, a menu event of the window whose menus
+// the bar shows.
+menu_chosen :: (object: Cocoa.Id, message: Cocoa.Selector, a: Cocoa.Id) #c {
+    if menu_window == null then return
+
+    menu_window.add_event(.menu(i64'Cocoa.u64_of(a, Cocoa.selector("tag"))))
+}
+
+popup_item_chosen :: (object: Cocoa.Id, message: Cocoa.Selector, a: Cocoa.Id) #c {
+    popup_chosen = i64'Cocoa.u64_of(a, Cocoa.selector("tag"))
+    popup_picked = true
+}
+
+// The menu bar made again: the application's menu, then the menus of the
+// window with the keyboard.
+make_menu_bar :: () {
+    with scratch.rewind()
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    bar := new_menu("")
+    *text: [..] u8
+    `scratch { text.append_program_title() }
+    name := string'text
+    own := new_menu(name)
+    _ := add_item(own, "Hide «name»", Cocoa.selector("hide:"), null, "h", 0)
+    hide_others := add_item(own, "Hide Others", Cocoa.selector("hideOtherApplications:"), null, "h", 0)
+    _ := Cocoa.send_i64(hide_others, Cocoa.selector("setKeyEquivalentModifierMask:"), (1 << 19) | (1 << 20)) // Option+Command
+    _ := add_item(own, "Show All", Cocoa.selector("unhideAllApplications:"), null, "", 0)
+    _ := Cocoa.send_id(own, Cocoa.selector("addItem:"), Cocoa.send(Cocoa.class_named("NSMenuItem"), Cocoa.selector("separatorItem")))
+    _ := add_item(own, "Quit «name»", Cocoa.selector("rainQuit:"), target, "q", 0)
+    holder := add_item(bar, name, null, null, "", 0)
+    _ := Cocoa.send_id(holder, Cocoa.selector("setSubmenu:"), own)
+    if menu_window != null and menu_window.is_open {
+        add_items(bar, `scratch menu_window.bar_menu_items(-1), Cocoa.selector("rainMenu:"))
+    }
+
+    _ := Cocoa.send_id(app, Cocoa.selector("setMainMenu:"), bar)
+}
+
+// An NSMenu, the pool's, its items enabled as they say.
+new_menu :: (title: string -> Cocoa.Id) {
+    menu := Cocoa.send_id(Cocoa.send(Cocoa.class_named("NSMenu"), Cocoa.selector("alloc")), Cocoa.selector("initWithTitle:"), autoreleased(title))
+    _ := Cocoa.send_bool(menu, Cocoa.selector("setAutoenablesItems:"), false)
+
+    return Cocoa.send(menu, Cocoa.selector("autorelease"))
+}
+
+// An item added to a menu: its action sent to `to` (null: the first that
+// takes it, NSApp for Hide), with a key (Command and it), and its tag.
+add_item :: (menu: Cocoa.Id, title: string, action: Cocoa.Selector, to: Cocoa.Id, key: string, tag: i64 -> Cocoa.Id) {
+    made := Cocoa.send(Cocoa.class_named("NSMenuItem"), Cocoa.selector("alloc"))
+    item := Cocoa.send_id_selector_id(made, Cocoa.selector("initWithTitle:action:keyEquivalent:"), autoreleased(title), action, autoreleased(key))
+    if to != null then _ := Cocoa.send_id(item, Cocoa.selector("setTarget:"), to)
+    _ := Cocoa.send_i64(item, Cocoa.selector("setTag:"), tag)
+    _ := Cocoa.send_id(menu, Cocoa.selector("addItem:"), item)
+    Cocoa.release(item) // (the menu keeps it)
+
+    return item
+}
+
+// Menu_Items as a menu's items, each choosing `action` with its id (a
+// submenu's items too).
+add_items :: (menu: Cocoa.Id, items: [] Menu_Item, action: Cocoa.Selector) {
+    for it: items {
+        if it.separator {
+            _ := Cocoa.send_id(menu, Cocoa.selector("addItem:"), Cocoa.send(Cocoa.class_named("NSMenuItem"), Cocoa.selector("separatorItem")))
+            continue
+        }
+
+        chooses: Cocoa.Selector = if it.submenu.count > 0 then null else action
+        item := add_item(menu, it.text, chooses, target, "", it.id)
+        if it.checked then _ := Cocoa.send_i64(item, Cocoa.selector("setState:"), 1) // NSControlStateValueOn
+        if it.disabled then _ := Cocoa.send_bool(item, Cocoa.selector("setEnabled:"), false)
+        if it.submenu.count > 0 {
+            submenu := new_menu(it.text)
+            add_items(submenu, it.submenu, action)
+            _ := Cocoa.send_id(item, Cocoa.selector("setSubmenu:"), submenu)
+        }
+    }
+}
+
+yes :: (object: Cocoa.Id, message: Cocoa.Selector -> bool) #c { return true }
+yes_to :: (object: Cocoa.Id, message: Cocoa.Selector, a: Cocoa.Id -> bool) #c { return true }
+ignore :: (object: Cocoa.Id, message: Cocoa.Selector, a: Cocoa.Id) #c { }
+
+// The close button (or Command+W's performClose:): the program's to
+// choose, so the window stays.
+should_close :: (object: Cocoa.Id, message: Cocoa.Selector, a: Cocoa.Id -> bool) #c {
+    w := window_of(a)
+    if w != null then w.request_close()
+
+    return false
+}
+
+// The open window whose NSWindow it is, or null.
+window_of :: (ns_window: Cocoa.Id -> ^Window) {
+    if ns_window == null then return null
+
+    for w: windows { if w.native.window == ns_window then return w }
+
+    return null
+}
+
+////////////////////////////////
+// Screens
+
+// A screen of NSScreen's list (the primary first), or the primary.
+screen_at :: (index: i64 -> Cocoa.Id) {
+    screens := Cocoa.send(Cocoa.class_named("NSScreen"), Cocoa.selector("screens"))
+    count := i64'Cocoa.u64_of(screens, Cocoa.selector("count"))
+    i := if index >= 0 and index < count then index else 0
+
+    return Cocoa.send_i64(screens, Cocoa.selector("objectAtIndex:"), i)
+}
+
+screen_count :: (-> i64) {
+    screens := Cocoa.send(Cocoa.class_named("NSScreen"), Cocoa.selector("screens"))
+    return i64'Cocoa.u64_of(screens, Cocoa.selector("count"))
+}
+
+// The primary screen's height in points: screen coordinates are from its
+// bottom-left, up; Window's are from its top-left, down.
+primary_height :: (-> f64) {
+    return Cocoa.rect_of(screen_at(0), Cocoa.selector("frame")).size.height
+}
+
+// The screen the mouse is on, or the primary.
+screen_of_mouse :: (-> Cocoa.Id) {
+    at := Cocoa.point_of(Cocoa.class_named("NSEvent"), Cocoa.selector("mouseLocation"))
+    for i: 0 < screen_count() {
+        s := screen_at(i)
+        r := Cocoa.rect_of(s, Cocoa.selector("frame"))
+        if at.x >= r.origin.x and at.x < r.origin.x + r.size.width and at.y >= r.origin.y and at.y < r.origin.y + r.size.height
+            return s
+    }
+
+    return screen_at(0)
+}
+
+////////////////////////////////
+// The window
+
+create_window :: (title: string, size: Wide.i32x2, flags: Window_Flags = .DEFAULT, monitor: i32 = -1, position: Wide.i32x2 = ⟨CENTRED, CENTRED⟩, background: u32 = 0x262633 -> window: ^Window) [os_error: Window_Error] {
+    window = null
+    start_app()
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+
+    screen := if monitor < 0 then screen_of_mouse() else screen_at(i64'monitor)
+    scale := Cocoa.f64_of(screen, Cocoa.selector("backingScaleFactor"))
+    points := Cocoa.Size⟨f64'size[0] / scale, f64'size[1] / scale⟩
+
+    // (its place from the screen's top-left, without the menu bar and the Dock)
+    work := Cocoa.rect_of(screen, Cocoa.selector("visibleFrame"))
+
+    // (whole points: AppKit moves a window that isn't on them, and its size
+    // with it)
+    left := if position[0] == CENTRED then (work.size.width - points.width) / 2 else f64'position[0] / scale
+    down := if position[1] == CENTRED then (work.size.height - points.height) / 2 else f64'position[1] / scale
+    x := work.origin.x + f64'floored(left)
+    top := f64'floored(down)
+    y := work.origin.y + work.size.height - top - points.height
+
+    *style: u64 = 0
+    if flags.DECORATIONS or flags.TITLE_BAR {
+        style = STYLE_TITLED
+        if flags.SYSTEM_MENU then style |= STYLE_CLOSABLE
+        if flags.MINIMIZE then style |= STYLE_MINIATURIZABLE
+        if flags.RESIZE or flags.MAXIMIZE then style |= STYLE_RESIZABLE
+    }
+
+    made := Cocoa.send(window_class, Cocoa.selector("alloc"))
+    ns_window := Cocoa.send_rect_u64_u64_bool(made, Cocoa.selector("initWithContentRect:styleMask:backing:defer:"), ⟨⟨x, y⟩, points⟩, style, 2, false) // NSBackingStoreBuffered
+    if ns_window == null then fail: os_error = .ENOMEM
+
+    _ := Cocoa.send_bool(ns_window, Cocoa.selector("setReleasedWhenClosed:"), false)
+    _ := Cocoa.send_bool(ns_window, Cocoa.selector("setAcceptsMouseMovedEvents:"), true)
+    _ := Cocoa.send_i64(ns_window, Cocoa.selector("setCollectionBehavior:"), 1 << 7) // NSWindowCollectionBehaviorFullScreenPrimary
+    if flags.ABOVE_EVERYTHING {
+        _ := Cocoa.send_i64(ns_window, Cocoa.selector("setLevel:"), 1000) // NSScreenSaverWindowLevel
+    }
+    else if flags.ALWAYS_ON_TOP {
+        _ := Cocoa.send_i64(ns_window, Cocoa.selector("setLevel:"), 3) // NSFloatingWindowLevel
+    }
+
+    colour := Cocoa.send_f64_f64_f64_f64(Cocoa.class_named("NSColor"), Cocoa.selector("colorWithSRGBRed:green:blue:alpha:"), f64'((background >> 16) & 0xFF) / 255, f64'((background >> 8) & 0xFF) / 255, f64'(background & 0xFF) / 255, 1)
+    _ := Cocoa.send_id(ns_window, Cocoa.selector("setBackgroundColor:"), colour)
+
+    // Its content: a view hosting a layer of its own, which Draw's renderers
+    // show their frames in.
+    view := Cocoa.send(Cocoa.send(view_class, Cocoa.selector("alloc")), Cocoa.selector("init"))
+    layer := Cocoa.send(Cocoa.send(Cocoa.class_named("CALayer"), Cocoa.selector("alloc")), Cocoa.selector("init"))
+    _ := Cocoa.send_id(view, Cocoa.selector("setLayer:"), layer)
+    Cocoa.release(layer)
+    _ := Cocoa.send_bool(view, Cocoa.selector("setWantsLayer:"), true)
+    _ := Cocoa.send_id(ns_window, Cocoa.selector("setContentView:"), view)
+    Cocoa.release(view) // (the window keeps it)
+    _ := Cocoa.send_id(ns_window, Cocoa.selector("makeFirstResponder:"), view)
+
+    delegate := Cocoa.send(Cocoa.send(delegate_class, Cocoa.selector("alloc")), Cocoa.selector("init"))
+    _ := Cocoa.send_id(ns_window, Cocoa.selector("setDelegate:"), delegate)
+
+    window = new_window(flags)
+    w := window
+    w.handle = view
+    w.native.window = ns_window
+    w.native.delegate = delegate
+    w.native.background = background
+    `scratch {
+        *text: [..] u8
+        if title.count > 0 then text.append([] u8'title) else text.append_program_title()
+        name := Cocoa.string_object(string'text)
+        _ := Cocoa.send_id(ns_window, Cocoa.selector("setTitle:"), name)
+        Cocoa.release(name)
+    }
+
+    w.is_open = true
+    window.read_geometry()
+    `global {
+        windows.add(window)
+    }
+}
+
+destroy :: (w: ^Window) {
+    if !w.is_open then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    ns_window := w.native.window
+    _ := Cocoa.send_id(ns_window, Cocoa.selector("setDelegate:"), null)
+    _ := Cocoa.send(ns_window, Cocoa.selector("close"))
+    Cocoa.release(ns_window)
+    Cocoa.release(w.native.delegate)
+    w.native.window = null
+    w.native.delegate = null
+    w.closed()
+
+    // (a cursor it hid is everyone's)
+    if w.native.mouse_inside then set_cursor(.ARROW)
+    w.native.mouse_inside = false
+    if menu_window == w {
+        menu_window = null
+        menu_changed = true
+    }
+}
+
+// The window's size, scale and place as they are, without events.
+read_geometry :: (w: ^Window) {
+    ns_window := w.native.window
+    w.scale = f32'Cocoa.f64_of(ns_window, Cocoa.selector("backingScaleFactor"))
+    bounds := Cocoa.rect_of(w.handle, Cocoa.selector("bounds"))
+    s := f64'w.scale
+    w.size = ⟨i32'(bounds.size.width * s + 0.5), i32'(bounds.size.height * s + 0.5)⟩
+    frame := Cocoa.rect_of(ns_window, Cocoa.selector("frame"))
+    content := Cocoa.rect_of_rect(ns_window, Cocoa.selector("contentRectForFrameRect:"), frame)
+    top := primary_height() - (content.origin.y + content.size.height)
+    w.position = ⟨i32'(content.origin.x * s), i32'(top * s)⟩
+}
+
+update_system_windows :: (location: ^Source_Location -> bool) {
+    heartbeat(location) // (a turn of the main loop: rain -watch and the hang watchdog count it)
+    for w: windows { w.clear_frame() }
+    if app == null
+        return windows.count > 0
+
+    if start_pump() {
+        in_pump = true
+        OS_MacOS.switch_fiber(^program_fiber, ^pump_fiber)
+    }
+    else {
+        send_waiting()
+    }
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    for w: windows {
+        w.follow_window()
+        if w.show_when_updated then w.show()
+    }
+
+    if menu_changed {
+        menu_changed = false
+        make_menu_bar()
+    }
+
+    return windows.count > 0
+}
+
+// What changed of the window since the last update: its focus, size, scale
+// and place, whether the mouse is still over it; and its cursor as the
+// program set it.
+follow_window :: (w: ^Window) {
+    ns_window := w.native.window
+    focused := Cocoa.bool_of(ns_window, Cocoa.selector("isKeyWindow"))
+    if w.focus_changed(focused) {
+        if !focused {
+            w.native.flags_held = 0
+        }
+        else if menu_window != w {
+            menu_window = w
+            menu_changed = true
+        }
+    }
+
+    was_size := w.size
+    was_scale := w.scale
+    was_at := w.position
+    w.read_geometry()
+    if w.scale != was_scale {
+        w.add_event(.scale_changed)
+    }
+
+    if w.size != was_size then w.add_event(.resized)
+    if w.position != was_at then w.add_event(.moved)
+
+    at := Cocoa.point_of(ns_window, Cocoa.selector("mouseLocationOutsideOfEventStream"))
+    p := w.pixels_of(at)
+    inside := focused and p[0] >= 0 and p[1] >= 0 and p[0] < w.size[0] and p[1] < w.size[1]
+    if w.native.mouse_inside and !inside {
+        w.add_event(.mouse_left)
+        set_cursor(.ARROW)
+    }
+
+    w.native.mouse_inside = inside
+    if inside then set_cursor(w.cursor)
+
+    // (a button that came up in a loop of AppKit's, a menu's or a drag's, which
+    // keeps the event to itself)
+    down := Cocoa.u64_of(Cocoa.class_named("NSEvent"), Cocoa.selector("pressedMouseButtons"))
+    for *pressed, i: w.native.pressed {
+        if pressed and down & (u64'1 << u64'i) == 0 {
+            pressed = false
+            w.release_button(MAC_BUTTONS[i], p)
+        }
+    }
+
+    // (its green button makes it fullscreen too, and Escape or the menu bar
+    // takes it out)
+    fullscreen := Cocoa.u64_of(ns_window, Cocoa.selector("styleMask")) & FULLSCREEN_STYLE != 0
+    if fullscreen != w.native.fullscreen_seen {
+        w.native.fullscreen_seen = fullscreen
+        w.is_fullscreen = fullscreen
+    }
+}
+
+FULLSCREEN_STYLE : u64 : 0x4000 // NSWindowStyleMaskFullScreen
+
+// The mouse's buttons in AppKit's order, pressedMouseButtons' bits.
+MAC_BUTTONS :: [5] Mouse_Button⟦.LEFT, .RIGHT, .MIDDLE, .BACK, .FORWARD⟧
+
+mac_button_index :: (button: Mouse_Button -> i64) {
+    for b, i: MAC_BUTTONS { if b == button then return i }
+
+    return 0
+}
+
+set_cursor :: (cursor: Cursor) {
+    if cursor == .HIDDEN {
+        if !cursor_hidden {
+            _ := Cocoa.send(Cocoa.class_named("NSCursor"), Cocoa.selector("hide"))
+            cursor_hidden = true
+        }
+
+        return
+    }
+
+    if cursor_hidden {
+        _ := Cocoa.send(Cocoa.class_named("NSCursor"), Cocoa.selector("unhide"))
+        cursor_hidden = false
+    }
+
+    name := if cursor is {
+        case .ARROW, .HIDDEN: Cocoa.selector("arrowCursor")
+        case .HAND: Cocoa.selector("pointingHandCursor")
+        case .TEXT: Cocoa.selector("IBeamCursor")
+        case .SIZE_WE: Cocoa.selector("resizeLeftRightCursor")
+        case .SIZE_NS: Cocoa.selector("resizeUpDownCursor")
+        case .SIZE_ALL: Cocoa.selector("openHandCursor")
+    }
+
+    _ := Cocoa.send(Cocoa.send(Cocoa.class_named("NSCursor"), name), Cocoa.selector("set"))
+}
+
+// A point in the window (its base coordinates, from its bottom-left) as
+// pixels in its content, from the content's top-left.
+pixels_of :: (w: ^Window, at: Cocoa.Point -> Wide.i32x2) {
+    p := Cocoa.point_of_point_id(w.handle, Cocoa.selector("convertPoint:fromView:"), at, null)
+    bounds := Cocoa.rect_of(w.handle, Cocoa.selector("bounds"))
+    s := f64'w.scale
+    x := p.x * s
+    y := (bounds.size.height - p.y) * s
+
+    return ⟨floored(x), floored(y)⟩
+}
+
+////////////////////////////////
+// Events
+
+handle_event :: (event: Cocoa.Id) {
+    w := window_of(Cocoa.send(event, Cocoa.selector("window")))
+    if w == null or !w.is_open
+        return
+
+    kind := Cocoa.u64_of(event, Cocoa.selector("type"))
+    if kind != FLAGS_CHANGED and kind != SCROLL_WHEEL and kind != MOUSE_MOVED {
+        w.follow_modifiers(Cocoa.u64_of(event, Cocoa.selector("modifierFlags")))
+    }
+
+    if kind is {
+        case LEFT_MOUSE_DOWN, RIGHT_MOUSE_DOWN, OTHER_MOUSE_DOWN:
+            button := button_of(event, kind)
+            at := w.event_position(event)
+
+            // (one on the title bar, or past an edge, is AppKit's)
+            if at[0] < 0 or at[1] < 0 or at[0] >= w.size[0] or at[1] >= w.size[1]
+                return
+
+            w.native.pressed[mac_button_index(button)] = true
+            w.press_button(button, at)
+            if Cocoa.u64_of(event, Cocoa.selector("clickCount")) == 2 {
+                w.add_event(.double_click(⟨button, at, w.modifiers⟩))
+            }
+        case LEFT_MOUSE_UP, RIGHT_MOUSE_UP, OTHER_MOUSE_UP:
+            button := button_of(event, kind)
+            w.native.pressed[mac_button_index(button)] = false
+            w.release_button(button, w.event_position(event))
+        case MOUSE_MOVED, LEFT_MOUSE_DRAGGED, RIGHT_MOUSE_DRAGGED, OTHER_MOUSE_DRAGGED:
+            w.move_mouse(w.event_position(event))
+        case SCROLL_WHEEL:
+            // (as the user's scrolling direction says: positive, what's shown
+            // goes down, as Window's wheel)
+            up := Cocoa.f64_of(event, Cocoa.selector("scrollingDeltaY"))
+            across := Cocoa.f64_of(event, Cocoa.selector("scrollingDeltaX"))
+            precise := Cocoa.bool_of(event, Cocoa.selector("hasPreciseScrollingDeltas"))
+            notch := if precise then 10.0 else 1.0 // (a trackpad's are points: about ten a notch)
+            if up != 0 {
+                w.mouse.wheel += f32'(up / notch)
+                w.add_event(.wheel(f32'(up / notch)))
+            }
+
+            if across != 0 {
+                w.mouse.wheel_sideways -= f32'(across / notch)
+                w.add_event(.wheel_sideways(f32'(-across / notch)))
+            }
+        case KEY_DOWN, KEY_UP:
+            down := kind == KEY_DOWN
+            code := Cocoa.u64_of(event, Cocoa.selector("keyCode")) & 0xFFFF
+            key := key_from_mac(code)
+            character := layout_label(event, key)
+            w.key_changed(key, character, down, down and Cocoa.bool_of(event, Cocoa.selector("isARepeat")))
+            if down {
+                held := Cocoa.u64_of(event, Cocoa.selector("modifierFlags"))
+                if (held & (COMMAND_HELD | CONTROL_HELD)) == 0 then w.add_text(Cocoa.send(event, Cocoa.selector("characters")))
+            }
+        case FLAGS_CHANGED:
+            w.modifier_changed(event)
+        case: _
+    }
+}
+
+button_of :: (event: Cocoa.Id, kind: u64 -> Mouse_Button) {
+    if kind is {
+        case LEFT_MOUSE_DOWN, LEFT_MOUSE_UP: return .LEFT
+        case RIGHT_MOUSE_DOWN, RIGHT_MOUSE_UP: return .RIGHT
+        case: _
+    }
+
+    return if Cocoa.u64_of(event, Cocoa.selector("buttonNumber")) is {
+        case 3: .BACK
+        case 4: .FORWARD
+        case: .MIDDLE
+    }
+}
+
+event_position :: (w: ^Window, event: Cocoa.Id -> Wide.i32x2) {
+    return w.pixels_of(Cocoa.point_of(event, Cocoa.selector("locationInWindow")))
+}
+
+// What a key types, as the event's text: each character but a function
+// key's (AppKit's private-use 0xF700 to 0xF8FF).
+add_text :: (w: ^Window, characters: Cocoa.Id) {
+    with scratch.rewind()
+
+    text := `scratch Cocoa.text_of(characters)
+    for c: Unicode.code_points(text) {
+        if c < 0xF700 or c > 0xF8FF then w.add_typed(c)
+    }
+}
+
+// The key's label: the character the layout gives it without modifiers but
+// Shift, in lower case, or 0 for one that types nothing.
+layout_label :: (event: Cocoa.Id, key: Key -> u32) {
+    with scratch.rewind()
+
+    text := `scratch Cocoa.text_of(Cocoa.send(event, Cocoa.selector("charactersIgnoringModifiers")))
+    for c: Unicode.code_points(text) {
+        if c < 0x20 or c == 0x7F or (c >= 0xF700 and c <= 0xF8FF)
+            return 0
+
+        if c >= 0x41 and c <= 0x5A
+            return c + 0x20
+
+        return c
+    }
+
+    return key_label(key)
+}
+
+// A modifier key going down or up, by which of its device bits (left's or
+// right's) changed; Caps Lock, which says only that it's turned on or off,
+// going down and up at once.
+modifier_changed :: (w: ^Window, event: Cocoa.Id) {
+    code := Cocoa.u64_of(event, Cocoa.selector("keyCode")) & 0xFFFF
+    key := key_from_mac(code)
+    if key == .CAPS_LOCK {
+        w.key_changed(key, 0, true, false)
+        w.key_changed(key, 0, false, false)
+
+        return
+    }
+
+    bit: u64 = if key is {
+        case .LEFT_CONTROL: 0x0001
+        case .LEFT_SHIFT: 0x0002
+        case .RIGHT_SHIFT: 0x0004
+        case .LEFT_META: 0x0008
+        case .RIGHT_META: 0x0010
+        case .LEFT_ALT: 0x0020
+        case .RIGHT_ALT: 0x0040
+        case .RIGHT_CONTROL: 0x2000
+        case: 0
+    }
+
+    if bit == 0 then return
+
+    held := Cocoa.u64_of(event, Cocoa.selector("modifierFlags"))
+    down := (held & bit) != 0
+    w.native.flags_held = held
+    w.key_changed(key, 0, down, false)
+}
+
+// The modifier keys as an event's flags say they are, where the keys held
+// don't agree (one pressed or let go while another program had the
+// keyboard, or an event made by a program, which says its modifiers only
+// in its flags): each that's changed going down or up, the left one where
+// the flags don't say which.
+follow_modifiers :: (w: ^Window, flags: u64) {
+    MODIFIERS :: [] struct { key: Key; right: Key; any: u64; left_bit: u64; right_bit: u64 } ⟦
+        ⟨.LEFT_SHIFT, .RIGHT_SHIFT, 1 << 17, 0x0002, 0x0004⟩,
+        ⟨.LEFT_CONTROL, .RIGHT_CONTROL, 1 << 18, 0x0001, 0x2000⟩,
+        ⟨.LEFT_ALT, .RIGHT_ALT, 1 << 19, 0x0020, 0x0040⟩,
+        ⟨.LEFT_META, .RIGHT_META, 1 << 20, 0x0008, 0x0010⟩,
+    ⟧
+
+    for m: MODIFIERS {
+        held := (flags & m.any) != 0
+        if held == (w.is_held(m.key) or w.is_held(m.right))
+            continue
+
+        if !held {
+            if w.is_held(m.key) then w.key_changed(m.key, 0, false, false)
+            if w.is_held(m.right) then w.key_changed(m.right, 0, false, false)
+        }
+        else if (flags & m.right_bit) != 0 and (flags & m.left_bit) == 0 {
+            w.key_changed(m.right, 0, true, false)
+        }
+        else {
+            w.key_changed(m.key, 0, true, false)
+        }
+    }
+}
+
+////////////////////////////////
+// Keys: macOS's virtual key codes (kVK_, a key's place, whatever the layout)
+// as Window's Keys.
+
+Mac_Key :: struct {
+    key: Key
+    code: u16
+}
+
+MAC_KEYS :: [] Mac_Key⟦
+    ⟨.A, 0x00⟩,
+    ⟨.S, 0x01⟩,
+    ⟨.D, 0x02⟩,
+    ⟨.F, 0x03⟩,
+    ⟨.H, 0x04⟩,
+    ⟨.G, 0x05⟩,
+    ⟨.Z, 0x06⟩,
+    ⟨.X, 0x07⟩,
+    ⟨.C, 0x08⟩,
+    ⟨.V, 0x09⟩,
+    ⟨.NON_US_BACKSLASH, 0x0A⟩,
+    ⟨.B, 0x0B⟩,
+    ⟨.Q, 0x0C⟩,
+    ⟨.W, 0x0D⟩,
+    ⟨.E, 0x0E⟩,
+    ⟨.R, 0x0F⟩,
+    ⟨.Y, 0x10⟩,
+    ⟨.T, 0x11⟩,
+    ⟨.DIGIT_1, 0x12⟩,
+    ⟨.DIGIT_2, 0x13⟩,
+    ⟨.DIGIT_3, 0x14⟩,
+    ⟨.DIGIT_4, 0x15⟩,
+    ⟨.DIGIT_6, 0x16⟩,
+    ⟨.DIGIT_5, 0x17⟩,
+    ⟨.EQUALS, 0x18⟩,
+    ⟨.DIGIT_9, 0x19⟩,
+    ⟨.DIGIT_7, 0x1A⟩,
+    ⟨.MINUS, 0x1B⟩,
+    ⟨.DIGIT_8, 0x1C⟩,
+    ⟨.DIGIT_0, 0x1D⟩,
+    ⟨.RIGHT_BRACKET, 0x1E⟩,
+    ⟨.O, 0x1F⟩,
+    ⟨.U, 0x20⟩,
+    ⟨.LEFT_BRACKET, 0x21⟩,
+    ⟨.I, 0x22⟩,
+    ⟨.P, 0x23⟩,
+    ⟨.ENTER, 0x24⟩,
+    ⟨.L, 0x25⟩,
+    ⟨.J, 0x26⟩,
+    ⟨.APOSTROPHE, 0x27⟩,
+    ⟨.K, 0x28⟩,
+    ⟨.SEMICOLON, 0x29⟩,
+    ⟨.BACKSLASH, 0x2A⟩,
+    ⟨.COMMA, 0x2B⟩,
+    ⟨.SLASH, 0x2C⟩,
+    ⟨.N, 0x2D⟩,
+    ⟨.M, 0x2E⟩,
+    ⟨.PERIOD, 0x2F⟩,
+    ⟨.TAB, 0x30⟩,
+    ⟨.SPACE, 0x31⟩,
+    ⟨.GRAVE, 0x32⟩,
+    ⟨.BACKSPACE, 0x33⟩,
+    ⟨.ESCAPE, 0x35⟩,
+    ⟨.RIGHT_META, 0x36⟩,
+    ⟨.LEFT_META, 0x37⟩,
+    ⟨.LEFT_SHIFT, 0x38⟩,
+    ⟨.CAPS_LOCK, 0x39⟩,
+    ⟨.LEFT_ALT, 0x3A⟩,
+    ⟨.LEFT_CONTROL, 0x3B⟩,
+    ⟨.RIGHT_SHIFT, 0x3C⟩,
+    ⟨.RIGHT_ALT, 0x3D⟩,
+    ⟨.RIGHT_CONTROL, 0x3E⟩,
+    ⟨.F17, 0x40⟩,
+    ⟨.NUMPAD_PERIOD, 0x41⟩,
+    ⟨.NUMPAD_MULTIPLY, 0x43⟩,
+    ⟨.NUMPAD_PLUS, 0x45⟩,
+    ⟨.NUM_LOCK, 0x47⟩,
+    ⟨.NUMPAD_DIVIDE, 0x4B⟩,
+    ⟨.NUMPAD_ENTER, 0x4C⟩,
+    ⟨.NUMPAD_MINUS, 0x4E⟩,
+    ⟨.F18, 0x4F⟩,
+    ⟨.F19, 0x50⟩,
+    ⟨.NUMPAD_EQUALS, 0x51⟩,
+    ⟨.NUMPAD_0, 0x52⟩,
+    ⟨.NUMPAD_1, 0x53⟩,
+    ⟨.NUMPAD_2, 0x54⟩,
+    ⟨.NUMPAD_3, 0x55⟩,
+    ⟨.NUMPAD_4, 0x56⟩,
+    ⟨.NUMPAD_5, 0x57⟩,
+    ⟨.NUMPAD_6, 0x58⟩,
+    ⟨.NUMPAD_7, 0x59⟩,
+    ⟨.F20, 0x5A⟩,
+    ⟨.NUMPAD_8, 0x5B⟩,
+    ⟨.NUMPAD_9, 0x5C⟩,
+    ⟨.INTERNATIONAL_3, 0x5D⟩,
+    ⟨.INTERNATIONAL_1, 0x5E⟩,
+    ⟨.F5, 0x60⟩,
+    ⟨.F6, 0x61⟩,
+    ⟨.F7, 0x62⟩,
+    ⟨.F3, 0x63⟩,
+    ⟨.F8, 0x64⟩,
+    ⟨.F9, 0x65⟩,
+    ⟨.F11, 0x67⟩,
+    ⟨.F13, 0x69⟩,
+    ⟨.F16, 0x6A⟩,
+    ⟨.F14, 0x6B⟩,
+    ⟨.F10, 0x6D⟩,
+    ⟨.MENU, 0x6E⟩,
+    ⟨.F12, 0x6F⟩,
+    ⟨.F15, 0x71⟩,
+    ⟨.INSERT, 0x72⟩,
+    ⟨.HOME, 0x73⟩,
+    ⟨.PAGE_UP, 0x74⟩,
+    ⟨.DELETE, 0x75⟩,
+    ⟨.F4, 0x76⟩,
+    ⟨.END, 0x77⟩,
+    ⟨.F2, 0x78⟩,
+    ⟨.PAGE_DOWN, 0x79⟩,
+    ⟨.F1, 0x7A⟩,
+    ⟨.LEFT, 0x7B⟩,
+    ⟨.RIGHT, 0x7C⟩,
+    ⟨.DOWN, 0x7D⟩,
+    ⟨.UP, 0x7E⟩,
+⟧
+
+// (a key event's label is its own layout's: layout_label)
+key_label :: (key: Key -> u32) { return us_key_label(key) }
+
+key_from_mac :: (code: u64 -> Key) {
+    for k: MAC_KEYS {
+        if u64'k.code == code
+            return k.key
+    }
+
+    return .UNKNOWN
+}
+
+////////////////////////////////
+// What the program does to a window
+
+set_title :: (w: ^Window, title: string) {
+    with scratch.rewind()
+
+    if !w.is_open then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    name := Cocoa.string_object(title)
+    _ := Cocoa.send_id(w.native.window, Cocoa.selector("setTitle:"), name)
+    Cocoa.release(name)
+}
+
+set_size :: (w: ^Window, size: Wide.i32x2) {
+    if !w.is_open then return
+
+    s := f64'w.scale
+
+    // (from its top-left: AppKit keeps the bottom-left)
+    frame := Cocoa.rect_of(w.native.window, Cocoa.selector("frame"))
+    top := frame.origin.y + frame.size.height
+    _ := Cocoa.send_size(w.native.window, Cocoa.selector("setContentSize:"), ⟨f64'size[0] / s, f64'size[1] / s⟩)
+    _ := Cocoa.send_point(w.native.window, Cocoa.selector("setFrameTopLeftPoint:"), ⟨frame.origin.x, top⟩)
+    w.read_geometry()
+}
+
+set_position :: (w: ^Window, position: Wide.i32x2) {
+    if !w.is_open then return
+
+    s := f64'w.scale
+    frame := Cocoa.rect_of(w.native.window, Cocoa.selector("frame"))
+    content := Cocoa.rect_of_rect(w.native.window, Cocoa.selector("contentRectForFrameRect:"), frame)
+
+    // (the frame's top-left from the content's: the title bar's above it)
+    x := f64'position[0] / s - (content.origin.x - frame.origin.x)
+    top := primary_height() - f64'position[1] / s + (frame.origin.y + frame.size.height - content.origin.y - content.size.height)
+    _ := Cocoa.send_point(w.native.window, Cocoa.selector("setFrameTopLeftPoint:"), ⟨x, top⟩)
+    w.read_geometry()
+}
+
+show :: (w: ^Window) {
+    if !w.is_open then return
+
+    w.show_when_updated = false
+    first := !w.has_been_shown
+    w.has_been_shown = true
+    if w.flags.NO_ACTIVATE {
+        _ := Cocoa.send_id(w.native.window, Cocoa.selector("orderFront:"), null)
+        return
+    }
+
+    _ := Cocoa.send_bool(app, Cocoa.selector("activateIgnoringOtherApps:"), true)
+    _ := Cocoa.send_id(w.native.window, Cocoa.selector("makeKeyAndOrderFront:"), null)
+    if first {
+        if w.flags.START_MAXIMIZED then _ := Cocoa.send_id(w.native.window, Cocoa.selector("zoom:"), null)
+        if w.flags.START_MINIMIZED then _ := Cocoa.send_id(w.native.window, Cocoa.selector("miniaturize:"), null)
+    }
+}
+
+hide :: (w: ^Window) {
+    if !w.is_open then return
+
+    w.show_when_updated = false
+    _ := Cocoa.send_id(w.native.window, Cocoa.selector("orderOut:"), null)
+}
+
+// macOS's own fullscreen: the window given a space of its own, without its
+// frame (AppKit animates it there, so the size comes in a later update).
+set_fullscreen :: (w: ^Window, on: bool) {
+    if !w.is_open or on == w.is_fullscreen
+        return
+
+    w.is_fullscreen = on
+    _ := Cocoa.send_id(w.native.window, Cocoa.selector("toggleFullScreen:"), null)
+}
+
+set_opacity :: (w: ^Window, opacity: f32) {
+    if !w.is_open then return
+
+    _ := Cocoa.send_f64(w.native.window, Cocoa.selector("setAlphaValue:"), f64'opacity)
+}
+
+// (no tray yet: the menu bar's status items are to come)
+add_tray_icon :: (w: ^Window, tooltip: string, icon: Icon_Handle = null) [os_error: Window_Error] { fail: os_error = .ENOSYS }
+notify :: (w: ^Window, title: string, message: string) { }
+remove_tray_icon :: (w: ^Window) { }
+set_tray_menu :: (w: ^Window, items: [] Menu_Item) { _ := w.store_tray_menu(items) }
+
+set_menu :: (w: ^Window, items: [] Menu_Item) {
+    if w.store_bar_menu(items) and w == menu_window then menu_changed = true
+}
+
+// AppKit's menu at the mouse (popUpMenuPositioningItem:), which keeps the
+// thread till it's closed.
+show_menu :: (items: [] Menu_Item -> chosen: i64) [cancelled] {
+    with heartbeat_paused()
+
+    chosen = 0
+    start_app()
+    with scratch.rewind() {
+        pool := Cocoa.push_pool()
+        defer Cocoa.pop_pool(pool)
+        menu := new_menu("")
+        add_items(menu, items, Cocoa.selector("rainPopup:"))
+        popup_picked = false
+        at := Cocoa.point_of(Cocoa.class_named("NSEvent"), Cocoa.selector("mouseLocation"))
+        _ := Cocoa.send_id_point_id(menu, Cocoa.selector("popUpMenuPositioningItem:atLocation:inView:"), null, at, null)
+    }
+
+    if !popup_picked then fail: cancelled
+
+    chosen = popup_chosen
+}
+
+// AppKit's own Open and Save panels (NSOpenPanel, NSSavePanel), modal: a
+// filter's patterns ("*.png;*.qoi") as the extensions it allows.
+choose_file :: (w: ^Window, choice: File_Choice -> path: string) [cancelled, os_error: Window_Error] {
+    with heartbeat_paused()
+
+    path = ""
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    panel := if choice.save {
+        Cocoa.send(Cocoa.class_named("NSSavePanel"), Cocoa.selector("savePanel"))
+    }
+    else {
+        Cocoa.send(Cocoa.class_named("NSOpenPanel"), Cocoa.selector("openPanel"))
+    }
+
+    if panel == null then fail: os_error = .ENOSYS
+
+    if !choice.save {
+        _ := Cocoa.send_bool(panel, Cocoa.selector("setCanChooseFiles:"), !choice.choose_folder)
+        _ := Cocoa.send_bool(panel, Cocoa.selector("setCanChooseDirectories:"), choice.choose_folder)
+    }
+
+    if choice.title.count > 0 then _ := Cocoa.send_id(panel, Cocoa.selector("setTitle:"), autoreleased(choice.title))
+    if choice.file_name.count > 0 then _ := Cocoa.send_id(panel, Cocoa.selector("setNameFieldStringValue:"), autoreleased(choice.file_name))
+    if choice.folder.count > 0 {
+        url := Cocoa.send_id(Cocoa.class_named("NSURL"), Cocoa.selector("fileURLWithPath:"), autoreleased(choice.folder))
+        _ := Cocoa.send_id(panel, Cocoa.selector("setDirectoryURL:"), url)
+    }
+
+    if choice.filters.count > 0 and !choice.choose_folder {
+        `scratch {
+            *extensions: [..] Cocoa.Id
+            *any := false // (a filter that takes every file: they're all offered, as there's one list)
+            for filter: choice.filters {
+                *from := 0
+                for i: 0 < filter.patterns.count + 1 {
+                    if i < filter.patterns.count and filter.patterns[i] != ";"
+                        continue i
+
+                    *p := filter.patterns[from:i]
+                    from = i + 1
+                    while p.count > 0 and p[0] == " " { p = p[1:] }
+                    while p.count > 0 and p[# - 1] == " " { p = p[:# - 1] }
+                    if p == "*" or p == "*.*" then any = true
+                    if p.count > 2 and p[0] == "*" and p[1] == "." and p != "*.*" then extensions.add(autoreleased(p[2:]))
+                }
+            }
+
+            if extensions.count > 0 and !any {
+                list := Cocoa.send_pointer_u64(Cocoa.class_named("NSArray"), Cocoa.selector("arrayWithObjects:count:"), ^void'extensions.data, u64'extensions.count)
+                _ := Cocoa.send_id(panel, Cocoa.selector("setAllowedFileTypes:"), list)
+            }
+        }
+    }
+
+    if choice.save and choice.default_extension.count > 0 {
+        _ := Cocoa.send_bool(panel, Cocoa.selector("setExtensionHidden:"), false)
+    }
+
+    *chosen: String.Array_String(LONGEST_PATH)
+    loop {
+        answer := i64'Cocoa.u64_of(panel, Cocoa.selector("runModal"))
+        if answer != 1 then fail: cancelled // NSModalResponseOK
+
+        url := Cocoa.send(panel, Cocoa.selector("URL"))
+        given := `scratch Cocoa.text_of(Cocoa.send(url, Cocoa.selector("path")))
+        full := `scratch with_extension(choice, given)
+        chosen.set(full)
+        if full == given then break
+
+        // (a name typed without its extension: where there's a file of the
+        // name with it, the panel asks again, of that, as it asks before one's
+        // written over)
+        if _ := OS_MacOS.status(full) is os_error
+            break
+
+        _ := Cocoa.send_id(panel, Cocoa.selector("setNameFieldStringValue:"), autoreleased(name_of_path(full)))
+    }
+
+    path = String.copy(chosen.as_string())
+}
+
+// The longest path the system takes (PATH_MAX).
+LONGEST_PATH :: 1024
+
+// A path's last part.
+name_of_path :: (path: string -> string) {
+    *at := path.count
+    while at > 0 and path[at - 1] != "/" { at -= 1 }
+
+    return path[at:]
+}
+
+// An NSString of the text, the pool's.
+autoreleased :: (text: string -> Cocoa.Id) {
+    return Cocoa.send(Cocoa.string_object(text), Cocoa.selector("autorelease"))
+}
+
+// Waits for AppKit's next event (left for update_windows to take), or one
+// of `events`, a descriptor, polled a hundredth of a second at a time between
+// waits for events.
+wait_for_input :: (events: [] Event_Handle = ⟨⟩, milliseconds: u32 = INFINITE -> event: i64) [timed_out] {
+    with heartbeat_paused()
+
+    event = -1
+    start_app()
+    if events.count == 0 {
+        if !wait_for_event(milliseconds) then fail: timed_out
+
+        return
+    }
+
+    with scratch.rewind() {
+        *entries: [events.count] OS_MacOS.Poll_Entry in scratch
+        for e, i: events { entries[i] = ⟨i32'e, i16'OS_MacOS.POLLIN, 0⟩ }
+        *left := i64'milliseconds
+        loop {
+            if ready := OS_MacOS.poll(entries, 0) is not os_error {
+                if ready > 0 {
+                    for p, i: entries {
+                        if p.returned != 0 {
+                            event = i
+                            return
+                        }
+                    }
+                }
+            }
+
+            slice: u32 = if milliseconds == INFINITE or left > 10 then 10 else u32'left
+            if wait_for_event(slice) then return
+
+            if milliseconds != INFINITE {
+                left -= 10
+                if left <= 0 then fail: timed_out
+            }
+        }
+    }
+}
+
+// Whether an event came within the time (INFINITE: as long as it takes).
+wait_for_event :: (milliseconds: u32 -> bool) {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    date_class := Cocoa.class_named("NSDate")
+    until := if milliseconds == INFINITE {
+        Cocoa.send(date_class, Cocoa.selector("distantFuture"))
+    }
+    else {
+        Cocoa.send_f64(date_class, Cocoa.selector("dateWithTimeIntervalSinceNow:"), f64'milliseconds / 1000)
+    }
+
+    event := Cocoa.send_u64_id_id_bool(app, Cocoa.selector("nextEventMatchingMask:untilDate:inMode:dequeue:"), NS_EVENT_MASK_ANY, until, run_loop_mode, false)
+
+    return event != null
+}
+
+// The next frame, about: a sixtieth of a second.
+wait_for_next_frame :: () { OS_MacOS.sleep(16) }
+
+////////////////////////////////
+// The clipboard: NSPasteboard's general one, its text as UTF-8 and its
+// images as PNG (another kind of image, a screenshot's TIFF, made one).
+
+pasteboard :: (-> Cocoa.Id) {
+    return Cocoa.send(Cocoa.class_named("NSPasteboard"), Cocoa.selector("generalPasteboard"))
+}
+
+clipboard_text :: (-> text: string) [absent, os_error: Window_Error] {
+    text = ""
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    got := Cocoa.send_id(pasteboard(), Cocoa.selector("stringForType:"), autoreleased("public.utf8-plain-text"))
+    if got == null then fail: absent
+
+    text = Cocoa.text_of(got)
+
+    return
+
+    unreachable os_error
+}
+
+set_clipboard_text :: (text: string) [os_error: Window_Error] {
+    with scratch.rewind()
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    board := pasteboard()
+    _ := Cocoa.send(board, Cocoa.selector("clearContents"))
+    set := Cocoa.send_id_id(board, Cocoa.selector("setString:forType:"), autoreleased(text), autoreleased("public.utf8-plain-text"))
+    if (u64'set & 0xFF) == 0
+        fail: os_error = .EIO
+}
+
+// (not yet: NSWorkspace's openURL:)
+open_link :: (address: string) [unsupported, os_error: Window_Error] {
+    if System.open_link(address) is {
+        case unsupported: fail: unsupported
+        case os_error: fail: os_error
+    }
+}
+
+clipboard_image :: (-> size: Wide.i32x2, pixels: [] u32) [absent, os_error: Window_Error] {
+    size = ⟨0, 0⟩
+    pixels = ⟨⟩
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    board := pasteboard()
+    *data := Cocoa.send_id(board, Cocoa.selector("dataForType:"), autoreleased("public.png"))
+    if data == null {
+        tiff := Cocoa.send_id(board, Cocoa.selector("dataForType:"), autoreleased("public.tiff"))
+        if tiff == null then fail: absent
+
+        image := Cocoa.send_id(Cocoa.class_named("NSBitmapImageRep"), Cocoa.selector("imageRepWithData:"), tiff)
+        if image == null then fail: absent
+
+        data = Cocoa.send_u64_id(image, Cocoa.selector("representationUsingType:properties:"), 4, Cocoa.send(Cocoa.class_named("NSDictionary"), Cocoa.selector("dictionary"))) // NSBitmapImageFileTypePNG
+        if data == null then fail: absent
+    }
+
+    bytes := `scratch Cocoa.bytes_of(data)
+    if got_size, got := Image_Files.decode_image(bytes) is bad_image
+        fail: absent
+
+    size = got_size
+    pixels = got
+
+    return
+
+    unreachable os_error
+}
+
+set_clipboard_image :: (size: Wide.i32x2, pixels: [] u32) [os_error: Window_Error] {
+    with scratch.rewind()
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    png := `scratch Image_Files.encode_png(size, pixels)
+    data := Cocoa.send(Cocoa.data_object(png), Cocoa.selector("autorelease"))
+    board := pasteboard()
+    _ := Cocoa.send(board, Cocoa.selector("clearContents"))
+    set := Cocoa.send_id_id(board, Cocoa.selector("setData:forType:"), data, autoreleased("public.png"))
+    if (u64'set & 0xFF) == 0
+        fail: os_error = .EIO
+}
+
+clipboard_changes :: (-> u64) {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+
+    return Cocoa.u64_of(pasteboard(), Cocoa.selector("changeCount"))
+}
+
+// (a Mac's screen doesn't turn)
+keep_orientation :: (orientation: Display_Orientation -> bool) { return false }
+
+// (a Mac has a keyboard)
+keyboard_attached :: (-> bool) { return true }

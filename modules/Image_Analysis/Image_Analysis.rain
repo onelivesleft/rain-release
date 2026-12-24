@@ -1,0 +1,238 @@
+// Image_Analysis: linear-light errors and luminance distributions in borrowed
+// images. See examples/compare.rain for a headless comparison and a magnified
+// error crop.
+
+
+Image_Analysis :: module {
+    #import Math
+    #import Statistics
+
+    RGB :: Math.Vector3(f32)
+    Layout :: enum { ARGB8; RGB32F }
+    Transfer :: enum { SRGB; LINEAR }
+    Alpha :: enum { STRAIGHT; OPAQUE }
+    Treatment :: enum { SEPARATE; COMPOSITE }
+
+    // From top left, +x right, +y down. Strides count pixels, 0 means width.
+    // ARGB8 is Image_Files' 0xAARRGGBB. RGB32F requires LINEAR and OPAQUE.
+    // For a timed capture set camera to a stable shot/pose key and tick to
+    // its simulation tick. The empty key and tick 0 describe untimed images.
+    // Revision and scan density may differ between two comparable captures.
+    View :: struct {
+        width: i64
+        height: i64
+        stride: i64
+        layout: Layout = .ARGB8
+        transfer: Transfer = .SRGB
+        alpha: Alpha = .STRAIGHT
+        packed: [] u32
+        linear: [] RGB
+        camera: string
+        tick: i64
+        revision: string
+        dpi: f32
+    }
+
+    // Nonzero selects. An omitted mask selects every pixel.
+    Mask :: struct { bytes: [] u8; stride: i64 }
+    Region :: struct { x: i64; y: i64; width: i64; height: i64 }
+
+    Options :: struct {
+        treatment: Treatment = .SEPARATE
+        background: RGB
+        // Optional caller storage of width * height values. Peak absolute
+        // channel error per pixel, 0 outside selection. Ignore on failure.
+        error_map: [] *f64
+    }
+
+    // Selected pixel counts at or beyond the endpoints of [0, 1].
+    Clips :: struct { low: i64; high: i64 }
+
+    Channel :: struct {
+        bias: f64
+        mae: f64
+        rms: f64
+        reference: Clips
+        candidate: Clips
+    }
+
+    Peak :: struct { error: f64; x: i64; y: i64; channel: i64 }
+
+    // Signed error is b - a. First peak in row, column, RGBA order wins.
+    // RGB and alpha have equal weight for SEPARATE, including hidden RGB.
+    // COMPOSITE blends in linear light and reports just three channels.
+    Difference :: struct {
+        count: i64
+        excluded_fraction: f64
+        channel_count: i64
+        channels: [4] Channel
+        mae: f64
+        rms: f64
+        peak: Peak
+    }
+
+    compare :: (a: View, b: View, mask: Mask = ⟨⟩, options: Options = ⟨⟩ -> d: Difference) [bad_view: string, mismatch: string, empty_selection]
+
+    // Rec.709 straight RGB luminance. Black is in bin 0, white and above
+    // in overflow. Counts include transparent pixels. Region excludes its
+    // right and bottom boundaries.
+    summarise :: (view: View, region: Region -> Statistics.Histogram(256)) [bad_view: string, empty_selection]
+}
+
+
+#import Color
+
+fits :: (width: i64, height: i64, stride: i64, count: i64 -> bool) {
+    return width > 0 and height > 0 and stride >= width and count >= width and height - 1 <= (count - width) / stride
+}
+
+checked_stride :: (v: View -> i64) [bad_view: string] {
+    stride := if v.stride == 0 then v.width else v.stride
+    if v.layout == .RGB32F {
+        if v.transfer != .LINEAR or v.alpha != .OPAQUE or v.packed.count != 0
+            fail: bad_view = "RGB32F needs opaque linear pixels"
+
+        if !fits(v.width, v.height, stride, v.linear.count) then fail: bad_view = "short or invalid float extent"
+    }
+    else if v.linear.count != 0 or !fits(v.width, v.height, stride, v.packed.count) {
+        fail: bad_view = "short or invalid packed extent"
+    }
+
+    return stride
+}
+
+decode_table :: (-> [256] f32) #pure {
+    *table: [256] f32
+    for i: 0 < 256 { table[i] = Color.linear_of(f32'i / 255) }
+
+    return table
+}
+
+SRGB :: decode_table()
+
+component :: (v: u32, transfer: Transfer -> f32) {
+    return if transfer == .SRGB then SRGB[v & 255] else f32'(v & 255) / 255
+}
+
+read_pixel :: (v: View, i: i64 -> Color.RGBA) {
+    if v.layout == .RGB32F {
+        p := v.linear[i]
+        return ⟨p.x, p.y, p.z, 1⟩
+    }
+
+    p := v.packed[i]
+    alpha := if v.alpha == .OPAQUE then f32'1 else f32'(p >> 24) / 255
+
+    return ⟨component(p >> 16, v.transfer), component(p >> 8, v.transfer), component(p, v.transfer), alpha⟩
+}
+
+channels :: (c: Color.RGBA, options: Options -> [4] f64) {
+    w := if options.treatment == .COMPOSITE then f64'c.a else f64'1
+    bg := options.background
+
+    return ⟦f64'c.r * w + f64'bg.x * (1 - w), f64'c.g * w + f64'bg.y * (1 - w), f64'c.b * w + f64'bg.z * (1 - w), f64'c.a⟧
+}
+
+tally :: (c: *Clips, value: f64) {
+    if value <= 0 then c.low += 1
+    if value >= 1 then c.high += 1
+}
+
+compare :: (a: View, b: View, mask: Mask = ⟨⟩, options: Options = ⟨⟩ -> d: Difference) [bad_view: string, mismatch: string, empty_selection] {
+    if sa := checked_stride(a) is bad_view
+        fail: bad_view
+
+    if sb := checked_stride(b) is bad_view
+        fail: bad_view
+
+    if a.width != b.width or a.height != b.height
+        fail: mismatch = "different image sizes"
+
+    if a.tick != b.tick or a.camera != b.camera
+        fail: mismatch = "different camera keys or ticks"
+
+    sm := if mask.stride == 0 then a.width else mask.stride
+    masked := mask.bytes.count != 0 or mask.stride != 0
+    if masked and !fits(a.width, a.height, sm, mask.bytes.count)
+        fail: bad_view = "invalid mask"
+
+    total := a.width * a.height
+    if options.error_map.count != 0 and options.error_map.count != total
+        fail: bad_view = "invalid map length"
+
+    if !Math.is_finite(options.background) then fail: bad_view = "non-finite background"
+
+    d = ⟨⟩
+    d.channel_count = if options.treatment == .SEPARATE then 4 else 3
+    d.peak.error = -1
+    for y: 0 < a.height {
+        for x: 0 < a.width {
+            index := y * a.width + x
+            if masked and mask.bytes[y * sm + x] == 0 {
+                if options.error_map.count > 0 then options.error_map[index] = 0
+                continue x
+            }
+
+            av := read_pixel(a, y * sa + x)
+            bv := read_pixel(b, y * sb + x)
+            if !Math.is_finite(av.rgb) or !Math.is_finite(bv.rgb)
+                fail: bad_view = "non-finite pixel («x», «y»)"
+
+            left := channels(av, options)
+            right := channels(bv, options)
+            d.count += 1
+            *worst := f64'0
+            for k: 0 < d.channel_count {
+                delta := right[k] - left[k]
+                error := Math.abs(delta)
+                tally(d.channels[k].reference, left[k])
+                tally(d.channels[k].candidate, right[k])
+                d.channels[k].bias += delta
+                d.channels[k].mae += error
+                d.channels[k].rms += delta * delta
+                if error > d.peak.error then d.peak = ⟨error, x, y, k⟩
+                worst = Math.max(worst, error)
+            }
+
+            if options.error_map.count > 0 then options.error_map[index] = worst
+        }
+    }
+
+    if d.count == 0 then fail: empty_selection
+
+    n := f64'd.count
+    d.excluded_fraction = f64'(total - d.count) / f64'total
+    for k: 0 < d.channel_count {
+        d.mae += d.channels[k].mae
+        d.rms += d.channels[k].rms
+        d.channels[k].bias /= n
+        d.channels[k].mae /= n
+        d.channels[k].rms = Math.sqrt(d.channels[k].rms / n)
+    }
+
+    d.mae /= n * f64'd.channel_count
+    d.rms = Math.sqrt(d.rms / (n * f64'd.channel_count))
+}
+
+summarise :: (view: View, region: Region -> Statistics.Histogram(256)) [bad_view: string, empty_selection] {
+    if stride := checked_stride(view) is bad_view
+        fail: bad_view
+
+    if region.x < 0 or region.y < 0 or region.width < 0 or region.height < 0 or region.width > view.width - region.x or region.height > view.height - region.y
+        fail: bad_view = "invalid region"
+
+    if region.width == 0 or region.height == 0
+        fail: empty_selection
+
+    if h := Statistics.histogram(256, 0, 1) is bad_range then unreachable
+    *result := h
+    for y: region.y < region.y + region.height {
+        for x: region.x < region.x + region.width {
+            pixel := read_pixel(view, y * stride + x)
+            if Statistics.push(result, f64'Color.luminance(pixel)) is non_finite or bad_range or overflow
+                fail: bad_view = "invalid luminance at («x», «y»)"
+        }
+    }
+
+    return result
+}

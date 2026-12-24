@@ -1,0 +1,111 @@
+// Cosine-weighted hemisphere rays, and the World Radiance Cache: a lattice
+// of far probes, each six directional radiance lobes, for the light rays
+// that leave the scene see.
+
+cosine_hemisphere_ray :: (normal: V3, sample_index: u32, sample_count: u32, frame_jitter: V2 -> V3) {
+    count := Math.max(f32'sample_count, 1)
+    u1 := Math.fract((f32'sample_index + 0.5) / count + frame_jitter.x)
+    u2 := Math.fract(f32'sample_index * 0.61803398875 + frame_jitter.y)
+    r := Math.sqrt(Math.clamp(u1, 0, 1))
+    phi := f32'Math.TAU * u2
+    z := Math.sqrt(Math.max(0, 1 - u1))
+    tangent, bitangent := Math.tangent_basis(normal)
+
+    return Math.normalize(tangent * (r * Math.cos(phi)) + bitangent * (r * Math.sin(phi)) + normal * z)
+}
+
+make_radiance_cache_config :: (center: V3, cell_size: f32 = 4.0, dim_x: u32 = RADIANCE_CACHE_RES_XZ, dim_y: u32 = RADIANCE_CACHE_RES_Y, dim_z: u32 = RADIANCE_CACHE_RES_XZ -> Radiance_Cache_Config) {
+    size := Math.max(cell_size, 0.25)
+    half := V3⟨f32'dim_x, f32'dim_y, f32'dim_z⟩ * (0.5 * size)
+
+    return ⟨
+        origin: center - half,
+        cell_size: size,
+        dim_x: dim_x,
+        dim_y: dim_y,
+        dim_z: dim_z,
+    ⟩
+}
+
+radiance_cache_probe_count :: (cfg: Radiance_Cache_Config -> i64) {
+    return i64'cfg.dim_x * i64'cfg.dim_y * i64'cfg.dim_z
+}
+
+radiance_cache_probe_pos :: (cfg: Radiance_Cache_Config, px: u32, py: u32, pz: u32 -> V3) {
+    return cfg.origin + (V3⟨f32'px, f32'py, f32'pz⟩ + 0.5) * cfg.cell_size
+}
+
+sky_radiance :: (zenith_intensity: V4, horizon: V3, dir: V3 -> V3) {
+    up := Math.clamp(dir.y, 0, 1)
+
+    return Math.mix(horizon, zenith_intensity.xyz, up) * zenith_intensity.w
+}
+
+fill_radiance_cache_sky :: (cfg: Radiance_Cache_Config, sky_zenith_intensity: V4, sky_horizon: V3, out: [] *Gpu_Radiance_Probe) {
+    total := radiance_cache_probe_count(cfg)
+    assert(out.count >= total, "«out.count» probes for a radiance cache of «total»")
+    *sky: Gpu_Radiance_Probe
+    for *lobe, way: sky.radiance { lobe = ⟨sky_radiance(sky_zenith_intensity, sky_horizon, probe_way(u32'way)), 1⟩ }
+    for *probe: out[:total] { probe = sky }
+}
+
+// A probe's radiance arriving along `dir` (unit): its three lobes facing
+// it, weighted by the square of dir's component along each.
+eval_probe_dir :: (probe: Gpu_Radiance_Probe, dir: V3 -> V3) #pure {
+    w := dir * dir
+    x := if dir.x >= 0 then probe.radiance[0].xyz else probe.radiance[1].xyz
+    y := if dir.y >= 0 then probe.radiance[2].xyz else probe.radiance[3].xyz
+    z := if dir.z >= 0 then probe.radiance[4].xyz else probe.radiance[5].xyz
+
+    return x * w.x + y * w.y + z * w.z
+}
+
+sample_radiance_cache :: (cfg: Radiance_Cache_Config, probes: [] Gpu_Radiance_Probe, pos: V3, dir: V3 -> V3) {
+    if probes.count == 0 then return ⟨0, 0, 0⟩
+
+    return radiance_from(cfg, probes, pos, dir)
+}
+
+// A probe of the cache's, from the CPU's probes or a shader's storage.
+probe_at :: (probes: [] Gpu_Radiance_Probe, index: u32 -> Gpu_Radiance_Probe) #pure {
+    return probes[index]
+}
+
+probe_at :: (probes: Shader.Storage(Gpu_Radiance_Probe), index: u32 -> Gpu_Radiance_Probe) #pure {
+    return probes.items[index]
+}
+
+// sample_radiance_cache's arithmetic, the CPU's and a shader's stage's: the
+// eight probes about `pos` of `probes` (either probe_at reads), weighted
+// trilinearly.
+radiance_from :: (cfg: Radiance_Cache_Config, probes: $P, pos: V3, dir: V3 -> V3) #pure {
+    if cfg.dim_x == 0 or cfg.dim_y == 0 or cfg.dim_z == 0
+        return ⟨0, 0, 0⟩
+
+    last := V3⟨f32'(cfg.dim_x - 1), f32'(cfg.dim_y - 1), f32'(cfg.dim_z - 1)⟩
+    place := Math.clamp((pos - cfg.origin) / Math.max(cfg.cell_size, 0.0001) - 0.5, V3⟨0, 0, 0⟩, last)
+    low := Math.floor(place)
+    fraction := place - low
+    x0 := u32'low.x
+    y0 := u32'low.y
+    z0 := u32'low.z
+
+    // One probe on along each axis, or none at the lattice's last.
+    step_x: u32 = if x0 + 1 < cfg.dim_x then 1 else 0
+    step_y: u32 = if y0 + 1 < cfg.dim_y then 1 else 0
+    step_z: u32 = if z0 + 1 < cfg.dim_z then 1 else 0
+    step := Math.Vector3(u32)⟨step_x, step_y, step_z⟩
+    toward := Math.normalize(dir)
+
+    *sum := V3⟨0, 0, 0⟩
+    for corner: 0 < u32'8 {
+        pick := Math.Vector3(u32)⟨corner & 1, (corner >> 1) & 1, (corner >> 2) & 1⟩
+        w := Math.mix(1 - fraction, fraction, V3⟨f32'pick.x, f32'pick.y, f32'pick.z⟩)
+        x := x0 + step.x * pick.x
+        y := y0 + step.y * pick.y
+        z := z0 + step.z * pick.z
+        sum = sum + eval_probe_dir(probe_at(probes, (z * cfg.dim_y + y) * cfg.dim_x + x), toward) * (w.x * w.y * w.z)
+    }
+
+    return sum
+}

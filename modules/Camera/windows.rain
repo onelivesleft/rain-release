@@ -1,0 +1,377 @@
+// Camera on Windows: Media Foundation's. The cameras are MFEnumDeviceSources'
+// video capture devices; a capture's thread activates its device's media
+// source, makes a source reader over it (with its video processing on, which
+// converts what the camera sends to RGB32), sets the native mode chosen and
+// RGB32 out, then reads samples until it's told to stop, sending each frame
+// to the main thread through its slot's channel (dropping one when two wait).
+// The main thread's side is capture.rain's.
+
+#import Media_Foundation
+#import OS_Windows
+
+ALL_STREAMS :: u32'0xFFFF_FFFE // MF_SOURCE_READER_ALL_STREAMS
+
+E_ACCESSDENIED :: 0x8007_0005 - 0x1_0000_0000
+E_SHARING_VIOLATION :: 0x8007_0020 - 0x1_0000_0000 // HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
+
+// What an HRESULT from opening a camera means.
+kind_of :: (hr: Media_Foundation.HRESULT -> Report_Kind) {
+    return if i64'i32'hr is {
+        case E_ACCESSDENIED: .DENIED
+        case E_SHARING_VIOLATION, Media_Foundation.E_HW_MFT_FAILED_START_STREAMING, Media_Foundation.E_VIDEO_RECORDING_DEVICE_PREEMPTED: .IN_USE
+        case Media_Foundation.E_VIDEO_RECORDING_DEVICE_INVALIDATED: .ABSENT
+        case: .FAILED
+    }
+}
+
+////////////////////////////////
+// Devices
+
+// Media Foundation begun on this thread (COM too), for the block.
+media_foundation :: #with () [com_error: Media_Foundation.HRESULT] {
+    if OS_Windows.begin_com() is com_error
+        fail: com_error
+
+    if Media_Foundation.startup() is com_error
+        fail: com_error
+
+    defer Media_Foundation.shutdown()
+}
+
+// The video capture devices' activates (each the caller's to release), in
+// the current arena.
+video_activates :: (-> activates: [] Media_Foundation.Activate) [com_error: Media_Foundation.HRESULT] {
+    activates = ⟨⟩
+    if attributes := Media_Foundation.create_attributes(1) {
+        defer { _ := attributes.release() }
+        if attributes.set_guid(Media_Foundation.DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, Media_Foundation.DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID) is com_error
+            fail: com_error
+
+        if found := Media_Foundation.device_sources(attributes) is com_error
+            fail: com_error
+
+        activates = found
+    }
+    else if com_error {
+        fail: com_error
+    }
+}
+
+devices :: (-> [] Device) [os_error: Camera_Error] {
+    with media_foundation() {
+        // (the activates listed in scratch, the devices made of them in the
+        // caller's arena)
+        *activates: [] Media_Foundation.Activate
+        if listed := `scratch video_activates() is com_error
+            fail: os_error = Camera_Error'i64'i32'com_error
+
+        activates = listed
+        *out: [activates.count] Device in #arena
+        *n: i64 = 0
+        for a: activates {
+            defer { _ := a.release() }
+            *name := ""
+            *id := ""
+            `scratch {
+                if got := Media_Foundation.get_text(a.as_attributes(), Media_Foundation.DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) is not com_error then name = got
+                if link := Media_Foundation.get_text(a.as_attributes(), Media_Foundation.DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK) is not com_error then id = link
+            }
+
+            if id.count == 0 then continue
+
+            out[n] = ⟨String.copy(name), String.copy(id), facing_of(name, id)⟩
+            n += 1
+        }
+
+        return out[:n]
+    }
+    else if com_error {
+        fail: os_error = Camera_Error'i64'i32'com_error
+    }
+}
+
+// The media source of the device with this id: absent if none has it now.
+// (The caller shuts it down and releases it.)
+source_of :: (id: string -> source: Media_Foundation.Media_Source) [absent, com_error: Media_Foundation.HRESULT] {
+    with scratch.rewind()
+
+    source = null
+    if activates := `scratch video_activates() {
+        *found: Media_Foundation.Activate = null
+        for a: activates {
+            *link := ""
+            if got := `scratch Media_Foundation.get_text(a.as_attributes(), Media_Foundation.DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK) is not com_error then link = got
+            if found == null and link == id {
+                found = a
+            }
+            else {
+                _ := a.release()
+            }
+        }
+
+        if found == null then fail: absent
+
+        defer { _ := found.release() }
+        if made := found.activate_object(Media_Foundation.Media_Source) is com_error
+            fail: com_error
+
+        source = made
+    }
+    else if com_error {
+        fail: com_error
+    }
+}
+
+// A media type's mode: its frame size and rate (each two u32s in a u64).
+mode_of :: (media_type: Media_Foundation.Media_Type -> Mode) {
+    *mode: Mode
+    if size := media_type.get_uint64(Media_Foundation.MT_FRAME_SIZE) is not com_error {
+        mode.size = ⟨i32'(size >> 32), i32'(size & 0xFFFF_FFFF)⟩
+    }
+
+    if rate := media_type.get_uint64(Media_Foundation.MT_FRAME_RATE) is not com_error {
+        numerator := f32'(rate >> 32)
+        denominator := f32'(rate & 0xFFFF_FFFF)
+        if denominator > 0 then mode.rate = numerator / denominator
+    }
+
+    return mode
+}
+
+// A reader's native modes, each its index among its native types, in the
+// current arena.
+native_modes :: (reader: Media_Foundation.Source_Reader -> found: [] Mode) {
+    *list: [..] Mode
+    *k: u32 = 0
+    loop {
+        if t := reader.get_native_media_type(Media_Foundation.FIRST_VIDEO_STREAM, k) is com_error
+            break
+
+        list.add(mode_of(t))
+        _ := t.release()
+
+        k += 1
+    }
+
+    found = list
+}
+
+modes :: (device: Device -> [] Mode) [absent, os_error: Camera_Error] {
+    with media_foundation() {
+        if source := source_of(device.id) {
+            defer {
+                if source.shutdown() is { case com_error: _ }
+                _ := source.release()
+            }
+
+            if reader := Media_Foundation.create_source_reader(source, null) {
+                defer { _ := reader.release() }
+                return each_once(`scratch native_modes(reader))
+            }
+            else if com_error {
+                fail: os_error = Camera_Error'i64'i32'com_error
+            }
+        }
+        else if absent {
+            fail: absent
+        }
+        else if com_error {
+            fail: os_error = Camera_Error'i64'i32'com_error
+        }
+    }
+    else if com_error {
+        fail: os_error = Camera_Error'i64'i32'com_error
+    }
+}
+
+////////////////////////////////
+// A capture's thread
+
+// Opens the camera, says how that went, then reads it until stopped (or it's
+// lost), sending each frame.
+capture_loop :: (request: Request) {
+    slot := request.slot
+    id := request.id.as_string()
+    with media_foundation() {
+        if source := source_of(id) {
+            defer {
+                if source.shutdown() is { case com_error: _ }
+                _ := source.release()
+            }
+
+            if reader := open_reader(source, request.want) {
+                defer { _ := reader.release() }
+                mode := current_mode(reader)
+                say(slot, .OPENED, mode: mode)
+                read_frames(slot, reader, mode)
+            }
+            else if com_error {
+                say(slot, kind_of(com_error), code: i64'i32'com_error)
+            }
+        }
+        else if absent {
+            say(slot, .ABSENT)
+        }
+        else if com_error {
+            say(slot, kind_of(com_error), code: i64'i32'com_error)
+        }
+    }
+    else if com_error {
+        say(slot, .FAILED, code: i64'i32'com_error)
+    }
+}
+
+// A reader over the source, in the native mode nearest `want` (the
+// camera's own for ⟨⟩), giving RGB32.
+open_reader :: (source: Media_Foundation.Media_Source, want: Mode -> reader: Media_Foundation.Source_Reader) [com_error: Media_Foundation.HRESULT] {
+    reader = null
+    if attributes := Media_Foundation.create_attributes(1) {
+        defer { _ := attributes.release() }
+        if attributes.set_uint32(Media_Foundation.SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) is com_error
+            fail: com_error
+
+        if made := Media_Foundation.create_source_reader(source, attributes) is com_error
+            fail: com_error
+
+        reader = made
+    }
+    else if com_error {
+        fail: com_error
+    }
+
+    if reader.set_stream_selection(ALL_STREAMS, false) is { case com_error: _ } // (a camera's streams besides its video, if it has any, aren't read)
+    if reader.set_stream_selection(Media_Foundation.FIRST_VIDEO_STREAM, true) is com_error {
+        _ := reader.release()
+        fail: com_error
+    }
+
+    if want.size[0] > 0 and want.size[1] > 0 {
+        with scratch.rewind()
+
+        natives := `scratch native_modes(reader)
+        chosen := nearest_mode(natives, want)
+        if chosen >= 0 {
+            if t := reader.get_native_media_type(Media_Foundation.FIRST_VIDEO_STREAM, u32'chosen) is com_error {
+                _ := reader.release()
+                fail: com_error
+            }
+
+            if reader.set_current_media_type(Media_Foundation.FIRST_VIDEO_STREAM, null, t) is com_error {
+                _ := t.release()
+                _ := reader.release()
+                fail: com_error
+            }
+
+            _ := t.release()
+        }
+    }
+
+    if out := Media_Foundation.create_media_type() {
+        defer { _ := out.release() }
+        if out.set_guid(Media_Foundation.MT_MAJOR_TYPE, Media_Foundation.MediaType_Video) is com_error {
+            _ := reader.release()
+            fail: com_error
+        }
+
+        if out.set_guid(Media_Foundation.MT_SUBTYPE, Media_Foundation.VideoFormat_RGB32) is com_error {
+            _ := reader.release()
+            fail: com_error
+        }
+
+        if reader.set_current_media_type(Media_Foundation.FIRST_VIDEO_STREAM, null, out) is com_error {
+            _ := reader.release()
+            fail: com_error
+        }
+    }
+    else if com_error {
+        _ := reader.release()
+        fail: com_error
+    }
+}
+
+current_mode :: (reader: Media_Foundation.Source_Reader -> Mode) {
+    if t := reader.get_current_media_type(Media_Foundation.FIRST_VIDEO_STREAM) {
+        mode := mode_of(t)
+        _ := t.release()
+
+        return mode
+    }
+    else if com_error {
+        return ⟨⟩
+    }
+}
+
+// Samples read and sent until the main thread says stop, or the stream
+// ends or fails.
+read_frames :: (slot: i64, reader: Media_Foundation.Source_Reader, mode: Mode) {
+    *number: i64 = 0
+    width := i64'mode.size[0]
+    height := i64'mode.size[1]
+    loop {
+        if _, _ := stops[slot].receive() is not empty
+            return
+
+        if _, flags, _, sample := reader.read_sample(Media_Foundation.FIRST_VIDEO_STREAM, 0) {
+            if flags & Media_Foundation.READER_ERROR != 0 {
+                say(slot, .LOST)
+                return
+            }
+
+            if flags & Media_Foundation.END_OF_STREAM != 0 {
+                say(slot, .LOST)
+                return
+            }
+
+            if sample == null then continue
+
+            defer { _ := sample.release() }
+            number += 1
+            *job := arena(reserve_size: u64'(width * height * 4 + 65536))
+            *pixels: [width * height] u32 in job
+            if copy_sample(sample, width, height, pixels) {
+                message := Frame_Message⟨mode.size, pixels, Time.instant(), number⟩
+                make_room(slot)
+                frames[slot].send_waiting(job, message)
+            }
+        }
+        else if com_error {
+            say(slot, .LOST, code: i64'i32'com_error)
+            return
+        }
+    }
+}
+
+// The sample's pixels as 0xFFRRGGBB, top row first: through its buffer's 2D
+// lock (which gives the top row and the pitch, a bottom-up image's
+// negative), or its plain lock with rows of width × 4 bytes.
+copy_sample :: (sample: Media_Foundation.Sample, width: i64, height: i64, pixels: [] *u32 -> bool) {
+    if buffer := sample.convert_to_contiguous_buffer() {
+        defer { _ := buffer.release() }
+        if two_d := buffer.query(Media_Foundation.Mf_2D_Buffer) {
+            defer { _ := two_d.release() }
+            if scan0, pitch := two_d.lock_2d() {
+                copy_rows(scan0, i64'pitch, width, height, pixels)
+                if two_d.unlock_2d() is { case com_error: _ }
+
+                return true
+            }
+            else if com_error {
+                return false
+            }
+        }
+        else if com_error {
+            if bytes, _, length := buffer.lock() {
+                if i64'length >= width * height * 4 then copy_rows(bytes, width * 4, width, height, pixels)
+                if buffer.unlock() is { case com_error: _ }
+
+                return i64'length >= width * height * 4
+            }
+            else if com_error {
+                return false
+            }
+        }
+    }
+    else if com_error {
+        return false
+    }
+}

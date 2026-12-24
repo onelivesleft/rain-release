@@ -1,0 +1,723 @@
+// The program's catalog: Rain_Lang's checker's (every name in the program,
+// what it names, where that's declared and its type, as the compiler has
+// them), made on a thread of its own once a 'rain file's text has settled,
+// and laid over each open file's names (which names.rain's own reading
+// gives at once, as it's typed): where the catalog has a name, its
+// declaration and its type are the catalog's. A file changed since it was
+// asked for keeps its own until the next catalog.
+
+// What the catalog thread's asked for: a program's main file, where its
+// modules are, and each open file's text (read in its file's place).
+Catalog_Request :: struct {
+    serial: i64
+    main_path: string
+    folders: [] string
+    texts: [] Rain_Lang.Source_Text
+}
+
+// What it answers: the program's files, and its names as the window keeps
+// them (sorted, plain data, their types pieces of one block), and the
+// compiler's errors its checker found.
+Catalog_Answer :: struct {
+    serial: i64
+    files: [] string
+    names: [] Kept_Name
+    types: string
+    errors: [] Rain_Lang.Check_Error
+    modified: [] Time.Timestamp
+}
+
+// A catalogued name as the window keeps it: where it is, what it names and
+// its type. Plain data, so that a big program's few hundred thousand are
+// copied in a frame as one block, not each with its strings.
+Kept_Name :: struct {
+    start: i64
+    target_start: i64 // its declaration's name, in target_file (-1: it has none)
+    file: i64
+    length: i64
+    target_file: i64
+    type_at: i64 // its type: types[type_at:type_at + type_count]
+    type_count: i64
+    kind: Rain_Lang.Name_Kind
+    declaration: bool
+}
+
+catalog_requests: Channel(Catalog_Request) = ⟨max_count: 4⟩
+catalog_answers: Channel(Catalog_Answer) = ⟨max_count: 4⟩
+
+// The catalog thread: each request's program catalogued, and sent back; on a
+// fiber, as `deep_worker` is, for code that nests deep.
+catalog_worker :: () {
+    #if #program.os == .WINDOWS {
+        if _ := OS_Windows.convert_thread_to_fiber() is not os_error {
+            if fiber := OS_Windows.create_fiber(catalog_fiber, null, DEEP_STACK) is not os_error then OS_Windows.switch_to_fiber(fiber)
+        }
+    }
+
+    answer_catalogs()
+}
+
+catalog_fiber :: (parameter: ^void) #c {
+    _ := parameter
+    answer_catalogs()
+}
+
+answer_catalogs :: () {
+    loop {
+        job, request := catalog_requests.wait()
+        *out := arena()
+        began := Time.now()
+        catalog_bytes = 0
+        names := `out Rain_Lang.catalog(request.main_path, ⟨module_folders: request.folders, read: read_disk, list: list_disk, size: size_on_disk, texts: request.texts⟩)
+
+        // (made as the window keeps them here, sorted)
+        `out {
+            kept, types := kept_catalog(names)
+            catalog_answers.send_waiting(out, ⟨request.serial, names.files, kept, types, names.errors, times_read(names.files, began)⟩)
+        }
+    }
+}
+
+// Each file's modified time as it was read, in what was begun at `began` (in
+// the current arena): none, ⟨⟩, for one written since, which may have been
+// read before that or after.
+times_read :: (files: [] string, began: Time.Timestamp -> [] Time.Timestamp) {
+    *times: [files.count] Time.Timestamp in #arena
+    for f, k: files {
+        modified := modified_time(f)
+        if modified < began then times[k] = modified
+    }
+
+    return times
+}
+
+read_disk :: (path: string -> text: string) [absent] {
+    if found := project_read_file(path) {
+        #if ON_A_PAGE {
+            if catalog_bytes + found.count > MOST_CATALOGUED
+                fail: absent
+
+            catalog_bytes += found.count
+        }
+
+        return found
+    }
+    else if absent or os_error {
+        fail: absent
+    }
+}
+
+// The most source a page catalogues a program from, in bytes: past it, the
+// rest of its files are as if they weren't there (names in them have no types
+// or declarations), as a page has 4 GB in all.
+MOST_CATALOGUED :: 8 * 1024 * 1024
+catalog_bytes: i64 #thread_local // ...what this one's read
+
+// A file's size (a #data's), from its directory entry.
+size_on_disk :: (path: string -> size: i64) [absent] {
+    if entry := `scratch project_file_info(path) { return i64'entry.size }
+    else if absent or os_error { fail: absent }
+}
+
+// A folder's folders (a module folder's modules).
+list_disk :: (folder: string -> names: [] string) [absent] {
+    *found: [..] string
+    if entries := `scratch project_files_in(folder) is absent or os_error
+        fail: absent
+
+    for e: entries { if e.is_folder then found.add(String.copy(e.name)) }
+
+    names = found
+}
+
+// An open file's version when its text was sent.
+Catalog_Version :: struct {
+    path: string
+    version: i64
+    serial: i64 // ...and which document it was: a version counts from its opening
+}
+
+// What the window keeps: the last catalog answered (its names by file, then
+// where each starts), and what's being asked for.
+Program_Catalog :: struct {
+    started: bool // the thread's running
+    serial: i64 // the last asked for
+    waiting: bool // ...and not answered yet
+    asked_main: string // (in asked_place)
+    asked_versions: [..] Catalog_Version
+    asked_place: Arena
+    place: Arena // the catalog kept
+    main_path: string
+    files: [] string
+    modified: [] Time.Timestamp // when each file had been written, as it was read (`times_read`)
+    names: [] Kept_Name
+    types: string // (each name's type a piece of it)
+    file_first: [] i64 // each file's first name
+    file_count: [] i64
+    errors: [] Rain_Lang.Check_Error // the compiler's errors its checker found (each its file an index in files)
+    versions: [..] Catalog_Version // each open file's, as the kept catalog read it
+    settled_at: f64 // when the live file last changed (it's asked for once it's settled)
+    settled_version: i64 = -1
+    settled_path: string // (in settled_place, made again only when the live file's another)
+    settled_place: Arena
+}
+
+program_catalog: Program_Catalog
+
+CATALOG_SETTLE_SECONDS :: 0.5
+
+// Each frame: an answer taken (and the open files' names made again with
+// it), and the live file's program asked for once its text has settled.
+// Whether an answer came.
+step_catalog :: (pc: *Program_Catalog, ed: *Editing, live: Document, now: f64 -> answered: bool) {
+    answered = false
+    if !pc.started {
+        pc.started = true
+        _ := thread(catalog_worker())
+    }
+
+    // an answer: kept, if it's the last asked for
+    if got, answer := catalog_answers.receive() is not empty {
+        if answer.serial == pc.serial {
+            keep_catalog(pc, answer.files, answer.names, answer.types, answer.errors, answer.modified)
+            pc.waiting = false
+            answered = true
+
+            // (laid over each open file's names as they are: not each made
+            // again, which for a few big files is most of a second)
+            for *f: ed.files {
+                if !f.free and f.doc.language == .RAIN and !f.doc.remake then lay_catalog(pc, f.doc, f.made_place)
+            }
+        }
+    }
+
+    // the live file's program, asked for once its text's settled
+    if live.language != .RAIN or live.path.count == 0
+        return
+
+    if live.version != pc.settled_version or live.path != pc.settled_path {
+        pc.settled_version = live.version
+        if live.path != pc.settled_path {
+            reset(pc.settled_place)
+            `pc.settled_place { pc.settled_path = String.copy(live.path) }
+        }
+
+        pc.settled_at = now
+
+        return
+    }
+
+    if pc.waiting or now - pc.settled_at < CATALOG_SETTLE_SECONDS
+        return
+
+    if catalog_current(pc, live) then return
+
+    ask_catalog(pc, ed, live)
+}
+
+// Whether the kept catalog is the live file's program's, as its text is now.
+catalog_current :: (pc: *Program_Catalog, live: Document -> bool) {
+    return pc.main_path.count > 0 and read_as_is(pc, live)
+}
+
+// Whether the kept catalog read an open file as it is now.
+read_as_is :: (pc: Program_Catalog, doc: Document -> bool) {
+    for v: pc.versions {
+        if v.path == doc.path
+            return v.version == doc.version and v.serial == doc.serial
+    }
+
+    return false
+}
+
+// The live file's program asked for: its main file, its module folders, and
+// every open 'rain file's text (and its version, to know whose names it's
+// right for).
+ask_catalog :: (pc: *Program_Catalog, ed: *Editing, live: Document) {
+    main_path := `scratch main_file_of(live.path)
+    pc.serial += 1
+    pc.waiting = true
+    reset(pc.asked_place)
+    `pc.asked_place {
+        pc.asked_main = String.copy(main_path)
+        pc.asked_versions = ⟨⟩
+        for f: ed.files {
+            if f.free or f.doc.language != .RAIN or f.doc.path.count == 0
+                continue
+
+            pc.asked_versions.add(⟨String.copy(f.doc.path), f.doc.version, f.doc.serial⟩)
+        }
+    }
+
+    *job := arena()
+    *texts: [..] Rain_Lang.Source_Text in job
+    `job {
+        // (a file shown in the user's style: its text as it's saved, the
+        // canonical, whose places `with_catalog` finds in the text shown)
+        for f: ed.files {
+            if f.free or f.doc.language != .RAIN or f.doc.path.count == 0
+                continue
+
+            text := if styled(f.doc) then saved_text(f.doc) else String.copy(string'f.doc.text)
+            texts.add(⟨String.copy(f.doc.path), text⟩)
+        }
+    }
+
+    folders := `job catalog_folders(main_path)
+    entry := `job String.copy(main_path)
+    if catalog_requests.send(job, ⟨pc.serial, entry, folders, texts⟩) is full {
+        pc.waiting = false
+    }
+}
+
+// Where #import looks beyond the main file's modules/: the modules/ of the
+// compiler the program's checked with (`compiler_for`'s: a bin/rain.exe in
+// its folder or one it's in, checks.json's, the PATH's), as that compiler
+// finds its own, in the current arena.
+catalog_folders :: (main_path: string -> folders: [] string) {
+    *found: [..] string
+    *modules := ""
+    `scratch {
+        if compiler := compiler_for(main_path, check_levels.compiler_path) is not absent {
+            modules = compiler_modules(compiler)
+        }
+    }
+
+    if modules.count > 0 then found.add(String.copy(modules))
+    folders = found
+}
+
+// An open file's names with the kept catalog laid over its own, and its
+// problems with the catalog's errors (in its made place, till it's made
+// again).
+lay_catalog :: (pc: Program_Catalog, doc: *Document, made_place: *Arena) {
+    `made_place {
+        doc.names = [] *Name_Class''with_catalog(pc, doc.own_names, doc, doc.version)
+        doc.problems = [] *Problem''all_problems(pc, doc, doc.own_problems)
+    }
+}
+
+// A document's problems, in order, in the current arena: its own checks'
+// (`problems_of`'s), the kept catalog's errors in it, if it read the file as
+// it is, and the compiler's (each once: one found by two, the first's).
+all_problems :: (pc: Program_Catalog, doc: Document, own: [] Problem -> [] Problem) {
+    found := catalog_problems(pc, doc)
+    if found.count == 0
+        return with_checked(own, doc.checked)
+
+    *all: [..] Problem
+    for p: own { all.add(p) }
+    for p: found {
+        if !own.any((o) { o.at == p.at and o.message == p.message }) then all.add(p)
+    }
+
+    all.merge_sort(problem_before)
+
+    return with_checked(all, doc.checked)
+}
+
+// The kept catalog's errors in a document, as its problems (in the current
+// arena): none if it didn't read the file as it is, or the check's off.
+catalog_problems :: (pc: Program_Catalog, doc: Document -> problems: [] Problem) {
+    problems = ⟨⟩
+    if check_levels.checker == .OFF or pc.errors.count == 0 or doc.lines.count == 0
+        return
+
+    if !read_as_is(pc, doc) then return
+
+    *file: i64 = -1
+    for p, k: pc.files { if same_file(p, doc.path) then file = k }
+    if file < 0 then return
+
+    places: Places = if styled(doc) then `scratch places_of(doc) else ⟨⟩
+    *found: [..] Problem
+    for e: pc.errors {
+        if e.file != file then continue
+
+        at := shown_place(doc, places, e.line, e.column)
+        *problem: Problem = ⟨at, problem_end(doc, at), String.copy(e.message), check_levels.checker⟩
+        if e.fix.given then problem.fix = ⟨shown_place(doc, places, e.fix.line, e.fix.column), String.copy(e.fix.removed), String.copy(e.fix.insert), false⟩
+        found.add(problem)
+    }
+
+    problems = found
+}
+
+// An answer kept: its files, names and errors copied (the names plain data,
+// sorted by file and then by where each starts, as `kept_catalog` makes them).
+keep_catalog :: (pc: *Program_Catalog, catalogued: [] string, names: [] Kept_Name, types: string, errors: [] Rain_Lang.Check_Error, modified: [] Time.Timestamp) {
+    reset(pc.place)
+    `pc.place {
+        pc.main_path = String.copy(pc.asked_main)
+        *files: [catalogued.count] string in #arena
+        for p, k: catalogued { files[k] = String.copy(`scratch String.replace(p, "\\", "/")) }
+        pc.files = files
+        *times: [modified.count] Time.Timestamp in #arena
+        for t, k: modified { times[k] = t }
+        pc.modified = times
+        pc.types = String.copy(types)
+        *sorted: [names.count] Kept_Name in #arena
+        for n, k: names { sorted[k] = n }
+        pc.names = sorted
+        *first: [files.count] i64 in #arena
+        *count: [files.count] i64 in #arena
+        for k: 0 < files.count { first[k] = -1 }
+        for n, k: sorted {
+            if first[n.file] < 0 then first[n.file] = k
+            count[n.file] += 1
+        }
+
+        pc.file_first = first
+        pc.file_count = count
+        *kept_errors: [errors.count] Rain_Lang.Check_Error in #arena
+        for e, k: errors {
+            fix: Rain_Lang.Check_Fix = ⟨e.fix.given, e.fix.line, e.fix.column, String.copy(e.fix.removed), String.copy(e.fix.insert)⟩
+            kept_errors[k] = ⟨e.file, e.line, e.column, String.copy(e.message), fix⟩
+        }
+
+        pc.errors = kept_errors
+        pc.versions = ⟨⟩
+        for v: pc.asked_versions { pc.versions.add(⟨String.copy(v.path), v.version, v.serial⟩) }
+    }
+}
+
+// A catalog's names as the window keeps them, in the current arena: plain
+// data, their types copied into one block, sorted by file and then where
+// each starts (merged in runs, on the catalog's thread, which can't call
+// through a procedure value, as Array's merge_sort does).
+kept_catalog :: (catalogued: Rain_Lang.Catalog -> names: [] Kept_Name, types: string) {
+    *type_bytes: i64 = 0
+    for n: catalogued.names { type_bytes += n.type.count }
+    *block: [type_bytes] u8 in #arena
+    *a: [catalogued.names.count] Kept_Name in #arena
+    *at: i64 = 0
+    for n, k: catalogued.names {
+        for c, i: n.type { block[at + i] = c }
+        target_start := if n.target.file >= 0 then n.target.start else -1
+        a[k] = ⟨start: n.start, target_start: target_start, file: n.file, length: n.length, target_file: n.target.file, type_at: at, type_count: n.type.count, kind: n.kind, declaration: n.declaration⟩
+        at += n.type.count
+    }
+
+    types = string'block[:]
+    count := catalogued.names.count
+    *b: [count] Kept_Name in scratch
+    *from_a := true
+    *width: i64 = 1
+    while width < count {
+        *low: i64 = 0
+        while low < count {
+            middle := Math.min(low + width, count)
+            high := Math.min(low + 2 * width, count)
+            *i := low
+            *j := middle
+            for k: low < high {
+                *take_left := false
+                if from_a {
+                    take_left = i < middle and (j >= high or !catalog_before(a[j], a[i]))
+                    if take_left { b[k] = a[i]; i += 1 } else { b[k] = a[j]; j += 1 }
+                }
+                else {
+                    take_left = i < middle and (j >= high or !catalog_before(b[j], b[i]))
+                    if take_left { a[k] = b[i]; i += 1 } else { a[k] = b[j]; j += 1 }
+                }
+            }
+
+            low = high
+        }
+
+        from_a = !from_a
+        width *= 2
+    }
+
+    if !from_a {
+        for n, k: b { a[k] = n }
+    }
+
+    names = a
+}
+
+// A kept name's type.
+catalog_type :: (pc: Program_Catalog, n: Kept_Name -> string) {
+    return pc.types[n.type_at:n.type_at + n.type_count]
+}
+
+catalog_before :: (a: Kept_Name, b: Kept_Name -> bool) {
+    if a.file != b.file
+        return a.file < b.file
+
+    return a.start < b.start
+}
+
+// A file's names with the kept catalog laid over them, if it read the file
+// as it is (else as they are), in the current arena: each the catalog has
+// takes its declaration and its type from it.
+with_catalog :: (pc: Program_Catalog, names: [] Name_Class, doc: Document, version: i64 -> [] Name_Class) {
+    path := doc.path
+    if pc.files.count == 0 then return names
+
+    if doc.version != version or !read_as_is(pc, doc)
+        return names
+
+    *file: i64 = -1
+    for p, k: pc.files { if same_file(p, path) then file = k }
+    if file < 0 or pc.file_first[file] < 0
+        return names
+
+    from := pc.file_first[file]
+    to := from + pc.file_count[file]
+    *out: [names.count] Name_Class in #arena
+    *copied_in: [pc.files.count] i64 in scratch // (each target file's path is copied once: the name, k + 1, whose target has the copy)
+
+    // (a styled file was catalogued as it's saved: each name found there,
+    // and a declaration in it found where it's shown)
+    is_styled := styled(doc)
+    places: Places = if is_styled then `scratch places_of(doc) else ⟨⟩
+    for n, k: names {
+        out[k] = n
+        at := if is_styled then saved_from_shown(doc, places, n.start) else n.start
+        e := catalog_at(pc, from, to, at)
+        if e < 0 then continue
+
+        entry := pc.names[e]
+        out[k].shown = String.copy(catalog_type(pc, entry))
+        if entry.target_file >= 0 {
+            first := copied_in[entry.target_file]
+            target_path := if first == 0 then String.copy(pc.files[entry.target_file]) else out[first - 1].target.path
+            if first == 0 then copied_in[entry.target_file] = k + 1
+            *target_at := entry.target_start
+            if is_styled and entry.target_file == file then target_at = shown_from_saved(doc, places, target_at)
+            out[k].target = ⟨target_path, target_at, target_at + entry.length⟩
+        }
+
+        out[k].type = name_type_of(entry.kind, n.type)
+    }
+
+    return out
+}
+
+// Every place a declaration's referred to across the program, as
+// `references_to` gives them, in the current arena: the kept catalog's (the
+// compiler's reading, so exact: no "maybe"s, and module files' too, with what
+// it doesn't list, a program block's constants and comments' names) when it
+// read the live file's program as every open file is now and has the
+// declaration; else `references_to`'s own.
+program_references :: (pc: Program_Catalog, ed: Editing, doc: Document, target: Declared_At -> files: [..] Places_In_File) {
+    if catalog_covers(pc, ed, doc) {
+        if found := catalog_references(pc, target, doc.path, string'doc.text, doc.names, open_texts(ed)) {
+            files = found
+        }
+        else if absent {
+            files = references_to(target, doc.path, string'doc.text, doc.names, open: open_texts(ed), live_style: style_of(doc))
+        }
+    }
+    else {
+        files = references_to(target, doc.path, string'doc.text, doc.names, open: open_texts(ed), live_style: style_of(doc))
+    }
+}
+
+// Whether the kept catalog is the live file's program's, read as every open
+// 'rain file is now, and every other file as it's saved now.
+catalog_covers :: (pc: Program_Catalog, ed: Editing, live: Document -> bool) {
+    if pc.files.count == 0 or live.language != .RAIN or live.path.count == 0
+        return false
+
+    if !same_file(pc.main_path, `scratch main_file_of(live.path))
+        return false
+
+    for f: ed.files {
+        if f.free or f.doc.language != .RAIN or f.doc.path.count == 0
+            continue
+
+        // (a file shown in the user's style: its places aren't the catalog's)
+        if styled(f.doc) then return false
+
+        if !read_as_is(pc, f.doc) then return false
+    }
+
+    for file, k: pc.files {
+        if k < pc.modified.count and !is_file_open(ed, file) and modified_time(file) != pc.modified[k]
+            return false
+    }
+
+    return true
+}
+
+// A reference's place in its file, and its note.
+Reference_Place :: struct {
+    start: i64
+    end: i64
+    note: string
+}
+
+reference_before :: (a: Reference_Place, b: Reference_Place -> bool) {
+    return a.start < b.start
+}
+
+// The catalog's places tied to a declaration, by file: each "declared" or
+// "write" (as the file's own classes have it) or "" (read), with the names
+// in its comments that the file's own classes tie to it ("comment").
+// Absent if the catalog hasn't the declaration.
+catalog_references :: (pc: Program_Catalog, target: Declared_At, live_path: string, live_text: string, live_names: [] Name_Class, open: [] Path_Text = ⟨⟩ -> files: [..] Places_In_File) [absent] {
+    files = ⟨⟩
+    *target_file: i64 = -1
+    for p, k: pc.files { if same_file(p, target.path) then target_file = k }
+    if target_file < 0 then fail: absent
+
+    if !pc.names.any((n) { n.target_file == target_file and n.target_start == target.start })
+        fail: absent
+
+    for catalog_path, file: pc.files {
+        if pc.file_first[file] < 0 then continue
+
+        from := pc.file_first[file]
+        to := from + pc.file_count[file]
+        *has := false
+        for e: from < to {
+            if pc.names[e].target_file == target_file and pc.names[e].target_start == target.start {
+                has = true
+                break e
+            }
+        }
+
+        // (the program's main file: its block may give a constant a value)
+        if !has and !same_file(catalog_path, pc.main_path)
+            continue
+
+        // (a file open in an editor as it is there; else as it's saved)
+        *path := catalog_path
+        *text := ""
+        *shown := false
+        *style: Rain_Lang.Style = ⟨⟩
+        *own_names: [] Name_Class = ⟨⟩
+        *classed := false
+        if same_file(catalog_path, live_path) {
+            path = live_path
+            text = live_text
+            shown = true
+            own_names = live_names
+            classed = true
+        }
+        else {
+            text = know_file(catalog_path).text
+            for o: open {
+                if same_file(o.path, catalog_path) {
+                    path = o.path
+                    text = o.text
+                    shown = true
+                    style = o.style
+                    own_names = o.names
+                    classed = o.classed
+                }
+            }
+        }
+
+        if text.count == 0 then continue
+
+        *places: [..] Reference_Place in scratch
+        `scratch {
+            *names := own_names
+            if !classed {
+                parsed := if shown then parse_of_shown(text, style) else parsed_of(text)
+                names = classify(parsed, path, text)
+            }
+
+            for e: from < to {
+                n := pc.names[e]
+                if n.target_file != target_file or n.target_start != target.start
+                    continue e
+
+                if n.start + n.length > text.count
+                    continue e
+
+                *note := ""
+                if n.declaration {
+                    note = "declared"
+                }
+                else {
+                    if own := name_at(names, n.start) is not absent { if own.written then note = "write" }
+                }
+
+                places.add(⟨n.start, n.start + n.length, note⟩)
+            }
+
+            for n: names {
+                if !(n.in_comment or n.in_program) or n.target.start != target.start or !same_file(n.target.path, target.path)
+                    continue n
+
+                if n.in_program {
+                    places.add(⟨n.start, n.end, "write"⟩)
+                }
+                else if places.any((r) { r.start == n.start }) {
+                    for k: 0 < places.count { if places[k].start == n.start then places[k].note = "comment" }
+                }
+                else {
+                    places.add(⟨n.start, n.end, "comment"⟩)
+                }
+            }
+        }
+
+        if places.count == 0 then continue
+
+        places.merge_sort(reference_before)
+        *kept_places: [places.count] Match in #arena
+        *kept_notes: [places.count] string in #arena
+        for r, i: places {
+            kept_places[i] = ⟨r.start, r.end⟩
+            kept_notes[i] = r.note
+        }
+
+        files.add(⟨String.copy(path), text, kept_places, kept_notes⟩)
+    }
+}
+
+// The catalogued name starting at a byte (-1: none), among a file's.
+catalog_at :: (pc: Program_Catalog, from: i64, to: i64, at: i64 -> i64) {
+    *low := from
+    *high := to
+    while low < high {
+        middle := (low + high) / 2
+        if pc.names[middle].start < at { low = middle + 1 } else { high = middle }
+    }
+
+    if low < to and pc.names[low].start == at
+        return low
+
+    return -1
+}
+
+// Two paths of one file (slashes and case as Windows reads them).
+same_file :: (a: string, b: string -> bool) {
+    if a.count != b.count then return false
+
+    for k: 0 < a.count {
+        x := if a[k] == "\\" then "/" else a[k]
+        y := if b[k] == "\\" then "/" else b[k]
+        if x == y then continue
+
+        if x >= "A" and x <= "Z" and x + 32 == y
+            continue
+
+        if y >= "A" and y <= "Z" and y + 32 == x
+            continue
+
+        return false
+    }
+
+    return true
+}
+
+// What the catalog says a name is, as names.rain classes it (its own class
+// where the catalog's says no more).
+name_type_of :: (kind: Rain_Lang.Name_Kind, own: Name_Type -> Name_Type) {
+    return if kind is {
+        case .PROCEDURE: Name_Type.FUNCTION
+        case .TYPE: .TYPE
+        case .MODULE, .LIBRARY: .NAMESPACE
+        case .PARAMETER: .PARAMETER
+        case .LOCAL, .GLOBAL, .CONSTANT: .VARIABLE
+        case .FIELD: .PROPERTY
+        case .ENUM_VALUE, .VARIANT, .FAIL_STATE: .ENUM_MEMBER
+        case .TYPE_PARAMETER: .TYPE_PARAMETER
+        case .SHADER, .WITHHELD: own
+    }
+}

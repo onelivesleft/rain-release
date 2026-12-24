@@ -1,0 +1,1144 @@
+// gtp: a Go engine speaking GTP, the Go Text Protocol, as KataGo's own
+// does, for a program that plays or analyses through it (Sabaki, Lizzie,
+// KaTrain, q5Go) or a server's bridge (gtp2ogs):
+//
+//     rain -run -release modules/KataGo/examples/gtp.rain kata1-b18c384nbt.bin.gz
+//
+// With a human-style network and a profile, it plays as players of that
+// rank do:
+//
+//     ... gtp.rain kata1-b18c384nbt.bin.gz -human_model:b18c384nbt-humanv0.bin.gz -profile:rank_5k
+//
+// Its commands are KataGo's, answered as KataGo answers them; it reads the
+// next while it analyses (kata-analyze, lz-analyze), which stops the
+// analysis. What KataGo's engine does and this one doesn't yet: pondering,
+// time controls (a move's search takes -visits, or -seconds), cleaning up
+// dead stones before passing,
+// place_free_handicap's own stones (it places the fixed ones),
+// final_score's lead found by komi (it's the search's lead, rounded), and
+// kata-analyze's pvVisits, pvEdgeVisits, movesOwnership,
+// movesOwnershipStdev and noResultValue (an error reply where they're true).
+//
+// Its networks are evaluated on the GPU, the system's own (Direct3D 11 on
+// Windows, Metal on macOS, Vulkan on Linux), where there is one, else on the
+// CPU (-cpu keeps them there). On the GPU a search evaluates 8 positions at
+// once, its playouts steered apart as KataGo's search threads are: -batch:
+// says how many (KataGo's numSearchThreads; 1 as the CPU searches).
+
+
+// Built through LLVM, debug or release: an evaluation takes 14 times as
+// long built by rain's own backend.
+Gtp :: program {
+    rain: "0.0.1"
+    optimization: .SPEED
+}
+
+
+#import Arguments
+#import Array
+#import Compute(BACKEND: .GPU)
+#import Console
+#import File
+#import Go
+#import KataGo
+#import Math
+#import String
+#import System
+#import Time
+
+#include "engine/engine.rain"
+
+Options :: struct {
+    model: string ⌈positional, required, help: "the network: a KataGo .bin.gz, .bin, .txt.gz or .txt"⌋
+    human_model: string ⌈help: "a human-style network (b18c384nbt-humanv0), to play as -profile's players do"⌋
+    profile: string = "rank_5k" ⌈help: "the players a human-style network plays as: rank_5k (9d to 20k), preaz_5k, proyear_1990"⌋
+    visits: i64 = 500 ⌈help: "the visits a move's search makes"⌋
+    seconds: f64 = 0 ⌈help: "the most a move's search takes (0 for no limit)"⌋
+    analysis_visits: i64 = 1_000_000 ⌈help: "the visits an analysis stops at, if it isn't stopped sooner"⌋
+    threads: i64 = 0 ⌈help: "the threads an evaluation on the CPU is split among (0 for one a processor)"⌋
+    cpu: bool ⌈help: "evaluate the networks on the CPU, not the GPU"⌋
+    batch: i64 = 0 ⌈help: "the positions a search evaluates at once, as KataGo's numSearchThreads (0 for 8 on the GPU, 1 on the CPU)"⌋
+    rules: string = "tromp-taylor" ⌈help: "the rules: japanese, chinese, aga, new-zealand, tromp-taylor, ..., or KataGo's JSON"⌋
+    komi: f64 = 7.5 ⌈help: "the komi until the controller gives one"⌋
+    no_resign: bool ⌈help: "never resign"⌋
+    seed: i64 = 0 ⌈help: "the search's random numbers' seed (0 for the system's)"⌋
+}
+
+// The moves an analysis line gives, at most (KataGo's analysisPVLen).
+LINE_LENGTH :: 15
+
+// It resigns when its last 3 searches as the player give it less than a 5%
+// chance (KataGo's gtp_example.cfg).
+RESIGN_THRESHOLD :: -0.9
+RESIGN_TURNS :: 3
+
+// How long an analysis goes on before the next command's looked for.
+CHUNK_SECONDS :: 0.1
+
+// The visits final_score and final_status_list search with (KataGo's).
+SCORE_VISITS :: 50
+STATUS_VISITS :: 100
+
+// The longest command read (a longer one is cut), and how many may wait.
+LINE_LIMIT :: 8192
+LINES_WAITING :: 64
+
+// What one of its own searches found, for resigning.
+Recent :: struct {
+    win_loss: f64 // white's
+    player: Go.Player
+    turn: i64
+}
+
+Engine :: struct {
+    options: Options
+    search: KataGo.Search
+    play_settings: KataGo.Search_Settings
+    analysis_settings: KataGo.Search_Settings
+    rules: Go.Rules
+    // the position the moves are played from
+    initial_board: Go.Board
+    initial_player: Go.Player
+    initial_turn: i64
+    moves: [..] Go.Move = ⟨max_count: Go.MAX_MOVES⟩
+    board: Go.Board
+    history: Go.History
+    player: Go.Player
+    recent: [..] Recent = ⟨max_count: Go.MAX_MOVES⟩
+    // a line read while analysing, to run next
+    pending: Line
+    has_pending: bool
+    quitting: bool
+}
+
+// The moves played again from the initial position, under `e.rules`.
+replay :: (e: *Engine) {
+    e.board = e.initial_board
+    e.player = e.initial_player
+    e.history.clear_history(e.board, e.player, e.rules)
+    e.history.set_assume_multiple_starting_black_moves_are_handicap(true)
+    e.history.initial_turn_number = e.initial_turn
+    for m: e.moves {
+        e.history.make_move(e.board, m.place, m.player, prevent_encore: true)
+        e.player = m.player.opponent()
+    }
+}
+
+// A new game from `b`, `player` to move.
+restart :: (e: *Engine, b: Go.Board, player: Go.Player, turn: i64 = 0) {
+    e.initial_board = b
+    e.initial_player = player
+    e.initial_turn = turn
+    e.moves.clear()
+    e.recent.clear()
+    e.replay()
+}
+
+// Whether the board allows a move (as KataGo's engine, which leaves superko
+// to the controller): a player moving out of turn may take the ko back.
+is_allowed :: (e: Engine, place: Go.Place, player: Go.Player -> bool) {
+    *b := e.board
+    if player != e.player then b.clear_simple_ko()
+
+    return b.is_legal(place, player, e.rules.multi_stone_suicide_legal)
+}
+
+// A move played, if the board allows it.
+play :: (e: *Engine, place: Go.Place, player: Go.Player -> bool) {
+    if !e.is_allowed(place, player) then return false
+
+    e.history.make_move(e.board, place, player, prevent_encore: true)
+    e.moves.add(⟨place: place, player: player⟩)
+    e.player = player.opponent()
+
+    return true
+}
+
+// The points black starts ahead by: the komi's difference from 7, and
+// about 15 a handicap stone (KataGo's initialBlackAdvantage).
+initial_black_advantage :: (e: Engine -> f64) {
+    stones := e.history.handicap_stones()
+    if stones <= 1
+        return 7 - f64'e.rules.komi
+
+    stone_value: f64 = if e.rules.scoring == .AREA then 15 else 14
+    bonus: f64 = if e.rules.white_handicap_bonus is {
+        case .ZERO: 0
+        case .N: f64'stones
+        case .N_MINUS_ONE: f64'(stones - 1)
+    }
+
+    return stone_value * f64'(stones - 1) + 7 - f64'e.rules.komi - bonus
+}
+
+// Whether `player`, `lead` behind (white's), should resign: its last
+// searches all gave it less than the threshold, and in a handicap game,
+// white is behind its schedule of catching up (KataGo's shouldResign).
+should_resign :: (e: Engine, player: Go.Player, lead: f64 -> bool) {
+    if e.options.no_resign then return false
+
+    area := f64'(e.board.x_size * e.board.y_size)
+    advantage := e.initial_black_advantage()
+    *min_turn := 0.0
+    *no_resign_above := area
+    if advantage > 0.9 and player == .WHITE {
+        min_turn = 1 + Math.floor(area / 5)
+        catch_up := Math.max(1.0, 0.6 * area - min_turn)
+        spent := Math.clamp(f64'e.moves.count - min_turn, 0, catch_up)
+        no_resign_above = -advantage * ((catch_up - spent) / catch_up) - 5 - advantage * 0.15
+    }
+
+    if f64'e.moves.count < min_turn
+        return false
+
+    if player == .WHITE and lead > no_resign_above
+        return false
+
+    *count := 0
+    for < r: e.recent {
+        if count >= RESIGN_TURNS then break
+        if r.player != player then continue
+
+        losing: Go.Color = if r.win_loss < RESIGN_THRESHOLD then .WHITE else if r.win_loss > -RESIGN_THRESHOLD then .BLACK else .EMPTY
+        if losing != player then return false
+
+        count += 1
+    }
+
+    return count >= RESIGN_TURNS
+}
+
+// The move to play for `player`, searched, and played with `play_it`
+// (unless it resigns).
+generate_move :: (e: *Engine, player: Go.Player, play_it: bool -> place: Go.Place, resigned: bool) [failed: string] {
+    e.search.settings = e.play_settings
+    e.search.set_position(e.board, e.history, player)
+    e.search.run()
+    if chosen := e.search.chosen_move() is absent
+        fail: failed = "genmove returned null location or illegal move"
+
+    place = chosen
+    resigned = false
+    if !e.is_allowed(place, player) then fail: failed = "genmove returned null location or illegal move"
+
+    // a search of the same turn again replaces the last's value
+    values := e.search.root_values()
+    turn := e.moves.count
+    if e.recent.count > 0 and e.recent[# - 1].turn == turn then e.recent.pop()
+
+    e.recent.add(⟨win_loss: values.win_loss, player: player, turn: turn⟩)
+    resigned = e.should_resign(player, values.lead)
+    if play_it and !resigned then _ := e.play(place, player)
+}
+
+// What an analysis command asks for.
+Analysis :: struct {
+    player: Go.Player
+    lz: bool // lz-analyze's form: winrates in hundredths of a percent
+    interval: f64 // seconds between reports (0: one, as it's stopped)
+    min_moves: i64
+    max_moves: i64 = 10_000_000
+    root_info: bool
+    ownership: bool
+    ownership_stdev: bool
+    // the moves each player avoids (avoid, allow), as the search takes them
+    avoid_until: [Go.Player] [Go.MAX_PLACES] i32
+    avoiding: [Go.Player] bool
+    // the moves searched more (focus), and their share of the playouts
+    focus: [] KataGo.Focus_Move
+    focus_probability: f64
+}
+
+// An analysis command's arguments: [player] [interval] then keys and
+// values (KataGo's parseAnalyzeCommand), `avoid <player> <moves>
+// <until depth>` and `allow` alike, and `focus <moves> <probability>`, the
+// moves split by commas, each with a weight after a colon if it's not 1.
+parse_analysis :: (e: Engine, command: string, pieces: [] string -> a: Analysis) [bad: string] {
+    a = ⟨player: e.player, lz: command == "lz-analyze"⟩
+    kata := command == "kata-analyze"
+    *got_avoid: [Go.Player] bool
+    *got_allow: [Go.Player] bool
+    *got_focus := false
+    *focus: [..] KataGo.Focus_Move
+
+    // an interval's seconds, from its hundredths of one
+    interval_of :: (text: string -> seconds: f64) [invalid] {
+        if centiseconds := text.to_f64() is invalid
+            fail: invalid
+
+        if !(centiseconds >= 0 and centiseconds <= 1e20)
+            fail: invalid
+
+        seconds = centiseconds / 100
+    }
+
+    *at := 0
+    if at < pieces.count {
+        if p := parse_player(pieces[at]) is not absent {
+            a.player = p
+            at += 1
+        }
+    }
+
+    if at < pieces.count {
+        if _ := pieces[at].to_f64() is not invalid {
+            if first_interval := interval_of(pieces[at]) is invalid
+                fail: bad = "interval «pieces[at]»"
+
+            a.interval = first_interval
+            at += 1
+        }
+    }
+
+    while at < pieces.count {
+        if at + 1 >= pieces.count
+            fail: bad = "«pieces[at]» has no value"
+
+        key := pieces[at]
+        value := pieces[at + 1]
+        at += 2
+        if key is {
+            case "interval":
+                if interval := interval_of(value) is invalid
+                    fail: bad = "interval «value»"
+
+                a.interval = interval
+            case "avoid", "allow":
+                if at + 2 > pieces.count
+                    fail: bad = "«key» needs a player, moves and a depth"
+
+                moves_text := pieces[at]
+                depth_text := pieces[at + 1]
+                at += 2
+                if until_depth := depth_text.to_i64() is invalid or too_big
+                    fail: bad = "«key»'s depth «depth_text»"
+
+                if until_depth < 1 or until_depth > 0x7FFF_FFFF
+                    fail: bad = "«key»'s depth «depth_text»"
+
+                if player := parse_player(value) is absent
+                    fail: bad = "«key»'s player «value»"
+
+                allowing := key == "allow"
+                if allowing and (got_avoid[player] or got_allow[player])
+                    fail: bad = "allow after an avoid or an allow for one player"
+
+                if !allowing and got_allow[player]
+                    fail: bad = "avoid after an allow for one player"
+
+                if !a.avoiding[player] {
+                    for *until: a.avoid_until[player] { until = 0 }
+                    a.avoiding[player] = true
+                }
+
+                if allowing {
+                    for *until: a.avoid_until[player] { until = i32'until_depth }
+                }
+
+                for piece: moves_text.split(",") {
+                    vertex := piece.trim()
+                    if vertex.count == 0 then continue piece
+
+                    if place := Go.parse_place(vertex, e.board.x_size, e.board.y_size) is bad_place
+                        fail: bad = "«key»'s move «vertex»"
+
+                    a.avoid_until[player][place] = if allowing then 0 else i32'until_depth
+                }
+
+                if allowing then got_allow[player] = true else got_avoid[player] = true
+            case "focus":
+                if got_focus or at >= pieces.count
+                    fail: bad = "focus needs moves and a probability, once"
+
+                got_focus = true
+                probability_text := pieces[at]
+                at += 1
+                if probability := probability_text.to_f64() is invalid
+                    fail: bad = "focus's probability «probability_text»"
+
+                if !(probability >= 0 and probability <= 1)
+                    fail: bad = "focus's probability «probability_text»"
+
+                a.focus_probability = probability
+                for piece: value.split(",") {
+                    *vertex := piece.trim()
+                    if vertex.count == 0 then continue piece
+
+                    *weight := 1.0
+                    if colon := vertex.first_index(":") is not absent {
+                        weight_text := vertex[colon + 1:]
+                        vertex = vertex[:colon]
+                        if given := weight_text.to_f64() is invalid
+                            fail: bad = "focus's weight «weight_text»"
+
+                        if !(given > 0 and given < 1e308)
+                            fail: bad = "focus's weight «weight_text»"
+
+                        weight = given
+                    }
+
+                    if place := Go.parse_place(vertex, e.board.x_size, e.board.y_size) is bad_place
+                        fail: bad = "focus's move «vertex»"
+
+                    focus.add(⟨place, weight⟩)
+                }
+
+                a.focus = focus
+            case "minmoves":
+                if n := value.to_i64() is invalid or too_big
+                    fail: bad = "minmoves «value»"
+
+                if n < 0 then fail: bad = "minmoves «value»"
+
+                a.min_moves = n
+            case "maxmoves":
+                if most := value.to_i64() is invalid or too_big
+                    fail: bad = "maxmoves «value»"
+
+                if most < 0 then fail: bad = "maxmoves «value»"
+
+                a.max_moves = most
+            case "rootInfo", "ownership", "ownershipStdev", "pvVisits", "pvEdgeVisits", "movesOwnership", "movesOwnershipStdev", "noResultValue":
+                if !kata then fail: bad = "«key» is kata-analyze's"
+
+                on := value == "true"
+                if !on and value != "false"
+                    fail: bad = "«key» «value»"
+
+                if key is {
+                    case "rootInfo": a.root_info = on
+                    case "ownership": a.ownership = on
+                    case "ownershipStdev": a.ownership_stdev = on
+                    case: if on then fail: bad = "«key» isn't reported yet"
+                }
+            case:
+                fail: bad = "«key» isn't an analysis option yet"
+        }
+    }
+}
+
+// A number as an analysis line gives it.
+number :: (x: f64 -> string) {
+    return "«x, ⟨precision: 6⟩»"
+}
+
+// One line of an analysis: each move looked at, then what it asked for.
+report :: (e: *Engine, a: Analysis) {
+    with scratch.rewind()
+
+    moves := `scratch e.search.analyse(min_moves: a.min_moves, line_depth: LINE_LENGTH)
+    flip := a.player == .BLACK
+    sign := if flip then -1.0 else 1.0
+    x_size := e.board.x_size
+    y_size := e.board.y_size
+    *out: String.Builder
+    *shown := 0
+    for m: moves {
+        if shown >= a.max_moves then break
+
+        if m.child_visits == 0 and shown >= a.min_moves
+            continue
+
+        if shown > 0 then out.add(" ")
+        shown += 1
+        winrate, lcb := winrates_of(m, e.search.settings, a.player, flip)
+        move := Go.place_text(m.place, x_size, y_size)
+        if a.lz {
+            out.add("info move «move» visits «m.child_visits» winrate «i64'Math.round(winrate * 10000)» prior «i64'Math.round(m.prior * 10000)» lcb «i64'Math.round(lcb * 10000)» order «m.order» pv")
+        }
+        else {
+            out.add("info move «move» visits «m.child_visits» edgeVisits «m.visits» utility «number(sign * m.utility)» winrate «number(winrate)»")
+            out.add(" scoreMean «number(sign * m.lead)» scoreStdev «number(m.score_stdev)» scoreLead «number(sign * m.lead)» scoreSelfplay «number(sign * m.score_mean)»")
+            out.add(" prior «number(m.prior)» lcb «number(lcb)» utilityLcb «number(sign * m.lcb)» weight «number(m.weight)» order «m.order» pv")
+        }
+
+        for place: m.line { out.add(" ", Go.place_text(place, x_size, y_size)) }
+    }
+
+    if shown == 0 then return
+
+    if a.root_info {
+        root := e.search.pruned_root_values()
+        winrate := if flip then 0.5 * (1 - root.win_loss) else 0.5 * (1 + root.win_loss)
+        out.add(" rootInfo visits «root.visits» utility «number(sign * root.utility)» winrate «number(winrate)» scoreMean «number(sign * root.lead)»")
+        out.add(" scoreStdev «number(root.score_stdev)» scoreLead «number(sign * root.lead)» scoreSelfplay «number(sign * root.score_mean)» weight «number(root.weight)»")
+    }
+
+    if a.ownership or a.ownership_stdev {
+        ownership, stdev := `scratch e.search.tree_ownership()
+        if a.ownership {
+            out.add(" ownership")
+            for o: ownership { out.add(" ", number(sign * o)) }
+        }
+
+        if a.ownership_stdev {
+            out.add(" ownershipStdev")
+            for s: stdev { out.add(" ", number(s)) }
+        }
+    }
+
+    echo(`scratch out.build_and_reset())
+}
+
+// An analysis, reported each interval, until the next command comes (kept
+// to run next) or it has its visits.
+analyse :: (e: *Engine, a: Analysis, id: string) {
+    echo("=«id»")
+    e.search.settings = e.analysis_settings
+    e.search.settings.max_visits = e.options.analysis_visits
+    e.search.settings.tree_ownership = a.ownership or a.ownership_stdev
+    e.search.set_position(e.board, e.history, a.player)
+    e.search.avoid_until = a.avoid_until
+    e.search.avoiding = a.avoiding
+    if a.focus.count > 0 {
+        with scratch.rewind()
+
+        *places: [a.focus.count] Go.Place in scratch
+        *weights: [a.focus.count] f64 in scratch
+        for f, i: a.focus {
+            places[i] = f.place
+            weights[i] = f.weight
+        }
+
+        e.search.set_focus(places, weights, a.focus_probability)
+    }
+
+    start := Time.instant()
+    *next_report := a.interval
+    *visits := 0
+    loop {
+        if visits < e.options.analysis_visits {
+            elapsed := Time.since(start).in_seconds()
+            e.search.settings.seconds = if a.interval > 0 then Math.clamp(next_report - elapsed, 0.001, CHUNK_SECONDS) else CHUNK_SECONDS
+            e.search.run()
+            visits = e.search.root_values().visits
+            searched := Time.since(start).in_seconds()
+            if a.interval > 0 and (searched >= next_report or visits >= e.options.analysis_visits) {
+                e.report(a)
+                next_report = searched + a.interval
+            }
+
+            if _, line := lines.receive() is {
+                case empty: continue
+                case closed: e.quitting = true
+            }
+            else {
+                e.pending = line
+                e.has_pending = true
+            }
+        }
+        else if _, line := lines.wait() {
+            e.pending = line
+            e.has_pending = true
+        }
+        else if closed {
+            e.quitting = true
+        }
+
+        break
+    }
+
+    if a.interval == 0 then e.report(a)
+    echo("")
+}
+
+// A board as KataGo's showboard draws it: columns' letters above, rows'
+// numbers beside.
+board_picture :: (e: Engine -> string) {
+    *out: String.Builder
+    b := e.board
+    out.add("  ")
+    for x: 0 < b.x_size {
+        out.add(" ", `scratch Go.place_text(Go.place_of(x, 0, b.x_size), b.x_size, b.y_size)[0:1])
+    }
+
+    out.add("\n")
+    for y: 0 < b.y_size {
+        out.add("«b.y_size - y, ⟨width: 2⟩»")
+        for x: 0 < b.x_size {
+            mark := if b.colors[Go.place_of(x, y, b.x_size)] is {
+                case .BLACK: " X"
+                case .WHITE: " O"
+                case .EMPTY, .WALL: " ."
+            }
+
+            out.add(mark)
+        }
+
+        out.add("\n")
+    }
+
+    next := if e.player == .BLACK then "Black" else "White"
+    out.add("Next player: ", next, "\n")
+    out.add("Rules: ", `scratch e.rules.rules_json(), "\n")
+    out.add("B stones captured: «b.captures[.BLACK]»\n")
+    out.add("W stones captured: «b.captures[.WHITE]»")
+
+    return out.build_and_reset()
+}
+
+// The ownership of each place by a search of `visits` (white's, -1 to 1,
+// [y][x], into `ownership`), as KataGo's computeOwnership finds it, and
+// the lead it finds (white's).
+search_ownership :: (e: *Engine, visits: i64, ownership: [] *f64 -> lead: f64) {
+    e.search.settings = e.play_settings
+    e.search.settings.max_visits = visits
+    e.search.settings.seconds = 0
+    e.search.settings.conservative_pass = true
+    e.search.settings.tree_ownership = true
+    e.search.settings.human_sl_chosen_move_proportion = 0
+    e.search.settings.human_sl_root_explore_probability_weightful = 0
+    e.search.settings.human_sl_root_explore_probability_weightless = 0
+    e.search.set_position(e.board, e.history, e.player)
+    e.search.run()
+    e.search.copy_ownership(ownership)
+    lead = e.search.root_values().lead
+}
+
+copy_ownership :: (s: KataGo.Search, ownership: [] *f64) {
+    with scratch.rewind()
+
+    owned, _ := `scratch s.tree_ownership()
+    for o, i: owned { ownership[i] = o }
+}
+
+// Whether each stone is alive (MAX_PLACES long): as the game scored it,
+// when it's over, else by the ownership a search finds, a chain dead
+// if it owns less than 0.2 of its places on average or less than -0.6 of
+// any (KataGo's computeAnticipatedStatuses).
+find_alive :: (e: *Engine, result: [] *bool) {
+    b := e.board
+    finished := e.history.is_game_finished and (e.rules.scoring == .TERRITORY or !e.rules.friendly_pass_ok)
+    if finished {
+        with scratch.rewind()
+
+        *area: [Go.MAX_PLACES] Go.Color in scratch
+        *h := `scratch e.history.copy_history()
+        `scratch {
+            h.end_and_score_game_now(b)
+        }
+
+        h.area_now(b, area)
+        for y: 0 < b.y_size {
+            for x: 0 < b.x_size {
+                place := Go.place_of(x, y, b.x_size)
+                if b.colors[place] != .EMPTY then result[place] = e.history.is_no_result or b.colors[place] == area[place]
+            }
+        }
+
+        return
+    }
+
+    *ownership: [b.x_size * b.y_size] f64 in scratch
+    _ := e.search_ownership(STATUS_VISITS, ownership)
+    *solved: [Go.MAX_PLACES] bool in scratch
+    for y: 0 < b.y_size {
+        for x: 0 < b.x_size {
+            place := Go.place_of(x, y, b.x_size)
+            if solved[place] or b.colors[place] == .EMPTY
+                continue x
+
+            *lowest := 1.0
+            *highest := -1.0
+            *sum := 0.0
+            *count := 0
+            *at := place
+            loop measure: {
+                o := ownership[KataGo.grid_index(at, b.x_size, b.x_size)]
+                lowest = Math.min(lowest, o)
+                highest = Math.max(highest, o)
+                sum += o
+                count += 1
+                at = b.next_in_chain[at]
+                if at == place then break measure
+            }
+
+            average := sum / f64'count
+            alive := if b.colors[place] == .WHITE then average > 0.2 and lowest > -0.6 else average < -0.2 and highest < 0.6
+            loop mark: {
+                result[at] = alive
+                solved[at] = true
+                at = b.next_in_chain[at]
+                if at == place then break mark
+            }
+        }
+    }
+}
+
+// The points white wins by, as GTP's final_score gives them: the game's
+// if it's over (0 for no result), else the lead a search finds, rounded to
+// what the rules can give.
+final_score :: (e: *Engine -> white_lead: f64) {
+    if e.history.is_game_finished and (e.rules.scoring == .TERRITORY or !e.rules.friendly_pass_ok) {
+        white_lead = if e.history.winner == .EMPTY then 0 else f64'e.history.final_white_minus_black_score
+
+        return
+    }
+
+    *ownership: [e.board.x_size * e.board.y_size] f64 in scratch
+    lead := e.search_ownership(SCORE_VISITS, ownership)
+    white_lead = if e.rules.result_will_be_integer() then Math.round(lead) else Math.round(lead + 0.5) - 0.5
+}
+
+// The game in an SGF from `path`, to its move `move_number` (all of them
+// if 0), as KataGo's loadsgf takes it: under the rules there were where it
+// gives some that can't be read (standard error says so), and any move that
+// some rules allow. Where it fails, the engine's as it was.
+load_sgf :: (e: *Engine, path: string, move_number: i64) [failed: string] {
+    if text := `scratch File.read_file(path) is absent {
+        fail: failed = "there's no «path»"
+    }
+    else if os_error {
+        fail: failed = "«path» couldn't be read: «os_error»"
+    }
+
+    if sgf := `scratch Go.parse_sgf(text) is bad_sgf {
+        fail: failed = "«path»: «bad_sgf»"
+    }
+
+    if game := `scratch sgf.sgf_main_line() is bad_sgf {
+        fail: failed = "«path»: «bad_sgf»"
+    }
+
+    if game.x_size > Go.MAX_SIZE or game.y_size > Go.MAX_SIZE
+        fail: failed = "«path»: a «game.x_size» by «game.y_size» board"
+
+    if *rules := sgf.sgf_rules(e.rules) is bad_sgf {
+        echo(.ERROR, "«path»: «bad_sgf»: the rules are still «e.rules.rules_text_no_komi()»")
+        rules = e.rules
+        if komi := sgf.sgf_komi() is not absent or bad_sgf then rules.komi = komi
+    }
+
+    if start, first, _ := `scratch game.game_start(rules) is bad_sgf
+        fail: failed = "«path»: «bad_sgf»"
+
+    // each move tried on a board of its own, the engine's still as it was
+    turns := if move_number > 0 then Math.min(move_number - 1, game.moves.count) else game.moves.count
+    *b := start
+    *player := first
+    *h := `scratch Go.new_history(b, player, rules)
+    if `scratch game.play_game_moves(b, player, h, turns, prevent_encore: true) is illegal_move
+        fail: failed = "«path»: «illegal_move»"
+
+    e.rules = rules
+    e.restart(start, first)
+    e.moves.append(game.moves[:turns])
+    e.replay()
+}
+
+// boardsize's arguments: a size, or two, apart or joined by a colon.
+parse_sizes :: (arguments: [] string -> x_size: i64, y_size: i64) [invalid] {
+    with scratch.rewind()
+
+    if arguments.count != 1 and arguments.count != 2
+        fail: invalid
+
+    sizes := if arguments.count == 1 then `scratch arguments[0].split(":") else arguments
+    if sizes.count > 2 then fail: invalid
+
+    if x := sizes[0].to_i64() is invalid or too_big
+        fail: invalid
+
+    y_text := if sizes.count == 2 then sizes[1] else sizes[0]
+    if y := y_text.to_i64() is invalid or too_big
+        fail: invalid
+
+    x_size = x
+    y_size = y
+}
+
+COMMANDS :: [] string⟦
+    "protocol_version",
+    "name",
+    "version",
+    "known_command",
+    "list_commands",
+    "quit",
+    "boardsize",
+    "rectangular_boardsize",
+    "clear_board",
+    "komi",
+    "get_komi",
+    "play",
+    "undo",
+    "genmove",
+    "kata-search",
+    "showboard",
+    "fixed_handicap",
+    "place_free_handicap",
+    "set_free_handicap",
+    "final_score",
+    "final_status_list",
+    "loadsgf",
+    "printsgf",
+    "kata-get-rules",
+    "kata-set-rules",
+    "kata-set-rule",
+    "kgs-rules",
+    "time_settings",
+    "kgs-time_settings",
+    "time_left",
+    "clear_cache",
+    "analyze",
+    "lz-analyze",
+    "kata-analyze",
+    "stop",
+⟧
+
+// One command run and answered.
+handle :: (e: *Engine, text: string) {
+    // what follows a # is a comment, and digits first are the command's id
+    spaced := `scratch text.replace("\t", " ")
+    if end := spaced.first_index("#") is absent then end = spaced.count
+    body := spaced[:end].trim()
+    rest := body.trim_start_any("0123456789")
+    id := body[:# - rest.count]
+    pieces := `scratch rest.split(" ", skip_empty: true)
+    if pieces.count == 0 {
+        if body.count > 0 then echo("? empty command\n")
+
+        return
+    }
+
+    command := pieces[0]
+    arguments := pieces[1:]
+    answered :: (response: string) { echo("=«id» «response»\n") }
+    refused :: (response: string) { echo("?«id» «response»\n") }
+    all := `scratch String.join(arguments, " ")
+
+    if command is {
+        case "protocol_version": answered("2")
+        case "name": answered("KataGo")
+        case "version": answered("1.18.1-rain")
+        case "known_command":
+            if arguments.count != 1 {
+                refused("Expected single argument for known_command but got '«all»'")
+            }
+            else {
+                known := if Array.contains(COMMANDS, arguments[0]) then "true" else "false"
+                answered(known)
+            }
+        case "list_commands": answered(`scratch String.join(COMMANDS, "\n"))
+        case "quit":
+            e.quitting = true
+            answered("")
+        case "boardsize", "rectangular_boardsize":
+            if x_size, y_size := parse_sizes(arguments) is invalid {
+                refused("Expected int argument for boardsize or pair of ints but got '«all»'")
+
+                return
+            }
+
+            if x_size < 2 or y_size < 2 or x_size > Go.MAX_SIZE or y_size > Go.MAX_SIZE {
+                refused("unacceptable size")
+            }
+            else {
+                e.restart(Go.new_board(x_size, y_size), .BLACK)
+                answered("")
+            }
+        case "clear_board":
+            e.restart(Go.new_board(e.board.x_size, e.board.y_size), .BLACK)
+            answered("")
+        case "komi":
+            if arguments.count != 1 {
+                refused("Expected single float argument for komi but got '«all»'")
+            }
+            else if komi := arguments[0].to_f64() {
+                if komi < Go.MIN_USER_KOMI or komi > Go.MAX_USER_KOMI {
+                    refused("unacceptable komi")
+                }
+                else if !Go.komi_is_integer_or_half_integer(f32'komi) {
+                    refused("komi must be an integer or half-integer")
+                }
+                else {
+                    e.rules.komi = f32'komi
+                    e.history.set_komi(f32'komi)
+                    answered("")
+                }
+            }
+            else if invalid {
+                refused("Expected single float argument for komi but got '«all»'")
+            }
+        case "get_komi": answered("«e.rules.komi»")
+        case "kata-get-rules": answered(`scratch e.rules.rules_json(omit_komi: true))
+        case "kata-set-rules", "kgs-rules":
+            name := if command == "kgs-rules" and `scratch all.to_lower() == "chinese" then "chinese-kgs" else all
+            if rules := `scratch Go.parse_rules_without_komi(name, e.rules.komi) {
+                e.rules = rules
+                e.replay()
+                answered("")
+            }
+            else if bad_rules {
+                refused("Unknown rules '«all»', «bad_rules»")
+            }
+        case "kata-set-rule":
+            if arguments.count != 2 {
+                refused("Expected two arguments for kata-set-rule but got '«all»'")
+            }
+            else if rules := `scratch e.rules.update_rules(arguments[0], arguments[1]) {
+                e.rules = rules
+                e.replay()
+                answered("")
+            }
+            else if bad_rules {
+                refused(bad_rules)
+            }
+        case "play":
+            if arguments.count != 2 {
+                refused("Expected two arguments for play but got '«all»'")
+            }
+            else if player := parse_player(arguments[0]) {
+                if place := Go.parse_place(arguments[1], e.board.x_size, e.board.y_size) {
+                    if e.play(place, player) then answered("") else refused("illegal move")
+                }
+                else if bad_place {
+                    refused("Could not parse vertex: '«arguments[1]»'")
+                }
+            }
+            else if absent {
+                refused("Could not parse color: '«arguments[0]»'")
+            }
+        case "undo":
+            if e.moves.count == 0 {
+                refused("cannot undo")
+            }
+            else {
+                e.moves.pop()
+                e.replay()
+                answered("")
+            }
+        case "genmove", "kata-search":
+            if arguments.count != 1 {
+                refused("Expected one argument for «command» but got '«all»'")
+            }
+            else if player := parse_player(arguments[0]) {
+                if place, resigned := e.generate_move(player, command == "genmove") {
+                    move := if resigned then "resign" else `scratch Go.place_text(place, e.board.x_size, e.board.y_size)
+                    answered(move)
+                }
+                else if failed {
+                    refused(failed)
+                }
+            }
+            else if absent {
+                refused("Could not parse color: '«arguments[0]»'")
+            }
+        case "showboard": answered(`scratch e.board_picture())
+        case "fixed_handicap", "place_free_handicap":
+            if arguments.count != 1 {
+                refused("Expected one argument for «command» but got '«all»'")
+            }
+            else if n := arguments[0].to_i64() {
+                if n < 2 {
+                    refused("Number of handicap stones less than 2: '«arguments[0]»'")
+                }
+                else if !e.board.is_empty() {
+                    refused("Board is not empty")
+                }
+                else {
+                    *b := Go.new_board(e.board.x_size, e.board.y_size)
+                    if b.place_fixed_handicap(n) is bad_handicap {
+                        refused("«bad_handicap», try place_free_handicap")
+                    }
+                    else {
+                        e.restart(b, .WHITE, b.stone_count())
+                        *placed: String.Builder
+                        for y: 0 < b.y_size {
+                            for x: 0 < b.x_size {
+                                place := Go.place_of(x, y, b.x_size)
+                                if b.colors[place] != .EMPTY {
+                                    if placed.count > 0 then placed.add(" ")
+                                    placed.add(Go.place_text(place, b.x_size, b.y_size))
+                                }
+                            }
+                        }
+
+                        answered(`scratch placed.build_and_reset())
+                    }
+                }
+            }
+            else if invalid or too_big {
+                refused("Could not parse number of handicap stones: '«arguments[0]»'")
+            }
+        case "set_free_handicap":
+            if !e.board.is_empty() {
+                refused("Board is not empty")
+            }
+            else {
+                *b := Go.new_board(e.board.x_size, e.board.y_size)
+                *stones: [arguments.count] Go.Placement in scratch
+                *bad := ""
+                for piece, i: arguments {
+                    if place := Go.parse_place(piece, b.x_size, b.y_size) is bad_place then place = Go.PASS
+                    if place == Go.PASS then bad = piece
+
+                    stones[i] = ⟨place: place, color: .BLACK⟩
+                }
+
+                if bad.count > 0 {
+                    refused("Invalid handicap location: «bad»")
+                }
+                else if b.set_stones_if_alive(stones) is repeated or off_board or dead {
+                    refused("Handicap placement is invalid")
+                }
+                else {
+                    e.restart(b, .WHITE, b.stone_count())
+                    answered("")
+                }
+            }
+        case "final_score":
+            lead := e.final_score()
+            score := if lead > 0 then "W+«lead, ⟨precision: 1⟩»" else if lead < 0 then "B+«-lead, ⟨precision: 1⟩»" else "0"
+            answered(score)
+        case "final_status_list":
+            if arguments.count != 1 or (arguments[0] != "alive" and arguments[0] != "seki" and arguments[0] != "dead") {
+                refused("Argument to final_status_list must be 'alive' or 'seki' or 'dead'")
+            }
+            else {
+                *listed: String.Builder
+                if arguments[0] != "seki" {
+                    *alive: [Go.MAX_PLACES] bool in scratch
+                    e.find_alive(alive)
+                    want := arguments[0] == "alive"
+                    b := e.board
+                    for y: 0 < b.y_size {
+                        for x: 0 < b.x_size {
+                            place := Go.place_of(x, y, b.x_size)
+                            if b.colors[place] != .EMPTY and alive[place] == want {
+                                if listed.count > 0 then listed.add(" ")
+                                listed.add(Go.place_text(place, b.x_size, b.y_size))
+                            }
+                        }
+                    }
+                }
+
+                answered(`scratch listed.build_and_reset())
+            }
+        case "loadsgf":
+            number_text := if arguments.count == 2 then arguments[1] else "0"
+            if arguments.count != 1 and arguments.count != 2 {
+                refused("Expected one or two arguments for loadsgf but got '«all»'")
+
+                return
+            }
+
+            if move_number := number_text.to_i64() is invalid or too_big {
+                refused("Expected one or two arguments for loadsgf but got '«all»'")
+
+                return
+            }
+
+            if e.load_sgf(arguments[0], move_number) is failed {
+                refused(failed)
+            }
+            else {
+                answered("")
+            }
+        case "printsgf":
+            // to standard output, or the file named
+            if arguments.count > 1 {
+                refused("Expected zero or one argument for printsgf but got '«all»'")
+
+                return
+            }
+
+            *out: String.Builder
+            Go.write_sgf(out, "", "", e.history)
+            if arguments.count == 0 or arguments[0] == "-" {
+                answered(`scratch out.build_and_reset())
+            }
+            else if File.write_file(arguments[0], out) is absent or os_error {
+                refused("'«arguments[0]»' couldn't be written")
+            }
+            else {
+                answered("")
+            }
+        case "time_settings", "kgs-time_settings", "time_left", "clear_cache", "stop": answered("")
+        case "analyze", "lz-analyze", "kata-analyze":
+            if a := `scratch e.parse_analysis(command, arguments) {
+                e.analyse(a, id)
+            }
+            else if bad {
+                refused("Could not parse analyze arguments or arguments out of range: '«all»' («bad»)")
+            }
+        case: refused("unknown command")
+    }
+}
+
+main :: (args: [] string) [usage: string, failed: string] {
+    if options := args.parse(Options) {
+        if options.visits < 1 or options.analysis_visits < 1
+            fail: usage = "a search needs a visit at least"
+
+        if rules := Go.parse_rules(options.rules) is bad_rules
+            fail: usage = "-rules:«options.rules»: «bad_rules»"
+
+        *e: Engine
+        e.options = options
+        e.rules = rules
+        e.rules.komi = f32'options.komi
+        if *network := load(options.model, !options.cpu) is failed
+            fail: failed
+
+        *human_network: KataGo.Network
+        if options.human_model.count > 0 {
+            if human := load(options.human_model, !options.cpu) is failed
+                fail: failed
+
+            human_network = human
+        }
+
+        threads := if options.threads > 0 then options.threads else System.processor_count()
+        network.threads = threads
+        human_network.threads = threads
+        e.play_settings = KataGo.default_settings()
+        e.analysis_settings = KataGo.analysis_settings()
+        *profile: KataGo.Metadata
+
+        // (a human-style network as the main one needs its players too)
+        if options.human_model.count > 0 or network.metadata_inputs > 0 {
+            if p := KataGo.profile(options.profile) is bad_profile
+                fail: usage = "-profile:«options.profile»: «bad_profile»"
+
+            profile = p
+        }
+
+        if options.human_model.count > 0 then e.play_settings = KataGo.human_settings()
+
+        e.play_settings.max_visits = options.visits
+        e.play_settings.seconds = options.seconds
+        e.play_settings.batch_size = options.batch
+        e.analysis_settings.batch_size = options.batch
+        e.search = KataGo.new_search(network, settings: e.play_settings, human_network: human_network, human_profile: profile, seed: u64'options.seed)
+        e.history = Go.new_history(Go.new_board(19, 19), .BLACK, e.rules)
+        e.restart(Go.new_board(19, 19), .BLACK)
+
+        // (not joined: it's waiting for a line that may never come)
+        _ := thread(read_lines())
+        while !e.quitting {
+            with scratch.rewind()
+
+            *line: Line
+            if e.has_pending {
+                line = e.pending
+                e.has_pending = false
+            }
+            else if _, read := lines.wait() {
+                line = read
+            }
+            else if closed {
+                break
+            }
+
+            e.handle(line.text.as_string())
+        }
+
+        lines.close()
+    }
+    else if help {
+        write(help)
+    }
+    else if bad_arguments {
+        fail: usage = bad_arguments
+    }
+}

@@ -1,0 +1,488 @@
+// Stochastic_Lighting's compute shaders and their passes in a Render_Graph:
+//   1. Sample and trace: each pixel weighs its cluster's lights once,
+//      draws K by weighted reservoir sampling, and traces a shadow ray to
+//      each (by the hardware's ray queries, or in software through the
+//      instances' tree: a stage for each Trace), adding what the unoccluded
+//      ones give over their chance.
+//   2. The guide's update: each tile's buckets' averages from this frame's
+//      counts.
+//   3. The denoiser: the light over each pixel's albedo filtered 3 × 3 by
+//      depth and normal, last frame's reprojected by the motion vectors,
+//      clamped and blended in, and the albedo put back.
+
+////////////////////////////////
+// Pass 1: sample and trace
+
+// A pixel's draw of the lights it traces shadow rays to: where it is and its
+// surface, the `count` lights drawn and each one's weight, and every
+// candidate's weight summed; or, where there's nothing to trace (the sky, no
+// lights, none that gives it light), `traced` false and what it stores.
+Pixel_Draw :: struct {
+    coord: Math.Vector2(i32)
+    traced: bool
+    stored: V4
+    pos: V3
+    normal: V3
+    from: V3
+    view_dir: V3
+    surface: Materials.Surface
+    seed: u32
+    tile_base: u32
+    count: u32
+    picked: [4] u32
+    picked_weight: [4] f32
+    w_sum: f32
+}
+
+// The pixel `gid`'s lights drawn: one pass over its candidates (its
+// Light_Grid cluster's lights, or all), each weighed once, into K
+// reservoirs of one light each, the i-th candidate taking a reservoir with
+// chance w_i / (the weights so far), so each ends holding light i with
+// chance w_i / w_sum.
+megalights_draw :: (
+    u: MegaLights_Uniforms,
+    p: MegaLights_Pass_Params,
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    gbuf_albedo: Shader.Texture_2D(f32),
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    cluster_headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+    cluster_indices: Shader.Storage(u32),
+    guide_cells: *Shader.Storage(Gpu_Guide_Cell),
+    gid: Math.Vector3(u32),
+    -> draw: Pixel_Draw) {
+    draw = ⟨coord: ⟨i32'gid.x, i32'gid.y⟩⟩
+    pos_d := Shader.load(gbuf_pos, draw.coord, 0)
+    if pos_d.w <= 0.0001 or p.light_count == 0
+        return
+
+    norm_r := Shader.load(gbuf_norm, draw.coord, 0)
+    alb_m := Shader.load(gbuf_albedo, draw.coord, 0)
+    draw.pos = pos_d.xyz
+    draw.normal = Math.normalize(norm_r.xyz)
+    draw.from = draw.pos + draw.normal * 0.02
+    draw.view_dir = Math.normalize(u.camera_pos_pad.xyz - draw.pos)
+    draw.surface = ⟨
+        base_color: alb_m.xyz,
+        metallic: Math.clamp(alb_m.w, 0, 1),
+        roughness: Math.clamp(norm_r.w, 0.04, 1),
+    ⟩
+
+    *listed := Scene_GPU.Light_Cluster_Header⟨count: p.light_count⟩
+    if p.use_light_grid != 0 then listed = cluster_headers.items[Scene_GPU.light_grid_cluster_index(gid.x, gid.y, pos_d.w, u.grid)]
+
+    tiles := guide_tiles(p.width, p.height)
+    draw.tile_base = (gid.y / u32'GUIDE_TILE_SIZE * tiles.x + gid.x / u32'GUIDE_TILE_SIZE) * u32'GUIDE_SLOTS_PER_TILE
+    draw.count = Math.clamp(p.samples_per_pixel, u32'1, u32'4)
+    draw.seed = pixel_seed(gid.x, gid.y, p.frame_index)
+    for ci: 0 < listed.count {
+        li := if p.use_light_grid != 0 then cluster_indices.items[Scene_GPU.light_grid_place(listed, ci)] else ci
+        if li >= p.light_count then continue ci
+
+        guide := guide_cells.items[draw.tile_base + li % u32'GUIDE_SLOTS_PER_TILE].vis_ema
+        w := light_importance_weight(lights.items[li], draw.surface, draw.pos, draw.normal, draw.view_dir, guide)
+        if w <= 0 then continue ci
+
+        draw.w_sum += w
+        chance := w / draw.w_sum
+        for k: 0 < draw.count {
+            if random_at(draw.seed, ci * 4 + k) < chance {
+                draw.picked[k] = li
+                draw.picked_weight[k] = w
+            }
+        }
+    }
+
+    if draw.w_sum <= 0.000001 {
+        draw.stored = ⟨0, 0, 0, 1⟩
+        return
+    }
+
+    draw.traced = true
+}
+
+// The k-th light drawn shaded at the pixel: what it gives, over the chance
+// it was drawn; its shadow ray's way and length (0 where there's none to
+// trace); and the guide's bucket the ray counts in.
+megalights_ray :: (lights: Shader.Storage(Scene_GPU.Gpu_Light), draw: Pixel_Draw, k: u32 -> given: V3, toward: V3, distance: f32, slot: u32) {
+    li := draw.picked[k]
+    jitter := V2⟨random_at(draw.seed ~ 0x5555_5555, k * 2), random_at(draw.seed ~ 0x5555_5555, k * 2 + 1)⟩
+    radiance, way, length := shade_sample(lights.items[li], draw.surface, draw.pos, draw.normal, draw.view_dir, jitter)
+    toward = way
+    slot = draw.tile_base + li % u32'GUIDE_SLOTS_PER_TILE
+    given = ⟨0, 0, 0⟩
+    distance = 0
+    if length <= 0.04 or radiance.x + radiance.y + radiance.z <= 0
+        return
+
+    given = radiance * (draw.w_sum / draw.picked_weight[k])
+    distance = length - 0.03
+}
+
+// The most light a pixel's estimate can be: what a half float holds, all but,
+// so one far brighter isn't infinite.
+MOST_LIGHT : f32 : 65000
+
+
+MegaLights_Sample_Trace_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: megalights_sample_trace_main
+}
+
+
+megalights_sample_trace_main :: (
+    u: Shader.Uniforms(MegaLights_Uniforms),
+    p: Shader.Push_Constants(MegaLights_Pass_Params),
+    tlas: Shader.Acceleration_Structure,
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    gbuf_albedo: Shader.Texture_2D(f32),
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    cluster_headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+    cluster_indices: Shader.Storage(u32),
+    guide_cells: *Shader.Storage(Gpu_Guide_Cell),
+    raw_out: *Shader.Image_2D(.RGBA16F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    draw := megalights_draw(u.value, p.value, gbuf_pos, gbuf_norm, gbuf_albedo, lights, cluster_headers, cluster_indices, guide_cells, gid)
+    if !draw.traced {
+        Shader.store(raw_out, draw.coord, draw.stored)
+        return
+    }
+
+    *sum := V3⟨0, 0, 0⟩
+    for k: 0 < draw.count {
+        given, toward, distance, slot := megalights_ray(lights, draw, k)
+        if distance <= 0 then continue k
+
+        _ := Shader.atomic_add(guide_cells.items[slot].frame_rays, u32'1)
+        if !Global_Illumination.occluded(tlas, draw.from, toward, 0.005, distance) {
+            _ := Shader.atomic_add(guide_cells.items[slot].frame_hits, u32'1)
+            sum = sum + given
+        }
+    }
+
+    Shader.store(raw_out, draw.coord, ⟨Math.min(sum / f32'draw.count, MOST_LIGHT), 1⟩)
+}
+
+
+MegaLights_Sample_Trace_Software_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: megalights_sample_trace_software_main
+}
+
+
+megalights_sample_trace_software_main :: (
+    u: Shader.Uniforms(MegaLights_Uniforms),
+    p: Shader.Push_Constants(MegaLights_Pass_Params),
+    bvh_nodes: Shader.Storage(Bvh.Packed_Node),
+    bvh_indices: Shader.Storage(u32),
+    cards: Shader.Storage(Global_Illumination.Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Global_Illumination.Gpu_Instance_Cards),
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    gbuf_albedo: Shader.Texture_2D(f32),
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    cluster_headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+    cluster_indices: Shader.Storage(u32),
+    guide_cells: *Shader.Storage(Gpu_Guide_Cell),
+    raw_out: *Shader.Image_2D(.RGBA16F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    draw := megalights_draw(u.value, p.value, gbuf_pos, gbuf_norm, gbuf_albedo, lights, cluster_headers, cluster_indices, guide_cells, gid)
+    if !draw.traced {
+        Shader.store(raw_out, draw.coord, draw.stored)
+        return
+    }
+
+    *sum := V3⟨0, 0, 0⟩
+    for k: 0 < draw.count {
+        given, toward, distance, slot := megalights_ray(lights, draw, k)
+        if distance <= 0 then continue k
+
+        _ := Shader.atomic_add(guide_cells.items[slot].frame_rays, u32'1)
+        if !Global_Illumination.occluded_software(bvh_nodes, bvh_indices, cards, inst_cards, p.card_count, draw.from, toward, 0.005, distance) {
+            _ := Shader.atomic_add(guide_cells.items[slot].frame_hits, u32'1)
+            sum = sum + given
+        }
+    }
+
+    Shader.store(raw_out, draw.coord, ⟨Math.min(sum / f32'draw.count, MOST_LIGHT), 1⟩)
+}
+
+////////////////////////////////
+// Pass 2: the guide's update
+
+
+MegaLights_Guide_Update_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦64, 1, 1⟧
+    compute: megalights_guide_update_main
+}
+
+
+megalights_guide_update_main :: (
+    p: Shader.Push_Constants(MegaLights_Pass_Params),
+    guide_cells: *Shader.Storage(Gpu_Guide_Cell),
+) {
+    gid := Shader.global_id()
+    tiles := guide_tiles(p.width, p.height)
+    if gid.x >= tiles.x * tiles.y * u32'GUIDE_SLOTS_PER_TILE
+        return
+
+    c := guide_cells.items[gid.x]
+    guide_cells.items[gid.x] = ⟨vis_ema: update_guide_ema(c.vis_ema, c.frame_hits, c.frame_rays, p.guide_blend)⟩
+}
+
+////////////////////////////////
+// Pass 3: the denoiser
+
+
+MegaLights_Denoise_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: megalights_denoise_main
+}
+
+
+megalights_denoise_main :: (
+    p: Shader.Push_Constants(MegaLights_Pass_Params),
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    gbuf_albedo: Shader.Texture_2D(f32),
+    raw_tex: Shader.Texture_2D(f32),
+    history_tex: Shader.Texture_2D(f32),
+    motion: Shader.Storage(V4),
+    denoised_out: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    Shader.store(denoised_out, coord, megalights_denoise_pixel(p.value, gbuf_pos, gbuf_norm, gbuf_albedo, raw_tex, history_tex, motion, gid.x, gid.y))
+}
+
+// What the lighting is taken over before it's filtered, and put back after:
+// a pixel's albedo (the G-buffer's xyz), kept off 0, so what's filtered is
+// the light falling on the surface, not its texture.
+demodulator :: (albedo: V4 -> V3) #pure {
+    return Math.max(albedo.xyz, 0.02)
+}
+
+// How far last frame's light may lie outside this neighbourhood's range,
+// `low` to `high` (each the light over the albedo), and still be kept: half
+// again the range, and an eighth of its ends' sum, so it scales with the
+// light (a bright history over a dim neighbourhood is a ghost, whatever the
+// light's units). `history` clamped to that.
+clamp_history :: (history: V3, low: V3, high: V3 -> V3) #pure {
+    span := (high - low) * 1.5 + (low + high) * 0.125
+
+    return Math.clamp(history, Math.max(low - span, 0), high + span)
+}
+
+// The denoiser's work at pixel (x, y): its light (over its albedo) filtered
+// in a 3 × 3 by depth and normal where `p.spatial_radius` says, then last
+// frame's where this surface was then (over this albedo), clamped to the
+// neighbourhood's range (clamp_history) and blended in, the albedo put back;
+// w its depth (0 and nothing for the sky). The clamp trades a little bias
+// for less ghosting: the estimate is unbiased, the denoised result isn't
+// quite.
+megalights_denoise_pixel :: (
+    p: MegaLights_Pass_Params,
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    gbuf_albedo: Shader.Texture_2D(f32),
+    raw_tex: Shader.Texture_2D(f32),
+    history_tex: Shader.Texture_2D(f32),
+    motion: Shader.Storage(V4),
+    x: u32,
+    y: u32,
+    -> V4) {
+    coord := Math.Vector2(i32)⟨i32'x, i32'y⟩
+    pos_d := Shader.load(gbuf_pos, coord, 0)
+    if pos_d.w <= 0.0001 then return ⟨0, 0, 0, 0⟩
+
+    center_albedo := demodulator(Shader.load(gbuf_albedo, coord, 0))
+    center_raw := Shader.load(raw_tex, coord, 0).xyz / center_albedo
+    center_n := Math.normalize(Shader.load(gbuf_norm, coord, 0).xyz)
+    center_d := pos_d.w
+
+    *filtered := center_raw
+    *low := center_raw
+    *high := center_raw
+
+    // How the surface's depth goes from this pixel to the next, across and
+    // down: the less of each two sides', so its edge isn't taken for a slope.
+    *across := center_d * 0.05
+    *down := center_d * 0.05
+
+    if p.spatial_radius > 0 {
+        *sum := V3⟨0, 0, 0⟩
+        *w_tot: f32 = 0
+        for oy: -1 <= i32'1 {
+            ny := Math.clamp(i32'y + oy, 0, i32'p.height - 1)
+            for ox: -1 <= i32'1 {
+                nx := Math.clamp(i32'x + ox, 0, i32'p.width - 1)
+                nc := Math.Vector2(i32)⟨nx, ny⟩
+                nd := Shader.load(gbuf_pos, nc, 0).w
+                if nd <= 0.0001 then continue ox
+
+                if oy == 0 and nx != i32'x then across = Math.min(across, Math.abs(nd - center_d))
+                if ox == 0 and ny != i32'y then down = Math.min(down, Math.abs(nd - center_d))
+
+                nn := Math.normalize(Shader.load(gbuf_norm, nc, 0).xyz)
+                nr := Shader.load(raw_tex, nc, 0).xyz / demodulator(Shader.load(gbuf_albedo, nc, 0))
+                w_d := 1 / (1 + Math.abs(nd - center_d) / Math.max(center_d, 0.1) * 24)
+                ndot := Math.max(Math.dot(center_n, nn), 0)
+                n2 := ndot * ndot
+                k_w: f32 = if ox == 0 and oy == 0 then 2 else 1
+                w := k_w * w_d * n2 * n2
+                sum = sum + nr * w
+                w_tot += w
+                low = Math.min(low, nr)
+                high = Math.max(high, nr)
+            }
+        }
+
+        if w_tot > 0.0001 then filtered = sum / w_tot
+    }
+
+    // Last frame's result where this surface was then (what's as deep as it
+    // was, to two pixels of its slope: a road isn't what flew over it), clamped
+    // about this
+    // neighbourhood's range (against ghosts where the light changed) and
+    // blended in.
+    *out := filtered
+    if p.temporal_alpha < 0.999 {
+        at := Temporal.previous_place(motion, x, y, p.width, p.height)
+        was_d := center_d + motion.items[y * p.width + x].w
+        tolerance := ((across + down) * 2 + center_d * 0.0005) / Math.max(was_d, 0.0001)
+        history, valid := Temporal.history_at(history_tex, at, was_d, i32'p.width, i32'p.height, tolerance: tolerance)
+        if valid then out = Math.mix(clamp_history(history / center_albedo, low, high), filtered, Math.clamp(p.temporal_alpha, 0.05, 1))
+    }
+
+    return ⟨out * center_albedo, center_d⟩
+}
+
+////////////////////////////////
+// Pipelines and the graph's passes
+
+SAMPLE_TRACE_CODE :: MegaLights_Sample_Trace_Shader(Render_Graph.TARGET)
+SAMPLE_TRACE_SOFTWARE_CODE :: MegaLights_Sample_Trace_Software_Shader(Render_Graph.TARGET)
+GUIDE_UPDATE_CODE :: MegaLights_Guide_Update_Shader(Render_Graph.TARGET)
+DENOISE_CODE :: MegaLights_Denoise_Shader(Render_Graph.TARGET)
+
+create_pipelines :: (device: *Render_Graph.Device, trace: Global_Illumination.Trace -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    codes := [3] Render_Graph.Code⟦
+        if trace == .HARDWARE then SAMPLE_TRACE_CODE.code else SAMPLE_TRACE_SOFTWARE_CODE.code,
+        GUIDE_UPDATE_CODE.code,
+        DENOISE_CODE.code,
+    ⟧
+    *made: [3] Render_Graph.Pipeline
+    for code, i: codes {
+        if pipeline := device.create_compute_pipeline(code) is compile_error {
+            for *earlier: made[:i] { device.destroy_pipeline(earlier) }
+            fail: compile_error
+        }
+        else if os_error {
+            for *earlier: made[:i] { device.destroy_pipeline(earlier) }
+            fail: os_error
+        }
+
+        made[i] = pipeline
+    }
+
+    pipelines = ⟨trace: trace, sample_trace: made[0], guide_update: made[1], denoise: made[2]⟩
+}
+
+create_pipelines :: #with (device: *Render_Graph.Device, trace: Global_Illumination.Trace -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_pipelines(device, trace) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    pipelines = made
+    defer destroy_pipelines(device, pipelines)
+}
+
+destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines) {
+    device.destroy_pipeline(pipelines.sample_trace)
+    device.destroy_pipeline(pipelines.guide_update)
+    device.destroy_pipeline(pipelines.denoise)
+}
+
+// The sample-and-trace pass's bindings but its scene, the same for each
+// trace's stage (`b` the stage's bindings).
+bind_sample_trace :: (g: *Render_Graph.Graph, pass: Render_Graph.Pass_Handle, b: $B, uniforms: MegaLights_Uniforms, params: MegaLights_Pass_Params, inputs: MegaLights_Inputs, raw: Render_Graph.Texture_Handle) {
+    g.set_uniforms(pass, b.u, uniforms)
+    g.set_push_constants(pass, b.p, params)
+    g.read_texture(pass, inputs.gbuf_pos_depth, b.gbuf_pos)
+    g.read_texture(pass, inputs.gbuf_normal_rough, b.gbuf_norm)
+    g.read_texture(pass, inputs.gbuf_albedo_metal, b.gbuf_albedo)
+    g.read_buffer(pass, inputs.lights, b.lights)
+    g.read_buffer(pass, inputs.cluster_headers, b.cluster_headers)
+    g.read_buffer(pass, inputs.cluster_indices, b.cluster_indices)
+    g.read_write_buffer(pass, inputs.guide_cells, b.guide_cells)
+    g.write_texture(pass, raw, b.raw_out)
+}
+
+add_megalights_passes :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    uniforms: MegaLights_Uniforms,
+    params: MegaLights_Pass_Params,
+    inputs: MegaLights_Inputs,
+    -> MegaLights_Outputs) {
+    w := i32'params.width
+    h := i32'params.height
+    raw_tex := g.create_texture(⟨name: "megalights_raw", format: .RGBA16F, width: w, height: h⟩)
+    denoised_tex := if inputs.next_history != ⟨⟩ then inputs.next_history else g.create_texture(⟨name: "megalights_denoised", format: .RGBA32F, width: w, height: h⟩)
+
+    // Pass 1: sample and trace
+    p1 := g.add_pass("megalights_sample_trace", .COMPUTE)
+    if pipelines.trace is {
+        case .HARDWARE:
+            b := SAMPLE_TRACE_CODE.bindings
+            bind_sample_trace(g, p1, b, uniforms, params, inputs, raw_tex)
+            g.read_acceleration_structure(p1, inputs.tlas, b.tlas)
+        case .SOFTWARE:
+            b := SAMPLE_TRACE_SOFTWARE_CODE.bindings
+            bind_sample_trace(g, p1, b, uniforms, params, inputs, raw_tex)
+            g.read_buffer(p1, inputs.bvh_nodes, b.bvh_nodes)
+            g.read_buffer(p1, inputs.bvh_indices, b.bvh_indices)
+            g.read_buffer(p1, inputs.cards, b.cards)
+            g.read_buffer(p1, inputs.instance_cards, b.inst_cards)
+    }
+
+    g.set_compute(p1, pipelines.sample_trace, ⟦Scene_GPU.div_up_i32(w, 8), Scene_GPU.div_up_i32(h, 8), 1⟧)
+
+    // Pass 2: the guide's update
+    guide := GUIDE_UPDATE_CODE.bindings
+    p2 := g.add_pass("megalights_guide_update", .COMPUTE)
+    g.set_push_constants(p2, guide.p, params)
+    g.read_write_buffer(p2, inputs.guide_cells, guide.guide_cells)
+    total_guide := i32'guide_buffer_cell_count(w, h)
+    g.set_compute(p2, pipelines.guide_update, ⟦Scene_GPU.div_up_i32(total_guide, 64), 1, 1⟧)
+
+    // Pass 3: the denoiser
+    denoise := DENOISE_CODE.bindings
+    p3 := g.add_pass("megalights_denoise", .COMPUTE)
+    g.set_push_constants(p3, denoise.p, params)
+    g.read_texture(p3, inputs.gbuf_pos_depth, denoise.gbuf_pos)
+    g.read_texture(p3, inputs.gbuf_normal_rough, denoise.gbuf_norm)
+    g.read_texture(p3, inputs.gbuf_albedo_metal, denoise.gbuf_albedo)
+    g.read_texture(p3, raw_tex, denoise.raw_tex)
+    g.read_texture(p3, inputs.history_lighting, denoise.history_tex)
+    g.read_buffer(p3, inputs.motion, denoise.motion)
+    g.write_texture(p3, denoised_tex, denoise.denoised_out)
+    g.set_compute(p3, pipelines.denoise, ⟦Scene_GPU.div_up_i32(w, 8), Scene_GPU.div_up_i32(h, 8), 1⟧)
+
+    return ⟨raw_lighting: raw_tex, denoised_lighting: denoised_tex⟩
+}

@@ -1,0 +1,424 @@
+// Keeping up with typing: in a big file, making everything again from its
+// text (`remake`: its highlighting, parse, names, problems and the rest) takes
+// longer than the time between two keys. So while it's typed in, what's
+// made from it is carried through each change instead: what's after the
+// change moved along, the lines changed highlighted again on their own, and
+// the rest as it was. It's all made again once the typing's paused, or a
+// command needs it as it is now. A small file is made again at each change.
+
+// A change not carried through yet: text[from:to] became `count` bytes,
+// `breaks` new lines among them (their starts in the document's
+// pending_breaks, from `first_break` on), as places in the text just after
+// it.
+Pending_Change :: struct {
+    from: i64
+    to: i64
+    count: i64
+    first_break: i64
+    breaks: i64
+}
+
+// How big a file is (bytes) before changes are carried, and how long after
+// the last change it's all made again (seconds).
+CARRIED_FROM :: 32 * 1024
+SETTLE_SECONDS : f64 : 0.35
+
+// What's too much to carry: more changes at once than this, or bytes in one.
+PENDING_MOST :: 32
+PENDING_BYTES :: 16 * 1024
+
+// How many times a file's made again beside what it replaces, giving way to a
+// key pressed as it is, before it's emptied and made through, whatever's
+// pressed (what's been replaced takes memory till then, and a key held down
+// would put it off for ever).
+UNEMPTIED_MOST :: 6
+
+// How many more times it's asked before a key's said to wait, in a test (-1:
+// what Windows says).
+pretend_key_in: i64 = -1
+
+// Whether keys the window's taken wait for their frame (Late_Keys).
+keys_are_late: bool
+
+// Whether the system has a key for the window that it hasn't given it yet (a
+// page gives each as it comes).
+system_key_waits :: (-> bool) {
+    #if #program.os == .WINDOWS { return OS_Windows.key_waiting() }
+    #else { return false }
+}
+
+// Whether a key's been pressed, or let go, that hasn't been taken yet.
+key_waits :: (-> bool) {
+    if pretend_key_in < 0
+        return keys_are_late or system_key_waits()
+
+    pretend_key_in -= 1
+
+    return pretend_key_in < 0
+}
+
+// A change noted, as it's made.
+note_change :: (doc: *Document, text_place: *Arena, from: i64, to: i64, inserted: string) {
+    `text_place {
+        first := doc.pending_breaks.count
+        for c, k: inserted { if c == "\n" then doc.pending_breaks.add(from + k + 1) }
+        doc.pending.add(⟨from, to, inserted.count, first, doc.pending_breaks.count - first⟩)
+    }
+}
+
+forget_changes :: (doc: *Document) {
+    doc.pending.clear()
+    doc.pending_breaks.clear()
+}
+
+// Brought up to date as far as drawing it and typing more needs: made again,
+// but in a big file its changes carried through, and made again only once
+// the last was a while ago. (doc.remake stays set till it's made again.)
+keep_up :: (doc: *Document, made_place: *Arena, now: f64) {
+    if doc.remake and can_carry(doc) {
+        if doc.pending.count > 0 {
+            carry_changes(doc, made_place)
+            doc.changed_at = now
+            remake_rows(doc, made_place)
+            mark_timing("carried through what's typed")
+
+            return
+        }
+
+        // (and then giving way, if a key's pressed meanwhile: it's as it was,
+        // and made again after the key)
+        if now - doc.changed_at < SETTLE_SECONDS or doc.unemptied < UNEMPTIED_MOST {
+            if now - doc.changed_at >= SETTLE_SECONDS then _ := make_again(doc, made_place, true)
+            remake_rows(doc, made_place)
+
+            return
+        }
+    }
+
+    remake(doc, made_place)
+}
+
+// How long till it's made again (seconds; -1: it's as its text is).
+settles_in :: (doc: Document, now: f64 -> f64) {
+    return if doc.remake then Math.max(doc.changed_at + SETTLE_SECONDS - now, 0) else -1
+}
+
+// Whether a command goes by what a change carried through leaves out (names
+// just declared, what they're declared as, the parse): it's all made again
+// before one that does.
+needs_settled :: (command: Command -> bool) {
+    return if command is {
+        case .COMPLETION_NEXT, .COMPLETION_PREVIOUS, .COMPLETION_PAGE_DOWN, .COMPLETION_PAGE_UP, .COMPLETION_ACCEPT, .COMPLETION_CLOSE: false
+        case .SNIPPET_NEXT, .SNIPPET_PREVIOUS, .SNIPPET_LEAVE: false
+        case: true
+    }
+}
+
+can_carry :: (doc: Document -> bool) {
+    if doc.text.count < CARRIED_FROM or doc.lines.count == 0 or doc.pending.count > PENDING_MOST
+        return false
+
+    for c: doc.pending {
+        if c.count > PENDING_BYTES or c.to - c.from > PENDING_BYTES
+            return false
+    }
+
+    return true
+}
+
+// Every change pending carried through, in order; then what's read from the
+// text, as it is after them all.
+carry_changes :: (doc: *Document, made_place: *Arena) {
+    with scratch.rewind()
+
+    *changed: [..] Match
+    for k: 0 < doc.pending.count {
+        c := doc.pending[k]
+        for *r: changed { r = ⟨carried_past(c.from, c.to, c.count, r.start, false), carried_past(c.from, c.to, c.count, r.end, true)⟩ }
+        `scratch changed.add(⟨c.from, c.from + c.count⟩)
+        carry_made(doc, made_place, c)
+    }
+
+    forget_changes(doc)
+    for r: changed { highlight_again(doc, made_place, r) }
+
+    // (a declaration's name is the text's own bytes)
+    text := string'doc.text
+    for k: 0 < doc.outline.count {
+        e := doc.outline[k]
+        doc.outline[k].name = text[e.start:Math.min(e.start + e.name.count, text.count)]
+    }
+
+    // (what's lit under the mouse waits till it's made again)
+    doc.token_regions = ⟨⟩
+    doc.rewrap = true
+    doc.rehide = true
+}
+
+// Room for `count` items in place of list[from:to] (what's in it left to be
+// set).
+make_room :: (list: *[..] $T, from: i64, to: i64, count: i64) {
+    more := count - (to - from)
+    were := list.count
+    if more > 0 {
+        blank: T = ⟨⟩
+        for 1 <= more { list.add(blank) }
+        *k := were - 1
+        while k >= to {
+            list[k + more] = list[k]
+            k -= 1
+        }
+    }
+    else if more < 0 {
+        for k: to < were { list[k + more] = list[k] }
+        for 1 <= 0 - more { _ := list.pop() }
+    }
+}
+
+// The first line that starts after a byte.
+line_after :: (lines: [] i64, at: i64 -> i64) {
+    *low: i64 = 0
+    *high := lines.count
+    while low < high {
+        middle := (low + high) / 2
+        if lines[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+
+    return low
+}
+
+// One change carried through what's made from the text: places moved along
+// (the text itself isn't read: later changes may be in it already).
+carry_made :: (doc: *Document, made_place: *Arena, c: Pending_Change) {
+    delta := c.count - (c.to - c.from)
+    old_lines := doc.lines.count
+
+    // (its lines: those that started in what it replaced gone, its own put in)
+    lo := line_after(doc.lines, c.from)
+    hi := line_after(doc.lines, c.to)
+    `made_place {
+        make_room(doc.lines, lo, hi, c.breaks)
+        if doc.line_tints.count == old_lines {
+            tint := doc.line_tints[lo - 1]
+            make_room(doc.line_tints, lo, hi, c.breaks)
+            for k: 0 < c.breaks { doc.line_tints[lo + k] = tint }
+        }
+    }
+
+    for k: 0 < c.breaks { doc.lines[lo + k] = doc.pending_breaks[c.first_break + k] }
+    for k: lo + c.breaks < doc.lines.count { doc.lines[k] += delta }
+
+    // (its highlighting, what's typed taken to be more of what it's just
+    // after)
+    for k: first_span_to(doc.spans, c.from) < doc.spans.count {
+        s := doc.spans[k]
+        doc.spans[k].start = carried_past(c.from, c.to, c.count, s.start, true)
+        doc.spans[k].end = carried_past(c.from, c.to, c.count, s.end, true)
+    }
+
+    // (its names)
+    *low: i64 = 0
+    *high := doc.names.count
+    while low < high {
+        middle := (low + high) / 2
+        if doc.names[middle].end < c.from { low = middle + 1 } else { high = middle }
+    }
+
+    for k: low < doc.names.count {
+        start := carried_past(c.from, c.to, c.count, doc.names[k].start, true)
+        end := carried_past(c.from, c.to, c.count, doc.names[k].end, false)
+        doc.names[k].start = start
+        doc.names[k].end = Math.max(end, start)
+    }
+
+    // (its problems)
+    for k: 0 < doc.problems.count {
+        p := doc.problems[k]
+        doc.problems[k].at = carried_past(c.from, c.to, c.count, p.at, false)
+        doc.problems[k].end = carried_past(c.from, c.to, c.count, p.end, true)
+        if p.fix.at >= 0 then doc.problems[k].fix.at = carried_past(c.from, c.to, c.count, p.fix.at, false)
+    }
+
+    // (its declarations)
+    moved: Moved_Lines = ⟨lo, hi, c.breaks⟩
+    *kept: i64 = 0
+    for k: 0 < doc.outline.count {
+        *e := doc.outline[k]
+        at := carried_past(c.from, c.to, c.count, e.start, true)
+        end := carried_past(c.from, c.to, c.count, e.start + e.name.count, false)
+        if end <= at then continue
+
+        e.line = moved_line(doc, moved, e.line, e.start >= c.to, at)
+        e.start = at
+        e.name = string'doc.text[Math.min(at, doc.text.count):Math.min(end, doc.text.count)]
+        doc.outline[kept] = e
+        kept += 1
+    }
+
+    doc.outline = doc.outline[:kept]
+
+    // (its folds, and sticky scroll's scopes, which may be the same ones)
+    shared := doc.scopes.data == doc.folds.data
+    doc.folds = carry_folds(doc, doc.folds, c, moved)
+    doc.scopes = if shared then doc.folds else carry_folds(doc, doc.scopes, c, moved)
+}
+
+// The first span that ends at a byte or after it.
+first_span_to :: (spans: [] Highlight.Span, at: i64 -> i64) {
+    *low: i64 = 0
+    *high := spans.count
+    while low < high {
+        middle := (low + high) / 2
+        if spans[middle].end < at { low = middle + 1 } else { high = middle }
+    }
+
+    return low
+}
+
+// The lines a change moved: those from `lo` to `hi` (not it) gone, `breaks` put
+// in there.
+Moved_Lines :: struct {
+    lo: i64
+    hi: i64
+    breaks: i64
+}
+
+// Where a line is after a change: one of those gone is the one the change
+// starts on; what's after the change on the line it ends on (`after`, now at
+// `at`) may have gone down.
+moved_line :: (doc: Document, m: Moved_Lines, line: i64, after: bool, at: i64 -> i64) {
+    if line >= m.hi
+        return line + m.breaks - (m.hi - m.lo)
+
+    if line == m.hi - 1 and after
+        return line_of(doc, at)
+
+    return Math.min(line, m.lo - 1)
+}
+
+// Folds (or sticky scroll's scopes) carried through a change: those whose
+// first byte it replaced, or that hide nothing now, gone.
+carry_folds :: (doc: Document, folds: [] *Fold, c: Pending_Change, m: Moved_Lines -> [] *Fold) {
+    *kept: i64 = 0
+    for k: 0 < folds.count {
+        *f := folds[k]
+        if f.start >= c.from and f.start < c.to
+            continue
+
+        at := carried_past(c.from, c.to, c.count, f.start, true)
+        f.line = moved_line(doc, m, f.line, f.start >= c.to, at)
+        f.start = at
+        f.hide_from = f.line + 1
+
+        // (what closes it's on the line after the last it hides: if the change
+        // ends on that line, it goes down with what's after the change if the
+        // line starts with it)
+        closes := f.hide_to + 1
+        if closes >= m.hi {
+            f.hide_to += m.breaks - (m.hi - m.lo)
+        }
+        else if closes >= m.lo - 1 {
+            last := m.lo - 1 + m.breaks
+            f.hide_to = if closes == m.hi - 1 and starts_with_closer(doc, last) then last - 1 else m.lo - 2
+        }
+
+        if f.hide_to < f.hide_from then continue
+
+        folds[kept] = f
+        kept += 1
+    }
+
+    return folds[:kept]
+}
+
+starts_with_closer :: (doc: Document, line: i64 -> bool) {
+    if line >= doc.lines.count then return false
+
+    *at := doc.lines[line]
+    while at < doc.text.count and (doc.text[at] == " " or doc.text[at] == "\t") { at += 1 }
+    if at >= doc.text.count then return false
+
+    for c: CLOSERS {
+        if String.starts_with(string'doc.text[at:], c)
+            return true
+    }
+
+    return false
+}
+
+// The lines a change is on highlighted again on their own, for what it
+// touches: the rest of their spans stay as they were (a whole file's parse
+// says more of a name than its line does). Nothing on a line that's in a
+// string or a comment begun above it, or that goes on below it: what's typed
+// stays more of that.
+highlight_again :: (doc: *Document, made_place: *Arena, changed: Match) {
+    coloured := doc.span_colours.count == doc.spans.count
+    has_metas := doc.span_metas.count == doc.spans.count
+    from_line := doc.lines[line_of(doc, changed.start)]
+    to_line := line_end(doc, line_of(doc, changed.end))
+    s0 := first_span_after(doc.spans, from_line)
+    *s1 := s0
+    while s1 < doc.spans.count and doc.spans[s1].start < to_line { s1 += 1 }
+    if s1 > s0 and (doc.spans[s0].start < from_line or doc.spans[s1 - 1].end > to_line)
+        return
+
+    `scratch {
+        *fresh: [..] Highlight.Span
+        for s: Highlight.highlight(doc.language, string'doc.text[from_line:to_line]) { fresh.add(⟨from_line + s.start, from_line + s.end, s.kind, s.part⟩) }
+
+        // (what the change touches: what it's in, or just before or after it)
+        *touched := changed
+        for s: fresh {
+            if s.end < changed.start or s.start > changed.end
+                continue
+
+            touched = ⟨Math.min(touched.start, s.start), Math.max(touched.end, s.end)⟩
+        }
+
+        // (the spans kept before it and after it, what's between them put in
+        // from the lines' own; any left with nothing in them, gone)
+        *k0 := s0
+        while k0 < s1 and doc.spans[k0].end <= touched.start and doc.spans[k0].end > doc.spans[k0].start { k0 += 1 }
+        *k1 := k0
+        while k1 < s1 and (doc.spans[k1].start < touched.end or doc.spans[k1].end == doc.spans[k1].start) { k1 += 1 }
+        while k0 > 0 and doc.spans[k0 - 1].end == doc.spans[k0 - 1].start { k0 -= 1 }
+        after := if k0 > s0 then doc.spans[k0 - 1].end else from_line
+        until := if k1 < s1 then doc.spans[k1].start else to_line
+        *between: [..] Highlight.Span
+        for s: with_comment_names(fresh, names_between(doc, from_line, to_line)) {
+            if s.start >= after and s.end <= until then between.add(s)
+        }
+
+        meta := if has_metas and doc.spans.count > 0 then doc.span_metas[Math.min(k0, doc.spans.count - 1)] else 0
+        `made_place {
+            make_room(doc.spans, k0, k1, between.count)
+            if coloured then make_room(doc.span_colours, k0, k1, between.count)
+            if has_metas then make_room(doc.span_metas, k0, k1, between.count)
+        }
+
+        for s, k: between {
+            doc.spans[k0 + k] = s
+            if has_metas then doc.span_metas[k0 + k] = meta
+        }
+
+        // (coloured as the rest are, unless they're all to be)
+        if coloured and doc.colours_version == theme_version {
+            for k: 0 < between.count { doc.span_colours[k0 + k] = span_colour(doc, k0 + k) }
+        }
+    }
+}
+
+// The names from one byte to another.
+names_between :: (doc: Document, from: i64, to: i64 -> [] Name_Class) {
+    *first: i64 = 0
+    *high := doc.names.count
+    while first < high {
+        middle := (first + high) / 2
+        if doc.names[middle].end <= from { first = middle + 1 } else { high = middle }
+    }
+
+    *last := first
+    while last < doc.names.count and doc.names[last].start < to { last += 1 }
+
+    return doc.names[first:last]
+}

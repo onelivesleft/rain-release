@@ -1,0 +1,360 @@
+// SSH's connection protocol (RFC 4254): channels, each a stream of bytes
+// each way, and the session channel's exec.
+
+CHANNEL_OPEN : u8 : 90
+CHANNEL_OPEN_CONFIRMATION : u8 : 91
+CHANNEL_OPEN_FAILURE : u8 : 92
+CHANNEL_WINDOW_ADJUST : u8 : 93
+CHANNEL_DATA : u8 : 94
+CHANNEL_EXTENDED_DATA : u8 : 95
+CHANNEL_EOF : u8 : 96
+CHANNEL_CLOSE : u8 : 97
+CHANNEL_REQUEST : u8 : 98
+CHANNEL_SUCCESS : u8 : 99
+CHANNEL_FAILURE : u8 : 100
+CHANNEL_FIRST :: CHANNEL_OPEN_CONFIRMATION
+CHANNEL_LAST :: CHANNEL_FAILURE
+
+// How much the server may send on a channel before this client says it's
+// taken it (its window), and the most data in one of its packets.
+WINDOW :: 2 * 1024 * 1024
+MAX_DATA :: 32 * 1024
+
+// The channel a message from the server is for, by this client's ID for
+// it: its index, or -1.
+channel_index :: (session: *Session, local_id: u32 -> i64) {
+    for channel, i: session.channels {
+        if channel.open and channel.local_id == local_id
+            return i
+    }
+
+    return -1
+}
+
+// A channel message from the server put to its channel.
+take_channel_message :: (session: *Session, payload: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    type := payload[0]
+    *r := Bytes.reader_of(payload[1:])
+    index := session.channel_index(r.take_u32())
+    if r.overran or index < 0
+        fail: protocol_error = reason(`scratch "the server sent message «type» for a channel that isn't open")
+
+    *channel := ^session.channels[index]
+    if type is {
+        case CHANNEL_OPEN_CONFIRMATION:
+            channel.remote_id = r.take_u32()
+            channel.remote_window = u64'r.take_u32()
+            channel.remote_max_packet = r.take_u32()
+            channel.reply = type
+        case CHANNEL_OPEN_FAILURE, CHANNEL_SUCCESS, CHANNEL_FAILURE: channel.reply = type
+        case CHANNEL_WINDOW_ADJUST: channel.remote_window += u64'r.take_u32()
+        case CHANNEL_DATA, CHANNEL_EXTENDED_DATA:
+            if type == CHANNEL_EXTENDED_DATA then _ := r.take_u32()
+            data := r.take_string()
+            if r.overran then fail: protocol_error = reason("the server's channel data couldn't be read")
+
+            if channel.inbox_start == channel.inbox.count {
+                channel.inbox.clear()
+                channel.inbox_start = 0
+            }
+
+            if type == CHANNEL_DATA {
+                `session.memory session.channels[index].inbox.append(data)
+            }
+            else {
+                `session.memory session.channels[index].errors.append(data)
+            }
+
+            // (the window opened again once half of it's used)
+            used := u64'data.count
+            channel.local_window = if used > channel.local_window then 0 else channel.local_window - used
+            if channel.local_window < WINDOW / 2 {
+                *adjust: [..] u8
+                `scratch {
+                    adjust.put_byte(CHANNEL_WINDOW_ADJUST)
+                    adjust.put_u32(channel.remote_id)
+                    adjust.put_u32(u32'(WINDOW - channel.local_window))
+                }
+
+                if session.send_message(adjust) is os_error
+                    fail: os_error
+
+                channel.local_window = WINDOW
+            }
+        case CHANNEL_EOF: channel.ended = true
+        case CHANNEL_CLOSE:
+            channel.closed = true
+            if !channel.close_sent {
+                if session.send_channel_close(index) is os_error
+                    fail: os_error
+            }
+        case CHANNEL_REQUEST:
+            name := r.take_text()
+            want_reply := r.take_bool()
+            if name == "exit-status" {
+                channel.exit_code = i32''r.take_u32()
+            }
+
+            if want_reply {
+                *answer: [..] u8
+                `scratch {
+                    answer.put_byte(CHANNEL_FAILURE)
+                    answer.put_u32(channel.remote_id)
+                }
+
+                if session.send_message(answer) is os_error
+                    fail: os_error
+            }
+        case: _
+    }
+}
+
+send_channel_close :: (session: *Session, index: i64) [os_error: System_Error] {
+    with scratch.rewind()
+
+    *message: [..] u8
+    `scratch {
+        message.put_byte(CHANNEL_CLOSE)
+        message.put_u32(session.channels[index].remote_id)
+    }
+
+    session.channels[index].close_sent = true
+    if session.send_message(message) is os_error
+        fail: os_error
+}
+
+// Messages taken until the channel's had an answer to its open or its
+// request.
+await_reply :: (session: *Session, index: i64) [protocol_error: Reason, os_error: System_Error] {
+    while session.channels[index].reply == 0 {
+        with scratch.rewind()
+
+        *m: [] u8
+        if got := `scratch session.step() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        m = got
+        if m.count > 0 then fail: protocol_error = reason(`scratch "the server sent message «m[0]» while a channel waited for its answer")
+    }
+}
+
+// A session channel opened: its index.
+open_channel :: (session: *Session -> index: i64) [protocol_error: Reason, os_error: System_Error] {
+    index = -1
+    for channel, i: session.channels {
+        if !channel.open {
+            index = i
+            break
+        }
+    }
+
+    assert(index >= 0, "an SSH session has «MAX_CHANNELS» channels open at once")
+    *channel := ^session.channels[index]
+    channel.open = true
+    channel.local_id = session.next_channel
+    session.next_channel = u32''(u64'session.next_channel + 1)
+    channel.remote_id = 0
+    channel.remote_window = 0
+    channel.remote_max_packet = 0
+    channel.local_window = WINDOW
+    channel.inbox.clear()
+    channel.inbox_start = 0
+    channel.errors.clear()
+    channel.ended = false
+    channel.closed = false
+    channel.close_sent = false
+    channel.exit_code = -1
+    channel.reply = 0
+    with scratch.rewind() {
+        *message: [..] u8
+        `scratch {
+            message.put_byte(CHANNEL_OPEN)
+            message.put_string("session")
+            message.put_u32(channel.local_id)
+            message.put_u32(WINDOW)
+            message.put_u32(MAX_DATA)
+        }
+
+        if session.send_message(message) is os_error {
+            channel.open = false
+            fail: os_error
+        }
+    }
+
+    if session.await_reply(index) is {
+        case protocol_error:
+            channel.open = false
+            fail: protocol_error
+        case os_error:
+            channel.open = false
+            fail: os_error
+    }
+
+    if channel.reply != CHANNEL_OPEN_CONFIRMATION {
+        channel.open = false
+        fail: protocol_error = reason("the server wouldn't open a channel")
+    }
+}
+
+// A channel that's no use let go of: closed, and what the server still has to
+// say on it taken, to its own close (or till the connection fails).
+drop_channel :: (session: *Session, index: i64) {
+    if !session.channels[index].open then return
+
+    defer session.channels[index].open = false
+    if !session.channels[index].close_sent {
+        if session.send_channel_close(index) is os_error
+            return
+    }
+
+    while !session.channels[index].closed {
+        with scratch.rewind()
+
+        if _ := `scratch session.step() is protocol_error or os_error
+            return
+    }
+}
+
+// A request on the channel (exec, subsystem), with what follows its name
+// and want-reply: whether the server agreed.
+request :: (session: *Session, index: i64, name: string, details: [] u8 -> agreed: bool) [protocol_error: Reason, os_error: System_Error] {
+    agreed = false
+    *channel := ^session.channels[index]
+    channel.reply = 0
+    with scratch.rewind() {
+        *message: [..] u8
+        `scratch {
+            message.put_byte(CHANNEL_REQUEST)
+            message.put_u32(channel.remote_id)
+            message.put_string(name)
+            message.put_bool(true)
+            message.append(details)
+        }
+
+        if session.send_message(message) is os_error
+            fail: os_error
+    }
+
+    if session.await_reply(index) is {
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    agreed = channel.reply == CHANNEL_SUCCESS
+}
+
+// All of `bytes` sent on the channel, as its window lets them: messages are
+// taken while it's shut, for the server to open it again.
+send_data :: (session: *Session, index: i64, bytes: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    *channel := ^session.channels[index]
+    *sent: i64 = 0
+    while sent < bytes.count {
+        with scratch.rewind()
+
+        if channel.closed then fail: protocol_error = reason("the server closed the channel")
+
+        if channel.remote_window == 0 {
+            *m: [] u8
+            if got := `scratch session.step() is protocol_error { fail: protocol_error }
+            else if os_error { fail: os_error }
+
+            m = got
+            if m.count > 0 then fail: protocol_error = reason(`scratch "the server sent message «m[0]» while data waited to be sent")
+
+            continue
+        }
+
+        *n := bytes.count - sent
+        if u64'n > channel.remote_window then n = i64'channel.remote_window
+        if n > MAX_DATA then n = MAX_DATA
+        if channel.remote_max_packet > 0 and n > i64'channel.remote_max_packet then n = i64'channel.remote_max_packet
+        *message: [..] u8
+        `scratch {
+            message.put_byte(CHANNEL_DATA)
+            message.put_u32(channel.remote_id)
+            message.put_string(bytes[sent:sent + n])
+        }
+
+        if session.send_message(message) is os_error
+            fail: os_error
+
+        channel.remote_window -= u64'n
+        sent += n
+    }
+}
+
+// Messages taken until the channel's inbox holds `count` bytes not yet
+// taken (or the channel ends, for `ended`).
+await_data :: (session: *Session, index: i64, count: i64) [ended, protocol_error: Reason, os_error: System_Error] {
+    *channel := ^session.channels[index]
+    while channel.inbox.count - channel.inbox_start < count {
+        with scratch.rewind()
+
+        if channel.ended or channel.closed
+            fail: ended
+
+        *m: [] u8
+        if got := `scratch session.step() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        m = got
+        if m.count > 0 then fail: protocol_error = reason(`scratch "the server sent message «m[0]» while a channel waited for data")
+    }
+}
+
+// - Commands
+
+run :: (session: *Session, command: string, timeout: i64 = 0 -> exit_code: i32, output: [] u8, errors: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    exit_code = -1
+    output = ⟨⟩
+    errors = ⟨⟩
+    *index: i64 = -1
+    if opened := session.open_channel() is protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    index = opened
+    *channel := ^session.channels[index]
+    defer channel.open = false
+    *details: [..] u8
+    `scratch details.put_string(command)
+    *agreed := false
+    if a := session.request(index, "exec", details) is protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    agreed = a
+    if !agreed then fail: protocol_error = reason("the server wouldn't run a command")
+
+    // (nothing for its input)
+    with scratch.rewind() {
+        *eof: [..] u8
+        `scratch {
+            eof.put_byte(CHANNEL_EOF)
+            eof.put_u32(channel.remote_id)
+        }
+
+        if session.send_message(eof) is os_error
+            fail: os_error
+    }
+
+    session.connection.set_timeout(timeout)
+    defer session.connection.set_timeout(TIMEOUT)
+    while !channel.closed {
+        with scratch.rewind()
+
+        *m: [] u8
+        if got := `scratch session.step() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        m = got
+        if m.count > 0 then fail: protocol_error = reason(`scratch "the server sent message «m[0]» while a command ran")
+    }
+
+    exit_code = channel.exit_code
+    output = copy_bytes(channel.inbox[channel.inbox_start:])
+    errors = copy_bytes(channel.errors)
+    channel.inbox.clear()
+    channel.inbox_start = 0
+    channel.errors.clear()
+}

@@ -1,0 +1,372 @@
+// Signing in by Google, and sending by its Gmail API.
+//
+// It's OAuth as an installed program does it (RFC 8252): the user's browser
+// opened at Google's page, with an address of this computer's
+// (http://127.0.0.1:port) for it to be sent back to, where this listens for
+// it. What it's sent back with, a code, is changed for a refresh token, which
+// is what's kept, and that for an access token each time there's mail to send.
+// A code another program caught is no use to it without the verifier it was
+// asked for with (PKCE, RFC 7636), and one this didn't ask for is told by its
+// state.
+
+// Where Google's asked (a test's are a server of its own).
+Google :: struct {
+    consent: string = "https://accounts.google.com/o/oauth2/v2/auth"
+    token: string = "https://oauth2.googleapis.com/token"
+    revoke: string = "https://oauth2.googleapis.com/revoke"
+    send: string = "https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media"
+}
+
+// What's asked for: to send mail as the user, and to be told their address
+// (which the sending one doesn't say).
+SEND_SCOPE :: "https://www.googleapis.com/auth/gmail.send"
+SCOPES :: "openid email " + SEND_SCOPE
+
+// What Google answers a request for a token with, or why it won't.
+Token_Reply :: struct {
+    access_token: string
+    refresh_token: string
+    id_token: string
+    scope: string
+    error: string
+    error_description: string
+}
+
+// What its Gmail API says of a message it won't send.
+Gmail_Reply :: struct {
+    error: Gmail_Error
+}
+
+Gmail_Error :: struct {
+    message: string
+}
+
+// The file a registration's made as: its client under "installed" (a desktop
+// program's) or "web" (a site's, which can't be sent back to this computer).
+Client_File :: struct {
+    installed: Google_App
+    web: Google_App
+}
+
+// Base64 as URLs have it: - and _ for + and /, and no padding.
+url_base64 :: (bytes: [] u8 -> string) {
+    text := `scratch Base64.base64_encode(bytes)
+    *b: String.Builder
+    for c: text.trim_end("=") {
+        written: u8 = if c is { case "+": "-"; case "/": "_"; case: c }
+        b.add_byte(written)
+    }
+
+    return b.build_and_reset()
+}
+
+// 256 bits none can guess, as text.
+unguessable :: (-> text: string) [failed: Reason] {
+    *bytes: [32] u8
+    if Random.secure_bytes(bytes) is os_error
+        fail: failed = reason("the system gave no random numbers: «os_error»")
+
+    return url_base64(bytes)
+}
+
+// Google's page, where the user's asked to allow it.
+consent_link :: (google: Google, app: Google_App, back_to: string, state: string, verifier: string -> string) {
+    challenge := `scratch url_base64(Cryptography.sha256([] u8'verifier))
+    query := `scratch Http.form_text(⟦
+        ⟨"client_id", app.client_id⟩,
+        ⟨"redirect_uri", back_to⟩,
+        ⟨"response_type", "code"⟩,
+        ⟨"scope", SCOPES⟩,
+        ⟨"code_challenge", challenge⟩,
+        ⟨"code_challenge_method", "S256"⟩,
+        ⟨"state", state⟩,
+    ⟧)
+
+    return "«google.consent»?«query»"
+}
+
+// Google asked for a token: `ended` where what's given for one isn't good any
+// more (a refresh token the user took back, or that went unused too long).
+ask_for_token :: (google: Google, fields: [] Http.Header -> reply: Token_Reply) [ended: Reason, failed: Reason] {
+    content := `scratch Http.form_text(fields)
+    if status, body := `scratch Http.post(google.token, [] u8'content, "application/x-www-form-urlencoded") is bad_url or unsupported {
+        fail: failed = reason("Google can't be asked from here")
+    }
+    else if os_error {
+        fail: failed = reason("Google can't be reached: «os_error»")
+    }
+
+    if answer := Json.parse_json(string'body, Token_Reply) is bad_json or mismatch
+        fail: failed = reason("Google's answer (a «status») isn't one this knows")
+
+    reply = answer
+    if reply.error == "invalid_grant" then fail: ended = reason("Google says: «reply.error» «reply.error_description»")
+
+    if reply.error != "" or reply.access_token == ""
+        fail: failed = reason("Google says: «reply.error» «reply.error_description» (a «status»)")
+}
+
+// The address an ID token says it's for. It came from Google itself, over TLS,
+// so who signed it isn't checked.
+address_in :: (id_token: string -> address: string) [absent] {
+    *part := ""
+    for piece, i: id_token.split(".") { if i == 1 then part = piece }
+    if bytes := `scratch Base64.base64_decode(part) is invalid
+        fail: absent
+
+    if claims := Json.parse_json(string'bytes, struct { email: string }) is bad_json or mismatch
+        fail: absent
+
+    if claims.email == "" then fail: absent
+
+    return claims.email
+}
+
+// The code the browser came back with changed for a sign-in to keep.
+sign_in_by_code :: (google: Google, app: Google_App, code: string, verifier: string, back_to: string -> kept: Kept) [failed: Reason] {
+    kept = ⟨⟩
+    if reply := ask_for_token(google, ⟦
+        ⟨"client_id", app.client_id⟩,
+        ⟨"client_secret", app.client_secret⟩,
+        ⟨"code", code⟩,
+        ⟨"code_verifier", verifier⟩,
+        ⟨"grant_type", "authorization_code"⟩,
+        ⟨"redirect_uri", back_to⟩,
+    ⟧) is ended {
+        fail: failed = ended
+    }
+    else if failed {
+        fail: failed
+    }
+
+    if !reply.scope.contains(SEND_SCOPE) then fail: failed = reason("sending mail wasn't allowed: its box on Google's page wants ticking")
+
+    if reply.refresh_token == "" then fail: failed = reason("Google gave nothing to keep (no refresh token)")
+
+    if address := address_in(reply.id_token) is absent
+        fail: failed = reason("Google didn't say whose address it is")
+
+    kept = ⟨by_google: true, address: address, client_id: app.client_id, client_secret: app.client_secret, refresh_token: reply.refresh_token⟩
+}
+
+// What's done with the code the browser came back with, before its page says
+// how it went.
+Finish :: #signature (code: string) [failed: Reason]
+
+// The page the browser's left at.
+answer_page :: (connection: Network.Connection, request: Http.Request, status: i32, title: string, words: string) {
+    with scratch.rewind()
+
+    page := `scratch #"END
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>«title»</title>
+<body style="font: 18px/1.5 system-ui, sans-serif; max-width: 32em; margin: 20vh auto; padding: 0 1em">
+<h1 style="font-size: 1.5em">«title»</h1>
+<p>«words»</p>
+
+END"#
+    if Http.respond(connection, request, status, [] u8'page, type: "text/html; charset=utf-8") is { case os_error: _ } // (the browser's gone: there's no one to tell)
+}
+
+// Text in a page: what would be read as its markup, not.
+page_text :: (text: string -> string) {
+    *b: String.Builder
+    for c: text {
+        if c is {
+            case "&": b.add("&amp;")
+            case "<": b.add("&lt;")
+            case ">": b.add("&gt;")
+            case: b.add_byte(c)
+        }
+    }
+
+    return b.build_and_reset()
+}
+
+// Waits for the browser to come back with the code asked for with `state`, and
+// finishes with it. A browser may connect more times than it has anything to
+// ask (and ask for an icon), so each connection's read only once there's
+// something on it.
+wait_for_answer :: (listener: Network.Listener, state: string, seconds: i64, finish: Finish) [denied, timed_out, failed: Reason] {
+    *connections: [8] Network.Connection
+    defer { for *c: connections { Network.close(c) } }
+    *next := 0
+    start := Time.instant()
+    loop {
+        if Time.since(start) > Time.milliseconds(seconds * 1000)
+            fail: timed_out
+
+        if listener.is_ready(100) {
+            // (in the oldest's place)
+            Network.close(connections[next])
+            if connection := listener.accept() is os_error
+                fail: failed = reason("the browser can't be listened for: «os_error»")
+
+            connection.set_timeout(5000)
+            connections[next] = connection
+            next = (next + 1) % connections.count
+        }
+
+        for *c: connections {
+            if !c.open or !c.is_ready()
+                continue c
+
+            with scratch.rewind() {
+                defer Network.close(c)
+                if request := `scratch Http.read_request(c) is ended or bad_request or os_error
+                    continue c
+
+                *given := ""
+                *code := ""
+                *error := ""
+                if value := `scratch Http.query_value(request.query, "state") is not absent then given = value
+                if value2 := `scratch Http.query_value(request.query, "code") is not absent then code = value2
+                if value3 := `scratch Http.query_value(request.query, "error") is not absent then error = value3
+                if given != state or (code == "" and error == "") {
+                    answer_page(c, request, 404, "Nothing here", "This isn't the answer to the sign-in that's waiting.")
+                    continue c
+                }
+
+                if error == "access_denied" {
+                    answer_page(c, request, 200, "Not signed in", "Nothing was allowed, and nothing's been kept. You can close this page.")
+                    fail: denied
+                }
+
+                if error != "" {
+                    why := reason("Google says: «error»")
+                    answer_page(c, request, 200, "Not signed in", `scratch page_text(why.as_string()))
+                    fail: failed = why
+                }
+
+                if finish(code) is failed {
+                    answer_page(c, request, 200, "Not signed in", `scratch page_text(failed.as_string()))
+                    fail: failed
+                }
+
+                answer_page(c, request, 200, "Done", "Mail can be sent now. You can close this page.")
+
+                return
+            }
+        }
+    }
+}
+
+tell_no_one :: (link: string) { assert(link != "") }
+
+setup :: (app: Google_App = ⟨⟩, seconds: i64 = 300, told: Told_Link = tell_no_one) [unregistered, denied, timed_out, unsupported, failed: Reason] {
+    with scratch.rewind()
+    with heartbeat_paused() // (it waits for the user, in their browser: no hang)
+
+    *by := app
+    if by.client_id == "" {
+        if own := `scratch kept_app() is absent { fail: unregistered }
+        else if unsupported { fail: unsupported }
+        else if failed { fail: failed }
+
+        by = own
+    }
+
+    // (asked for first, so that what can't be kept isn't asked of the user)
+    if _ := `scratch kept_sign_in() is {
+        case absent: _
+        case unsupported: fail: unsupported
+        case failed: fail: failed
+    }
+
+    if verifier := `scratch unguessable() is failed
+        fail: failed
+
+    if state := `scratch unguessable() is failed
+        fail: failed
+
+    with listener := Network.listen(0) {
+        back_to := `scratch "http://127.0.0.1:«listener.port»"
+        google: Google = ⟨⟩
+
+        finish :: (code: string) [failed: Reason] {
+            if made := `scratch sign_in_by_code(google, by, code, verifier, back_to) is failed
+                fail: failed
+
+            if keep(SIGN_IN, made) is {
+                case unsupported: fail: failed = reason("this system has nowhere to keep it")
+                case failed: fail: failed
+            }
+        }
+
+        link := `scratch consent_link(google, by, back_to, state, verifier)
+        told(link)
+        if System.open_link(link) is {
+            case unsupported: fail: unsupported
+            case os_error: fail: failed = reason("the browser can't be opened: «os_error»")
+        }
+
+        if wait_for_answer(listener, state, seconds, finish) is {
+            case denied: fail: denied
+            case timed_out: fail: timed_out
+            case failed: fail: failed
+        }
+    }
+    else if absent or taken or os_error {
+        fail: failed = reason("this computer can't be listened at for the browser's answer")
+    }
+    else if unsupported {
+        fail: unsupported
+    }
+}
+
+read_google_app :: (json: string -> app: Google_App) [bad_file: Reason] {
+    app = ⟨⟩
+    if file := Json.parse_json(json, Client_File) is bad_json or mismatch
+        fail: bad_file = reason("it isn't a file Google makes for a client")
+
+    if file.installed.client_id == "" {
+        if file.web.client_id != "" then fail: bad_file = reason("it's a Web application's client: make one whose type is Desktop app")
+
+        fail: bad_file = reason("there's no desktop program's client in it")
+    }
+
+    return file.installed
+}
+
+// The message sent by the Gmail API, as the user who signed in.
+send_by_google :: (google: Google, kept: Kept, message: Message) [bad_message: Reason, sign_in_ended: Reason, refused: Reason, failed: Reason] {
+    with scratch.rewind()
+
+    if _ := `scratch recipients_of(message) is bad_message
+        fail: bad_message
+
+    if text := `scratch compose_now(kept.address, message, with_bcc: true) is bad_message
+        fail: bad_message
+
+    if reply := `scratch ask_for_token(google, ⟦
+        ⟨"client_id", kept.client_id⟩,
+        ⟨"client_secret", kept.client_secret⟩,
+        ⟨"grant_type", "refresh_token"⟩,
+        ⟨"refresh_token", kept.refresh_token⟩,
+    ⟧) is ended {
+        fail: sign_in_ended = ended
+    }
+    else if failed {
+        fail: failed
+    }
+
+    allowed := `scratch "Authorization: Bearer «reply.access_token»"
+    if status, body := `scratch Http.post(google.send, [] u8'text, "message/rfc822", headers: ⟦allowed⟧) is bad_url or unsupported {
+        fail: failed = reason("Gmail can't be asked from here")
+    }
+    else if os_error {
+        fail: failed = reason("Gmail can't be reached: «os_error»")
+    }
+
+    if status >= 200 and status < 300
+        return
+
+    why := if answer := `scratch Json.parse_json(string'body, Gmail_Reply) is bad_json or mismatch then "" else answer.error.message
+    if status == 401 then fail: sign_in_ended = reason("Gmail says: «status» «why»")
+
+    if status >= 500 then fail: failed = reason("Gmail says: «status» «why»")
+
+    fail: refused = reason("Gmail says: «status» «why»")
+}

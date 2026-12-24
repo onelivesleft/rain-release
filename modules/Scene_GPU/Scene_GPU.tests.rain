@@ -1,0 +1,850 @@
+#import Array
+#import Atomics
+#import LWC
+#import Math
+#import Render_Graph
+#import Scene_GPU
+
+////////////////////////////////
+// LWC camera-relative rebasing at 10,000 km
+
+lwc_instance_rebasing_at_ten_thousand_km :: () #test {
+    cam := LWC.World_Point⟨10_000_000.0, 250.0, -5_000_000.0⟩
+    origin := LWC.make_origin(cam)
+
+    // Place an object 12.345 m in front of the camera, moved 0.25 m since last
+    // frame.
+    cur_t := LWC.make_transform(
+        position: ⟨cam.x + 12.345, cam.y + 1.5, cam.z - 8.25⟩,
+        rotation_axis: ⟨0, 1, 0⟩,
+        angle: Math.PI * 0.25,
+        scale: ⟨2.0, 1.0, 1.0⟩,
+    )
+    prev_t := LWC.make_transform(
+        position: ⟨cam.x + 12.095, cam.y + 1.5, cam.z - 8.25⟩,
+        rotation_axis: ⟨0, 1, 0⟩,
+        angle: Math.PI * 0.25,
+        scale: ⟨2.0, 1.0, 1.0⟩,
+    )
+    w := Instance_World⟨
+        transform: cur_t,
+        prev_transform: prev_t,
+        local_bounds: ⟨⟨-1, -1, -1⟩, ⟨1, 1, 1⟩⟩,
+        mesh_id: 7,
+        cluster_root_offset: 42,
+        material_id: 3,
+    ⟩
+
+    gpu := rebase_instance(w, origin)
+    assert(Math.abs(gpu.bounds_center_radius.x - 12.345) < 0.001)
+    assert(Math.abs(gpu.bounds_center_radius.y - 1.5) < 0.001)
+    assert(Math.abs(gpu.bounds_center_radius.z - (-8.25)) < 0.001)
+
+    // Motion vector between current and previous translation must be exact to <
+    // 1 mm.
+    dx := gpu.world_from_local.columns[3].x - gpu.prev_world_from_local.columns[3].x
+    assert(Math.abs(dx - 0.25) < 0.0005)
+    assert(gpu.mesh_id == 7 and gpu.cluster_root_offset == 42 and gpu.material_id == 3)
+
+    // Tight world AABB for a 45-deg rotated box of extents (2, 1, 1) has X/Z
+    // half-extent 3/sqrt(2) ~= 2.1213.
+    expected_xz: f32 = 3.0 / Math.sqrt(f32'2.0)
+    half_x := (gpu.bounds_max_pad.x - gpu.bounds_min_pad.x) * 0.5
+    assert(Math.abs(half_x - expected_xz) < 0.01)
+}
+
+// Rebasing into fewer places than there are instances drops none silently.
+rebasing_into_too_few_places_is_an_assert :: () #test(.ASSERT) {
+    *worlds: [3] Instance_World
+    *out: [2] Gpu_Instance
+    rebase_instances(worlds, LWC.make_origin(⟨0, 0, 0⟩), out)
+}
+
+////////////////////////////////
+// Frustum plane extraction & sphere/AABB culling
+
+frustum_planes_and_culling :: () #test {
+    cam := LWC.World_Point⟨0, 0, 0⟩
+    origin := LWC.make_origin(cam)
+    view := LWC.relative_view(cam, ⟨0, 0, -10⟩, ⟨0, 1, 0⟩, origin)
+    proj := Math.perspective(f32'(Math.PI * 0.5), f32'1.0, f32'0.5, f32'100.0)
+    vu := make_view_uniforms(origin, origin, cam, view, proj, proj * view, 1280, 720, 0.5, 100.0, 1)
+
+    // Center of frustum (z = -10) is inside.
+    assert(sphere_in_frustum(vu.frustum_planes, ⟨0, 0, -10⟩, 0.5))
+    assert(aabb_in_frustum(vu.frustum_planes, ⟨-1, -1, -11⟩, ⟨1, 1, -9⟩))
+
+    // Behind camera (z = +5) is culled.
+    assert(!sphere_in_frustum(vu.frustum_planes, ⟨0, 0, 5⟩, 1.0))
+    assert(!aabb_in_frustum(vu.frustum_planes, ⟨-1, -1, 4⟩, ⟨1, 1, 6⟩))
+
+    // Beyond far plane (z = -150) is culled.
+    assert(!sphere_in_frustum(vu.frustum_planes, ⟨0, 0, -150⟩, 5.0))
+
+    // Far to the right of 90-degree frustum at z = -10 (half-width = 10).
+    assert(!sphere_in_frustum(vu.frustum_planes, ⟨25, 0, -10⟩, 2.0))
+
+    // Straddling right frustum edge (x = 11, radius = 2) stays conservatively
+    // visible.
+    assert(sphere_in_frustum(vu.frustum_planes, ⟨11, 0, -10⟩, 2.0))
+}
+
+// What a view draws: the models in it that share its mask, one model placed
+// several times running as one range's instances.
+ranges_are_what_a_view_sees :: () #test {
+    with scratch.rewind()
+
+    clip := Math.perspective(f32'(Math.PI * 0.5), f32'1.0, f32'0.5, f32'100.0)
+    seen := Model_Draw⟨first: 30, count: 12, mask: 1, middle: ⟨0, 0, -10⟩, radius: 1⟩
+    *draws: [6] Model_Draw
+    for *d, i: draws { d = seen; d.instance = i32'i }
+    draws[2].middle = ⟨0, 0, 10⟩ // (behind it)
+    draws[4].mask = 2
+    draws[5].first = 42
+    ranges := `scratch ranges_in_view(draws, clip, mask: 1)
+    assert(ranges.count == 3, "«ranges»")
+    assert(ranges[0] == ⟨first: 30, count: 12, first_instance: 0, instances: 2⟩ and ranges[1] == ⟨first: 30, count: 12, first_instance: 3, instances: 1⟩, "«ranges»")
+    assert(ranges[2] == ⟨first: 42, count: 12, first_instance: 5, instances: 1⟩, "«ranges»")
+
+    // A light's view draws what's nearer the light than it reaches too, but
+    // not what's past its far end or beside it.
+    light := Math.orthographic(f32'-5.0, f32'5.0, f32'-5.0, f32'5.0, f32'1.0, f32'20.0)
+    draws[0].middle = ⟨0, 0, -30⟩
+    draws[1].middle = ⟨9, 0, 10⟩
+    assert((`scratch ranges_in_view(draws[:3], light, mask: 1)).count == 0)
+    casting := `scratch ranges_in_view(draws[:3], light, mask: 1, casters: true)
+    assert(casting.count == 1 and casting[0].first_instance == 2, "«casting»")
+}
+
+////////////////////////////////
+// The camera's ray through a pixel
+
+same_way :: (a: V3, b: V3 -> bool) #pure {
+    return Math.length(a - b) < 0.0001
+}
+
+pixel_rays_count_rows_from_the_top :: () #test {
+    cam := LWC.World_Point⟨5, 0, 0⟩
+    origin := LWC.make_origin(⟨0, 0, 0⟩)
+    view := LWC.relative_view(cam, ⟨5, 0, -10⟩, ⟨0, 1, 0⟩, origin)
+    proj := Math.perspective(f32'(Math.PI * 0.5), f32'1.0, f32'0.5, f32'100.0)
+    vu := make_view_uniforms(origin, origin, cam, view, proj, proj * view, 64, 64, 0.5, 100.0, 1)
+
+    // The image's middle looks straight ahead, from the camera.
+    from, ahead := pixel_ray(vu, V2⟨32, 32⟩, V2⟨64, 64⟩)
+    assert(same_way(from, ⟨5, 0, 0⟩) and same_way(ahead, ⟨0, 0, -1⟩), "«from» «ahead»")
+
+    // Row 0 is the top: its rays go up. A 90° view's corner pixel's centre
+    // is 63/64 of the way to each edge, at 45° there.
+    _, top_left := pixel_ray(vu, Math.Vector2(i32)⟨0, 0⟩, ⟨64, 64⟩)
+    corner := Math.normalize(V3⟨-63.0 / 64.0, 63.0 / 64.0, -1⟩)
+    assert(same_way(top_left, corner), "the top left pixel's ray goes «top_left», not «corner»")
+
+    _, bottom_right := pixel_ray(vu, Math.Vector2(i32)⟨63, 63⟩, ⟨64, 64⟩)
+    assert(same_way(bottom_right, ⟨-corner.x, -corner.y, corner.z⟩))
+}
+
+pixel_rays_follow_the_camera :: () #test {
+    // Looking along +x, up still +y: the image's right is -z... and +z on
+    // the left, its top up.
+    cam := LWC.World_Point⟨0, 0, 0⟩
+    origin := LWC.make_origin(cam)
+    view := LWC.relative_view(cam, ⟨10, 0, 0⟩, ⟨0, 1, 0⟩, origin)
+    proj := Math.perspective(f32'(Math.PI * 0.5), f32'2.0, f32'0.5, f32'100.0)
+    vu := make_view_uniforms(origin, origin, cam, view, proj, proj * view, 128, 64, 0.5, 100.0, 1)
+    _, ahead := pixel_ray(vu, V2⟨64, 32⟩, V2⟨128, 64⟩)
+    assert(same_way(ahead, ⟨1, 0, 0⟩), "«ahead»")
+
+    _, up := pixel_ray(vu, V2⟨64, 0⟩, V2⟨128, 64⟩)
+    assert(same_way(up, Math.normalize(V3⟨1, 1, 0⟩)), "«up»")
+
+    _, right := pixel_ray(vu, V2⟨128, 32⟩, V2⟨128, 64⟩)
+    assert(same_way(right, Math.normalize(V3⟨1, 0, 2⟩)), "«right»")
+}
+
+pixel_rays_of_an_orthographic_view :: () #test {
+    cam := LWC.World_Point⟨0, 0, 0⟩
+    origin := LWC.make_origin(cam)
+    view := LWC.relative_view(cam, ⟨0, 0, -10⟩, ⟨0, 1, 0⟩, origin)
+    proj := Math.orthographic(f32'-4, 4, -2, 2, 0.1, 100)
+    vu := make_view_uniforms(origin, origin, cam, view, proj, proj * view, 80, 40, 0.1, 100.0, 1)
+    from, ahead := pixel_ray(vu, V2⟨0, 0⟩, V2⟨80, 40⟩)
+    assert(same_way(from, ⟨-4, 2, 0⟩) and same_way(ahead, ⟨0, 0, -1⟩), "«from» «ahead»")
+}
+
+////////////////////////////////
+// Lights
+
+// A light of a kind at `at`, of `range`, intensity 4 and colour (1, 0.5,
+// 0.25), its direction down.
+test_light :: (kind: Light_Kind, at: V3, range: f32 -> Gpu_Light) #pure {
+    return ⟨
+        position_radius: ⟨at, range⟩,
+        direction: ⟨0, -1, 0⟩,
+        kind: kind,
+        color_intensity: ⟨1, 0.5, 0.25, 4⟩,
+    ⟩
+}
+
+nearly :: (a: f32, b: f32 -> bool) #pure {
+    return Math.abs(a - b) <= 0.00001 * Math.max(1, Math.abs(b))
+}
+
+a_point_light_falls_off_by_the_square_windowed_to_its_radius :: () #test {
+    light := test_light(.POINT, ⟨0, 0, 0⟩, 10)
+    direction, distance, radiance := light_at(light, ⟨0, -2, 0⟩, ⟨0, 1, 0⟩)
+    assert(same_way(direction, ⟨0, 1, 0⟩) and distance == 2)
+
+    // (d / r)^4 = 0.2^4 = 0.0016: window (1 - 0.0016)² = 0.99680256, / d² 4.
+    assert(nearly(radiance.x, 4 * 0.24920064) and nearly(radiance.y, 2 * 0.24920064) and nearly(radiance.z, 0.24920064), "«radiance»")
+
+    // At its radius and past it, nothing; just inside, a little.
+    _, _, at_edge := light_at(light, ⟨0, -10, 0⟩, ⟨0, 1, 0⟩)
+    _, _, past := light_at(light, ⟨0, -10.5, 0⟩, ⟨0, 1, 0⟩)
+    _, _, inside := light_at(light, ⟨0, -9.99, 0⟩, ⟨0, 1, 0⟩)
+    assert(at_edge == ⟨0, 0, 0⟩ and past == ⟨0, 0, 0⟩ and inside.x > 0 and inside.x < 0.0001, "«at_edge» «past» «inside»")
+
+    // At the light itself, 1 / d² stops at LIGHT_MIN_DISTANCE: 1 / 0.0001.
+    _, _, on_it := light_at(light, ⟨0, 0, 0⟩, ⟨0, 1, 0⟩)
+    assert(nearly(on_it.x, 4 * 10_000), "«on_it»")
+}
+
+the_sun_lights_everything_alike :: () #test {
+    light := test_light(.DIRECTIONAL, ⟨0, 0, 0⟩, 0)
+    direction, distance, radiance := light_at(light, ⟨100, -2000, 7⟩, ⟨0, 1, 0⟩)
+    assert(same_way(direction, ⟨0, 1, 0⟩) and distance == DIRECTIONAL_DISTANCE and radiance == ⟨4, 2, 1⟩)
+}
+
+a_spot_lights_within_its_cone :: () #test {
+    *light := test_light(.SPOT, ⟨0, 0, 0⟩, 100)
+    cos_inner := Math.cos(f32'20 * Math.PI / 180)
+    cos_outer := Math.cos(f32'30 * Math.PI / 180)
+    light.spot_and_rect = ⟨cos_inner, cos_outer, 0, 0⟩
+
+    // Lit fully inside the inner cone (15° off its axis), not at all outside
+    // the outer (35°), and between, the step squared (25°).
+    at :: (degrees: f32 -> V3) {
+        angle := degrees * f32'Math.PI / 180
+
+        return V3⟨Math.sin(angle), -Math.cos(angle), 0⟩ * 5
+    }
+
+    _, _, full := light_at(light, at(15), ⟨0, 1, 0⟩)
+    _, _, none := light_at(light, at(35), ⟨0, 1, 0⟩)
+    _, _, part := light_at(light, at(25), ⟨0, 1, 0⟩)
+    point_light := test_light(.POINT, ⟨0, 0, 0⟩, 100)
+    _, _, unshaded := light_at(point_light, at(25), ⟨0, 1, 0⟩)
+    t := (Math.cos(f32'25 * Math.PI / 180) - cos_outer) / (cos_inner - cos_outer)
+    assert(nearly(full.x, unshaded.x) and none == ⟨0, 0, 0⟩, "«full» «none»")
+    assert(nearly(part.x, unshaded.x * t * t), "«part»: «unshaded.x * t * t»")
+
+    // The cone's edges themselves: 1 at the inner, 0 at the outer.
+    assert(nearly(cone_falloff(⟨0, -1, 0⟩, ⟨0, -1, 0⟩, cos_inner, cos_outer), 1))
+    edge := V3⟨Math.sin(f32'30 * Math.PI / 180), -cos_outer, 0⟩
+    assert(cone_falloff(edge, ⟨0, -1, 0⟩, cos_inner, cos_outer) < 0.0001)
+}
+
+a_wide_spot_spreads_sideways :: () #test {
+    *light := test_light(.SPOT, ⟨0, 0, 0⟩, 100)
+    light.spot_and_rect = ⟨Math.cos(f32'10 * Math.PI / 180), Math.cos(f32'20 * Math.PI / 180), 0, 0⟩
+    light.right_and_source = ⟨1, 0, 0, 0⟩
+    *wide := light
+    wide.spot_and_rect.z = 3
+
+    // Its tangent sideways is three times the round one's; the other way it's
+    // the same.
+    lit :: (spot: Gpu_Light, x: f32, z: f32 -> f32) {
+        at := Math.normalize(V3⟨x, -1, z⟩) * 5
+        _, _, radiance := light_at(spot, at, ⟨0, 1, 0⟩)
+
+        return radiance.x
+    }
+
+    assert(lit(light, 0.5, 0) == 0 and lit(wide, 0.5, 0) > 0)
+    assert(nearly(lit(wide, 0.75, 0), lit(light, 0.25, 0)) and nearly(lit(wide, -0.75, 0), lit(light, 0.25, 0)))
+    assert(nearly(lit(wide, 0, 0.25), lit(light, 0, 0.25)) and lit(wide, 0, 0.5) == 0)
+    assert(lit(wide, 1.2, 0) == 0, "past its edge")
+}
+
+a_rectangle_lights_from_its_nearest_point :: () #test {
+    // A 2 × 1 rectangle at the origin facing down, its right along x.
+    *light := test_light(.RECT, ⟨0, 0, 0⟩, 10)
+    light.spot_and_rect = ⟨0, 0, 1, 0.5⟩
+    light.right_and_source = ⟨1, 0, 0, 0⟩
+
+    // From (3, -2, 0), facing up: lit from (1, 0, 0), the edge nearest it,
+    // at 2√2, not from its centre at √13, and by the cosine from its front,
+    // 1/√2. (d / r)^4 = 0.0064: window 0.98724096, / 8.
+    direction, distance, radiance := light_at(light, ⟨3, -2, 0⟩, ⟨0, 1, 0⟩)
+    assert(nearly(distance, Math.sqrt(f32'8)) and same_way(direction, Math.normalize(V3⟨-1, 1, 0⟩)), "«distance» «direction»")
+    assert(nearly(radiance.x, 4 * 0.98724096 / 8 * Math.sqrt(f32'0.5)), "«radiance»")
+
+    // Straight under its middle, lit from its middle, fully.
+    _, under, straight := light_at(light, ⟨0, -2, 0⟩, ⟨0, 1, 0⟩)
+    assert(under == 2 and nearly(straight.x, 4 * 0.99680256 / 4))
+
+    // Behind it, nothing: it lights only its front.
+    _, _, behind := light_at(light, ⟨0, 2, 0⟩, ⟨0, -1, 0⟩)
+    assert(behind == ⟨0, 0, 0⟩)
+
+    assert(nearly(light_reach(light), 10 + Math.sqrt(f32'1.25)))
+}
+
+a_sphere_light_lights_from_its_nearest_point :: () #test {
+    // A point light of source radius 1: from (2, -3, 0) looking up, the ray
+    // passes 2 from its centre, so it's lit from (1, 0, 0), √10 away.
+    *light := test_light(.POINT, ⟨0, 0, 0⟩, 10)
+    light.right_and_source = ⟨0, 0, 0, 1⟩
+    _, distance, _ := light_at(light, ⟨2, -3, 0⟩, ⟨0, 1, 0⟩)
+    assert(nearly(distance, Math.sqrt(f32'10)), "«distance»")
+    assert(light_reach(light) == 11)
+}
+
+// light_at and pixel_ray in a compute shader's stage, made for SPIR-V and
+// HLSL while compiling.
+light_probe_kernel :: (view: Shader.Uniforms(View_Uniforms), lights: Shader.Storage(Gpu_Light), out: *Shader.Storage(V4)) {
+    gid := Shader.global_id()
+    from, ahead := pixel_ray(view.value, Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩, ⟨8, 8⟩)
+    _, distance, radiance := light_at(lights[0], from + ahead, ⟨0, 1, 0⟩)
+    out[gid.y * 8 + gid.x] = ⟨radiance, distance⟩
+}
+
+
+Light_Probe_Shader :: shader {
+    compute: light_probe_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+LIGHT_PROBE_SPIRV :: Light_Probe_Shader(.SPIRV)
+LIGHT_PROBE_HLSL :: Light_Probe_Shader(.HLSL_5_0)
+
+lights_and_rays_compile_for_shaders :: () #test {
+    assert(LIGHT_PROBE_SPIRV.bindings.out.slot != LIGHT_PROBE_SPIRV.bindings.lights.slot)
+    assert(LIGHT_PROBE_HLSL.bindings.out.slot == 0)
+}
+
+////////////////////////////////
+// Visibility buffer & 64-bit depth/vis packing
+
+visibility_buffer_packing_roundtrip :: () #test {
+    empty := unpack_vis(0, VIS_EMPTY)
+    assert(!empty.valid)
+
+    lo := pack_vis_lo(cluster_id: 123456, triangle_id: 127)
+    hi := pack_vis_hi(instance_id: 98765)
+    got := unpack_vis(lo, hi)
+    assert(got.valid)
+    assert(got.instance_id == 98765)
+    assert(got.cluster_id == 123456)
+    assert(got.triangle_id == 127)
+
+    // Zero instance_id must still unpack as valid because hi = instance_id + 1.
+    z := unpack_vis(pack_vis_lo(0, 0), pack_vis_hi(0))
+    assert(z.valid and z.instance_id == 0 and z.cluster_id == 0 and z.triangle_id == 0)
+
+    packed := pack_depth_vis64(0x3F00_0000, lo)
+    d_bits, v_bits := unpack_depth_vis64(packed)
+    assert(d_bits == 0x3F00_0000 and v_bits == lo)
+}
+
+// What pack_vis_lo can hold, and the first it can't.
+visibility_ids_that_fit :: () #test {
+    assert(vis_ids_fit((1 << 25) - 1, 127))
+    assert(!vis_ids_fit(5, 128) and !vis_ids_fit(1 << 25, 0))
+}
+
+////////////////////////////////
+// HZB level sizing, mip selection, and occlusion tests
+
+hzb_math_and_occlusion :: () #test {
+    assert(hzb_level_count(8, 8) == 4)
+    assert(hzb_level_count(7, 5) == 3)
+    assert(hzb_level_size(7, 5, 1) == ⟨3, 2⟩)
+    assert(hzb_level_size(7, 5, 2) == ⟨1, 1⟩)
+
+    mip := hzb_select_mip(⟨0.25, 0.25⟩, ⟨0.5, 0.5⟩, 64, 64, hzb_level_count(64, 64))
+    assert(mip == 4) // 16 px span -> ceil(log2(16)) = 4
+
+    // Reverse-Z: near=1, far=0. Object at 0.2 behind HZB farthest 0.5 is
+    // occluded.
+    assert(hzb_is_occluded(0.2, 0.5, reverse_z: true))
+    assert(!hzb_is_occluded(0.8, 0.5, reverse_z: true))
+
+    // Standard-Z: near=0, far=1. Object at 0.8 behind HZB farthest 0.5 is
+    // occluded.
+    assert(hzb_is_occluded(0.8, 0.5, reverse_z: false))
+    assert(!hzb_is_occluded(0.2, 0.5, reverse_z: false))
+}
+
+// hzb_texel maps a place to the texel of the pyramid's own reduction: at an
+// odd size, a last texel's pixels (which floor(uv × size) gives the texel
+// before it) too.
+hzb_texels_of_an_odd_size :: () #test {
+    base := Math.Vector2(i32)⟨7, 5⟩
+    assert(hzb_texel(V2⟨4.5, 2.5⟩, base, 1) == ⟨2, 1⟩)
+    assert(hzb_texel(V2⟨6.5, 4.5⟩, base, 1) == ⟨2, 1⟩ and hzb_texel(V2⟨6.5, 4.5⟩, base, 2) == ⟨0, 0⟩)
+    low, high := hzb_texel_bounds(⟨2, 1⟩, base, 1)
+    assert(low == ⟨4, 2⟩ and high == ⟨7, 5⟩, "«low» to «high»")
+    first_low, first_high := hzb_texel_bounds(⟨0, 0⟩, base, 1)
+    assert(first_low == ⟨0, 0⟩ and first_high == ⟨2, 2⟩)
+}
+
+////////////////////////////////
+// Live GPU HZB pyramid build: at an odd size, each texel of each level
+// holds every depth of the pixels hzb_texel maps to it
+
+hzb_texels_hold_their_pixels_at_odd_sizes :: () #test {
+    with scratch.rewind()
+
+    W :: 13
+    H :: 11
+    LEVELS :: 4
+    base := Math.Vector2(i32)⟨W, H⟩
+    assert(hzb_level_count(W, H) == LEVELS)
+
+    // Depths scattered from 0 to 1.
+    *depths: [W * H] Math.Vector4(f32)
+    for *d, i: depths {
+        v := f32'((i * 37 + 11) % 101) / 100
+        d = ⟨v, v, v, 1⟩
+    }
+
+    source_desc := Render_Graph.Texture_Desc⟨name: "depth", format: .RGBA32F, width: W, height: H⟩
+    *descs: [LEVELS] Render_Graph.Texture_Desc
+    for *desc, k: descs {
+        size := hzb_level_size(W, H, i32'k)
+        desc = ⟨name: "level", format: .RGBA32F, width: size.x, height: size.y⟩
+    }
+
+    with *dev := Render_Graph.create_device() {
+        with pipes := create_pipelines(dev) {
+            with source := Render_Graph.create_texture(dev, source_desc), level_0 := Render_Graph.create_texture(dev, descs[0]), level_1 := Render_Graph.create_texture(dev, descs[1]), level_2 := Render_Graph.create_texture(dev, descs[2]), level_3 := Render_Graph.create_texture(dev, descs[3]) {
+                if Render_Graph.write_texture(dev, source, [] u8''depths) is os_error then assert(false)
+
+                levels := [LEVELS] Render_Graph.External_Texture⟦level_0, level_1, level_2, level_3⟧
+                *g: Render_Graph.Graph
+                `scratch {
+                    h_source := g.import_texture(source_desc)
+                    *handles: [LEVELS] Render_Graph.Texture_Handle
+                    for *h, k: handles { h = g.import_texture(descs[k]) }
+
+                    pyramid := add_hzb_passes(g, pipes, h_source, W, H)
+                    assert(pyramid.level_count == LEVELS)
+                    for h, k: handles {
+                        copy := g.add_pass("copy_level", .TRANSFER)
+                        g.set_copy_texture(copy, pyramid.levels[k], h)
+                    }
+
+                    if compiled := g.compile() {
+                        eb := Render_Graph.Execution_Bindings⟨textures: ⟦⟨h_source, source⟩, ⟨handles[0], level_0⟩, ⟨handles[1], level_1⟩, ⟨handles[2], level_2⟩, ⟨handles[3], level_3⟩⟧⟩
+                        if _ := Render_Graph.submit(dev, compiled, eb) {
+                            for level, k: levels {
+                                size := hzb_level_size(W, H, i32'k)
+                                *texels: [size.x * size.y] Math.Vector4(f32) in scratch
+                                if Render_Graph.read_texture(dev, level, [] *u8''texels) is os_error then assert(false)
+
+                                for y: 0 < H {
+                                    for x: 0 < W {
+                                        d := depths[y * W + x].x
+                                        cell := hzb_texel(V2⟨f32'x + 0.5, f32'y + 0.5⟩, base, i32'k)
+                                        t := texels[cell.y * size.x + cell.x]
+                                        assert(t.x <= d and d <= t.y, "level «k»'s texel «cell» holds «t.x» to «t.y», not pixel («x», «y»)'s «d»")
+                                        low, high := hzb_texel_bounds(cell, base, i32'k)
+                                        assert(low.x <= f32'x and f32'x + 1 <= high.x and low.y <= f32'y and f32'y + 1 <= high.y)
+                                    }
+                                }
+                            }
+                        }
+                        else if unbound or os_error {
+                            assert(false)
+                        }
+                    }
+                    else if cycle {
+                        assert(false)
+                    }
+                }
+            }
+            else if os_error {
+                assert(false, "«os_error»")
+            }
+        }
+        else if compile_error or os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+////////////////////////////////
+// The frustum-clustered light grid
+
+// A cluster in the top row of tiles is the top of the view (y up), as
+// light_grid_cluster_index counts pixel rows from the top.
+cluster_rows_count_from_the_top :: () #test {
+    cfg := make_light_grid_params(64, 64, 1, 100, f32'Math.PI * 0.5, light_count: 0, z_slices: 8)
+    top_low, top_high := light_grid_cluster_aabb(1, 0, 3, cfg)
+    bottom_low, bottom_high := light_grid_cluster_aabb(1, cfg.cluster_y - 1, 3, cfg)
+    assert(top_low.y >= 0 and top_high.y > 0, "the top row's cluster is at «top_low.y» to «top_high.y»")
+    assert(bottom_high.y <= 0 and bottom_low.y < 0)
+    assert(light_grid_cluster_index(16, 0, 10, cfg) == light_grid_cluster_index(16, 15, 10, cfg))
+}
+
+// At a size that isn't whole tiles (100 × 67), a cluster's box is its
+// tile's pixels, as light_grid_cluster_index bins them: a light over pixel
+// (90, 60), in tile column 5 (pixels 80 to 96) and row 3 (48 to 64), is in
+// that cluster's box and not the last column's.
+light_grid_clusters_are_their_tiles_pixels :: () #test {
+    cfg := make_light_grid_params(100, 67, 1, 100, f32'Math.PI * 0.5, light_count: 1, z_slices: 64)
+    assert(cfg.cluster_x == 7 and cfg.cluster_y == 5)
+
+    depth: f32 = 8
+    at := V3⟨(90.0 / 100.0 * 2 - 1) * depth * cfg.inv_proj_x, (1 - 60.0 / 67.0 * 2) * depth * cfg.inv_proj_y, -depth⟩
+    slice := light_grid_z_slice(depth, cfg.near_plane, cfg.far_plane, cfg.cluster_z)
+    assert(light_grid_cluster_index(90, 60, depth, cfg) == (slice * 5 + 3) * 7 + 5)
+
+    low, high := light_grid_cluster_aabb(5, 3, slice, cfg)
+    assert(sphere_intersects_aabb(at, 0.01, low, high), "the light at «at» isn't in its tile's box, «low» to «high»")
+    edge_low, edge_high := light_grid_cluster_aabb(6, 3, slice, cfg)
+    assert(!sphere_intersects_aabb(at, 0.01, edge_low, edge_high), "the light at «at» is in the last column's box, «edge_low» to «edge_high»")
+
+    // The last column and row end at the screen's edges.
+    _, corner_high := light_grid_cluster_aabb(6, 0, 0, cfg)
+    corner_low, _ := light_grid_cluster_aabb(0, 4, 0, cfg)
+    near_far := cfg.near_plane * Math.pow(cfg.far_plane / cfg.near_plane, f32'1 / 64)
+    assert(Math.abs(corner_high.x - near_far * cfg.inv_proj_x) < 0.0001 and Math.abs(corner_low.y + near_far * cfg.inv_proj_y) < 0.0001)
+}
+
+light_grid_gpu_clustering :: () #test {
+    with scratch.rewind()
+
+    with *dev := Render_Graph.create_device() {
+        with pipes := create_pipelines(dev) {
+            W :: 64
+            H :: 64
+            near_plane: f32 = 1.0
+            far_plane: f32 = 100.0
+            fov: f32 = Math.PI * 0.5
+            cfg := make_light_grid_params(W, H, near_plane, far_plane, fov, light_count: 4, z_slices: 8, max_per_cluster: 8)
+            total_clusters := i64'light_grid_cluster_count(cfg)
+            assert(cfg.cluster_x == 4 and cfg.cluster_y == 4 and cfg.cluster_z == 8)
+
+            cam := LWC.World_Point⟨0, 0, 0⟩
+            origin := LWC.make_origin(cam)
+            view := LWC.relative_view(cam, ⟨0, 0, -10⟩, ⟨0, 1, 0⟩, origin)
+            proj := Math.perspective(fov, 1.0, near_plane, far_plane)
+
+            // Light 0: directional sun (affects every cluster). Light 1: small
+            // point light right on the optical axis at z = -10, radius = 1.5.
+            // Light 2: point light far behind the camera at z = +50, radius =
+            // 2.0 (0 clusters). Light 3: near the top of the screen (y = 7 at
+            // z = -10, pixel row 9.6 of 64), in the top row of tiles alone.
+            lights := [4] Gpu_Light⟦
+                ⟨position_radius: ⟨0, 0, 0, 0⟩, direction: ⟨0, -1, 0⟩, kind: .DIRECTIONAL, color_intensity: ⟨1, 1, 1, 3⟩⟩,
+                ⟨position_radius: ⟨0, 0, -10, 1.5⟩, direction: ⟨0, 0, -1⟩, kind: .POINT, color_intensity: ⟨1, 0.5, 0.2, 10⟩⟩,
+                ⟨position_radius: ⟨0, 0, 50, 2.0⟩, direction: ⟨0, 0, -1⟩, kind: .POINT, color_intensity: ⟨0.2, 0.4, 1, 10⟩⟩,
+                ⟨position_radius: ⟨0, 7, -10, 1.5⟩, direction: ⟨0, 0, -1⟩, kind: .POINT, color_intensity: ⟨1, 1, 1, 10⟩⟩,
+            ⟧
+
+            header_bytes := total_clusters * #size_of(Light_Cluster_Header)
+            index_bytes := total_clusters * i64'cfg.max_per_cluster * #size_of(u32)
+
+            with ext_lights := Render_Graph.create_buffer(dev, 4 * #size_of(Gpu_Light)), ext_headers := Render_Graph.create_buffer(dev, header_bytes), ext_indices := Render_Graph.create_buffer(dev, index_bytes) {
+                if Render_Graph.write_values(dev, ext_lights, 0, lights) is os_error then assert(false)
+
+                vu := make_view_uniforms(origin, origin, cam, view, proj, proj * view, W, H, near_plane, far_plane, 1, light_count: 4)
+                *g: Render_Graph.Graph
+                `scratch {
+                    hl := g.import_buffer(⟨name: "lights", bytes: 4 * #size_of(Gpu_Light)⟩)
+                    hh_out := g.import_buffer(⟨name: "headers_out", bytes: header_bytes⟩)
+                    hi_out := g.import_buffer(⟨name: "indices_out", bytes: index_bytes⟩)
+
+                    grid := add_light_grid_pass(g, pipes, hl, vu, cfg)
+
+                    cp_h := g.add_pass("copy_headers", .TRANSFER)
+                    g.set_copy_buffer(cp_h, grid.headers, hh_out, header_bytes)
+                    cp_i := g.add_pass("copy_indices", .TRANSFER)
+                    g.set_copy_buffer(cp_i, grid.indices, hi_out, index_bytes)
+
+                    if compiled := g.compile() {
+                        eb := Render_Graph.Execution_Bindings⟨buffers: ⟦⟨hl, ext_lights⟩, ⟨hh_out, ext_headers⟩, ⟨hi_out, ext_indices⟩⟧⟩
+                        if _ := Render_Graph.submit(dev, compiled, eb) {
+                            *got_h: [total_clusters] Light_Cluster_Header in scratch
+                            *got_i: [total_clusters * i64'cfg.max_per_cluster] u32 in scratch
+                            if Render_Graph.read_values(dev, ext_headers, 0, got_h) is os_error then assert(false)
+                            if Render_Graph.read_values(dev, ext_indices, 0, got_i) is os_error then assert(false)
+
+                            lists :: (cluster: u32, light: u32 -> bool) {
+                                h_c := got_h[cluster]
+
+                                return got_i[h_c.offset:h_c.offset + h_c.count].contains(light)
+                            }
+
+                            // Cluster at screen center (32, 32), depth 10 must
+                            // contain both Light 0 and Light 1 (not Light 2).
+                            center_idx := light_grid_cluster_index(32, 32, 10.0, cfg)
+                            ch := got_h[center_idx]
+                            assert(ch.count == 2, "center cluster at z=10 should have directional + point light")
+                            assert(got_i[ch.offset] == 0 and got_i[ch.offset + 1] == 1)
+
+                            // Far corner cluster (0, 0) at depth 90 must
+                            // contain only directional Light 0.
+                            corner_idx := light_grid_cluster_index(0, 0, 90.0, cfg)
+                            assert(got_h[corner_idx].count == 1 and got_i[got_h[corner_idx].offset] == 0)
+
+                            // Light 3 is in the top row's cluster where it
+                            // is, not the bottom row's (the mirror image).
+                            assert(lists(light_grid_cluster_index(32, 8, 10.0, cfg), 3), "the light near the top isn't in the top row's cluster")
+                            assert(!lists(light_grid_cluster_index(32, 56, 10.0, cfg), 3), "the light near the top is in the bottom row's cluster")
+
+                            // Light 2 (behind camera) must never appear in any
+                            // cluster.
+                            for ci: 0 < total_clusters {
+                                assert(!lists(u32'ci, 2), "behind-camera light must be culled")
+                            }
+                        }
+                        else if unbound or os_error {
+                            assert(false)
+                        }
+                    }
+                    else if cycle {
+                        assert(false)
+                    }
+                }
+            }
+            else if os_error {
+                assert(false, "«os_error»")
+            }
+        }
+        else if compile_error or os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// A light grid of 128 clusters and these lights, the lists sharing room for
+// `room_per_cluster` a cluster: how many lights the cluster ahead at 10 m
+// lists, the fewest any lists, how many are listed past the clusters' own
+// places, and how many are what no list should have there.
+crowded_grid :: (dev: *Render_Graph.Device, lights: [] Gpu_Light, room_per_cluster: u32 -> spot: u32, fewest: u32, shared: i64, wrong: i64) {
+    with scratch.rewind()
+
+    W :: 64
+    H :: 64
+    spot = 0
+    fewest = 0xFFFF_FFFF
+    shared = 0
+    wrong = 0
+    light_count := u32'lights.count
+    light_bytes := lights.count * #size_of(Gpu_Light)
+    cfg := make_light_grid_params(W, H, 1, 100, f32'Math.PI * 0.5, light_count: light_count, z_slices: 8, room_per_cluster: room_per_cluster)
+    clusters := i64'light_grid_cluster_count(cfg)
+
+    cam := LWC.World_Point⟨0, 0, 0⟩
+    origin := LWC.make_origin(cam)
+    view := LWC.relative_view(cam, ⟨0, 0, -10⟩, ⟨0, 1, 0⟩, origin)
+    proj := Math.perspective(f32'Math.PI * 0.5, 1.0, 1, 100)
+    vu := make_view_uniforms(origin, origin, cam, view, proj, proj * view, W, H, 1, 100, 1, light_count: light_count)
+    header_bytes := clusters * #size_of(Light_Cluster_Header)
+    index_bytes := i64'cfg.room * #size_of(u32)
+    with pipes := create_pipelines(dev), ext_lights := Render_Graph.create_buffer(dev, light_bytes), ext_headers := Render_Graph.create_buffer(dev, header_bytes), ext_indices := Render_Graph.create_buffer(dev, index_bytes) {
+        if Render_Graph.write_values(dev, ext_lights, 0, lights) is os_error then assert(false)
+
+        *g: Render_Graph.Graph
+        `scratch {
+            hl := g.import_buffer(⟨name: "lights", bytes: light_bytes⟩)
+            hh_out := g.import_buffer(⟨name: "headers_out", bytes: header_bytes⟩)
+            hi_out := g.import_buffer(⟨name: "indices_out", bytes: index_bytes⟩)
+            grid := add_light_grid_pass(g, pipes, hl, vu, cfg)
+            cp_h := g.add_pass("copy_headers", .TRANSFER)
+            g.set_copy_buffer(cp_h, grid.headers, hh_out, header_bytes)
+            cp_i := g.add_pass("copy_indices", .TRANSFER)
+            g.set_copy_buffer(cp_i, grid.indices, hi_out, index_bytes)
+            if compiled := g.compile() {
+                if _ := Render_Graph.submit(dev, compiled, ⟨buffers: ⟦⟨hl, ext_lights⟩, ⟨hh_out, ext_headers⟩, ⟨hi_out, ext_indices⟩⟧⟩) is unbound or os_error then assert(false)
+            }
+            else if cycle {
+                assert(false)
+            }
+        }
+
+        *headers: [clusters] Light_Cluster_Header in scratch
+        *indices: [cfg.room] u32 in scratch
+        if Render_Graph.read_values(dev, ext_headers, 0, headers) is os_error then assert(false)
+        if Render_Graph.read_values(dev, ext_indices, 0, indices) is os_error then assert(false)
+
+        spot = headers[light_grid_cluster_index(33, 33, 10, cfg)].count
+        for h: headers {
+            fewest = Math.min(fewest, h.count)
+            if h.count > h.own then shared += i64'(h.count - h.own)
+
+            // (in the lights' order, from the first)
+            for k: 0 < h.count {
+                at := light_grid_place(h, k)
+                if at >= cfg.room or indices[at] != k then wrong += 1
+            }
+        }
+    }
+    else if compile_error or os_error {
+        assert(false)
+    }
+}
+
+// A crowded cluster lists every light that reaches it, past the 64 its part of
+// the room would hold, and where there isn't room for them all, as many as
+// there is.
+light_grid_lists_a_jam :: () #test {
+    *lamps: [150] Gpu_Light
+    for *l: lamps { l = ⟨position_radius: ⟨0.5, -0.5, -10, 0.2⟩, direction: ⟨0, 0, -1⟩, kind: .POINT, color_intensity: ⟨1, 1, 1, 10⟩⟩ }
+
+    with *dev := Render_Graph.create_device() {
+        spot, _, _, wrong := crowded_grid(dev, lamps, LIGHT_GRID_ROOM_PER_CLUSTER)
+        assert(spot == 150 and wrong == 0, "the jam's cluster lists «spot» of 150, «wrong» wrong")
+
+        // (of 128 clusters, so 128 shared: too few for the 150)
+        _, _, shared, amiss := crowded_grid(dev, lamps, 2)
+        assert(shared == 128 and amiss == 0, "a full grid shares «shared» of its 128, «amiss» wrong")
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// Every cluster crowded at once, with as many lights as its part of the room:
+// each lists them all, whichever comes to the shared part first.
+light_grid_lists_a_crowd_everywhere :: () #test {
+    *suns: [LIGHT_GRID_ROOM_PER_CLUSTER] Gpu_Light
+    for *l: suns { l = ⟨direction: ⟨0, -1, 0⟩, kind: .DIRECTIONAL, color_intensity: ⟨1, 1, 1, 1⟩⟩ }
+
+    with *dev := Render_Graph.create_device() {
+        _, fewest, _, wrong := crowded_grid(dev, suns, LIGHT_GRID_ROOM_PER_CLUSTER)
+        assert(fewest == LIGHT_GRID_ROOM_PER_CLUSTER and wrong == 0, "a cluster lists «fewest» of «LIGHT_GRID_ROOM_PER_CLUSTER», «wrong» wrong")
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+////////////////////////////////
+// Instance BVH build & ray query vs brute-force ground truth
+
+bvh_ray_query_matches_brute_force :: () #test {
+    with scratch.rewind()
+
+    N :: 128
+    *insts: [N] Gpu_Instance in scratch
+
+    // Deterministic Halton-like scatter of 128 unit boxes.
+    for i: 0 < N {
+        fi := f32'i
+        cx := Math.sin(fi * 1.618034) * 30.0
+        cy := Math.cos(fi * 2.718281) * 15.0
+        cz := -5.0 - f32'(i % 32) * 2.5
+        insts[i] = ⟨
+            bounds_center_radius: ⟨cx, cy, cz, 1.732⟩,
+            bounds_min_pad: ⟨cx - 1.0, cy - 1.0, cz - 1.0, 0⟩,
+            bounds_max_pad: ⟨cx + 1.0, cy + 1.0, cz + 1.0, 0⟩,
+            mesh_id: u32'i,
+        ⟩
+    }
+
+    `scratch {
+        nodes, indices := build_instance_bvh(insts)
+        assert(nodes.count > 0 and indices.count == N)
+
+        // Fire 64 rays from camera origin into the field and compare BVH vs
+        // brute force.
+        for r: 0 < 64 {
+            fr := f32'r
+            dir := Math.normalize(V3⟨Math.sin(fr * 0.73) * 0.6, Math.cos(fr * 1.17) * 0.35, -1.0⟩)
+            origin := V3⟨0, 0, 2⟩
+            inverse := Math.reciprocal(dir)
+
+            // Brute force: each box, the nearest entered past t_min.
+            *ref_hit := false
+            *ref_id: u32 = 0
+            *ref_t: f32 = 1_000_000.0
+            for inst, i: insts {
+                enters, leaves := Math.ray_box(origin, inverse, inst.bounds_min_pad.xyz, inst.bounds_max_pad.xyz)
+                t := Math.max(enters, 0.0001)
+                if t <= leaves and t < ref_t {
+                    ref_hit = true
+                    ref_id = u32'i
+                    ref_t = t
+                }
+            }
+
+            if b_id, b_t := nearest_instance(nodes, indices, insts, origin, dir) {
+                assert(ref_hit, "the tree hit «b_id» where no box is hit")
+                assert(Math.abs(b_t - ref_t) < 0.0005, "BVH nearest hit distance mismatch")
+                assert(b_id == ref_id, "the tree's nearest is «b_id», the boxes' «ref_id»")
+            }
+            else if absent {
+                assert(!ref_hit, "the tree missed «ref_id»")
+            }
+        }
+    }
+}
+
+// A line of instances out to 10,000 km, their spacing growing: the tree
+// stays within its stack, and the ray along them finds the first.
+bvh_of_a_long_line_stays_within_its_stack :: () #test {
+    with scratch.rewind()
+
+    N :: 300
+    *insts: [N] Gpu_Instance in scratch
+    *x: f32 = 2
+    for *inst: insts {
+        inst = ⟨bounds_min_pad: ⟨x, -1, -1, 0⟩, bounds_max_pad: ⟨x + 1, 1, 1, 0⟩⟩
+        x *= 1.06
+    }
+
+    `scratch {
+        nodes, indices := build_instance_bvh(insts)
+        if id, t := nearest_instance(nodes, indices, insts, ⟨0, 0, 0⟩, ⟨1, 0, 0⟩, t_max: 1.0e9) {
+            assert(id == 0 and t == 2, "«id» at «t»")
+        }
+        else if absent {
+            assert(false, "the ray along the line missed")
+        }
+
+        if last, _ := nearest_instance(nodes, indices, insts, ⟨x * 0.99, 0, 0⟩, ⟨-1, 0, 0⟩, t_max: 1.0e9) {
+            assert(last == N - 1, "«last»")
+        }
+        else if absent {
+            assert(false, "the ray back along the line missed")
+        }
+    }
+}
+
+////////////////////////////////
+// Benchmarks
+
+bench_sink: u64 = 0
+
+bench_rebase_and_bvh_512 :: () #benchmark {
+    with scratch.rewind()
+
+    N :: 512
+    cam := LWC.World_Point⟨500_000.0, 100.0, -250_000.0⟩
+    origin := LWC.make_origin(cam)
+    *worlds: [N] Instance_World in scratch
+    *gpus: [N] Gpu_Instance in scratch
+
+    for i: 0 < N {
+        fi := f64'i
+        t := LWC.make_transform(position: ⟨cam.x + Math.sin(fi) * 200.0, cam.y + (fi % 20.0), cam.z - fi * 0.5⟩)
+        worlds[i] = ⟨transform: t, prev_transform: t, local_bounds: ⟨⟨-1, -1, -1⟩, ⟨1, 1, 1⟩⟩, mesh_id: u32'i⟩
+    }
+
+    rebase_instances(worlds, origin, gpus)
+    `scratch {
+        nodes, _ := build_instance_bvh(gpus)
+        Atomics.store(^bench_sink, u64'nodes.count)
+    }
+}

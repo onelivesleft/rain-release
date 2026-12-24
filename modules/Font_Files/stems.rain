@@ -1,0 +1,587 @@
+// PostScript's own hints, for fonts whose outlines are CFF's: each charstring
+// says where its glyph's level strokes are (its stems), and which of them count
+// for each part of it (a mask); its font says at what heights letters line up
+// (its blue zones). A glyph's fitted by moving those to whole pixels, up and
+// down only, and what's between them with them. It's done as Adobe's own engine
+// does it, step by step, which is FreeType's too, so the points come where
+// theirs do.
+//
+// Everything here is in 65,536ths: of a charstring's unit, or of a pixel.
+
+ONE :: 0x1_0000
+HALF :: 0x8000
+
+STEMS :: 96 // the most a glyph may have, across and up together
+STEM_EDGES :: 2 * STEMS
+ZONES :: 12
+
+// A level stroke: its bottom and top as the charstring says them, and where
+// they were put, once they have been.
+Stem :: struct {
+    low: i64
+    high: i64
+    placed: bool
+    low_at: i64
+    high_at: i64
+}
+
+// A stem's edge. One that's alone (a ghost) is of a stem with no other side,
+// as the top of a curve is.
+Edge_Kind :: enum u8 { NONE; GHOST_BOTTOM; GHOST_TOP; BOTTOM; TOP }
+
+Stem_Edge :: struct {
+    kind: Edge_Kind
+    fixed: bool // it's where it must be: a zone's, or put there before
+    made: bool // no stem's
+    from: i64 // its height in the glyph,
+    to: i64 // and in pixels
+    scale: i64 // of what's from it up to the next
+    stem: i64
+}
+
+// Where each height goes: its edges', in order, and what's between in
+// proportion.
+Stem_Map :: struct {
+    edges: [STEM_EDGES] Stem_Edge
+    count: i64
+    ready: bool
+}
+
+// Heights letters line up at: a zone's flat edge is where flat letters end, and
+// round ones go past it, up to its other.
+Blue_Zone :: struct {
+    low: i64
+    high: i64
+    flat: i64
+    flat_at: i64 // in pixels
+    bottom: bool
+}
+
+Blues :: struct {
+    scale: i64 // pixels a unit
+    zones: [ZONES] Blue_Zone
+    count: i64
+    suppress: bool // round letters end where flat ones do: it's too small for more
+    shift: i64 // how far past the flat edge is always at least a pixel past
+    fuzz: i64 // how far outside a zone is in it
+    box: [2] Stem_Edge // the bottom and top of an ideograph's square, in a font of them
+    has_box: bool
+}
+
+// A glyph being fitted.
+Stem_Fitter :: struct {
+    across: i64 // pixels a unit
+    blues: Blues
+    turned: bool
+    turn: [4] f32 // what the points go through after
+    stems: [STEMS] Stem
+    count: i64 // the level ones; the others are only counted, in the charstring's
+    mask: [STEMS / 8] u8 // which are in use
+    has_mask: bool
+    new_mask: bool // since the map was made
+    off_by: i64 // how far up an accent is moved
+    first: Stem_Map // of the stems in zones alone, which the others are put by
+    now: Stem_Map
+    at: [2] i64 // the pen, in the glyph
+    start: [2] i64 // the contour's start
+    start_at: [2] i64 // in pixels
+    pen_at: [2] i64
+    before: [2] i64 // where the pen was before the last line
+    line: bool // the last of the contour is a line
+    drawn: bool // that isn't of no length
+}
+
+////////////////////////////////
+// What the font says
+
+BLUE_VALUES :: 6
+OTHER_BLUES :: 7
+FAMILY_BLUES :: 8
+FAMILY_OTHER_BLUES :: 9
+BLUE_SCALE :: 0x0C09
+BLUE_SHIFT :: 0x0C0A
+BLUE_FUZZ :: 0x0C0B
+LANGUAGE_GROUP :: 0x0C11
+
+// A dictionary's list of heights, each from the last: how many, always even.
+heights_of :: (private: [] u8, operator: i64, shares: [] f32, into: [] *i64 -> i64) #pure {
+    *numbers: [STACK] f64
+    count := Math.min(entry_of(private, operator, numbers, shares), into.count) & ~1
+    *height: i64 = 0
+    for *h, k: into[:count] {
+        n := Math.clamp(numbers[k], -32768, 32767)
+        height += i64'Math.floor(if shares.count > 0 then n + 0.5 else n)
+        h = Math.clamp(height, -32768, 32767) * ONE
+    }
+
+    return count
+}
+
+number_of :: (private: [] u8, operator: i64, otherwise: f64, shares: [] f32 -> f64) #pure {
+    *numbers: [STACK] f64
+
+    return if entry_of(private, operator, numbers, shares) > 0 then Math.clamp(numbers[0], -32768, 32767) else otherwise
+}
+
+rounded_16 :: (n: i64 -> i64) #pure { return (n + HALF) & ~(ONE - 1) }
+
+// The most of either way a zone's flat edge is moved to its family's.
+nearest_flat :: (zone: *Blue_Zone, own: i64, flat: i64, nearest: *i64) #pure {
+    apart := Math.abs(own - flat)
+    if apart < nearest {
+        zone.flat = flat
+        nearest = apart
+    }
+}
+
+blues_of :: (private: [] u8, shares: [] f32, scale: i64 -> b: Blues) #pure {
+    b = ⟨scale: scale⟩
+    *values: [14] i64
+    *others: [10] i64
+    *family: [14] i64
+    *family_others: [10] i64
+    value_count := heights_of(private, BLUE_VALUES, shares, values)
+    other_count := heights_of(private, OTHER_BLUES, shares, others)
+    family_count := heights_of(private, FAMILY_BLUES, shares, family)
+    family_other_count := heights_of(private, FAMILY_OTHER_BLUES, shares, family_others)
+
+    // A font of ideographs with no zones of its own (or ones past everything,
+    // which only say so): its square's edges are kept in their place.
+    LOWEST :: -120 * ONE
+    HIGHEST :: 880 * ONE
+    no_zones := value_count == 0 or (value_count == 4 and values[0] < LOWEST and values[1] < LOWEST and values[2] > HIGHEST and values[3] > HIGHEST)
+    if number_of(private, LANGUAGE_GROUP, 0, shares) == 1 and no_zones {
+        b.has_box = true
+        b.box[0] = ⟨.GHOST_BOTTOM, true, true, LOWEST - 1, rounded_16(mul_16(LOWEST - 1, scale)) - HALF, scale, -1⟩
+        b.box[1] = ⟨.GHOST_TOP, true, true, HIGHEST + 1, rounded_16(mul_16(HIGHEST + 1, scale)) + HALF, scale, -1⟩
+
+        return
+    }
+
+    *tallest: i64 = 0
+    for k: 0 < (value_count + other_count) / 2 {
+        own := 2 * k < value_count
+        low := if own then values[2 * k] else others[2 * k - value_count]
+        high := if own then values[2 * k + 1] else others[2 * k - value_count + 1]
+        if high < low then continue
+
+        tallest = Math.max(tallest, high - low)
+        bottom := k == 0 or !own
+        b.zones[b.count] = ⟨low: low, high: high, flat: (if bottom then high else low), bottom: bottom⟩
+        b.count += 1
+    }
+
+    // The family's own flat edge in place of one less than a pixel from it, so
+    // its regular and bold line up.
+    pixel := div_16(ONE, scale)
+    for *z: b.zones[:b.count] {
+        own := z.flat
+        *nearest := pixel
+        if z.bottom {
+            for k: 0 < family_other_count / 2 { nearest_flat(z, own, family_others[2 * k + 1], nearest) }
+            if family_count >= 2 then nearest_flat(z, own, family[1], nearest)
+        }
+        else {
+            for k: 1 < family_count / 2 { nearest_flat(z, own, family[2 * k], nearest) }
+        }
+    }
+
+    // The scale below which round letters end with flat ones, where the zones
+    // are moved apart a little too.
+    *least := div_16(i64'Math.round(number_of(private, BLUE_SCALE, 0.039625, shares) * 1000 * ONE), 1000 * ONE)
+    if tallest > 0 then least = Math.min(least, div_16(ONE, tallest))
+    *boost: i64 = 0
+    if scale < least {
+        MOST_BOOST :: 39322 // 0.6
+        b.suppress = true
+        boost = Math.min(MOST_BOOST - mul_div(MOST_BOOST, scale, least), HALF - 1)
+    }
+
+    for *z: b.zones[:b.count] { z.flat_at = rounded_16(mul_16(z.flat, scale) + (if z.bottom then -boost else boost)) }
+    shift := i64'Math.floor(number_of(private, BLUE_SHIFT, 7, shares))
+    fuzz := i64'Math.floor(number_of(private, BLUE_FUZZ, 1, shares))
+    b.shift = (if shift < 0 or shift > 1000 then 7 else shift) * ONE
+    b.fuzz = (if fuzz < 0 or fuzz > 1000 then 1 else fuzz) * ONE
+}
+
+////////////////////////////////
+// The map
+
+is_top :: (e: Stem_Edge -> bool) #pure { return e.kind == .TOP or e.kind == .GHOST_TOP }
+is_bottom :: (e: Stem_Edge -> bool) #pure { return e.kind == .BOTTOM or e.kind == .GHOST_BOTTOM }
+is_paired :: (e: Stem_Edge -> bool) #pure { return e.kind == .BOTTOM or e.kind == .TOP }
+
+// A stem's bottom or top edge: one of no kind, if it hasn't that one.
+edge_of :: (stems: [] Stem, which: i64, off_by: i64, scale: i64, bottom: bool -> e: Stem_Edge) #pure {
+    // Stems of these widths are PostScript's way to say there's only one edge.
+    LONE_BOTTOM :: -21 * ONE
+    LONE_TOP :: -20 * ONE
+    e = ⟨stem: which, scale: scale⟩
+    s := stems[which]
+    width := s.high - s.low
+    if width == LONE_BOTTOM {
+        if bottom {
+            e.kind = .GHOST_BOTTOM
+            e.from = s.high
+        }
+    }
+    else if width == LONE_TOP {
+        if !bottom {
+            e.kind = .GHOST_TOP
+            e.from = s.low
+        }
+    }
+    else {
+        e.kind = if bottom then .BOTTOM else .TOP
+        e.from = if bottom then Math.min(s.low, s.high) else Math.max(s.low, s.high)
+    }
+
+    e.from += off_by
+    e.fixed = e.kind != .NONE and s.placed
+    e.to = if !e.fixed then mul_16(e.from, scale) else if bottom then s.low_at else s.high_at
+}
+
+// Whether a stem has an edge in a zone: it's moved so that edge is where the
+// zone's should be.
+taken_by_zone :: (b: Blues, low: *Stem_Edge, high: *Stem_Edge -> bool) #pure {
+    for z: b.zones[:b.count] {
+        e := if z.bottom then low else high
+        if !(if z.bottom then is_bottom(e) else is_top(e)) or e.from < z.low - b.fuzz or e.from > z.high + b.fuzz
+            continue
+
+        past := if z.bottom then z.high - e.from else e.from - z.low
+        *to := rounded_16(e.to)
+        if b.suppress { to = z.flat_at }
+        else if past >= b.shift { to = if z.bottom then Math.min(to, z.flat_at - ONE) else Math.max(to, z.flat_at + ONE) }
+
+        move := to - e.to
+        if low.kind != .NONE {
+            low.to += move
+            low.fixed = true
+        }
+
+        if high.kind != .NONE {
+            high.to += move
+            high.fixed = true
+        }
+
+        return true
+    }
+
+    return false
+}
+
+// Where a height goes.
+height_in :: (m: Stem_Map, scale: i64, height: i64 -> i64) #pure {
+    if m.count == 0
+        return mul_16(height, scale)
+
+    // (the last edge at it or below)
+    *low: i64 = 0
+    *high := m.count
+    while low < high {
+        middle := (low + high) / 2
+        if m.edges[middle].from <= height { low = middle + 1 } else { high = middle }
+    }
+
+    e := m.edges[Math.max(low - 1, 0)]
+
+    return mul_16(height - e.from, if low == 0 then scale else e.scale) + e.to
+}
+
+// A stem's edges put in a map, in order, unless they'd overlap what's there, in
+// the glyph or in pixels.
+put_stem :: (m: *Stem_Map, first: Stem_Map, scale: i64, bottom: Stem_Edge, top: Stem_Edge) #pure {
+    pair := bottom.kind != .NONE and top.kind != .NONE
+    *low := if bottom.kind != .NONE then bottom else top
+    *high := top
+    if low.kind == .NONE or (pair and high.from < low.from)
+        return
+
+    *at: i64 = 0
+    while at < m.count and m.edges[at].from < low.from { at += 1 }
+
+    if at < m.count {
+        next := m.edges[at]
+        if next.from == low.from or (pair and next.from <= high.from) or next.kind == .TOP
+            return
+    }
+
+    // One that's free goes by those that aren't, its thickness as it is.
+    if first.ready and !low.fixed {
+        if pair {
+            middle := height_in(first, scale, (high.from + low.from) / 2)
+            half := mul_16((high.from - low.from) / 2, scale)
+            low.to = middle - half
+            high.to = middle + half
+        }
+        else {
+            low.to = height_in(first, scale, low.from)
+        }
+    }
+
+    if at > 0 and low.to < m.edges[at - 1].to
+        return
+
+    if at < m.count and (if pair then high.to else low.to) > m.edges[at].to
+        return
+
+    more := if pair then 2 else 1
+    if m.count + more > STEM_EDGES
+        return
+
+    *k := m.count - 1
+    while k >= at {
+        m.edges[k + more] = m.edges[k]
+        k -= 1
+    }
+
+    m.edges[at] = low
+    if pair then m.edges[at + 1] = high
+    m.count += more
+}
+
+// The scale from an edge up to the next.
+set_scale_below :: (m: *Stem_Map, at: i64) #pure {
+    if at == 0 then return
+
+    e := m.edges[at]
+    under := m.edges[at - 1]
+    if e.from != under.from then m.edges[at - 1].scale = Math.clamp(div_16(e.to - under.to, e.from - under.from), -(1 << 30), 1 << 30)
+}
+
+// Each free stem moved so its bottom or its top is at a whole pixel,
+// whichever's nearer, where that leaves half a pixel between it and the next:
+// from the lowest up, then those that had no room to go up, from the highest
+// down, as what was above them may have moved.
+settle_stems :: (m: *Stem_Map) #pure {
+    LEAST_GAP :: HALF
+    *waiting: [STEM_EDGES] i64
+    *wanted: [STEM_EDGES] i64
+    *waits: i64 = 0
+    *k: i64 = 0
+    while k < m.count {
+        e := m.edges[k]
+        pair := is_paired(e) and k + 1 < m.count
+        j := if pair then k + 1 else k
+        if !e.fixed {
+            low := e.to & (ONE - 1)
+            high := m.edges[j].to & (ONE - 1)
+            up := Math.min(if low == 0 then 0 else ONE - low, if high == 0 then 0 else ONE - high)
+            down := Math.max(-low, -high)
+            room_up := j + 1 >= m.count or m.edges[j + 1].to >= m.edges[j].to + up + LEAST_GAP
+            room_down := k == 0 or m.edges[k - 1].to <= e.to + down - LEAST_GAP
+            nearer_up := up <= -down
+            move := if room_up and (nearer_up or !room_down) then up else if room_down then down else 0
+
+            // (what it would rather have done, if what's above it may move)
+            if !room_up and (up < -down or !room_down) and j + 1 < m.count and !m.edges[j + 1].fixed {
+                waiting[waits] = j
+                wanted[waits] = up - move
+                waits += 1
+            }
+
+            m.edges[k].to += move
+            if pair then m.edges[j].to += move
+        }
+
+        set_scale_below(m, k)
+        if pair then set_scale_below(m, j)
+        k = j + 1
+    }
+
+    while waits > 0 {
+        waits -= 1
+        w := waits
+        j := waiting[w]
+        if m.edges[j + 1].to >= m.edges[j].to + wanted[w] + LEAST_GAP {
+            m.edges[j].to += wanted[w]
+            if is_paired(m.edges[j]) and j > 0 then m.edges[j - 1].to += wanted[w]
+        }
+    }
+}
+
+in_mask :: (mask: [STEMS / 8] u8, k: i64 -> bool) #pure { return mask[k >> 3] & u8'(0x80 >> (k & 7)) != 0 }
+
+// A map made of the stems a mask has: first those in zones, or in a place
+// already, then, but for the first map, the others; the stems' places are kept,
+// so each is where it was wherever it's used again.
+make_map :: (m: *Stem_Map, first: Stem_Map, stems: [] *Stem, blues: Blues, mask: [STEMS / 8] u8, off_by: i64, is_first: bool) #pure {
+    m.count = 0
+    m.ready = false
+    none: Stem_Edge = ⟨⟩
+    if blues.has_box {
+        put_stem(m, first, blues.scale, blues.box[0], none)
+        put_stem(m, first, blues.scale, none, blues.box[1])
+    }
+
+    *left := mask
+    for k: 0 < stems.count {
+        if !in_mask(mask, k) then continue
+
+        *low := edge_of(stems, k, off_by, blues.scale, true)
+        *high := edge_of(stems, k, off_by, blues.scale, false)
+        if low.fixed or high.fixed or taken_by_zone(blues, low, high) {
+            put_stem(m, first, blues.scale, low, high)
+            left[k >> 3] = left[k >> 3] & ~u8'(0x80 >> (k & 7))
+        }
+    }
+
+    if is_first {
+        // The baseline stays where it is, if nothing's on both its sides.
+        if m.count == 0 or m.edges[0].from > 0 or m.edges[m.count - 1].from < 0 then put_stem(m, first, blues.scale, ⟨.GHOST_BOTTOM, true, true, 0, 0, blues.scale, -1⟩, none)
+    }
+    else {
+        for k: 0 < stems.count { if in_mask(left, k) then put_stem(m, first, blues.scale, edge_of(stems, k, off_by, blues.scale, true), edge_of(stems, k, off_by, blues.scale, false)) }
+    }
+
+    settle_stems(m)
+    if !is_first {
+        for e: m.edges[:m.count] {
+            if e.made or e.stem < 0
+                continue
+
+            if is_top(e) { stems[e.stem].high_at = e.to } else { stems[e.stem].low_at = e.to }
+            stems[e.stem].placed = true
+        }
+    }
+
+    m.ready = true
+}
+
+////////////////////////////////
+// A glyph's
+
+// A number of a charstring's, in 65,536ths (0 for one no glyph has).
+whole_16 :: (n: f32 -> i64) #pure { return if n > -32768 and n < 32768 then i64'(f64'n * ONE) else 0 }
+bounded_16 :: (n: i64 -> i64) #pure { return Math.clamp(n, -(1 << 31), (1 << 31) - 1) }
+
+// A charstring starting, `off_by` from the pen: a glyph's own, or its accent's.
+start_stems :: (f: *Stem_Fitter, off_by: V2) #pure {
+    f.count = 0
+    f.has_mask = false
+    f.new_mask = false
+    f.first.ready = false
+    f.now.ready = false
+    f.at = ⟦whole_16(off_by.x), whole_16(off_by.y)⟧
+    f.start = f.at
+    f.off_by = f.at[1]
+}
+
+// Its level stems, each from the end of the last. (None is added once there's a
+// mask of them.)
+take_stems :: (f: *Stem_Fitter, numbers: [] f32) #pure {
+    if f.has_mask then return
+
+    *at: i64 = 0
+    for k: 0 < numbers.count / 2 {
+        low := bounded_16(at + whole_16(numbers[2 * k]))
+        at = bounded_16(low + whole_16(numbers[2 * k + 1]))
+        if f.count < STEMS {
+            f.stems[f.count] = ⟨low, at⟩
+            f.count += 1
+        }
+    }
+}
+
+// Which stems count from here: `all` is how many there are, those across too.
+take_mask :: (f: *Stem_Fitter, code: [] u8, all: i64) #pure {
+    f.mask = mask_from_code(code)
+    f.has_mask = all <= STEMS
+    f.new_mask = true
+}
+
+mask_from_code :: (code: [] u8 -> mask: [STEMS / 8] u8) #pure {
+    mask = ⟨⟩
+    for *m, k: mask { m = u8'u8_at(code, k) }
+}
+
+// Which stems are put in their places together, before any other is: those with
+// even gaps between them, as an E's three strokes.
+take_counters :: (f: *Stem_Fitter, code: [] u8) #pure {
+    make_first(f, 0)
+    *counted: Stem_Map
+    make_map(counted, f.first, f.stems[:f.count], f.blues, mask_from_code(code), 0, false)
+}
+
+make_first :: (f: *Stem_Fitter, off_by: i64) #pure {
+    if f.first.ready then return
+
+    none: Stem_Map = ⟨⟩
+    make_map(f.first, none, f.stems[:f.count], f.blues, all_stems(), off_by, true)
+}
+
+all_stems :: (-> mask: [STEMS / 8] u8) #pure {
+    mask = ⟨⟩
+    for *m: mask { m = 0xFF }
+}
+
+// The map for the stems that count now.
+fit_stems :: (f: *Stem_Fitter) #pure {
+    if !f.has_mask {
+        f.mask = all_stems()
+        f.has_mask = true
+    }
+
+    make_first(f, f.off_by)
+    make_map(f.now, f.first, f.stems[:f.count], f.blues, f.mask, f.off_by, false)
+    f.new_mask = false
+}
+
+place_in_map :: (f: Stem_Fitter -> [2] i64) #pure { return ⟦mul_16(f.at[0], f.across), height_in(f.now, f.blues.scale, f.at[1])⟧ }
+
+put_fitted :: (f: *Stem_Fitter, pen: *Pen, kind: Point_Kind) #pure {
+    f.pen_at = place_in_map(f)
+    at := V2⟨f32'(f.pen_at[0] >> 10) / 64, f32'(f.pen_at[1] >> 10) / 64⟩
+    put(pen, if f.turned then V2⟨at.x * f.turn[0] + at.y * f.turn[2], at.x * f.turn[1] + at.y * f.turn[3]⟩ else at, kind)
+}
+
+step_by :: (f: *Stem_Fitter, x: f32, y: f32) #pure { f.at = ⟦bounded_16(f.at[0] + whole_16(x)), bounded_16(f.at[1] + whole_16(y))⟧ }
+
+fit_move :: (f: *Stem_Fitter, x: f32, y: f32) #pure {
+    step_by(f, x, y)
+    f.start = f.at
+    if !f.now.ready or f.new_mask then fit_stems(f)
+}
+
+fit_start :: (f: *Stem_Fitter, pen: *Pen) #pure {
+    if !f.now.ready then fit_stems(f)
+    put_fitted(f, pen, .ON)
+    f.start = f.at
+    f.start_at = f.pen_at
+    f.line = false
+}
+
+// (A line of no length draws nothing, but in a new map its end may not be where
+// its start was.)
+fit_line :: (f: *Stem_Fitter, pen: *Pen, x: f32, y: f32) #pure {
+    if f.new_mask then fit_stems(f)
+    step_by(f, x, y)
+    f.before = f.pen_at
+    f.line = true
+    f.drawn = place_in_map(f) != f.pen_at
+    if f.drawn then put_fitted(f, pen, .ON)
+}
+
+fit_curve :: (f: *Stem_Fitter, pen: *Pen, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) #pure {
+    if f.new_mask then fit_stems(f)
+    f.line = false
+    step_by(f, x1, y1)
+    put_fitted(f, pen, .CUBIC)
+    step_by(f, x2, y2)
+    put_fitted(f, pen, .CUBIC)
+    step_by(f, x3, y3)
+    put_fitted(f, pen, .ON)
+}
+
+// A contour ends where it started, which isn't said twice, whichever map its
+// last line's end would go by.
+fit_end :: (f: *Stem_Fitter, pen: *Pen, began: i64) #pure {
+    if f.line and f.drawn and f.at == f.start {
+        pen.count -= 1
+        f.pen_at = f.before
+    }
+
+    if f.pen_at == f.start_at and pen.count > began + 1 then pen.count -= 1
+    if pen.count == began + 1 then pen.count = began
+}

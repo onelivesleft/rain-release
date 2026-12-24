@@ -1,0 +1,215 @@
+#import Denoise
+#import Math
+#import Random
+#import Render_Graph
+#import Shader
+
+W :: 32
+H :: 16
+
+// A view of W × H pixels, a pixel 0.1 m across at 10 m, and what's in it.
+Test_View :: struct {
+    light: [W * H] V4
+    glint: [W * H] V4
+    normals: [W * H] V4
+    places: [W * H] V4
+    motion: [W * H] V4
+}
+
+// A wall facing the camera, 10 m away, lit by 1.
+test_wall :: (-> view: Test_View) {
+    view = ⟨⟩
+    for i: 0 < W * H {
+        view.light[i] = ⟨1, 1, 1, 0⟩
+        view.glint[i] = ⟨1, 1, 1, 0⟩
+        view.normals[i] = ⟨0, 0, 1, 0.9⟩
+        view.places[i] = ⟨(f32'(i % W) - 15.5) * 0.1, (7.5 - f32'(i / W)) * 0.1, -10, 10⟩
+    }
+}
+
+Test_Images :: enum { LIGHT; GLINT; NORMALS; PLACES; RESULT }
+
+// A denoiser and its images on a device, for as many frames as it's given.
+Test_Denoiser :: struct {
+    pipelines: Pipelines
+    history: History
+    images: [Test_Images] Render_Graph.External_Texture
+    motion: Render_Graph.External_Buffer
+}
+
+test_denoiser :: (device: *Render_Graph.Device -> made: Test_Denoiser) {
+    made = ⟨⟩
+    if pipelines := create_pipelines(device) is compile_error { assert(false, compile_error); return }
+    else if os_error { assert(false, "«os_error»"); return }
+    made.pipelines = pipelines
+    for *given, name: made.images {
+        format := if name == .RESULT then Denoise.image_format(.DIFFUSE) else .RGBA32F
+        if image := Render_Graph.create_texture(device, ⟨name: "given", format: format, width: W, height: H⟩) is os_error { assert(false, "«os_error»"); return }
+        given = image
+    }
+
+    if motion := Render_Graph.create_buffer(device, W * H * 16) is os_error { assert(false, "«os_error»"); return }
+    made.motion = motion
+    if fit_history(made.history, device, W, H) is os_error then assert(false, "«os_error»")
+}
+
+// A frame of the view denoised: its diffuse light.
+denoise_view :: (device: *Render_Graph.Device, d: *Test_Denoiser, view: Test_View, settings: Settings, reset: bool = false -> light: [W * H] V4) {
+    with scratch.rewind()
+
+    light = ⟦⟧
+    given := [Test_Images] [] u8⟦LIGHT: [] u8''view.light[:], GLINT: [] u8''view.glint[:], NORMALS: [] u8''view.normals[:], PLACES: [] u8''view.places[:], RESULT: ⟨⟩⟧
+    for bytes, name: given {
+        if bytes.count == 0 then continue
+
+        if Render_Graph.write_texture(device, d.images[name], bytes) is os_error then assert(false, "«os_error»")
+    }
+
+    if Render_Graph.write_values(device, d.motion, 0, view.motion) is os_error then assert(false, "«os_error»")
+    `scratch {
+        *g: Render_Graph.Graph
+        *textures: [..] Render_Graph.Texture_Binding
+
+        bound :: (texture: Render_Graph.External_Texture -> Render_Graph.Texture_Handle) {
+            handle := g.import_texture(⟨name: "image", format: texture.format, width: W, height: H⟩)
+            textures.add(⟨handle, texture⟩)
+
+            return handle
+        }
+
+        motion := g.import_buffer(⟨name: "motion", bytes: d.motion.bytes⟩)
+        before := d.history.images_before()
+        after := d.history.images_after()
+        inputs := Inputs⟨
+            diffuse: bound(d.images[.LIGHT]),
+            mirrored: bound(d.images[.GLINT]),
+            normal_rough: bound(d.images[.NORMALS]),
+            place: bound(d.images[.PLACES]),
+            motion: motion,
+            before: ⟦DIFFUSE: bound(before[.DIFFUSE]), MIRRORED: bound(before[.MIRRORED]), SURFACE: bound(before[.SURFACE])⟧,
+            after: ⟦DIFFUSE: bound(after[.DIFFUSE]), MIRRORED: bound(after[.MIRRORED]), SURFACE: bound(after[.SURFACE])⟧,
+        ⟩
+        out := g.add_passes(d.pipelines, settings, ⟨width: W, height: H, view_height: 0.16, camera: ⟨0, 0, 0⟩, reset: reset⟩, inputs, fresh: !d.history.filled)
+        copy := g.add_pass("keep", .TRANSFER)
+        g.set_copy_texture(copy, out.diffuse, bound(d.images[.RESULT]))
+        if compiled := g.compile() is cycle { assert(false, "a cycle"); return }
+
+        if _ := Render_Graph.submit(device, compiled, ⟨textures: textures[:], buffers: ⟦⟨motion, d.motion⟩⟧⟩) is unbound { assert(false, unbound) }
+        else if os_error { assert(false, "«os_error»") }
+    }
+
+    d.history.turn()
+    *halves: [W * H] Shader.Half4
+    if Render_Graph.read_texture(device, d.images[.RESULT], [] *u8''halves) is os_error then assert(false, "«os_error»")
+    for half, i: halves { light[i] = Shader.from_half4(half) }
+}
+
+// How far the light is from 1 on the whole, and how far out its mean is.
+noise_in :: (light: [] V4 -> noise: f32, mean: f32) {
+    *sum := f32'0
+    *squares := f32'0
+    for c: light { sum += c.x; squares += (c.x - 1) * (c.x - 1) }
+    noise = Math.sqrt(squares / f32'light.count)
+    mean = sum / f32'light.count
+}
+
+// Light of 1 on the whole, each pixel's 0 or 2 by chance (a ray that meets the
+// sky or doesn't).
+noisy :: (view: *Test_View, random: *Random.Generator) {
+    for *c: view.light {
+        l: f32 = if random.chance(0.5) then 2 else 0
+        c = ⟨l, l, l, 0⟩
+    }
+}
+
+// Noise goes: a little by one frame's neighbours, nearly all by eight frames,
+// and what's left is as bright as it was.
+noise_is_taken_out :: () #test {
+    with scratch.rewind()
+
+    with *device := Render_Graph.create_device() {
+        *d := test_denoiser(device)
+        *random := Random.generator(seed: 5)
+        *view := test_wall()
+        noisy(view, random)
+        first, _ := noise_in(denoise_view(device, d, view, ⟨⟩))
+        assert(first < 0.45, "a frame's noise of 1 is less, spread: «first»")
+        *last := first
+        for 1 <= 11 {
+            noisy(view, random)
+            noise, mean := noise_in(denoise_view(device, d, view, ⟨⟩))
+            last = noise
+            assert(Math.abs(mean - 1) < 0.15, "the light's as bright as it was: «mean»")
+        }
+
+        assert(last < 0.12, "a dozen frames' noise is nearly gone: «last»")
+    }
+    else if unsupported or os_error {
+        assert(false, "no device")
+    }
+}
+
+// Two surfaces' light isn't mixed, at a step in depth or at a corner, however
+// far it's spread; nor is an edge of settled light on one surface.
+edges_stay :: () #test {
+    with scratch.rewind()
+
+    with *device := Render_Graph.create_device() {
+        for edge: 0 < 3 {
+            *d := test_denoiser(device)
+            *view := test_wall()
+            for i: 0 < W * H {
+                if i % W < W / 2
+                    continue i
+
+                view.light[i] = ⟨0.2, 0.2, 0.2, 0⟩
+                if edge is {
+                    case 0: view.places[i] = ⟨view.places[i].xy * 1.2, -12, 12⟩
+                    case 1: view.normals[i] = ⟨1, 0, 0, 0.9⟩
+                    case: _
+                }
+            }
+
+            *light: [W * H] V4
+            for 1 <= 8 { light = denoise_view(device, d, view, ⟨⟩) }
+            for c, i: light {
+                want: f32 = if i % W < W / 2 then 1 else 0.2
+                assert(Math.abs(c.x - want) < 0.02, "edge «edge», pixel «i % W», «i / W»: «c.x», not «want»")
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false, "no device")
+    }
+}
+
+// A surface that moves across the picture keeps the light it had, and what
+// comes into view starts again: each pixel's count of frames says which.
+history_follows_the_motion :: () #test {
+    with scratch.rewind()
+
+    with *device := Render_Graph.create_device() {
+        *d := test_denoiser(device)
+        *view := test_wall()
+        for 1 <= 4 { _ := denoise_view(device, d, view, ⟨passes: 0⟩) }
+
+        // Everything goes 3 pixels right: what was at x - 3 is at x.
+        for *m: view.motion { m = ⟨-3.0 / W, 0, 0, 0⟩ }
+        moved := denoise_view(device, d, view, ⟨passes: 0⟩)
+        for c, i: moved {
+            want: f32 = if i % W < 3 then 1 else 5
+            assert(c.w == want, "pixel «i % W», «i / W» is of «c.w» frames, not «want»")
+        }
+
+        // A cut lets it all go.
+        for c: denoise_view(device, d, view, ⟨passes: 0⟩, reset: true) { assert(c.w == 1) }
+
+        // And what's behind isn't what was in front of it.
+        for *m: view.motion { m = ⟨0, 0, 0, 0⟩ }
+        for *p: view.places { p = ⟨p.xyz * 1.5, 15⟩ }
+        for c: denoise_view(device, d, view, ⟨passes: 0⟩) { assert(c.w == 1, "another surface, 5 m behind") }
+    }
+    else if unsupported or os_error {
+        assert(false, "no device")
+    }
+}

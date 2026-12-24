@@ -1,0 +1,180 @@
+// Karis, Real Shading in Unreal Engine 4 (2013), the split sum. The
+// environment assumes view along the normal. The table keeps the real
+// viewing angle and uses the same correlated visibility as direct light.
+
+// A Hammersley point with its first coordinate in the middle of its
+// stratum. Reversing the binary digits gives the azimuth in turns.
+sample_point :: (index: i32, samples: i32 -> V3) #pure {
+    angle := Math.radical_inverse(u32'index, 2) * Math.TAU
+
+    return ⟨Math.cos(angle), Math.sin(angle), (f32'index + 0.5) / f32'samples⟩
+}
+
+// Dupuy and Benyoub, Sampling Visible GGX Normals with Spherical Caps
+// (2023). In stretched space the outgoing directions cover a spherical
+// cap evenly. Sampling only visible facets keeps grazing weights bounded.
+visible_half :: (stretched: V3, alpha: f32, point: V3 -> V3) #pure {
+    z := 1 - point.z * (1 + stretched.z)
+    radius := Math.sqrt(Math.max(1 - z * z, 0))
+
+    return Math.normalize(V3⟨(stretched.x + radius * point.x) * alpha, radius * point.y * alpha, stretched.z + z⟩)
+}
+
+integrate_brdf :: (normal_view: f32, roughness: f32, samples: i32 -> V2) [bad_settings] #pure {
+    if samples <= 0 then fail: bad_settings
+
+    return integrate_samples(normal_view, roughness, samples)
+}
+
+// `integrate_brdf` of a positive sample count.
+integrate_samples :: (normal_view: f32, roughness: f32, samples: i32 -> V2) #pure {
+    nv := Math.clamp(normal_view, 0, 1)
+    alpha := roughness * roughness
+    if alpha == 0
+        return V2⟨1 - grazing(nv), grazing(nv)⟩
+
+    view := V3⟨Math.sqrt(1 - nv * nv), 0, nv⟩
+    stretched := Math.normalize(V3⟨alpha * view.x, 0, nv⟩)
+    root := smith_root(nv, alpha * alpha)
+    *sum := V2⟨0, 0⟩
+    for i: 0 < samples {
+        halfway := visible_half(stretched, alpha, sample_point(i32'i, samples))
+        vh := Math.dot(view, halfway)
+        nl := 2 * vh * halfway.z - nv
+        if nl <= 0 then continue
+
+        // After division by the visible-normal PDF only G2 / G1 remains.
+        weight := nl * (nv + root) / (nl * root + nv * smith_root(nl, alpha * alpha))
+        bias := grazing(vh)
+        sum += V2⟨1 - bias, bias⟩ * weight
+    }
+
+    return sum / f32'samples
+}
+
+environment_scale :: (normal_view: f32, roughness: f32 -> V2) #pure {
+    // What a white metal loses to its own facets grows as a power of its
+    // roughness; the share Schlick's edge adds dies away with roughness.
+    nv := Math.clamp(normal_view, 0.001, 1)
+    lost := 0.84 * nv / (nv + 0.24) * Math.pow(Math.max(roughness, 0.001), 1.25 + 1.15 * Math.sqrt(nv))
+    bias := grazing(nv) * Math.exp(roughness * roughness * -5.5)
+
+    return ⟨1 - lost - bias, bias⟩
+}
+
+brdf_lut :: (side: i32, samples: i32 = 256 -> Shader.Texture_2D(f32)) [bad_settings] {
+    if side <= 0 or side > 4096 or samples <= 0
+        fail: bad_settings
+
+    *pixels: [side * side] V2 in #arena
+    for y: 0 < side {
+        roughness := (f32'y + 0.5) / f32'side
+        for x: 0 < side {
+            pixels[y * side + x] = integrate_samples((f32'x + 0.5) / f32'side, roughness, samples)
+        }
+    }
+
+    return ⟨image: ⟨format: .RG32F, width: side, height: side, bytes: [] u8''pixels⟩⟩
+}
+
+// Inverse of Shader's cube face selection, at the centre of a texel.
+cube_direction :: (face: i32, x: i32, y: i32, side: i32 -> V3) #pure {
+    s := (2 * f32'x + 1) / f32'side - 1
+    t := (2 * f32'y + 1) / f32'side - 1
+    if face is {
+        case 0: return Math.normalize(V3⟨1, -t, -s⟩)
+        case 1: return Math.normalize(V3⟨-1, -t, s⟩)
+        case 2: return Math.normalize(V3⟨s, 1, t⟩)
+        case 3: return Math.normalize(V3⟨s, -1, -t⟩)
+        case 4: return Math.normalize(V3⟨s, -t, 1⟩)
+        case: return Math.normalize(V3⟨-s, -t, -1⟩)
+    }
+}
+
+// For view along the normal, every texel in a mip shares one set of
+// reflected directions. Keep their cosines as weights and skip the back.
+kernel :: (directions: [] *V3, roughness: f32 -> count: i64) {
+    a2 := width_squared(roughness)
+    count = 0
+    for i: 0 < directions.count {
+        point := sample_point(i32'i, i32'directions.count)
+
+        // Keep a forward ray even with a single sample at full roughness.
+        u := f32'i / f32'directions.count
+        cosine_squared := (1 - u) / (1 - u + a2 * u)
+        z := 2 * cosine_squared - 1
+        if z <= 0 then break
+
+        radius := Math.sqrt(Math.max(1 - z * z, 0))
+        directions[count] = V3⟨point.xy * radius, z⟩
+        count += 1
+    }
+}
+
+convolve :: (source: Shader.Texture_Cube(f32), normal: V3, directions: [] V3 -> V4) {
+    if directions.count == 0
+        return Shader.sample_level(source, ⟨⟩, normal, 0)
+
+    tangent, bitangent := Math.tangent_basis(normal)
+    *sum := V3⟨0, 0, 0⟩
+    *weight := f32'0
+    for direction: directions {
+        light := tangent * direction.x + bitangent * direction.y + normal * direction.z
+        sum += Shader.sample_level(source, ⟨⟩, light, 0).rgb * direction.z
+        weight += direction.z
+    }
+
+    return V4⟨sum / weight, 1⟩
+}
+
+prefilter :: (source: Shader.Texture_Cube(f32), samples: i32 = 256, levels: i32 = 0 -> Shader.Texture_Cube(f32)) [bad_cube, bad_settings] {
+    if samples <= 0 or samples > 65536 or levels < 0
+        fail: bad_settings
+
+    image := source.image
+    side := image.width
+    if side < 1 or side > 4096 or side != image.height or image.layers != 6 or image.depth != 1 or image.samples != 1 or image.levels < 1
+        fail: bad_cube
+
+    if image.format is {
+        case .D32F, .R32U, .R32I, .RGBA32U, .RGBA32I: fail: bad_cube
+        case .RGBA8, .RGBA8_SRGB, .R8, .RG8, .R16F, .RG16F, .RGBA16F, .R32F, .RG32F, .RGBA32F: _
+    }
+
+    if image.bytes.count < i64'(side * side * 6) * Shader.texel_bytes(image.format)
+        fail: bad_cube
+
+    *mips := i32'0
+    *total := 0
+    *size := side
+    while size > 0 and (levels == 0 or mips < levels) {
+        total += i64'(6 * size * size)
+        mips += 1
+        size /= 2
+    }
+
+    if mips < levels then fail: bad_settings
+
+    *pixels: [total] V4 in #arena
+    with scratch.rewind() {
+        *directions: [samples] V3 in scratch
+        *at := 0
+        size = side
+        for level: 0 < mips {
+            count := if level == 0 then 0 else kernel(directions, f32'level / f32'(mips - 1))
+            for face: 0 < 6 {
+                for y: 0 < size {
+                    for x: 0 < size {
+                        normal := cube_direction(i32'face, i32'x, i32'y, size)
+                        pixels[at] = convolve(source, normal, directions[:count])
+                        at += 1
+                    }
+                }
+            }
+
+            size /= 2
+        }
+    }
+
+    return ⟨image: ⟨format: .RGBA32F, width: side, height: side, layers: 6, levels: mips, bytes: [] u8''pixels⟩⟩
+}

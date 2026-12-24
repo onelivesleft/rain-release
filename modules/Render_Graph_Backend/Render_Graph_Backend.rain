@@ -1,0 +1,679 @@
+// Render_Graph_Backend: the shared types, pure resource helpers and Backend
+// interface for Render_Graph.
+//
+// Each backend (Render_Graph_Software, Render_Graph_Vulkan, and future
+// Metal/D3D12 backends) implements Backend. Programs import Render_Graph
+// rather than this module directly.
+//
+// The declarations in its module block are the interface.
+
+
+Render_Graph_Backend :: module {
+    #import Color
+    #import Math
+    #import Shader
+    #import Time
+
+    ////////////////////////////////
+    // Handles
+
+    // A graph's texture, buffer, acceleration structure or pass: its place in
+    // the graph's own list of them, from 1 (0, ⟨⟩, is none). A graph never
+    // takes one out, so a handle names the same resource while it lasts.
+    Texture_Handle :: struct { id: i32 }
+    Buffer_Handle :: struct { id: i32 }
+    Acceleration_Structure_Handle :: struct { id: i32 }
+    Pass_Handle :: struct { id: i32 }
+
+    // What a backend's device holds (a pipeline, a texture, a buffer, an
+    // acceleration structure): its slot in the device's pool and which object
+    // in that slot, as a Runtime Pool's Handle is (⟨⟩ is none). A destroyed
+    // one's are stale, never another object's.
+    Device_Resource :: struct {
+        index: u32
+        generation: u32
+    }
+
+    // A pipeline a device made (⟨⟩: none), and the bytes of a vertex its
+    // vertex stage takes (its code's stride: a graphics pipeline's, which a
+    // draw's vertices are read by; 0 for another).
+    Pipeline :: struct {
+        resource: Device_Resource
+        vertex_stride: i64
+    }
+
+    // A texture a device made, and its size and format.
+    External_Texture :: struct {
+        resource: Device_Resource
+        width: i32
+        height: i32
+        depth: i32
+        format: Shader.Texel_Format
+    }
+
+    // A buffer a device made, of `bytes` bytes.
+    External_Buffer :: struct {
+        resource: Device_Resource
+        bytes: i64
+    }
+
+    // A mesh a device keeps for acceleration structures to place (their
+    // bottom level, Vulkan's BLAS), of `triangle_count` triangles.
+    External_Ray_Mesh :: struct {
+        resource: Device_Resource
+        triangle_count: i32
+    }
+
+    // A mesh placed in an acceleration structure (Vulkan's
+    // VkAccelerationStructureInstanceKHR): the mesh; where it is, the
+    // frame's space from the mesh's (an affine transform, its bottom row not
+    // read: Vulkan's 3 × 4); the id a hit on it gives (`Shader.committed_instance`,
+    // below 2^24); its mask, which a ray's cull mask must share a bit with
+    // (below 0x100); and its flags.
+    Ray_Instance :: struct {
+        mesh: External_Ray_Mesh
+        world_from_mesh: Math.Matrix4(f32)
+        id: u32
+        mask: u32 = 0xFF
+        flags: Shader.Ray_Instance_Flags
+    }
+
+    // An acceleration structure a device made (its top level, Vulkan's
+    // TLAS), placing `instance_count` instances of meshes.
+    External_Acceleration_Structure :: struct {
+        resource: Device_Resource
+        instance_count: i32
+    }
+
+    ////////////////////////////////
+    // Describing a graph
+
+    // A graph's texture or buffer.
+    Resource_Handle :: union {
+        texture: Texture_Handle
+        buffer: Buffer_Handle
+    }
+
+    // How a pass uses a texture or buffer, from which the compiler works out
+    // the barriers and image layouts between passes.
+    Access :: enum u8 {
+        NONE // not used yet
+        TRANSFER_READ // copied from
+        TRANSFER_WRITE // copied to
+        SHADER_READ // read by a stage: a storage buffer, a sampled texture, a vertex buffer
+        SHADER_WRITE // written by a stage: a storage buffer or image
+        SHADER_READ_WRITE // both
+        COLOR_WRITE // drawn into, as the pass's colour target
+        DEPTH_WRITE // tested and written, as the pass's depth target
+        INDIRECT_READ // a dispatch's arguments
+    }
+
+    // What a pass is for. An ASYNC_COMPUTE pass is a compute pass run on an
+    // async compute queue, beside the graphics queue's passes, where the
+    // backend has one (Vulkan's, where the GPU has a second queue): the
+    // compiler plans where that queue waits for the graphics queue (a fork)
+    // and the graphics queue for it (a join), and the resources each hands
+    // the other. Where there's none (Software's, or a GPU without one), it's
+    // a COMPUTE pass, run in the execution order.
+    Pass_Kind :: enum u8 { COMPUTE; GRAPHICS; TRANSFER; ASYNC_COMPUTE }
+
+    // The queue a compiled graph's step runs on: the graphics queue (every
+    // kind of pass's but ASYNC_COMPUTE's), or the async compute queue.
+    Queue :: enum u8 { GRAPHICS; ASYNC_COMPUTE }
+
+    // Whether a barrier hands a resource from one queue to the other: NONE,
+    // an ordinary barrier, on its step's queue; RELEASE, the queue that used
+    // it last gives it up, after the pass at its step (-1: on the graphics
+    // queue, before the first pass); ACQUIRE, the other queue takes it,
+    // before the pass at its step (the step count: on the graphics queue,
+    // after the last). Where the two queues' families differ, a backend makes
+    // the pair a queue family ownership transfer; where they're one family,
+    // the release is nothing and the acquire an ordinary barrier (the
+    // queues' semaphores order the two).
+    Queue_Transfer :: enum u8 { NONE; RELEASE; ACQUIRE }
+
+    // How a draw's colour meets the target's: written, or premultiplied
+    // over it (src + dst (1 - src's alpha)).
+    Blend_Mode :: enum u8 { REPLACE; OVER }
+
+    // Where a transient buffer's place in the shared heap starts: a multiple
+    // of this (Vulkan's and D3D12's largest minimum storage and uniform
+    // buffer offset alignment).
+    BUFFER_ALIGNMENT :: 256
+
+    // A texture a graph uses: made for it (transient, its memory shared with
+    // others whose lifetimes don't overlap) or `external`, a device's texture
+    // bound when the graph's run (imported or exported).
+    Texture_Desc :: struct {
+        name: string
+        format: Shader.Texel_Format = .RGBA8
+        width: i32 = 1
+        height: i32 = 1
+        depth: i32 = 1
+        layers: i32 = 1
+        levels: i32 = 1
+        shape: Shader.Texture_Shape = .D2
+        external: bool = false
+    }
+
+    // A buffer a graph uses, of `bytes` bytes: transient, its place in the
+    // shared heap worked out by the compiler, or `external`, a device's
+    // buffer bound when the graph's run.
+    Buffer_Desc :: struct {
+        name: string
+        bytes: i64
+        external: bool = false
+    }
+
+    // A pass's use of one texture or buffer: how, and at which binding of its
+    // shader's (set and slot; a slot of -1 binds none, the use ordering the
+    // passes alone), with a sampled texture's sampler and its slot (-1: the
+    // texture's own, as GLSL's is). A write that `discards` writes all of
+    // the resource, so what wrote it before isn't kept for it (a cleared
+    // target, a copy of the whole); any other write is taken to write only
+    // part, keeping what wrote the rest.
+    Binding_Entry :: struct {
+        resource: Resource_Handle
+        access: Access
+        discards: bool
+        set: i32 = 0
+        slot: i32 = -1
+        sampler_slot: i32 = -1
+        sampler: Shader.Sampler
+    }
+
+    // A bindless table of sampled textures at one binding, and its sampler.
+    Table_Binding :: struct {
+        set: i32 = 0
+        slot: i32 = -1
+        sampler_slot: i32 = -1
+        sampler: Shader.Sampler
+        textures: [] Texture_Handle
+    }
+
+    // An acceleration structure at one binding.
+    Accel_Binding :: struct {
+        handle: Acceleration_Structure_Handle
+        set: i32 = 0
+        slot: i32 = -1
+    }
+
+    // Whether a colour target is cleared first, and to what (else what's
+    // there is kept, and the pass depends on what drew it).
+    Clear_Color :: struct {
+        enabled: bool
+        value: Color.RGBA
+    }
+
+    // Whether a depth target is cleared first, and to what.
+    Clear_Depth :: struct {
+        enabled: bool
+        value: f32 = 1.0
+    }
+
+    // One of a pass's uniform blocks: its bytes (the graph's own copy) and its
+    // binding.
+    Uniform_Block :: struct {
+        set: i32 = 0
+        slot: i32 = -1
+        bytes: [] u8
+    }
+
+    // A compute pipeline run as `groups` workgroups each way.
+    Dispatch :: struct {
+        pipeline: Pipeline
+        groups: [3] i32
+    }
+
+    // A compute pipeline run as the three u32 workgroup counts at `offset` in
+    // the `arguments` buffer say (a pass before writes them).
+    Indirect_Dispatch :: struct {
+        pipeline: Pipeline
+        arguments: Buffer_Handle
+        offset: i64
+    }
+
+    // Some of a buffer's vertices, drawn as triangles: `count` of them from
+    // the `first`, `instances` times over. The vertex stage's
+    // Shader.vertex_index() counts from `first`, and its
+    // Shader.instance_index() from `first_instance`.
+    Draw_Range :: struct {
+        first: i32
+        count: i32
+        first_instance: i32
+        instances: i32 = 1
+    }
+
+    // The `ranges` of the `vertices` buffer (the pipeline's vertex_stride
+    // bytes a vertex), drawn in turn.
+    Vertex_Draw :: struct {
+        pipeline: Pipeline
+        vertices: Buffer_Handle
+        ranges: [] Draw_Range
+        blend: Blend_Mode = .REPLACE
+    }
+
+    // A mesh pipeline's task groups (VK_EXT_mesh_shader's draw).
+    Mesh_Draw :: struct {
+        pipeline: Pipeline
+        groups: [3] i32
+        blend: Blend_Mode = .REPLACE
+    }
+
+    // `bytes` bytes of one buffer copied to the start of another (0: the
+    // whole of `from`).
+    Buffer_Copy :: struct {
+        from: Buffer_Handle
+        to: Buffer_Handle
+        bytes: i64
+    }
+
+    // One texture copied to another of its size.
+    Texture_Copy :: struct {
+        from: Texture_Handle
+        to: Texture_Handle
+    }
+
+    // What a pass does once its resources are bound (`nothing`: a graphics
+    // pass whose targets are only cleared, or a pass that only orders).
+    Pass_Work :: union {
+        nothing
+        dispatch: Dispatch
+        indirect_dispatch: Indirect_Dispatch
+        draw: Vertex_Draw
+        mesh_draw: Mesh_Draw
+        buffer_copy: Buffer_Copy
+        texture_copy: Texture_Copy
+    }
+
+    // What a pass is, apart from the resources it uses: its name, kind and
+    // work, its targets, and its push constants (the graph's own copy of
+    // their bytes).
+    Pass_Setup :: struct {
+        name: string
+        kind: Pass_Kind
+        side_effect: bool // kept though nothing that's kept reads what it writes
+        work: Pass_Work
+        color_target: Texture_Handle
+        depth_target: Texture_Handle
+        clear_color: Clear_Color
+        clear_depth: Clear_Depth
+        push_constants: [] u8
+    }
+
+    // A use, a uniform block, a table or an acceleration structure of a pass's,
+    // as a graph keeps them: the pass's place in its passes, and the item.
+    Of_Pass :: struct (T: Type) {
+        pass: i32
+        item: T
+    }
+
+    // An order between two passes (places in the graph's passes) that no
+    // resource gives: `before` runs before `after`.
+    Manual_Edge :: struct {
+        before: i32
+        after: i32
+    }
+
+    // A frame's declarative render dependency graph: its resources and
+    // passes, and what each pass uses (in lists of the graph's, each item by
+    // its pass, so a graph's arrays are as many however many passes it
+    // has), made by Render_Graph's builders, in the current arena.
+    Graph :: struct {
+        textures: [..] Texture_Desc
+        buffers: [..] Buffer_Desc
+        accel_count: i32
+        passes: [..] Pass_Setup
+        usages: [..] Of_Pass(Binding_Entry)
+        uniforms: [..] Of_Pass(Uniform_Block)
+        tables: [..] Of_Pass(Table_Binding)
+        accels: [..] Of_Pass(Accel_Binding)
+        manual_edges: [..] Manual_Edge
+    }
+
+    ////////////////////////////////
+    // A compiled graph
+
+    // A hazard barrier or image layout transition, made before the pass at
+    // `pass_step` (a place in `Compiled_Graph.execution_order`) runs, or a
+    // queue's half of handing the resource to the other queue (`transfer`
+    // says which, and where it's made). Where `discards`, what the resource
+    // held isn't kept (a pooled texture's first use in the run, or a
+    // texture's move to the other queue before it's written or to be
+    // written whole): an image's old layout may be taken as undefined.
+    Barrier :: struct {
+        pass_step: i32
+        resource: Resource_Handle
+        before: Access
+        after: Access
+        transfer: Queue_Transfer
+        discards: bool
+    }
+
+    // Where the async queue waits for the graphics queue: before the async
+    // pass at step `async_step`, until the graphics queue has run its passes
+    // up to step `graphics_step` (-1: what it ran before its first, the
+    // run's start, every run's first async pass waiting at least for that).
+    Fork :: struct {
+        graphics_step: i32
+        async_step: i32
+    }
+
+    // Where the graphics queue waits for the async queue: before the
+    // graphics pass at step `graphics_step` (the step count: the run's end,
+    // which waits for every async pass), until the async queue has run its
+    // passes up to step `async_step`.
+    Join :: struct {
+        async_step: i32
+        graphics_step: i32
+    }
+
+    // When a resource is used (the first and last steps of the execution
+    // order that use it: -1, and `live` false, for one no kept pass uses;
+    // an async pass's resources' stretched over the steps it may run
+    // beside, from its fork to its join) and where it lies: a transient
+    // buffer at `alias_offset` in the shared heap (`aligned_bytes` long), a
+    // transient texture in the texture pool's slot `alias_slot` (-1: none,
+    // and a buffer's).
+    Lifetime :: struct {
+        first_step: i32 = -1
+        last_step: i32 = -1
+        alias_slot: i32 = -1
+        alias_offset: i64
+        aligned_bytes: i64
+        live: bool
+    }
+
+    // What compiling found: passes kept and culled, barriers, the passes on
+    // the async queue and the resources handed between the queues (their
+    // acquires), and the transient memory before and after aliasing.
+    Compile_Stats :: struct {
+        total_passes: i32
+        live_passes: i32
+        culled_passes: i32
+        barrier_count: i32
+        async_passes: i32
+        queue_transfers: i32
+        transient_buffer_bytes_raw: i64
+        transient_buffer_bytes_aliased: i64
+        transient_texture_slots_raw: i32
+        transient_texture_slots_aliased: i32
+    }
+
+    // A pass as compiled: its setup, and views of what it uses.
+    Compiled_Pass :: struct {
+        setup: Pass_Setup
+        usages: [] Binding_Entry
+        uniforms: [] Uniform_Block // each at a binding of its own
+        table_bindings: [] Table_Binding
+        accel_bindings: [] Accel_Binding
+    }
+
+    // The plan compiling makes, all in the current arena: the graph's
+    // resources and passes, the order the kept passes run in and each
+    // step's queue, which were culled, the barriers (by step, a step's
+    // releases after the others), where each queue waits for the other (by
+    // step, none where no pass is on the async queue), each resource's
+    // lifetime and place, the pooled textures and the transient buffer
+    // heap's size. A backend with one queue runs the steps in order, takes
+    // each acquire as an ordinary barrier, and passes over the releases, the
+    // forks and the joins.
+    Compiled_Graph :: struct {
+        textures: [] Texture_Desc
+        buffers: [] Buffer_Desc
+        passes: [] Compiled_Pass
+        execution_order: [] i32
+        step_queues: [] Queue
+        culled: [] bool
+        barriers: [] Barrier
+        forks: [] Fork
+        joins: [] Join
+        texture_lifetimes: [] Lifetime
+        buffer_lifetimes: [] Lifetime
+        texture_pool: [] Texture_Desc
+        transient_buffer_heap_bytes: i64
+        stats: Compile_Stats
+    }
+
+    ////////////////////////////////
+    // Running a compiled graph
+
+    // A graph's external texture and the device's texture it is this run.
+    Texture_Binding :: struct {
+        handle: Texture_Handle
+        texture: External_Texture
+    }
+
+    // A graph's external buffer and the device's buffer it is this run.
+    Buffer_Binding :: struct {
+        handle: Buffer_Handle
+        buffer: External_Buffer
+    }
+
+    // A graph's acceleration structure and the device's it is this run.
+    Acceleration_Structure_Binding :: struct {
+        handle: Acceleration_Structure_Handle
+        accel: External_Acceleration_Structure
+    }
+
+    // The device's resources for a graph's external ones: every external
+    // resource a kept pass uses needs one.
+    Execution_Bindings :: struct {
+        textures: [] Texture_Binding
+        buffers: [] Buffer_Binding
+        acceleration_structures: [] Acceleration_Structure_Binding
+    }
+
+    // How long a run took, and each pass of its execution order (in the
+    // current arena), and how long what was written to the device's buffers
+    // and textures since the run before it took on the GPU, from the first of
+    // it to the run's start (no part of `total`; 0 where nothing was, or on a
+    // backend whose writes are the CPU's).
+    Execution_Timings :: struct {
+        total: Time.Duration
+        passes: [] Time.Duration
+        uploads: Time.Duration
+    }
+
+    // What every Render_Graph backend implements: a device, its pipelines and
+    // resources, and running a compiled graph on it.
+    // Each is what Render_Graph's procedure of its name does (its comment
+    // says), on the backend's API.
+    Backend :: interface {
+        // The shader code its pipelines take, and how its calls fail.
+        Code :: type
+        Graph_Error :: type
+
+        // A device of the backend's, and what it made.
+        Device :: struct { }
+
+        // The device, made and destroyed.
+        create_device :: (-> device: Device) [unsupported, os_error: Graph_Error]
+        destroy :: (device: *Device)
+
+        // Pipelines of compute, graphics and mesh shaders' code.
+        create_compute_pipeline :: (device: *Device, code: Code -> pipeline: Pipeline) [compile_error: string, os_error: Graph_Error]
+        create_graphics_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Blend_Mode = .REPLACE, depth_only: bool = false -> pipeline: Pipeline) [compile_error: string, os_error: Graph_Error]
+        create_mesh_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Blend_Mode = .REPLACE -> pipeline: Pipeline) [compile_error: string, os_error: Graph_Error]
+        destroy_pipeline :: (device: *Device, pipeline: *Pipeline)
+
+        // Textures, their texels written and read.
+        create_texture :: (device: *Device, desc: Texture_Desc -> texture: External_Texture) [os_error: Graph_Error]
+        destroy_texture :: (device: *Device, texture: *External_Texture)
+        write_texture :: (device: *Device, texture: External_Texture, bytes: [] u8) [os_error: Graph_Error]
+        read_texture :: (device: *Device, texture: External_Texture, out: [] *u8) [os_error: Graph_Error]
+
+        // Buffers, their bytes written and read.
+        create_buffer :: (device: *Device, bytes: i64 -> buffer: External_Buffer) [os_error: Graph_Error]
+        destroy_buffer :: (device: *Device, buffer: *External_Buffer)
+        write_buffer :: (device: *Device, buffer: External_Buffer, offset: i64, bytes: [] u8) [os_error: Graph_Error]
+        read_buffer :: (device: *Device, buffer: External_Buffer, offset: i64, out: [] *u8) [os_error: Graph_Error]
+
+        // Meshes of triangles, built once (as they're first placed) and
+        // again only once their triangles change, and how many times each
+        // has been built; acceleration structures of instances of them.
+        create_ray_mesh :: (device: *Device, triangles: [] Shader.Ray_Triangle -> mesh: External_Ray_Mesh) [os_error: Graph_Error]
+        update_ray_mesh :: (device: *Device, mesh: *External_Ray_Mesh, triangles: [] Shader.Ray_Triangle) [os_error: Graph_Error]
+        destroy_ray_mesh :: (device: *Device, mesh: *External_Ray_Mesh)
+        ray_mesh_builds :: (device: *Device, mesh: External_Ray_Mesh -> i64)
+        create_acceleration_structure :: (device: *Device, instances: [] Ray_Instance -> accel: External_Acceleration_Structure) [os_error: Graph_Error]
+        update_acceleration_structure :: (device: *Device, accel: *External_Acceleration_Structure, instances: [] Ray_Instance) [os_error: Graph_Error]
+        destroy_acceleration_structure :: (device: *Device, accel: *External_Acceleration_Structure)
+
+        // The compiled graph run, its external resources the `bindings`'
+        // (one an external resource a kept pass uses hasn't is `unbound`,
+        // its name, with nothing run), and the timings of the newest run
+        // that's finished: this one's, where it's run before submit returns
+        // (the CPU's), or one before it (none at first), where it's queued
+        // (the GPU's).
+        submit :: (device: *Device, compiled: Compiled_Graph, bindings: Execution_Bindings = ⟨⟩ -> timings: Execution_Timings) [unbound: string, os_error: Graph_Error]
+
+        // Every run submitted waited for, and the last one's timings (⟨⟩
+        // before any).
+        finish :: (device: *Device -> timings: Execution_Timings) [os_error: Graph_Error]
+
+        // How many runs have been submitted: the newest one's number (runs
+        // are numbered from 1).
+        runs_submitted :: (device: *Device -> i64)
+
+        // Run `run`'s timings, by its number, without waiting: `pending`
+        // where it hasn't finished, `gone` where it's no longer kept (a
+        // backend keeps at least the last two runs').
+        run_timings :: (device: *Device, run: i64 -> timings: Execution_Timings) [pending, gone]
+
+        // Window's handle: an HWND, or an X window's ID.
+        Window_Handle :: type
+
+        // A picture shown in a window, and a window let go: a backend's that
+        // can (Render_Graph's `present` is unsupported by one that can't).
+        present :: (device: *Device, window: Window_Handle, picture: External_Buffer, width: i32, height: i32, vsync: bool) [unsupported, os_error: Graph_Error] #optional
+        close_window :: (device: *Device, window: Window_Handle) #optional
+    }
+
+    ////////////////////////////////
+    // Helpers
+
+    // Whether an access writes the resource, or reads it.
+    is_write :: (access: Access -> bool) #pure
+    is_read :: (access: Access -> bool) #pure
+
+    // Whether a shader can write a texture of the format texel by texel, as
+    // an image: not an sRGB one or a depth, which only a pass drawing into
+    // it, or a copy, writes.
+    is_storable :: (format: Shader.Texel_Format -> bool) #pure
+
+    // `size` rounded up to a multiple of `alignment` (0 stays 0).
+    align_up :: (size: i64, alignment: i64 -> i64) #pure
+
+    // The bytes a texture's texels take, every level's (each half the last's
+    // size each way, at least 1), level after level, as Shader.Cpu_Texture
+    // lays them out.
+    texture_byte_size :: (desc: Texture_Desc -> i64) #pure
+
+    // Which external resource a binding names, and whether there's one, in a
+    // run's `bindings`.
+    bound_texture :: (bindings: Execution_Bindings, handle: Texture_Handle -> External_Texture) [absent] #pure
+    bound_buffer :: (bindings: Execution_Bindings, handle: Buffer_Handle -> External_Buffer) [absent] #pure
+    bound_acceleration_structure :: (bindings: Execution_Bindings, handle: Acceleration_Structure_Handle -> External_Acceleration_Structure) [absent] #pure
+
+    // The name of the first external resource a kept pass of `compiled` uses
+    // that `bindings` has none for: what a backend's submit fails with as
+    // unbound before running anything.
+    first_unbound :: (compiled: Compiled_Graph, bindings: Execution_Bindings -> name: string) [absent] #pure
+}
+
+
+is_write :: (access: Access -> bool) {
+    return if access is {
+        case .TRANSFER_WRITE, .SHADER_WRITE, .SHADER_READ_WRITE, .COLOR_WRITE, .DEPTH_WRITE: true
+        case .NONE, .TRANSFER_READ, .SHADER_READ, .INDIRECT_READ: false
+    }
+}
+
+is_read :: (access: Access -> bool) {
+    return if access is {
+        case .TRANSFER_READ, .SHADER_READ, .SHADER_READ_WRITE, .INDIRECT_READ: true
+        case .NONE, .TRANSFER_WRITE, .SHADER_WRITE, .COLOR_WRITE, .DEPTH_WRITE: false
+    }
+}
+
+is_storable :: (format: Shader.Texel_Format -> bool) {
+    return if format is {
+        case .RGBA8, .R8, .RG8, .R16F, .RG16F, .RGBA16F, .R32F, .RG32F, .RGBA32F, .R32I, .R32U, .RGBA32I, .RGBA32U: true
+        case .RGBA8_SRGB, .D32F: false
+    }
+}
+
+align_up :: (size: i64, alignment: i64 -> i64) {
+    if size <= 0 then return 0
+
+    return ((size + alignment - 1) / alignment) * alignment
+}
+
+texture_byte_size :: (desc: Texture_Desc -> i64) {
+    *bytes: i64 = 0
+    for level: 0 < Math.max(desc.levels, 1) {
+        width := Math.max(i64'desc.width >> i64'level, 1)
+        height := Math.max(i64'desc.height >> i64'level, 1)
+        depth := Math.max(i64'desc.depth >> i64'level, 1)
+        bytes += width * height * depth * i64'desc.layers * Shader.texel_bytes(desc.format)
+    }
+
+    return bytes
+}
+
+bound_texture :: (bindings: Execution_Bindings, handle: Texture_Handle -> External_Texture) [absent] {
+    for b: bindings.textures {
+        if b.handle == handle
+            return b.texture
+    }
+
+    fail: absent
+}
+
+bound_buffer :: (bindings: Execution_Bindings, handle: Buffer_Handle -> External_Buffer) [absent] {
+    for b: bindings.buffers {
+        if b.handle == handle
+            return b.buffer
+    }
+
+    fail: absent
+}
+
+bound_acceleration_structure :: (bindings: Execution_Bindings, handle: Acceleration_Structure_Handle -> External_Acceleration_Structure) [absent] {
+    for b: bindings.acceleration_structures {
+        if b.handle == handle
+            return b.accel
+    }
+
+    fail: absent
+}
+
+first_unbound :: (compiled: Compiled_Graph, bindings: Execution_Bindings -> name: string) [absent] {
+    for p: compiled.execution_order {
+        pass := compiled.passes[p]
+        for u: pass.usages {
+            if u.resource is {
+                case texture:
+                    desc := compiled.textures[texture.id - 1]
+                    if !desc.external then continue u
+
+                    if _ := bound_texture(bindings, texture) is absent
+                        return desc.name
+                case buffer:
+                    desc := compiled.buffers[buffer.id - 1]
+                    if !desc.external then continue u
+
+                    if _ := bound_buffer(bindings, buffer) is absent
+                        return desc.name
+            }
+        }
+
+        for ab: pass.accel_bindings {
+            if _ := bound_acceleration_structure(bindings, ab.handle) is absent
+                return "acceleration structure «ab.handle.id»"
+        }
+    }
+
+    fail: absent
+}

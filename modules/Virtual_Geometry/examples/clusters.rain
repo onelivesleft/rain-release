@@ -1,0 +1,181 @@
+// Virtual_Geometry's demo: a DAG of clusters built over a 4608-triangle
+// terrain, its promises checked and its first group quantized as a page,
+// then the three GPU passes (the cull, the 64-bit software raster and the
+// resolve) run on Vulkan 1.3, two instances drawn and the nearer found at
+// the centre.
+//
+//     rain -run modules/Virtual_Geometry/examples/clusters.rain
+#import Console
+#import LWC
+#import Math
+#import Render_Graph(BACKEND: .VULKAN)
+#import Scene_GPU
+#import Time
+#import Virtual_Geometry
+
+W :: 128
+H :: 128
+PX_COUNT :: W * H
+
+V3 :: #alias Math.Vector3(f32)
+
+// An instance at `position`, scaled by `across` on x and z.
+instance_at :: (position: LWC.World_Point, across: f64 -> Scene_GPU.Gpu_Instance) {
+    linear := Math.Matrix3(f64)⟨⟦⟨across, 0, 0⟩, ⟨0, 1, 0⟩, ⟨0, 0, across⟩⟧⟩
+    world := Scene_GPU.Instance_World⟨
+        transform: ⟨position: position, linear: linear⟩,
+        prev_transform: ⟨position: position, linear: linear⟩,
+        local_bounds: ⟨⟨-3, -0.5, -3⟩, ⟨3, 0.5, 3⟩⟩,
+    ⟩
+
+    return Scene_GPU.rebase_instance(world, ⟨⟩)
+}
+
+// The three passes on `dev`, the nearer of two instances found at the
+// centre.
+draw :: (dev: *Render_Graph.Device, dag: Virtual_Geometry.Cluster_Dag) [failed: string] {
+    with scratch.rewind()
+
+    view_m := Math.look_at(V3⟨0, 3, 2.5⟩, V3⟨0, 0, -4.5⟩, V3⟨0, 1, 0⟩)
+    proj_m := Math.perspective(f32'(Math.PI / 3), 1, f32'0.1, f32'100)
+    view_u := Scene_GPU.make_view_uniforms(⟨⟩, ⟨⟩, ⟨0, 3, 2.5⟩, view_m, proj_m, proj_m * view_m, W, H, 0.1, 100, frame_index: 1, instance_count: 2, flags: ⟨⟩)
+    insts := [2] Scene_GPU.Gpu_Instance⟦instance_at(⟨0, 0, -6⟩, 1.2), instance_at(⟨0, 0.35, -3.5⟩, 0.6)⟧
+
+    cluster_count := u32'dag.clusters.count
+    max_vis := cluster_count * 2
+    cull_p: Virtual_Geometry.Cull_Params = ⟨
+        cluster_count: cluster_count,
+        instance_count: 2,
+        error_threshold_px: 2,
+        screen_width: W,
+        screen_height: H,
+        cot_half_fov: 1.732,
+    ⟩
+    raster_p: Virtual_Geometry.Raster_Params = ⟨screen_width: W, screen_height: H, max_clusters: max_vis⟩
+    shade_p: Virtual_Geometry.Shade_Params = ⟨
+        light_dir_intensity: ⟨0.4, 0.85, 0.35, 3⟩,
+        light_color_ambient: ⟨1, 0.96, 0.9, 0.08⟩,
+        albedo_roughness: ⟨0.75, 0.55, 0.35, 0.35⟩,
+        screen_width: W,
+        screen_height: H,
+        metallic: 0.05,
+    ⟩
+
+    instances_bytes := 2 * #size_of(Scene_GPU.Gpu_Instance)
+    clusters_bytes := dag.clusters.count * #size_of(Virtual_Geometry.Gpu_Cluster)
+    vertices_bytes := dag.vertices.count * #size_of(Virtual_Geometry.Gpu_Vertex)
+    indices_bytes := dag.indices.count * 4
+    visible_bytes := i64'max_vis * #size_of(Virtual_Geometry.Visible_Cluster)
+    with pipes := Virtual_Geometry.create_pipelines(dev), b_inst := Render_Graph.create_buffer(dev, instances_bytes), b_cl := Render_Graph.create_buffer(dev, clusters_bytes), b_vtx := Render_Graph.create_buffer(dev, vertices_bytes), b_idx := Render_Graph.create_buffer(dev, indices_bytes), b_vis := Render_Graph.create_buffer(dev, visible_bytes), b_stats := Render_Graph.create_buffer(dev, #size_of(Virtual_Geometry.Cull_Stats)), b_vis64 := Render_Graph.create_buffer(dev, PX_COUNT * 8), t_vlo := Render_Graph.create_texture(dev, ⟨width: W, height: H, format: .R32U⟩), t_vhi := Render_Graph.create_texture(dev, ⟨width: W, height: H, format: .R32U⟩), t_dep := Render_Graph.create_texture(dev, ⟨width: W, height: H, format: .R32F⟩), t_col := Render_Graph.create_texture(dev, ⟨width: W, height: H, format: .RGBA16F⟩) {
+        *zero_stats: [1] Virtual_Geometry.Cull_Stats
+        *zero_vis64: [PX_COUNT] u64 in scratch
+        if Render_Graph.write_values(dev, b_inst, 0, insts) is os_error
+            fail: failed = "writing the instances failed"
+
+        if Render_Graph.write_values(dev, b_cl, 0, dag.clusters) is os_error
+            fail: failed = "writing the clusters failed"
+
+        if Render_Graph.write_values(dev, b_vtx, 0, dag.vertices) is os_error
+            fail: failed = "writing the vertices failed"
+
+        if Render_Graph.write_values(dev, b_idx, 0, dag.indices) is os_error
+            fail: failed = "writing the indexes failed"
+
+        if Render_Graph.write_values(dev, b_stats, 0, zero_stats) is os_error
+            fail: failed = "clearing the stats failed"
+
+        if Render_Graph.write_values(dev, b_vis64, 0, zero_vis64) is os_error
+            fail: failed = "clearing the visibility buffer failed"
+
+        *g: Render_Graph.Graph
+        `scratch {
+            hi := g.import_buffer(⟨name: "inst", bytes: instances_bytes⟩)
+            hcl := g.import_buffer(⟨name: "cl", bytes: clusters_bytes⟩)
+            hvtx := g.import_buffer(⟨name: "vtx", bytes: vertices_bytes⟩)
+            hidx := g.import_buffer(⟨name: "idx", bytes: indices_bytes⟩)
+            hvis := g.import_buffer(⟨name: "visible", bytes: visible_bytes⟩)
+            hst := g.import_buffer(⟨name: "stats", bytes: #size_of(Virtual_Geometry.Cull_Stats)⟩)
+            hv64 := g.import_buffer(⟨name: "vis64", bytes: PX_COUNT * 8⟩)
+            hvlo := g.import_texture(⟨name: "vis_lo", width: W, height: H, format: .R32U⟩)
+            hvhi := g.import_texture(⟨name: "vis_hi", width: W, height: H, format: .R32U⟩)
+            hdep := g.import_texture(⟨name: "depth", width: W, height: H, format: .R32F⟩)
+            hcol := g.import_texture(⟨name: "color", width: W, height: H, format: .RGBA16F⟩)
+            _ := Virtual_Geometry.add_cull_pass(g, pipes, view_u, cull_p, hi, hcl, ⟨⟩, hvis, hst)
+            _ := Virtual_Geometry.add_raster_pass(g, pipes, view_u, raster_p, hi, hcl, hvtx, hidx, hvis, hst, hv64)
+            _ := Virtual_Geometry.add_resolve_shade_pass(g, pipes, view_u, shade_p, hi, hcl, hvtx, hidx, hvis, hv64, hvlo, hvhi, hdep, hcol, W, H)
+            if compiled := g.compile() is cycle
+                fail: failed = "the graph has a cycle"
+
+            eb := Render_Graph.Execution_Bindings⟨
+                buffers: ⟦⟨hi, b_inst⟩, ⟨hcl, b_cl⟩, ⟨hvtx, b_vtx⟩, ⟨hidx, b_idx⟩, ⟨hvis, b_vis⟩, ⟨hst, b_stats⟩, ⟨hv64, b_vis64⟩⟧,
+                textures: ⟦⟨hvlo, t_vlo⟩, ⟨hvhi, t_vhi⟩, ⟨hdep, t_dep⟩, ⟨hcol, t_col⟩⟧,
+            ⟩
+            if _ := Render_Graph.submit(dev, compiled, eb) is unbound or os_error
+                fail: failed = "running the passes failed"
+        }
+
+        *got_stats: [1] Virtual_Geometry.Cull_Stats
+        *got_vlo: [PX_COUNT] u32 in scratch
+        *got_vhi: [PX_COUNT] u32 in scratch
+        if Render_Graph.read_values(dev, b_stats, 0, got_stats) is os_error
+            fail: failed = "reading the stats failed"
+
+        if Render_Graph.read_texture(dev, t_vlo, [] *u8''got_vlo) is os_error
+            fail: failed = "reading vis_lo failed"
+
+        if Render_Graph.read_texture(dev, t_vhi, [] *u8''got_vhi) is os_error
+            fail: failed = "reading vis_hi failed"
+
+        *covered := 0
+        for hi_id: got_vhi {
+            if hi_id != Scene_GPU.VIS_EMPTY then covered += 1
+        }
+
+        center := (H / 2) * W + W / 2
+        sample := Scene_GPU.unpack_vis(got_vlo[center], got_vhi[center])
+        drawn := got_stats[0].small_cluster_count + got_stats[0].big_cluster_count
+        echo("Vulkan 1.3 Nanite passes: «drawn» clusters drawn («got_stats[0].big_cluster_count» big), «covered» of «PX_COUNT» pixels covered, the centre «sample»")
+        if drawn == 0 or covered <= 1000 or !sample.valid or sample.instance_id != 1
+            fail: failed = "the passes drew the wrong thing: the nearer instance (1) should cover the centre"
+    }
+    else if compile_error {
+        fail: failed = "a pipeline's shader didn't compile"
+    }
+    else if os_error {
+        fail: failed = "making the pipelines or the resources failed"
+    }
+}
+
+main :: () [failed: string] {
+    start := Time.instant()
+    verts, indices := Virtual_Geometry.make_grid_mesh(48, 48, size: 6, height_amp: 0.35)
+    if dag := Virtual_Geometry.cluster_dag(verts, indices, max_tris_per_cluster: 64) is bad_mesh
+        fail: failed = "the grid's triangle «bad_mesh» is bad"
+
+    built := Time.since(start)
+    check := Virtual_Geometry.verify_dag_invariants(dag)
+    if !check.passed() then fail: failed = "the DAG's invariants failed: «check»"
+
+    if page := Virtual_Geometry.encode_page(dag, 0) is absent {
+        fail: failed = "the DAG has no group 0"
+    }
+    else if too_big {
+        fail: failed = "group 0's «too_big» vertices are too many for a page"
+    }
+
+    echo("Nanite DAG built in «built»: «dag.source_triangle_count» triangles in «dag.clusters.count» clusters over «dag.mip_count» levels, «dag.groups.count» groups (page 0: «page.bytes.count» bytes)")
+    with *dev := Render_Graph.create_device() {
+        if !dev.has_int64 or !dev.has_int64_atomics {
+            echo("This GPU has no 64-bit atomics: the raster's passes are skipped.")
+        }
+        else if draw(dev, dag) is failed {
+            fail: failed
+        }
+    }
+    else if unsupported {
+        echo("No Vulkan device: the GPU's passes are skipped.")
+    }
+    else if os_error {
+        fail: failed = "making the Vulkan device failed"
+    }
+}

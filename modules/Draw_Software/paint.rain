@@ -1,0 +1,626 @@
+// Painting a canvas's pixels: a colour over each pixel by what a shape
+// covers of it (Raster's coverage), a rectangle exactly, a glyph's mask, and
+// an image's premultiplied pixels, each cut to the clip.
+
+V2 :: #alias Math.Vector2(f32)
+
+// The colour's premultiplied channels and its opacity, from 0 to 255.
+Paint :: struct #swizzles {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+paint_of :: (color: RGBA -> Paint) {
+    c := Math.clamp(color, 0, 1)
+    return ⟨c.rgb * (c.a * 255), c.a⟩
+}
+
+// The paint over a pixel (0x00RRGGBB), covering coverage of it.
+blend :: (pixel: u32, paint: Paint, coverage: f32 -> u32) {
+    k := paint.a * coverage
+    keep := 1 - k
+    r := paint.r * coverage + f32'((pixel >> 16) & 0xFF) * keep
+    g := paint.g * coverage + f32'((pixel >> 8) & 0xFF) * keep
+    b := paint.b * coverage + f32'(pixel & 0xFF) * keep
+
+    return (u32'(r + 0.5) << 16) | (u32'(g + 0.5) << 8) | u32'(b + 0.5)
+}
+
+blending_covers_by_alpha :: () #test {
+    white := paint_of(RGBA⟨1, 1, 1, 0.5⟩)
+    assert(blend(0x000000, white, 1) == 0x808080)
+    assert(blend(0x123456, white, 0) == 0x123456)
+    assert(blend(0x000000, paint_of(RGBA⟨1, 0, 0, 1⟩), 1) == 0xFF0000)
+}
+
+// A paint over pixels it covers whole, in integers: each channel the
+// paint's (premultiplied, by 256, and never more than 255 of its opacity's
+// 256ths, so no channel carries into the next) and the pixel's kept part (of
+// 256), with red and blue in one multiply and green in another.
+Over :: struct {
+    rb: u32 // the paint's red (bits 16 up) and blue, by 256, with each's rounding
+    g: u32 // ...its green, by 256, at bits 8 up, with its rounding
+    keep: u32 // the pixel's part, of 256
+}
+
+over_of :: (paint: Paint -> Over) {
+    opacity := u32'(paint.a * 256 + 0.5)
+    most := 255 * opacity
+    r := Math.min(u32'(paint.r * 256 + 0.5), most)
+    g := Math.min(u32'(paint.g * 256 + 0.5), most)
+    b := Math.min(u32'(paint.b * 256 + 0.5), most)
+
+    return ⟨(r << 16) + b + 0x80_0080, (g << 8) + 0x8000, 256 - opacity⟩
+}
+
+over :: (pixel: u32, o: Over -> u32) {
+    rb := ((pixel & 0xFF_00FF) * o.keep + o.rb) >> 8
+    g := ((pixel & 0xFF00) * o.keep + o.g) >> 8
+
+    return (rb & 0xFF_00FF) | (g & 0xFF00)
+}
+
+over_blends_as_blend :: () #test {
+    // Within one of blend's, every channel, at opacities from none to all.
+    for alpha: [] f32⟦0, 0.1, 0.35, 0.5, 0.8, 0.999, 1⟧ {
+        paint := paint_of(RGBA⟨0.9, 0.2, 1, alpha⟩)
+        o := over_of(paint)
+        for pixel: [] u32⟦0x000000, 0xFFFFFF, 0x123456, 0xFF00FF, 0x00FF00⟧ {
+            got := over(pixel, o)
+            want := blend(pixel, paint, 1)
+            for shift: [] u32⟦0, 8, 16⟧ {
+                a := i64'((got >> shift) & 0xFF)
+                b := i64'((want >> shift) & 0xFF)
+                assert(a - b <= 1 and b - a <= 1, "alpha «alpha» over «pixel»: «got», not «want»")
+            }
+        }
+    }
+
+    assert(over(0xFFFFFF, over_of(paint_of(RGBA⟨1, 1, 1, 1⟩))) == 0xFFFFFF, "no channel carries into the next")
+}
+
+// The cells' coverage, painted onto the canvas.
+fill_cells :: (canvas: *Canvas, cells: Raster.Cells, color: RGBA, even_odd: bool) {
+    if cells.size[0] <= 0 or cells.size[1] <= 0
+        return
+
+    paint := paint_of(color)
+
+    // (A colour that shows nothing still gives the cells back as 0.)
+    shows := paint.a > 0
+    pixels := view_from(canvas.pixels, i64'canvas.size[0] * i64'canvas.size[1])
+    stride := i64'cells.size[0] + 2
+    w := i64'cells.size[0]
+
+    // A pixel covered whole (most of a shape) is blended in integers (over),
+    // or, opaque, the colour itself.
+    opaque := paint.a >= 1
+    solid := (u32'(paint.r + 0.5) << 16) | (u32'(paint.g + 0.5) << 8) | u32'(paint.b + 0.5)
+    whole := over_of(paint)
+    keep := whole.keep
+    paint_rb := whole.rb
+    paint_g := whole.g
+    for y: 0 < i64'cells.size[1] {
+        // Only the row's range (outside it the sum is 0), each cell read
+        // given back as 0, so the buffer is all 0 for the next shape.
+        from := i64'cells.low[y]
+        last := i64'cells.high[y]
+        if last < from then continue
+
+        *sum: f32 = 0
+        line := (i64'cells.at[1] + y) * i64'canvas.size[0] + i64'cells.at[0]
+        for x: from <= last {
+            sum += cells.cells[y * stride + x]
+            cells.cells[y * stride + x] = 0
+            if x >= w or !shows
+                continue x
+
+            c := Raster.coverage_of(sum, even_odd)
+            if c >= 0.999 {
+                if opaque {
+                    pixels[line + x] = solid
+                }
+                else {
+                    d := pixels[line + x] // (over's, written out)
+                    rb := ((d & 0xFF_00FF) * keep + paint_rb) >> 8
+                    g := ((d & 0xFF00) * keep + paint_g) >> 8
+                    pixels[line + x] = (rb & 0xFF_00FF) | (g & 0xFF00)
+                }
+            }
+            else if c > 0.001 {
+                pixels[line + x] = blend(pixels[line + x], paint, c)
+            }
+        }
+    }
+}
+
+// The cells shapes are painted from, kept all 0 between them (`fill_cells`
+// gives back what it reads), as big as the largest area painted so far.
+cell_buffer: [] *f32
+
+// A polygon's points (in canvas pixels) filled, cut to the clip.
+fill_points :: (canvas: *Canvas, points: [] V2, color: RGBA, even_odd: bool) {
+    if points.count < 3 then return
+
+    *low := points[0]
+    *high := points[0]
+    for p: points {
+        low = ⟨Math.min(low.x, p.x), Math.min(low.y, p.y)⟩
+        high = ⟨Math.max(high.x, p.x), Math.max(high.y, p.y)⟩
+    }
+
+    // The cells: the buffer's, made bigger first if this area is more.
+    clip_at := canvas.native.clip_at
+    clip_size := canvas.native.clip_size
+    width := i64'Math.min(Raster.to_pixel(Math.ceil(high.x)), clip_at[0] + clip_size[0]) - i64'Math.max(Raster.to_pixel(Math.floor(low.x)), clip_at[0])
+    height := i64'Math.min(Raster.to_pixel(Math.ceil(high.y)), clip_at[1] + clip_size[1]) - i64'Math.max(Raster.to_pixel(Math.floor(low.y)), clip_at[1])
+    if width > 0 and height > 0 and (width + 2) * height > cell_buffer.count {
+        `global {
+            *more: [(width + 2) * height] f32 in #arena
+            cell_buffer = more
+        }
+    }
+
+    with scratch.rewind() {
+        `scratch {
+            *cells := Raster.cells_in(cell_buffer, clip_at, clip_size, low, high)
+            for p, i: points {
+                cells.add_line(p, points[(i + 1) % points.count])
+            }
+
+            canvas.fill_cells(cells, color, even_odd)
+        }
+    }
+}
+
+// A rectangle's pixels, each by what it covers (its edges' columns and
+// rows partly), cut to the clip.
+fill_box :: (canvas: *Canvas, at: V2, size: V2, color: RGBA) {
+    paint := paint_of(color)
+    if paint.a <= 0 or size.x <= 0 or size.y <= 0
+        return
+
+    clip_at := canvas.native.clip_at
+    clip_end := Wide.i32x2⟨clip_at[0] + canvas.native.clip_size[0], clip_at[1] + canvas.native.clip_size[1]⟩
+    left := i64'Math.max(Raster.to_pixel(Math.floor(at.x)), clip_at[0])
+    top := i64'Math.max(Raster.to_pixel(Math.floor(at.y)), clip_at[1])
+    right := i64'Math.min(Raster.to_pixel(Math.ceil(at.x + size.x)), clip_end[0])
+    bottom := i64'Math.min(Raster.to_pixel(Math.ceil(at.y + size.y)), clip_end[1])
+    if right <= left or bottom <= top
+        return
+
+    pixels := view_from(canvas.pixels, i64'canvas.size[0] * i64'canvas.size[1])
+    width := i64'canvas.size[0]
+
+    // Each column's coverage once. A row covered whole from top to bottom
+    // (most of a rectangle) is its partly covered columns at each edge, then
+    // the columns between, covered whole: by an opaque colour the colour
+    // itself, written without a blend, or else blended in integers (over).
+    with scratch.rewind() {
+        *columns: [right - left] f32 in scratch
+        for x: left < right { columns[x - left] = Raster.span_coverage(x, at.x, at.x + size.x) }
+        opaque := paint.a >= 1
+        solid := (u32'(paint.r + 0.5) << 16) | (u32'(paint.g + 0.5) << 8) | u32'(paint.b + 0.5)
+        whole := over_of(paint)
+        keep := whole.keep
+        paint_rb := whole.rb
+        paint_g := whole.g
+        inner_left := Math.min(Math.max(i64'Raster.to_pixel(Math.ceil(at.x)), left), right)
+        inner_right := Math.min(Math.max(i64'Raster.to_pixel(Math.floor(at.x + size.x)), inner_left), right)
+        for y: top < bottom {
+            cy := Raster.span_coverage(y, at.y, at.y + size.y)
+            row := y * width
+            if cy < 1 {
+                for x: left < right {
+                    c := cy * columns[x - left]
+                    if c > 0.001 then pixels[row + x] = blend(pixels[row + x], paint, c)
+                }
+
+                continue
+            }
+
+            for x: left < inner_left {
+                c := columns[x - left]
+                if c > 0.001 then pixels[row + x] = blend(pixels[row + x], paint, c)
+            }
+
+            // (The row's inside as a slice, its bounds checked once, and over's
+            // arithmetic written out, so it's one loop LLVM can make vector
+            // instructions of: a call or an index checked each time can't be.)
+            inside := pixels[row + inner_left:row + inner_right]
+            if opaque {
+                for *p: inside { p = solid }
+            }
+            else {
+                for *p: inside {
+                    rb := ((p & 0xFF_00FF) * keep + paint_rb) >> 8
+                    g := ((p & 0xFF00) * keep + paint_g) >> 8
+                    p = (rb & 0xFF_00FF) | (g & 0xFF00)
+                }
+            }
+
+            for x: inner_right < right {
+                c := columns[x - left]
+                if c > 0.001 then pixels[row + x] = blend(pixels[row + x], paint, c)
+            }
+        }
+    }
+}
+
+// The mask painted at a pen position (whole pixels), cut to the clip.
+fill_mask :: (canvas: *Canvas, mask: Raster.Mask, pen: Wide.i32x2, color: RGBA) {
+    paint := paint_of(color)
+    if paint.a <= 0 or mask.coverage.count == 0
+        return
+
+    clip_at := canvas.native.clip_at
+    clip_end := Wide.i32x2⟨clip_at[0] + canvas.native.clip_size[0], clip_at[1] + canvas.native.clip_size[1]⟩
+    origin := Wide.i32x2⟨pen[0] + mask.at[0], pen[1] + mask.at[1]⟩
+    left := Math.max(origin[0], clip_at[0])
+    top := Math.max(origin[1], clip_at[1])
+    right := Math.min(origin[0] + mask.size[0], clip_end[0])
+    bottom := Math.min(origin[1] + mask.size[1], clip_end[1])
+    if right <= left or bottom <= top
+        return
+
+    pixels := view_from(canvas.pixels, i64'canvas.size[0] * i64'canvas.size[1])
+    width := i64'canvas.size[0]
+    for y: i64'top < i64'bottom {
+        row := (y - i64'origin[1]) * i64'mask.size[0] - i64'origin[0]
+        for x: i64'left < i64'right {
+            c := mask.coverage[row + x]
+            if c != 0 then pixels[y * width + x] = blend(pixels[y * width + x], paint, f32'c / 255)
+        }
+    }
+}
+
+// The mask painted upright as it is but turned about a pen position (turn:
+// the cosine and sine of the angle, clockwise as the canvas is seen),
+// sampled bilinearly at each pixel's middle (nothing past its edges), cut to
+// the clip: turned text drawn from its upright glyphs, as the GPU renderers'
+// add_turned draws it, so a quarter turn from a whole pixel is the mask's
+// pixels exactly.
+fill_mask_turned :: (canvas: *Canvas, mask: Raster.Mask, pen: V2, turn: V2, color: RGBA) {
+    paint := paint_of(color)
+    if paint.a <= 0 or mask.coverage.count == 0
+        return
+
+    clip_at := canvas.native.clip_at
+    clip_end := Wide.i32x2⟨clip_at[0] + canvas.native.clip_size[0], clip_at[1] + canvas.native.clip_size[1]⟩
+
+    // (the pixels the turned mask, and a pixel round it, can reach)
+    from := V2⟨f32'mask.at[0] - 1, f32'mask.at[1] - 1⟩
+    to := V2⟨f32'(mask.at[0] + mask.size[0] + 1), f32'(mask.at[1] + mask.size[1] + 1)⟩
+    *low := V2⟨1e30, 1e30⟩
+    *high := V2⟨-1e30, -1e30⟩
+    for l: [4] V2⟦from, ⟨to.x, from.y⟩, to, ⟨from.x, to.y⟩⟧ {
+        p := pen + V2⟨l.x * turn.x - l.y * turn.y, l.x * turn.y + l.y * turn.x⟩
+        low = Math.min(low, p)
+        high = Math.max(high, p)
+    }
+
+    left := Math.max(Raster.to_pixel(Math.floor(low.x)), clip_at[0])
+    top := Math.max(Raster.to_pixel(Math.floor(low.y)), clip_at[1])
+    right := Math.min(Raster.to_pixel(Math.ceil(high.x)), clip_end[0])
+    bottom := Math.min(Raster.to_pixel(Math.ceil(high.y)), clip_end[1])
+    if right <= left or bottom <= top
+        return
+
+    pixels := view_from(canvas.pixels, i64'canvas.size[0] * i64'canvas.size[1])
+    width := i64'canvas.size[0]
+    w := i64'mask.size[0]
+    h := i64'mask.size[1]
+    middle := V2⟨f32'mask.at[0] + 0.5, f32'mask.at[1] + 0.5⟩
+    for y: i64'top < i64'bottom {
+        for x: i64'left < i64'right {
+            // (the pixel's middle in the mask's own frame, then in its texels)
+            // (turn's length the scale: the inverse turn over its square)
+            d := V2⟨f32'x + 0.5, f32'y + 0.5⟩ - pen
+            u := V2⟨d.x * turn.x + d.y * turn.y, d.y * turn.x - d.x * turn.y⟩ / Math.dot(turn, turn) - middle
+            x0 := i64'Math.floor(u.x)
+            y0 := i64'Math.floor(u.y)
+            fx := u.x - f32'x0
+            fy := u.y - f32'y0
+            *corners: [4] f32
+            for k: 0 < 4 {
+                cx := x0 + k % 2
+                cy := y0 + k / 2
+                if cx >= 0 and cy >= 0 and cx < w and cy < h then corners[k] = f32'mask.coverage[cy * w + cx]
+            }
+
+            c := Math.mix(Math.mix(corners[0], corners[1], fx), Math.mix(corners[2], corners[3], fx), fy) / 255
+            if c > 0 then pixels[y * width + x] = blend(pixels[y * width + x], paint, c)
+        }
+    }
+}
+
+// A premultiplied pixel over a canvas's: each channel the pixel's and the part
+// of the canvas's that it lets through, 255 less its alpha of 255 (rounded
+// down), and never more than 255. In integers, red and blue together: x / 255
+// is (x + 1 + x / 256) / 256 for what a byte by a byte can be.
+over_pixel :: (under: u32, p: u32 -> u32) #pure {
+    keep := 255 - (p >> 24)
+    rb := (under & 0xFF_00FF) * keep
+    g := ((under >> 8) & 0xFF) * keep
+    rb_kept := ((rb + 0x1_0001 + ((rb >> 8) & 0xFF_00FF)) >> 8) & 0xFF_00FF
+    g_kept := (g + 1 + (g >> 8)) >> 8
+    rb_sum := (p & 0xFF_00FF) + rb_kept
+    g_sum := ((p >> 8) & 0xFF) + g_kept
+
+    // (a channel past 255, its ninth bit, is 255)
+    rb_past := (rb_sum >> 8) & 0x1_0001
+    g_past := g_sum >> 8
+
+    return ((rb_sum | (rb_past * 255)) & 0xFF_00FF) | (((g_sum | (g_past * 255)) & 0xFF) << 8)
+}
+
+over_pixel_is_the_sum :: () #test {
+    for p: [] u32⟦0x8040_2010, 0x0100_0100, 0xFF12_3456, 0xFE01_FE80, 0x40FF_FFFF⟧ {
+        for under: 0 < 256 {
+            d := u32'under << 16 | u32'(255 - under) << 8 | u32'under
+            got := over_pixel(d, p)
+            for shift: [] u32⟦0, 8, 16⟧ {
+                want := ((p >> shift) & 0xFF) + ((d >> shift) & 0xFF) * (255 - (p >> 24)) / 255
+                assert((got >> shift) & 0xFF == Math.min(want, 255), "«p, ⟨base: 16⟩» over «d, ⟨base: 16⟩»")
+            }
+        }
+    }
+}
+
+// The places from `from` to `to` (past the last) of a row where what starts as
+// `start` at place 0 and goes up by `step` a place is inside low to high (and a
+// place or two more): what a turned image can reach of a row.
+reach_of :: (from: i64, to: i64, start: f32, step: f32, low: f32, high: f32 -> first: i64, end: i64) #pure {
+    first = from
+    end = to
+    if Math.abs(step) < 0.00001
+        return
+
+    a := (low - start) / step
+    b := (high - start) / step
+    nearest := Math.clamp(Math.min(a, b), -1e9, 1e9)
+    farthest := Math.clamp(Math.max(a, b), -1e9, 1e9)
+    first = Math.max(from, i64'nearest - 2)
+    end = Math.min(to, i64'farthest + 3)
+}
+
+// Premultiplied pixels (size[0] a row) over the canvas, drawn at a size
+// (to), their top-left at at, turned about its middle (turn: the cosine and
+// sine of the angle, clockwise as the canvas is seen), sampled bilinearly
+// at each pixel's middle (nothing past their edges), cut to the clip: an
+// image turned, as the GPU renderers' turned `draw_image` draws one.
+// (tint: each channel's multiplier, alpha first as the pixels are, its
+// colour premultiplied: draw_image_tinted's; 1s draw them as they are)
+blend_pixels_turned :: (canvas: *Canvas, source: [] u32, size: Wide.i32x2, at: V2, to: V2, turn: V2, tint: [4] f32 = ⟦1, 1, 1, 1⟧) {
+    if size[0] <= 0 or size[1] <= 0 or to.x <= 0 or to.y <= 0
+        return
+
+    clip_at := canvas.native.clip_at
+    clip_end := Wide.i32x2⟨clip_at[0] + canvas.native.clip_size[0], clip_at[1] + canvas.native.clip_size[1]⟩
+    middle := at + to / 2
+    *low := V2⟨1e30, 1e30⟩
+    *high := V2⟨-1e30, -1e30⟩
+    for l: [4] V2⟦⟨-1, -1⟩, ⟨1, -1⟩, ⟨1, 1⟩, ⟨-1, 1⟩⟧ {
+        h := l * (to / 2 + V2⟨1, 1⟩)
+        p := middle + V2⟨h.x * turn.x - h.y * turn.y, h.x * turn.y + h.y * turn.x⟩
+        low = Math.min(low, p)
+        high = Math.max(high, p)
+    }
+
+    left := Math.max(Raster.to_pixel(Math.floor(low.x)), clip_at[0])
+    top := Math.max(Raster.to_pixel(Math.floor(low.y)), clip_at[1])
+    right := Math.min(Raster.to_pixel(Math.ceil(high.x)), clip_end[0])
+    bottom := Math.min(Raster.to_pixel(Math.ceil(high.y)), clip_end[1])
+    if right <= left or bottom <= top
+        return
+
+    pixels := view_from(canvas.pixels, i64'canvas.size[0] * i64'canvas.size[1])
+    width := i64'canvas.size[0]
+    w := i64'size[0]
+    h := i64'size[1]
+
+    // (unturned, at its own size and on whole pixels, as an icon or a sprite
+    // made its size is: each texel is a pixel, tinted and blended, with no
+    // filtering)
+    whole := at.x == Math.round(at.x) and at.y == Math.round(at.y)
+    if turn.x == 1 and turn.y == 0 and to.x == f32'size[0] and to.y == f32'size[1] and whole {
+        blend_pixels_tinted(canvas, source, size, Wide.i32x2⟨Raster.to_pixel(at.x), Raster.to_pixel(at.y)⟩, tint)
+        return
+    }
+
+    scale_x := f32'size[0] / to.x
+    scale_y := f32'size[1] / to.y
+    half_x := to.x / 2
+    half_y := to.y / 2
+    tints := Wide.f32x4⟨tint[0], tint[1], tint[2], tint[3]⟩
+    tinted := tints != ⟨1, 1, 1, 1⟩
+    for y: i64'top < i64'bottom {
+        // The row's pixels the image can reach: its texels' places, in a
+        // straight line along the row, inside it across and down.
+        dy := f32'y + 0.5 - middle.y
+        dy_across := dy * turn.y
+        dy_down := dy * turn.x
+        start := 0.5 - middle.x
+        across_first, across_end := reach_of(i64'left, i64'right, (start * turn.x + dy_across + half_x) * scale_x - 0.5, turn.x * scale_x, -1, f32'w)
+        first, end := reach_of(across_first, across_end, (dy_down - start * turn.y + half_y) * scale_y - 0.5, -turn.y * scale_y, -1, f32'h)
+        line := y * width
+        for x: first < end {
+            // (the pixel's middle in the image's own frame, then in its texels)
+            dx := f32'x + 0.5 - middle.x
+            u := (dx * turn.x + dy_across + half_x) * scale_x - 0.5
+            v := (dy_down - dx * turn.y + half_y) * scale_y - 0.5
+            x0 := #inline whole_below(u)
+            y0 := #inline whole_below(v)
+            if x0 < -1 or y0 < -1 or x0 >= w or y0 >= h
+                continue x
+
+            fx := u - f32'x0
+            fy := v - f32'y0
+
+            // (each channel, premultiplied, its four texels mixed)
+            *mixed: Wide.f32x4
+            at_texel := y0 * w + x0
+            if y0 >= 0 {
+                if x0 >= 0 then mixed = #inline Image_Files.channels_of(source[at_texel]) * ((1 - fx) * (1 - fy))
+                if x0 + 1 < w then mixed = mixed + #inline Image_Files.channels_of(source[at_texel + 1]) * (fx * (1 - fy))
+            }
+
+            if y0 + 1 < h {
+                if x0 >= 0 then mixed = mixed + #inline Image_Files.channels_of(source[at_texel + w]) * ((1 - fx) * fy)
+                if x0 + 1 < w then mixed = mixed + #inline Image_Files.channels_of(source[at_texel + w + 1]) * (fx * fy)
+            }
+
+            if tinted then mixed = mixed * tints
+            a := mixed[0]
+            if a <= 0 then continue x
+
+            under := #inline Image_Files.channels_of(pixels[line + x])
+            pixels[line + x] = #inline Image_Files.pixel_of(mixed + under * (1 - a / 255) + SOLID) & 0xFF_FFFF
+        }
+    }
+}
+
+// What makes a pixel's alpha more than any: the canvas's, which has none.
+SOLID :: Wide.f32x4⟨255, 0, 0, 0⟩
+
+// The whole number x is or is just past (a floor, with no call).
+whole_below :: (x: f32 -> i64) #pure {
+    whole := i64'x
+
+    return if f32'whole > x then whole - 1 else whole
+}
+
+// Premultiplied pixels (size[0] a row) over the canvas, their top-left at
+// at, cut to the clip, each channel multiplied by `tint` (alpha first, its
+// colour premultiplied: blend_pixels_turned's).
+blend_pixels_tinted :: (canvas: *Canvas, source: [] u32, size: Wide.i32x2, at: Wide.i32x2, tint: [4] f32) {
+    if tint[0] == 1 and tint[1] == 1 and tint[2] == 1 and tint[3] == 1 {
+        canvas.blend_pixels(source, size, at)
+        return
+    }
+
+    clip_at := canvas.native.clip_at
+    clip_end := Wide.i32x2⟨clip_at[0] + canvas.native.clip_size[0], clip_at[1] + canvas.native.clip_size[1]⟩
+    left := Math.max(at[0], clip_at[0])
+    top := Math.max(at[1], clip_at[1])
+    right := Math.min(at[0] + size[0], clip_end[0])
+    bottom := Math.min(at[1] + size[1], clip_end[1])
+    if right <= left or bottom <= top
+        return
+
+    // (the tint in 256ths, each a multiplier of a byte)
+    *by: [4] u32
+    for c: 0 < 4 { by[c] = u32'Math.clamp(Math.round(tint[c] * 256), 0.0, 256.0) }
+
+    pixels := view_from(canvas.pixels, i64'canvas.size[0] * i64'canvas.size[1])
+    width := i64'canvas.size[0]
+    by_a := by[0]
+    by_r := by[1]
+    by_g := by[2]
+    by_b := by[3]
+    columns := i64'right - i64'left
+    for y: i64'top < i64'bottom {
+        row := (y - i64'at[1]) * i64'size[0] + i64'left - i64'at[0]
+        texels := source[row:row + columns]
+        line := y * width + i64'left
+        for *d, x: pixels[line:line + columns] {
+            p := texels[x]
+            a := ((p >> 24) * by_a) >> 8
+            if a == 0 then continue d
+
+            r := (((p >> 16) & 0xFF) * by_r) >> 8
+            g := (((p >> 8) & 0xFF) * by_g) >> 8
+            b := ((p & 0xFF) * by_b) >> 8
+            d = #inline over_pixel(d, (a << 24) | (r << 16) | (g << 8) | b)
+        }
+    }
+}
+
+// Premultiplied pixels (size[0] a row) over the canvas, their top-left at
+// at, cut to the clip.
+blend_pixels :: (canvas: *Canvas, source: [] u32, size: Wide.i32x2, at: Wide.i32x2) {
+    clip_at := canvas.native.clip_at
+    clip_end := Wide.i32x2⟨clip_at[0] + canvas.native.clip_size[0], clip_at[1] + canvas.native.clip_size[1]⟩
+    left := Math.max(at[0], clip_at[0])
+    top := Math.max(at[1], clip_at[1])
+    right := Math.min(at[0] + size[0], clip_end[0])
+    bottom := Math.min(at[1] + size[1], clip_end[1])
+    if right <= left or bottom <= top
+        return
+
+    pixels := view_from(canvas.pixels, i64'canvas.size[0] * i64'canvas.size[1])
+    width := i64'canvas.size[0]
+    columns := i64'right - i64'left
+    for y: i64'top < i64'bottom {
+        row := (y - i64'at[1]) * i64'size[0] + i64'left - i64'at[0]
+        line := y * width + i64'left
+        blend_row(pixels[line:line + columns], source[row:row + columns])
+    }
+}
+
+// A row of premultiplied pixels over as many of a canvas's, each as
+// `over_pixel` does it (one wholly clear leaves its pixel as it is), 16 at a
+// time.
+blend_row :: (out: [] *u32, texels: [] u32) {
+    *x: i64 = 0
+    while x + 16 <= texels.count {
+        p := #inline Wide.load(texels, Wide.u32x16, x)
+        at := x
+        x += 16
+        keep := ~p >> 24
+        if !Wide.any(keep) {
+            #inline Wide.store(out, at, p & 0xFF_FFFF)
+            continue
+        }
+
+        if !Wide.any(p) then continue
+
+        under := #inline Wide.load(out, Wide.u32x16, at)
+        rb := (under & 0xFF_00FF) * keep
+        g := ((under >> 8) & 0xFF) * keep
+        rb_sum := (p & 0xFF_00FF) + (((rb + 0x1_0001 + ((rb >> 8) & 0xFF_00FF)) >> 8) & 0xFF_00FF)
+        g_sum := ((p >> 8) & 0xFF) + ((g + 1 + (g >> 8)) >> 8)
+
+        // (what isn't premultiplied, a channel past 255 or a clear pixel with
+        // a colour, a pixel at a time)
+        clear_colours := Wide.equal(keep, ALL_KEPT) & p
+        if Wide.any(((rb_sum | g_sum) & 0x100_0100) | clear_colours) {
+            blend_each(out[at:x], texels[at:x])
+            continue
+        }
+
+        #inline Wide.store(out, at, rb_sum | (g_sum << 8))
+    }
+
+    blend_each(out[x:], texels[x:])
+}
+
+ALL_KEPT :: Wide.u32x16⟦255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255⟧
+
+blend_each :: (out: [] *u32, texels: [] u32) {
+    for *d, x: out {
+        p := texels[x]
+        if p >= 0xFF00_0000 then d = p & 0xFF_FFFF else if p >= 0x0100_0000 then d = #inline over_pixel(d, p)
+    }
+}
+
+rows_blend_as_their_pixels :: () #test {
+    // 16 at a time and one at a time: mixed, opaque, clear, and what isn't
+    // premultiplied.
+    kinds := [] u32⟦0x8040_2010, 0xFF12_3456, 0x0000_0000, 0x0012_3456, 0x40FF_FFFF, 0xFE01_FE80⟧
+    for pick: 0 < 8 {
+        *texels: [53] u32
+        *row: [53] u32
+        for *p, i: texels {
+            p = kinds[if pick < 6 then pick else (i * i + pick) % 6]
+            row[i] = u32'(i * 0x04_0B17) & 0xFF_FFFF
+        }
+
+        *each := row
+        blend_row(row, texels)
+        blend_each(each, texels)
+        assert(row == each, "kind «pick»")
+    }
+}

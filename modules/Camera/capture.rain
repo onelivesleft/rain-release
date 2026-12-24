@@ -1,0 +1,219 @@
+// A capture's main-thread side, the same on each system: its slot, the
+// channels its thread sends frames and reports on, and open, close, frame and
+// wait_frame. Each system's file gives capture_loop (the capture's thread:
+// it opens the camera, says how that went, then sends frames until it's told
+// to stop or the camera's lost).
+
+// A capture's slot: what the main thread keeps of it.
+Slot :: struct {
+    used: bool
+    worker: Thread
+    pixels: [] *u32 // the newest frame's copy, what frame() gives, in its arena
+}
+
+slots: [MAX_CAPTURES] Slot
+
+// Each slot's newest frame's memory, given back as its capture's closed.
+pictures: [MAX_CAPTURES] Arena
+
+// Each slot's count of captures opened in it: a Capture is its slot's while
+// its generation is the slot's (so a copy of one closed already, as a with's
+// is when its block closes it again, touches nothing).
+generations: [MAX_CAPTURES] i64
+
+// Whether the capture is open and its slot still its own.
+is_current :: (capture: Capture -> bool) {
+    return capture.open and capture.slot >= 0 and capture.slot < MAX_CAPTURES and slots[capture.slot].used and generations[capture.slot] == capture.generation
+}
+
+// A frame, from a capture's thread, its pixels in the arena it's sent with.
+Frame_Message :: struct {
+    size: Wide.i32x2
+    pixels: [] u32
+    at: Time.Instant
+    number: i64
+}
+
+// What a capture's thread says besides frames: that it opened (and in what
+// mode), or why not, and that its camera was lost or failed. (Android's says
+// it's opened while it asks the user for the permission, so its DENIED, or
+// another reason it didn't, may come after that: frame()'s.)
+Report_Kind :: enum u8 {
+    OPENED
+    ABSENT
+    IN_USE
+    DENIED
+    FAILED
+    LOST
+}
+
+Report :: struct {
+    kind: Report_Kind
+    code: i64
+    mode: Mode
+}
+
+frames: [MAX_CAPTURES] Channel(Frame_Message) = ⟦⟨max_count: 2⟩, ⟨max_count: 2⟩, ⟨max_count: 2⟩, ⟨max_count: 2⟩⟧
+reports: [MAX_CAPTURES] Channel(Report) = ⟦⟨max_count: 4⟩, ⟨max_count: 4⟩, ⟨max_count: 4⟩, ⟨max_count: 4⟩⟧
+stops: [MAX_CAPTURES] Channel(bool) = ⟦⟨max_count: 4⟩, ⟨max_count: 4⟩, ⟨max_count: 4⟩, ⟨max_count: 4⟩⟧
+
+// Room for a frame a capture's thread is about to send: of those waiting, the
+// oldest is let go of if there's none, so the newest is always there (however
+// seldom the program looks). The thread alone sends there, so what it makes
+// is still there for it.
+make_room :: (slot: i64) {
+    if frames[slot].tail - frames[slot].head >= frames[slot].max_count {
+        if _, _ := frames[slot].receive() is { case empty: _ }
+    }
+}
+
+// What a capture's thread is given: its slot, its device's id (plain data:
+// a thread is given no pointers into the caller's memory), and the mode
+// asked for.
+MAX_ID :: 1024
+
+Request :: struct {
+    slot: i64
+    id: String.Array_String(MAX_ID)
+    want: Mode
+}
+
+say :: (slot: i64, kind: Report_Kind, code: i64 = 0, mode: Mode = ⟨⟩) {
+    reports[slot].send_waiting(Report⟨kind, code, mode⟩)
+}
+
+open :: (device: Device, want: Mode = ⟨⟩ -> capture: Capture) [absent, in_use, denied, os_error: Camera_Error] {
+    capture = ⟨⟩
+    *slot: i64 = -1
+    for *s, k: slots { if slot < 0 and !s.used then slot = k }
+    if slot < 0 then fail: in_use
+    if device.id.count > MAX_ID then fail: absent
+
+    // (what a capture before left)
+    loop {
+        if _, _ := frames[slot].receive() is empty
+            break
+    }
+
+    loop {
+        if _, _ := reports[slot].receive() is empty
+            break
+    }
+
+    loop {
+        if _, _ := stops[slot].receive() is empty
+            break
+    }
+
+    *request := Request⟨slot: slot, want: want⟩
+    request.id.set(device.id)
+    slots[slot].worker = thread(capture_loop(request))
+    slots[slot].used = true
+    *report: Report
+    if _, said := reports[slot].wait(15_000) { report = said } else if timed_out { report = ⟨kind: .FAILED, code: -1⟩ }
+    if report.kind != .OPENED {
+        stops[slot].send_waiting(true)
+        slots[slot].worker.join()
+        slots[slot].used = false
+        if report.kind is {
+            case .ABSENT, .LOST: fail: absent
+            case .IN_USE: fail: in_use
+            case .DENIED: fail: denied
+            case .FAILED: fail: os_error = Camera_Error'report.code
+            case .OPENED: unreachable
+        }
+    }
+
+    count := Math.max(i64'report.mode.size[0] * i64'report.mode.size[1], 1)
+    pictures[slot].reset()
+    *pixels: [count] u32 in pictures[slot]
+    slots[slot].pixels = pixels
+
+    generations[slot] += 1
+    capture = ⟨device: device, mode: report.mode, slot: slot, generation: generations[slot], open: true⟩
+}
+
+close :: (capture: *Capture) {
+    if !is_current(capture) {
+        capture.open = false
+        return
+    }
+
+    slot := capture.slot
+    stops[slot].send_waiting(true)
+    slots[slot].worker.join()
+    loop {
+        if _, _ := frames[slot].receive() is empty
+            break
+    }
+
+    pictures[slot].reset()
+    slots[slot] = ⟨⟩
+    capture.open = false
+}
+
+// A frame message's pixels copied into the slot's own (what frame() gives),
+// or false if they don't fit there.
+keep_frame :: (slot: i64, message: Frame_Message, newest: *Frame -> bool) {
+    count := i64'message.size[0] * i64'message.size[1]
+    if count > slots[slot].pixels.count then return false
+
+    kept := slots[slot].pixels[:count]
+    for p, k: message.pixels[:count] { kept[k] = p }
+    newest = ⟨message.size, kept, message.at, message.number⟩
+
+    return true
+}
+
+frame :: (capture: *Capture -> Frame) [absent, lost, denied, os_error: Camera_Error] {
+    if !is_current(capture) then fail: lost
+
+    slot := capture.slot
+    *newest: Frame
+    *got := false
+    loop {
+        if job, message := frames[slot].receive() is empty
+            break
+
+        if keep_frame(slot, message, newest) then got = true
+    }
+
+    if got then return newest
+
+    if _, report := reports[slot].receive() is not empty {
+        if report.kind is {
+            case .LOST, .ABSENT: fail: lost
+            case .DENIED: fail: denied
+            case .IN_USE, .FAILED, .OPENED: fail: os_error = Camera_Error'report.code
+        }
+    }
+
+    fail: absent
+}
+
+wait_frame :: (capture: *Capture, milliseconds: i64 -> Frame) [timed_out, lost, denied, os_error: Camera_Error] {
+    if !is_current(capture) then fail: lost
+
+    slot := capture.slot
+    started := Time.instant()
+    loop {
+        if taken := frame(capture) is {
+            case absent: _
+            case lost: fail: lost
+            case denied: fail: denied
+            case os_error: fail: os_error
+        }
+        else {
+            return taken
+        }
+
+        // (a tenth of a second at a time, so a camera lost is heard of)
+        left := milliseconds - i64'Time.since(started).in_milliseconds()
+        if left <= 0 then fail: timed_out
+
+        if job, message := frames[slot].wait(Math.min(left, 100)) is not timed_out {
+            *newest: Frame
+            if keep_frame(slot, message, newest) then return newest
+        }
+    }
+}

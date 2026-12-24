@@ -1,0 +1,584 @@
+// Audio on Linux: a playback stream of the sound server's, in PulseAudio's
+// own protocol over its Unix socket (no libpulse between). PulseAudio serves
+// it, as does PipeWire's pipewire-pulse (most desktops' now) and WSLg. The
+// stream is 32-bit float stereo at the server's rate (or, connecting again,
+// the mixer's, which the server converts), about 20 ms ahead, the server
+// asking for more as it plays it. If the server goes (or the stream's
+// killed), the thread connects again, every half second till it can.
+//
+// The protocol: each packet is a descriptor of five big-endian u32s (its
+// length, its channel, a 64-bit offset and flags), then what it carries. A
+// command, on the control channel, is a tagstruct: values each after a
+// byte naming its kind (a u32, a string, a bool...), its command and tag
+// first. Sound goes on the stream's own channel, its bytes as they are.
+
+start_mixer :: () {
+    server := find_server()
+    mixer_thread = thread(device_thread(server))
+}
+
+// Where the sound server is, found on the program's thread (from its
+// environment) for the device's: the sockets to try, in order, and the
+// cookie that says who's asking, where the server wants one (PulseAudio's
+// own may; PipeWire's and WSLg's don't).
+Server :: struct {
+    paths: [SERVER_PATHS] String.Array_String(108) // (a socket's path's most)
+    path_count: i64
+    cookie: [COOKIE_SIZE] u8
+}
+
+SERVER_PATHS :: 4
+COOKIE_SIZE :: 256
+
+// The sockets: PULSE_SERVER's (its unix: entries), the user's runtime
+// folder's, then WSLg's; and the cookie, PULSE_COOKIE's file or the user's
+// pulse/cookie (zeros where there's none).
+find_server :: (-> server: Server) {
+    with scratch.rewind()
+
+    server = ⟨⟩
+    if listed := `scratch OS_Linux.environment("PULSE_SERVER") is not absent {
+        for entry: listed.split(" ") {
+            *path := entry
+            if path.starts_with("unix:") then path = path[5:]
+            if path.starts_with("/") then add_path(server, path)
+        }
+    }
+
+    *runtime := ""
+    if folder := `scratch OS_Linux.environment("XDG_RUNTIME_DIR") is not absent then runtime = folder
+    if runtime == "" then runtime = `scratch "/run/user/«OS_Linux.user_id()»"
+    add_path(server, `scratch "«runtime»/pulse/native")
+    add_path(server, "/mnt/wslg/PulseServer")
+    *cookie_path := ""
+    `scratch {
+        if named := OS_Linux.environment("PULSE_COOKIE") is not absent then cookie_path = named
+        if cookie_path == "" {
+            if config := OS_Linux.environment("XDG_CONFIG_HOME") is not absent then cookie_path = "«config»/pulse/cookie"
+        }
+
+        if cookie_path == "" {
+            if home := OS_Linux.environment("HOME") is not absent then cookie_path = "«home»/.config/pulse/cookie"
+        }
+    }
+
+    if cookie_path == "" then return
+
+    if cookie := `scratch File.read_file(cookie_path) is {
+        case absent, os_error: _
+    }
+    else {
+        if cookie.count == COOKIE_SIZE {
+            for i: 0 < COOKIE_SIZE { server.cookie[i] = cookie[i] }
+        }
+    }
+}
+
+add_path :: (server: *Server, path: string) {
+    if server.path_count == SERVER_PATHS then return
+
+    if server.paths[server.path_count].try_set(path) is full
+        return
+
+    server.path_count += 1
+}
+
+////////////////////////////////
+// The connection
+
+// The protocol's version this speaks (PulseAudio 13's): the server speaks
+// the lower of its own and this.
+PROTOCOL_VERSION :: 32
+
+// The commands sent, and those the server sends.
+COMMAND_ERROR :: 0
+COMMAND_REPLY :: 2
+COMMAND_CREATE_PLAYBACK_STREAM :: 3
+COMMAND_AUTH :: 8
+COMMAND_SET_CLIENT_NAME :: 9
+COMMAND_GET_SERVER_INFO :: 20
+COMMAND_REQUEST :: 61
+COMMAND_PLAYBACK_STREAM_KILLED :: 64
+
+// The kinds of a tagstruct's values, by the byte before each.
+TAG_STRING : u8 : 0x74 // 't', its bytes, then 0
+TAG_STRING_NULL : u8 : 0x4E // 'N'
+TAG_U32 : u8 : 0x4C // 'L', big-endian
+TAG_U8 : u8 : 0x42 // 'B'
+TAG_SAMPLE_SPEC : u8 : 0x61 // 'a': format, channels, rate
+TAG_ARBITRARY : u8 : 0x78 // 'x': a u32 count, then the bytes
+TAG_TRUE : u8 : 0x31 // '1'
+TAG_FALSE : u8 : 0x30 // '0'
+TAG_CHANNEL_MAP : u8 : 0x6D // 'm': a count, then each channel's position
+TAG_VOLUME : u8 : 0x76 // 'v': a count, then each channel's volume
+TAG_PROPLIST : u8 : 0x50 // 'P': key, count, bytes... then a null string
+
+// The control channel's number, and a value left to the server.
+CONTROL :: 0xFFFF_FFFF
+NOT_GIVEN :: 0xFFFF_FFFF
+
+// A stream's samples: 32-bit floats, little-endian; the left and right
+// front channels' positions; a channel's volume as it is.
+SAMPLE_FLOAT32LE : u8 : 5
+POSITION_FRONT_LEFT : u8 : 1
+POSITION_FRONT_RIGHT : u8 : 2
+VOLUME_NORM :: 0x10000
+
+// What's asked of the stream (ms): played this far ahead, asked for at
+// least this much at a time. The target is above a server's period (PipeWire's
+// quantum, 1024 frames, 21 ms, on most desktops): one below it underruns,
+// and the stream stops till it's full again.
+TARGET_MS :: 40
+REQUEST_MS :: 5
+
+// The longest a reply's waited for (ms), and how long the thread waits for
+// the server between looking at the program's calls.
+REPLY_WAIT :: 2000
+SERVER_WAIT :: 200
+
+DESCRIPTOR_SIZE :: 20
+FRAME_BYTES :: 8 // (a stereo frame of f32s)
+CHUNK_FRAMES :: 1024 // (the most frames mixed and sent in one packet)
+INPUT_MOST :: 65536
+REPLY_MOST :: 4096
+PACKET_MOST :: 4096
+
+// The server's connection: its socket, the stream's channel, the bytes it's
+// asked for and not had, its rate, whether it's been killed; what's been
+// read and not taken; the last reply (its tag, whether it was an error, and
+// what followed its tag); and the samples mixed for it.
+Output :: struct {
+    socket: i64 = -1
+    channel: u32
+    missing: i64
+    rate: i32
+    killed: bool
+    input: [INPUT_MOST] u8
+    input_count: i64
+    replied: bool
+    reply_tag: u32
+    reply_error: bool
+    reply: [REPLY_MOST] u8
+    reply_count: i64
+    samples: [CHUNK_FRAMES * 2] f32
+}
+
+// The mixer's thread: the server's stream opened (or why not, to `start`),
+// then fed as the server asks, the program's calls taken first, till quit.
+device_thread :: (server: Server) {
+    *memory := arena()
+    *mixer: Mixer in memory
+    *out: Output in memory
+    if open_output(out, server, 0) is {
+        case os_error:
+            close_output(out)
+            started.send_waiting(⟨error: os_error⟩)
+
+            return
+        case unsupported:
+            close_output(out)
+            started.send_waiting(⟨unsupported: true⟩)
+
+            return
+    }
+
+    mixer.rate = out.rate
+    started.send_waiting(⟨ok: true, rate: out.rate⟩)
+    *open := true
+
+    // (what the stream wants as it's made, at once: it plays once it has it)
+    if feed(out, mixer) is os_error {
+        close_output(out)
+        open = false
+    }
+
+    loop {
+        // (what it read of the places last time let go of, so the versions
+        // since can be freed)
+        scratch.reset()
+        if open {
+            if read_server(out, SERVER_WAIT) is os_error then open = false
+            if out.killed then open = false
+            if !open then close_output(out)
+        }
+        else {
+            OS_Linux.sleep(REOPEN_WAIT)
+        }
+
+        if take_calls(mixer) then break
+
+        if !open {
+            // (the server gone: connected again, at the mixer's rate)
+            if open_output(out, server, mixer.rate) is { case os_error, unsupported: close_output(out) }
+            if out.socket < 0 then continue
+
+            open = true
+        }
+
+        if feed(out, mixer) is os_error {
+            close_output(out)
+            open = false
+        }
+    }
+
+    close_output(out)
+}
+
+// The server connected to, this program named to it, and a playback stream
+// made: at `rate`, or the server's own for 0. `unsupported` if the server
+// won't make the stream.
+open_output :: (out: *Output, server: Server, rate: i32) [os_error: Audio_Error, unsupported] {
+    close_output(out)
+    *error := Audio_Error.ENOENT
+    for path: server.paths[:server.path_count] {
+        if socket := OS_Linux.connect_unix(path.as_string()) {
+            out.socket = socket
+            break
+        }
+        else if os_error {
+            error = os_error
+        }
+    }
+
+    if out.socket < 0 then fail: os_error = error
+
+    *p: Packet
+    begin_packet(p, COMMAND_AUTH, 0)
+    put_u32(p, PROTOCOL_VERSION)
+    put_arbitrary(p, server.cookie)
+    if out.exchange(p, 0) is { case os_error: fail: os_error; case refused: fail: os_error = .EACCES }
+    begin_packet(p, COMMAND_SET_CLIENT_NAME, 1)
+    put_property(p, "application.name", #program.name)
+    if out.exchange(p, 1) is { case os_error: fail: os_error; case refused: fail: os_error = .EPROTO }
+
+    // (the server's rate: its default sample spec's, after its name,
+    // version, user and host)
+    *stream_rate := rate
+    if stream_rate == 0 {
+        begin_packet(p, COMMAND_GET_SERVER_INFO, 2)
+        if out.exchange(p, 2) is { case os_error: fail: os_error; case refused: fail: os_error = .EPROTO }
+        *info := Reader⟨0, out.reply_count, false⟩
+        for 1 <= 4 { skip_string(out.reply, info) }
+        stream_rate = take_rate(out.reply, info)
+        if info.bad or stream_rate <= 0 then stream_rate = 48000
+    }
+
+    begin_packet(p, COMMAND_CREATE_PLAYBACK_STREAM, 3)
+    put_sample_spec(p, stream_rate)
+    put_channel_map(p)
+    put_u32(p, NOT_GIVEN) // the sink: the default one
+    put_byte(p, TAG_STRING_NULL) // (nor by name)
+    put_u32(p, NOT_GIVEN) // the most it buffers: the server's
+    put_bool(p, false) // started at once, not corked
+    per_ms := f64'stream_rate * FRAME_BYTES / 1000
+    put_u32(p, u32'(per_ms * TARGET_MS) / FRAME_BYTES * FRAME_BYTES) // how much is played ahead
+    put_u32(p, NOT_GIVEN) // how much before it starts: the server's
+    put_u32(p, u32'(per_ms * REQUEST_MS) / FRAME_BYTES * FRAME_BYTES) // the least it asks for
+    put_u32(p, 0) // in no sync group
+    put_volume(p)
+
+    // (no_remap, no_remix, fix_format, fix_rate, fix_channels, dont_move,
+    // variable_rate, start_muted)
+    for 1 <= 8 { put_bool(p, false) }
+    put_bool(p, false) // adjust_latency: the target the stream's own buffer
+    put_property(p, "media.name", "Audio")
+
+    // (volume_set, early_requests, muted_set, dont_inhibit_auto_suspend,
+    // fail_on_suspend, relative_volume, passthrough)
+    for 1 <= 7 { put_bool(p, false) }
+    put_u8(p, 0) // formats: none, so the sample spec's
+    if out.exchange(p, 3) is { case os_error: fail: os_error; case refused: fail: unsupported }
+
+    // (its channel, its sink input, and the bytes it wants now)
+    *made := Reader⟨0, out.reply_count, false⟩
+    out.channel = take_u32(out.reply, made)
+    _ := take_u32(out.reply, made)
+    out.missing = i64'take_u32(out.reply, made)
+    if made.bad then fail: os_error = .EPROTO
+
+    out.rate = stream_rate
+}
+
+// The connection closed, and what's kept of it let go.
+close_output :: (out: *Output) {
+    if out.socket >= 0 then OS_Linux.close(out.socket)
+    out.socket = -1
+    out.channel = 0
+    out.missing = 0
+    out.killed = false
+    out.input_count = 0
+    out.replied = false
+}
+
+// A command sent, and its reply waited for (up to REPLY_WAIT): what follows
+// its tag is in `out.reply`. An error reply fails with refused, its code.
+exchange :: (out: *Output, p: *Packet, tag: u32) [os_error: Audio_Error, refused: u32] {
+    finish_packet(p, CONTROL)
+    if OS_Linux.send_all(out.socket, p.bytes[:p.count]) is os_error
+        fail: os_error
+
+    out.replied = false
+    deadline := OS_Linux.clock_milliseconds() + REPLY_WAIT
+    loop {
+        if out.replied and out.reply_tag == tag {
+            if out.reply_error {
+                *r := Reader⟨0, out.reply_count, false⟩
+                fail: refused = take_u32(out.reply, r)
+            }
+
+            return
+        }
+
+        remaining := deadline - OS_Linux.clock_milliseconds()
+        if remaining <= 0 then fail: os_error = .ETIMEDOUT
+
+        if read_server(out, remaining) is os_error
+            fail: os_error
+    }
+}
+
+// What the server's sent, waited for up to `milliseconds`, read and taken.
+read_server :: (out: *Output, milliseconds: i64) [os_error: Audio_Error] {
+    if ready := OS_Linux.wait_readable(out.socket, milliseconds) is os_error
+        fail: os_error
+
+    if !ready then return
+
+    if out.input_count == INPUT_MOST then fail: os_error = .EPROTO
+
+    if n := OS_Linux.read(out.socket, out.input[out.input_count:]) is os_error
+        fail: os_error
+
+    if n == 0 then fail: os_error = .EPIPE
+
+    out.input_count += n
+
+    if take_packets(out) is os_error
+        fail: os_error
+}
+
+// Each whole packet read, taken (the control channel's: the stream's own
+// carry nothing to this end), the rest kept for the next read.
+take_packets :: (out: *Output) [os_error: Audio_Error] {
+    *at: i64 = 0
+    while out.input_count - at >= DESCRIPTOR_SIZE {
+        length := i64'Bytes.load_u32_be(out.input, at)
+        if length > INPUT_MOST - DESCRIPTOR_SIZE
+            fail: os_error = .EPROTO
+
+        if out.input_count - at < DESCRIPTOR_SIZE + length
+            break
+
+        if Bytes.load_u32_be(out.input, at + 4) == CONTROL then control(out, at + DESCRIPTOR_SIZE, at + DESCRIPTOR_SIZE + length)
+        at += DESCRIPTOR_SIZE + length
+    }
+
+    for i: 0 < out.input_count - at { out.input[i] = out.input[at + i] }
+    out.input_count -= at
+}
+
+// A command the server sent: a reply (or an error) kept for `exchange`; a
+// request for more of the stream added to what's missing; the stream
+// killed, noted; anything else (it's started, it underran) let go.
+control :: (out: *Output, from: i64, to: i64) {
+    *r := Reader⟨from, to, false⟩
+    command := take_u32(out.input, r)
+    tag := take_u32(out.input, r)
+    if r.bad then return
+
+    if command is {
+        case COMMAND_REPLY, COMMAND_ERROR:
+            out.replied = true
+            out.reply_tag = tag
+            out.reply_error = command == COMMAND_ERROR
+            out.reply_count = Math.min(to - r.at, REPLY_MOST)
+            for i: 0 < out.reply_count { out.reply[i] = out.input[r.at + i] }
+        case COMMAND_REQUEST:
+            asked_of := take_u32(out.input, r)
+            bytes := take_u32(out.input, r)
+            if !r.bad and asked_of == out.channel then out.missing += i64'bytes
+        case COMMAND_PLAYBACK_STREAM_KILLED:
+            killed := take_u32(out.input, r)
+            if !r.bad and killed == out.channel then out.killed = true
+        case: _
+    }
+}
+
+// As much as the server's asked for, mixed and sent on the stream's
+// channel, a chunk at a time.
+feed :: (out: *Output, mixer: *Mixer) [os_error: Audio_Error] {
+    while out.missing >= FRAME_BYTES {
+        frames := Math.min(out.missing / FRAME_BYTES, CHUNK_FRAMES)
+        mix(mixer, out.samples[:frames * 2])
+        *descriptor: [DESCRIPTOR_SIZE] u8
+        Bytes.store_u32_be(descriptor, 0, u32'(frames * FRAME_BYTES))
+        Bytes.store_u32_be(descriptor, 4, out.channel)
+        if OS_Linux.send_all(out.socket, descriptor) is os_error
+            fail: os_error
+
+        if OS_Linux.send_all(out.socket, view_from(^u8'^out.samples[0], frames * FRAME_BYTES)) is os_error
+            fail: os_error
+
+        out.missing -= frames * FRAME_BYTES
+    }
+}
+
+////////////////////////////////
+// Packets
+
+// A command being written: its descriptor's room, then its tagstruct.
+Packet :: struct {
+    bytes: [PACKET_MOST] u8
+    count: i64
+}
+
+begin_packet :: (p: *Packet, command: u32, tag: u32) {
+    p.count = DESCRIPTOR_SIZE
+    put_u32(p, command)
+    put_u32(p, tag)
+}
+
+// Its descriptor written: its length, its channel, no offset, no flags.
+finish_packet :: (p: *Packet, channel: u32) {
+    for *b: p.bytes[:DESCRIPTOR_SIZE] { b = 0 }
+    Bytes.store_u32_be(p.bytes, 0, u32'(p.count - DESCRIPTOR_SIZE))
+    Bytes.store_u32_be(p.bytes, 4, channel)
+}
+
+put_byte :: (p: *Packet, b: u8) {
+    assert(p.count < PACKET_MOST, "a command past PACKET_MOST bytes")
+    if p.count == PACKET_MOST then return
+
+    p.bytes[p.count] = b
+    p.count += 1
+}
+
+put_word :: (p: *Packet, value: u32) {
+    for i: 0 < 4 { put_byte(p, u8'((value >> u32'(24 - 8 * i)) & 0xFF)) }
+}
+
+put_u32 :: (p: *Packet, value: u32) {
+    put_byte(p, TAG_U32)
+    put_word(p, value)
+}
+
+put_u8 :: (p: *Packet, value: u8) {
+    put_byte(p, TAG_U8)
+    put_byte(p, value)
+}
+
+put_bool :: (p: *Packet, value: bool) {
+    tag := if value then TAG_TRUE else TAG_FALSE
+    put_byte(p, tag)
+}
+
+put_text :: (p: *Packet, text: string) {
+    put_byte(p, TAG_STRING)
+    for i: 0 < text.count { put_byte(p, text[i]) }
+    put_byte(p, 0)
+}
+
+put_arbitrary :: (p: *Packet, bytes: [] u8) {
+    put_byte(p, TAG_ARBITRARY)
+    put_word(p, u32'bytes.count)
+    for b: bytes { put_byte(p, b) }
+}
+
+// A property list of one text property (its value with its 0, as the
+// protocol keeps text).
+put_property :: (p: *Packet, key: string, value: string) {
+    put_byte(p, TAG_PROPLIST)
+    put_text(p, key)
+    put_u32(p, u32'(value.count + 1))
+    put_byte(p, TAG_ARBITRARY)
+    put_word(p, u32'(value.count + 1))
+    for i: 0 < value.count { put_byte(p, value[i]) }
+    put_byte(p, 0)
+    put_byte(p, TAG_STRING_NULL)
+}
+
+put_sample_spec :: (p: *Packet, rate: i32) {
+    put_byte(p, TAG_SAMPLE_SPEC)
+    put_byte(p, SAMPLE_FLOAT32LE)
+    put_byte(p, 2)
+    put_word(p, u32'rate)
+}
+
+put_channel_map :: (p: *Packet) {
+    put_byte(p, TAG_CHANNEL_MAP)
+    put_byte(p, 2)
+    put_byte(p, POSITION_FRONT_LEFT)
+    put_byte(p, POSITION_FRONT_RIGHT)
+}
+
+put_volume :: (p: *Packet) {
+    put_byte(p, TAG_VOLUME)
+    put_byte(p, 2)
+    put_word(p, VOLUME_NORM)
+    put_word(p, VOLUME_NORM)
+}
+
+// Where a reply's being read, between `at` and `end`; `bad` once a value
+// wasn't what was wanted (and every value after it 0).
+Reader :: struct {
+    at: i64
+    end: i64
+    bad: bool
+}
+
+take_tag :: (bytes: [] u8, r: *Reader, tag: u8 -> bool) {
+    if r.bad or r.at >= r.end or bytes[r.at] != tag {
+        r.bad = true
+        return false
+    }
+
+    r.at += 1
+
+    return true
+}
+
+take_u32 :: (bytes: [] u8, r: *Reader -> u32) {
+    if !take_tag(bytes, r, TAG_U32) then return 0
+
+    if r.end - r.at < 4 {
+        r.bad = true
+        return 0
+    }
+
+    value := Bytes.load_u32_be(bytes, r.at)
+    r.at += 4
+
+    return value
+}
+
+skip_string :: (bytes: [] u8, r: *Reader) {
+    if !r.bad and r.at < r.end and bytes[r.at] == TAG_STRING_NULL {
+        r.at += 1
+        return
+    }
+
+    if !take_tag(bytes, r, TAG_STRING) then return
+
+    while r.at < r.end and bytes[r.at] != 0 { r.at += 1 }
+    if r.at >= r.end {
+        r.bad = true
+        return
+    }
+
+    r.at += 1
+}
+
+// A sample spec's rate (after its format and channels).
+take_rate :: (bytes: [] u8, r: *Reader -> i32) {
+    if !take_tag(bytes, r, TAG_SAMPLE_SPEC) then return 0
+
+    if r.end - r.at < 6 {
+        r.bad = true
+        return 0
+    }
+
+    rate := Bytes.load_u32_be(bytes, r.at + 2)
+    r.at += 6
+
+    return i32'Math.min(rate, 1_000_000)
+}

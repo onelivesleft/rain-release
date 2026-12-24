@@ -1,0 +1,190 @@
+// Compute_D3D11: Compute's backend through Direct3D 11, a kernel's code its
+// HLSL (Name(.HLSL_5_0)), compiled by Direct3D's compiler as the kernel's
+// made, on Windows. A device is the GPU's, or WARP's (Windows' software
+// rasteriser) where the GPU can't make one. Its buffers are structured
+// buffers of words, each with a view a kernel reads it by (a t register) and
+// one it writes it by (a u register); Direct3D runs the work in order, each
+// dispatch seeing what those before it wrote, and a read waits for it,
+// copying the words through a staging buffer the CPU maps.
+//
+// The declarations in its module block are the interface.
+
+
+Compute_D3D11 :: module implements Compute_Backend.Backend {
+    #import Compute_Backend
+    #import D3D11
+    #import OS_Windows
+    #import Shader
+
+    Code :: #alias Shader.Code
+    Compute_Error :: #alias OS_Windows.HRESULT
+
+    Device :: struct {
+        graphics: D3D11.Graphics
+        staging: D3D11.Buffer // made the first time something's read
+    }
+
+    Buffer :: struct {
+        count: i64
+        buffer: D3D11.Buffer
+        view: D3D11.Shader_Resource_View
+        access: D3D11.Unordered_Access_View
+    }
+
+    Kernel :: struct {
+        shader: D3D11.Compute_Shader
+        slots: [Shader.MAX_BINDINGS] i32
+        written: [Shader.MAX_BINDINGS] bool
+        binding_count: i64
+    }
+
+    create_device :: (-> device: Device) [unsupported, os_error: Compute_Error]
+    destroy :: (device: *Device)
+    create_buffer :: (device: *Device, count: i64 -> buffer: Buffer) [os_error: Compute_Error]
+    destroy :: (device: *Device, buffer: *Buffer)
+    write :: (device: *Device, buffer: Buffer, at: i64, bytes: [] u8)
+    read :: (device: *Device, buffer: Buffer, at: i64, bytes: [] *u8) [os_error: Compute_Error]
+    create_kernel :: (device: *Device, code: Code -> kernel: Kernel) [compile_error: string, os_error: Compute_Error]
+    destroy :: (device: *Device, kernel: *Kernel)
+    dispatch :: (device: *Device, kernel: Kernel, buffers: [] Buffer, groups: [3] i32)
+}
+
+
+// The staging buffer's bytes (a bigger read is read in parts).
+STAGING :: 16 * 1024 * 1024
+
+create_device :: (-> device: Device) [unsupported, os_error: Compute_Error] {
+    device = ⟨⟩
+    if graphics := D3D11.create_device() is com_error
+        fail: os_error = com_error
+
+    device.graphics = graphics
+
+    return
+
+    unreachable unsupported
+}
+
+destroy :: (device: *Device) {
+    if device.staging != null then device.staging.release()
+    if device.graphics.device != null then device.graphics.destroy()
+    device = ⟨⟩
+}
+
+// (its words zero, as the other backends' are)
+create_buffer :: (device: *Device, count: i64 -> buffer: Buffer) [os_error: Compute_Error] {
+    buffer = ⟨count: count⟩
+    words := u32'larger(count, 1)
+    desc := D3D11.Buffer_Desc⟨byte_width: words * 4, usage: .DEFAULT, bind_flags: .SHADER_RESOURCE | .UNORDERED_ACCESS, misc_flags: .BUFFER_STRUCTURED, structure_byte_stride: 4⟩
+    if made := device.graphics.device.create_buffer(desc, null) is com_error
+        fail: os_error = com_error
+
+    buffer.buffer = made
+    *view_desc := D3D11.Shader_Resource_View_Desc⟨format: .UNKNOWN, view_dimension: .BUFFER⟩
+    view_desc.buffer = ⟨first_element: 0, num_elements: words⟩
+    if view := device.graphics.device.create_shader_resource_view(made.as_resource(), ^view_desc) is com_error {
+        destroy(device, buffer)
+        fail: os_error = com_error
+    }
+
+    buffer.view = view
+    *access_desc := D3D11.Unordered_Access_View_Desc⟨format: .UNKNOWN, view_dimension: .BUFFER⟩
+    access_desc.buffer = ⟨first_element: 0, num_elements: words⟩
+    if access := device.graphics.device.create_unordered_access_view(made.as_resource(), ^access_desc) is com_error {
+        destroy(device, buffer)
+        fail: os_error = com_error
+    }
+
+    buffer.access = access
+    device.graphics.context.clear_unordered_access_view_uint(access, ⟦0, 0, 0, 0⟧)
+}
+
+larger :: (a: i64, b: i64 -> i64) {
+    return if a > b then a else b
+}
+
+destroy :: (device: *Device, buffer: *Buffer) {
+    if buffer.access != null then buffer.access.release()
+    if buffer.view != null then buffer.view.release()
+    if buffer.buffer != null then buffer.buffer.release()
+    buffer = ⟨⟩
+}
+
+write :: (device: *Device, buffer: Buffer, at: i64, bytes: [] u8) {
+    assert(at >= 0 and bytes.count % 4 == 0 and at + bytes.count / 4 <= buffer.count, "a write's bytes are whole words, inside the buffer")
+    if bytes.count == 0 then return
+
+    box := D3D11.Box⟨left: u32'(at * 4), top: 0, front: 0, right: u32'(at * 4 + bytes.count), bottom: 1, back: 1⟩
+    device.graphics.context.update_subresource(buffer.buffer.as_resource(), 0, ^box, ^void'bytes.data, 0, 0)
+}
+
+read :: (device: *Device, buffer: Buffer, at: i64, bytes: [] *u8) [os_error: Compute_Error] {
+    assert(at >= 0 and bytes.count % 4 == 0 and at + bytes.count / 4 <= buffer.count, "a read's bytes are whole words, inside the buffer")
+    context := device.graphics.context
+    if device.staging == null {
+        desc := D3D11.Buffer_Desc⟨byte_width: STAGING, usage: .STAGING, cpu_access_flags: .READ⟩
+        if made := device.graphics.device.create_buffer(desc, null) is com_error
+            fail: os_error = com_error
+
+        device.staging = made
+    }
+
+    *done: i64 = 0
+    while done < bytes.count {
+        size := if bytes.count - done < STAGING then bytes.count - done else STAGING
+        box := D3D11.Box⟨left: u32'(at * 4 + done), top: 0, front: 0, right: u32'(at * 4 + done + size), bottom: 1, back: 1⟩
+        context.copy_subresource_region(device.staging.as_resource(), 0, 0, 0, 0, buffer.buffer.as_resource(), 0, ^box)
+        if mapped := context.map(device.staging.as_resource(), 0, .READ, D3D11.Map_Flag'0) is com_error
+            fail: os_error = com_error
+
+        from := view_from(^u8'mapped.data, size)
+        for b, i: from { bytes[done + i] = b }
+        context.unmap(device.staging.as_resource(), 0)
+        done += size
+    }
+}
+
+create_kernel :: (device: *Device, code: Code -> kernel: Kernel) [compile_error: string, os_error: Compute_Error] {
+    Compute_Backend.check_bindings(code.bindings[:code.binding_count])
+    kernel = ⟨binding_count: code.binding_count⟩
+    for b, i: code.bindings[:code.binding_count] {
+        kernel.slots[i] = b.slot
+        kernel.written[i] = b.written
+    }
+
+    if shader := device.graphics.device.create_compute(code) is compile_error
+        fail: compile_error
+    else if com_error
+        fail: os_error = com_error
+
+    kernel.shader = shader
+}
+
+destroy :: (device: *Device, kernel: *Kernel) {
+    if kernel.shader != null then kernel.shader.release()
+    kernel = ⟨⟩
+}
+
+// (each buffer bound at its binding's register, by the view of its kind,
+// and let go of after, so the next dispatch can bind it the other way)
+dispatch :: (device: *Device, kernel: Kernel, buffers: [] Buffer, groups: [3] i32) {
+    assert(buffers.count == kernel.binding_count, "a dispatch gives a buffer for each of its kernel's bindings")
+    context := device.graphics.context
+    context.cs_set_shader(kernel.shader, ⟨⟩)
+    for b, i: buffers {
+        if kernel.written[i]
+            context.cs_set_unordered_access_views(u32'kernel.slots[i], ⟦b.access⟧, ⟦0⟧)
+        else
+            context.cs_set_shader_resources(u32'kernel.slots[i], ⟦b.view⟧)
+    }
+
+    context.dispatch(u32'groups[0], u32'groups[1], u32'groups[2])
+    *no_access: [1] D3D11.Unordered_Access_View
+    *no_view: [1] D3D11.Shader_Resource_View
+    for i: 0 < buffers.count {
+        if kernel.written[i]
+            context.cs_set_unordered_access_views(u32'kernel.slots[i], no_access, ⟦0⟧)
+        else
+            context.cs_set_shader_resources(u32'kernel.slots[i], no_view)
+    }
+}

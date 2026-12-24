@@ -1,0 +1,959 @@
+// SSH's transport (RFC 4253): versions, packets, the key exchange and its
+// keys, and logging in (RFC 4252). One algorithm of each kind (Ssh.rain
+// says which).
+
+CLIENT_VERSION :: "SSH-2.0-rain"
+
+// The messages' numbers (RFC 4250 section 4.1).
+DISCONNECT : u8 : 1
+IGNORE : u8 : 2
+UNIMPLEMENTED : u8 : 3
+DEBUG : u8 : 4
+SERVICE_REQUEST : u8 : 5
+SERVICE_ACCEPT : u8 : 6
+EXT_INFO : u8 : 7
+KEXINIT : u8 : 20
+NEWKEYS : u8 : 21
+KEX_ECDH_INIT : u8 : 30
+KEX_ECDH_REPLY : u8 : 31
+USERAUTH_REQUEST : u8 : 50
+USERAUTH_FAILURE : u8 : 51
+USERAUTH_SUCCESS : u8 : 52
+USERAUTH_BANNER : u8 : 53
+USERAUTH_PASSWD_CHANGEREQ : u8 : 60
+GLOBAL_REQUEST : u8 : 80
+REQUEST_FAILURE : u8 : 82
+
+// What this client offers, in each name list of its KEXINIT, the ciphers
+// in the order it prefers them. (The MAC is AES-256-CTR's alone: AES-GCM
+// authenticates the packets itself, and no MAC is used with it.)
+KEX_ALGORITHMS :: "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com"
+HOST_KEY_ALGORITHMS :: "ssh-ed25519"
+GCM :: "aes256-gcm@openssh.com"
+CTR :: "aes256-ctr"
+CIPHERS :: "aes256-gcm@openssh.com,aes256-ctr"
+MACS :: "hmac-sha2-256-etm@openssh.com"
+
+// The MAC's length, and AES-256-CTR's iv's.
+MAC_SIZE :: 32
+CTR_IV_SIZE :: 16
+COMPRESSION :: "none"
+STRICT_SERVER :: "kex-strict-s-v00@openssh.com"
+
+// The longest packet taken: OpenSSH's own limit.
+MAX_PACKET :: 256 * 1024
+
+// How far a session's input_start goes before what's after it is moved back to
+// the start, so the input doesn't grow without end.
+COMPACT_AT :: 1024 * 1024
+
+// How a session logs in: by its user's key, or by a password.
+Credentials :: struct {
+    by_key: bool
+    key: Key
+    password: string
+}
+
+// What the first key exchange checks the server's key against: the
+// known_hosts file's text, for the host and port.
+Host_Check :: struct {
+    first: bool
+    text: string
+    host: string
+    port: u16
+}
+
+// - Connecting
+
+connect :: (host: string, port: u16, user: string, key: Key, known_hosts := "" -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error] {
+    session = ⟨sftp: -1⟩
+    if made := open_session(host, port, user, ⟨by_key: true, key: key⟩, known_hosts) is absent { fail: absent }
+    else if unknown_host { fail: unknown_host }
+    else if changed_host { fail: changed_host }
+    else if denied { fail: denied }
+    else if unsupported { fail: unsupported }
+    else if protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    session = made
+}
+
+connect :: #with (host: string, port: u16, user: string, key: Key, known_hosts := "" -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error] {
+    if made := open_session(host, port, user, ⟨by_key: true, key: key⟩, known_hosts) is absent { fail: absent }
+    else if unknown_host { fail: unknown_host }
+    else if changed_host { fail: changed_host }
+    else if denied { fail: denied }
+    else if unsupported { fail: unsupported }
+    else if protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    session = made
+
+    defer close(session)
+}
+
+connect :: (host: string, port: u16, user: string, password: string, known_hosts := "" -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error] {
+    session = ⟨sftp: -1⟩
+    if made := open_session(host, port, user, ⟨password: password⟩, known_hosts) is absent { fail: absent }
+    else if unknown_host { fail: unknown_host }
+    else if changed_host { fail: changed_host }
+    else if denied { fail: denied }
+    else if unsupported { fail: unsupported }
+    else if protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    session = made
+}
+
+connect :: #with (host: string, port: u16, user: string, password: string, known_hosts := "" -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error] {
+    if made := open_session(host, port, user, ⟨password: password⟩, known_hosts) is absent { fail: absent }
+    else if unknown_host { fail: unknown_host }
+    else if changed_host { fail: changed_host }
+    else if denied { fail: denied }
+    else if unsupported { fail: unsupported }
+    else if protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    session = made
+
+    defer close(session)
+}
+
+// A session as it begins, before it's connected: its arrays first grown in its
+// own arena, so they're that arena's as later calls grow them.
+begin_session :: (session: *Session) {
+    session = ⟨sftp: -1⟩
+    session.memory = arena()
+    `session.memory {
+        session.input.add(0)
+        session.server_version.add(0)
+        for *channel: session.channels {
+            channel.inbox.add(0)
+            channel.errors.add(0)
+        }
+    }
+
+    session.input.clear()
+    session.server_version.clear()
+    for *channel: session.channels {
+        channel.inbox.clear()
+        channel.errors.clear()
+    }
+}
+
+// Connected, the keys exchanged and the server's checked, and logged in.
+open_session :: (host: string, port: u16, user: string, credentials: Credentials, known_hosts: string -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error] {
+    session = ⟨⟩
+    begin_session(session)
+    *check: Host_Check = ⟨first: true, host: host, port: port⟩
+    with scratch.rewind() {
+        *path := known_hosts
+        if path == "" {
+            if found := `scratch default_known_hosts() is not absent then path = found
+        }
+
+        if path != "" {
+            if text := `scratch File.read_file(path) is not absent or os_error then check.text = text
+        }
+
+        // (its memory, and its connection once it has one, let go of if it
+        // comes to nothing)
+        *made := false
+        defer { if !made then close(session) }
+        if connection := Network.connect(host, port, TIMEOUT) is absent {
+            fail: absent
+        }
+        else if unsupported {
+            fail: unsupported
+        }
+        else if os_error {
+            fail: os_error
+        }
+
+        session.connection = connection
+        session.open = true
+        if session.exchange_versions() is {
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+
+        if session.exchange_keys(check, ⟨⟩) is {
+            case unknown_host: fail: unknown_host
+            case changed_host: fail: changed_host
+            case unsupported: fail: unsupported
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+
+        if session.log_in(user, credentials) is {
+            case denied: fail: denied
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+
+        made = true
+    }
+}
+
+close :: (session: *Session) {
+    with scratch.rewind()
+
+    // (its arrays let go with its arena, whether or not it got as far as
+    // connecting)
+    defer {
+        session.input = ⟨⟩
+        session.input_start = 0
+        session.server_version = ⟨⟩
+        for *channel: session.channels {
+            channel.inbox = ⟨⟩
+            channel.inbox_start = 0
+            channel.errors = ⟨⟩
+        }
+
+        // (released, not only emptied: moved here, where its block's end is
+        // its own)
+        *memory := session.memory
+        session.memory = ⟨⟩
+        memory.reset()
+    }
+
+    if !session.open then return
+
+    for i: 0 < session.channels.count {
+        if session.channels[i].open and !session.channels[i].close_sent {
+            if session.send_channel_close(i) is { case os_error: _ }
+        }
+
+        session.channels[i].open = false
+    }
+
+    // (DISCONNECT, by application: 11)
+    *message: [..] u8
+    `scratch {
+        message.put_byte(DISCONNECT)
+        message.put_u32(11)
+        message.put_string("")
+        message.put_string("")
+    }
+
+    if session.send_message(message) is { case os_error: _ }
+    Network.close(session.connection)
+    session.open = false
+    session.sftp = -1
+}
+
+// - Versions
+
+exchange_versions :: (session: *Session) [protocol_error: Reason, os_error: System_Error] {
+    if Network.send(session.connection, [] u8'(CLIENT_VERSION + "\r\n")) is os_error
+        fail: os_error
+
+    // Lines before the version line are the server's to show; there may be
+    // a few.
+    for 1 <= 1000 {
+        with scratch.rewind()
+
+        *line := ""
+        if taken := `scratch session.take_line() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        line = taken
+        if !String.starts_with(line, "SSH-") then continue
+
+        if !String.starts_with(line, "SSH-2.0-") and !String.starts_with(line, "SSH-1.99-")
+            fail: protocol_error = reason(`scratch "the server speaks another version of SSH: «line»")
+
+        `session.memory session.server_version.append([] u8'line)
+
+        return
+    }
+
+    fail: protocol_error = reason("the server sent no version line")
+}
+
+// The next line of what's received, without its line break (CR LF, or LF
+// alone), in the current arena.
+take_line :: (session: *Session -> line: string) [protocol_error: Reason, os_error: System_Error] {
+    line = ""
+    loop {
+        rest := session.input[session.input_start:]
+        for c, i: rest {
+            if c == "\n" {
+                *end := i
+                if end > 0 and rest[end - 1] == "\r" then end -= 1
+                line = String.copy(string'rest[:end])
+                session.input_start += i + 1
+
+                return
+            }
+        }
+
+        if rest.count > 8192 then fail: protocol_error = reason("the server sent a line of more than 8 KB before its version")
+
+        if session.fill(rest.count + 1) is {
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+    }
+}
+
+// - Packets
+
+// Received bytes added to the input until at least `needed` are there after
+// its start.
+fill :: (session: *Session, needed: i64) [protocol_error: Reason, os_error: System_Error] {
+    while session.input.count - session.input_start < needed {
+        if session.input_start == session.input.count {
+            session.input.clear()
+            session.input_start = 0
+        }
+        else if session.input_start > COMPACT_AT {
+            // (what's not taken moved to the start, the rest let go)
+            kept := session.input.count - session.input_start
+            for i: 0 < kept { session.input[i] = session.input[session.input_start + i] }
+            while session.input.count > kept { _ := session.input.pop() }
+            session.input_start = 0
+        }
+
+        *piece: [64 * 1024] u8
+        if n := Network.receive(session.connection, piece) {
+            `session.memory session.input.append(piece[:n])
+        }
+        else if ended {
+            fail: protocol_error = reason("the server closed the connection")
+        }
+        else if os_error {
+            fail: os_error
+        }
+    }
+}
+
+// The 64-bit counter in an AES-GCM nonce's last 8 bytes, one more (RFC
+// 5647 section 7.1).
+next_nonce :: (nonce: *[12] u8) #pure {
+    *i := 11
+    loop {
+        nonce[i] = u8''(u16'nonce[i] + 1)
+        if nonce[i] != 0 or i == 4
+            break
+
+        i -= 1
+    }
+}
+
+// The MAC of a packet sent with AES-256-CTR (hmac-sha2-256-etm@openssh.com):
+// HMAC-SHA-256 of its sequence number, then the packet as sent, its length
+// and its ciphertext.
+packet_mac :: (key: [32] u8, sequence: u32, packet: [] u8 -> [32] u8) #pure {
+    *work := arena()
+    *covered: [4 + packet.count] u8 in work
+    Bytes.store_u32_be(covered, 0, sequence)
+    for b, i: packet { covered[4 + i] = b }
+
+    return Cryptography.hmac_sha256(key[:], covered)
+}
+
+// A message sent in a packet: its padding, then encrypted and its tag (or
+// MAC) added once the keys are exchanged.
+send_message :: (session: *Session, payload: [] u8) [os_error: System_Error] {
+    with scratch.rewind()
+
+    encrypted := session.sending_encrypted
+
+    // (whole blocks: of what's encrypted, once it is (the length isn't, with
+    // AES-GCM's and the MAC's); before, of the packet, its length too; and
+    // at least 4 bytes of padding)
+    block := if encrypted then 16 else 8
+    covered := if encrypted then 1 + payload.count else 5 + payload.count
+    *padding := block - covered % block
+    if padding < 4 then padding += block
+    length := 1 + payload.count + padding
+    *plain: [length] u8 in scratch
+    plain[0] = u8'padding
+    for b, i: payload { plain[1 + i] = b }
+    *header: [4] u8
+    Bytes.store_u32_be(header, 0, u32'length)
+    *body: [] u8 = plain
+    *mac_size := 0
+    if encrypted {
+        if session.send_cipher is {
+            case .AES256_GCM:
+                body = `scratch Cryptography.aes256_gcm_seal(session.send_key, session.send_nonce, plain, header[:])
+                next_nonce(session.send_nonce)
+            case .AES256_CTR:
+                session.send_stream.xor_key_stream(plain)
+                mac_size = MAC_SIZE
+        }
+    }
+
+    *packet: [4 + body.count + mac_size] u8 in scratch
+    for b, i: header { packet[i] = b }
+    for b, i: body { packet[4 + i] = b }
+    if mac_size != 0 {
+        mac := packet_mac(session.send_mac_key, session.send_sequence, packet[:4 + body.count])
+        for b, i: mac { packet[4 + body.count + i] = b }
+    }
+
+    if Network.send(session.connection, packet) is os_error
+        fail: os_error
+
+    session.send_sequence = u32''(u64'session.send_sequence + 1)
+}
+
+// The next packet's message, in the current arena: decrypted and its tag
+// checked, once the keys are exchanged.
+receive_packet :: (session: *Session -> payload: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    payload = ⟨⟩
+    if session.fill(4) is {
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    length := i64'Bytes.load_u32_be(session.input, session.input_start)
+    if length < 5 or length > MAX_PACKET
+        fail: protocol_error = reason(`scratch "the server sent a packet «length» bytes long")
+
+    *plain: [] u8
+    if session.receiving_encrypted and session.receive_cipher == .AES256_CTR {
+        if length % 16 != 0
+            fail: protocol_error = reason(`scratch "the server sent a packet «length» bytes long, not whole blocks")
+
+        if session.fill(4 + length + MAC_SIZE) is {
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+
+        // (the MAC checked before anything's decrypted)
+        start := session.input_start
+        sent := session.input[start:start + 4 + length]
+        mac := session.input[start + 4 + length:start + 4 + length + MAC_SIZE]
+        expected := packet_mac(session.receive_mac_key, session.receive_sequence, sent)
+        if !Cryptography.equal_constant_time(expected, mac) then fail: protocol_error = reason("a packet's MAC didn't match it: it was changed on the way")
+
+        *copied: [length] u8 in #arena
+        for b, i: sent[4:] { copied[i] = b }
+        session.receive_stream.xor_key_stream(copied)
+        plain = copied
+        session.input_start += 4 + length + MAC_SIZE
+    }
+    else if session.receiving_encrypted {
+        if length % 16 != 0
+            fail: protocol_error = reason(`scratch "the server sent a packet «length» bytes long, not whole blocks")
+
+        if session.fill(4 + length + 16) is {
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+
+        start := session.input_start
+        header := session.input[start:start + 4]
+        sealed := session.input[start + 4:start + 4 + length + 16]
+        if opened := Cryptography.aes256_gcm_open(session.receive_key, session.receive_nonce, sealed, header) is forged
+            fail: protocol_error = reason("a packet's tag didn't match it: it was changed on the way")
+
+        plain = opened
+
+        next_nonce(session.receive_nonce)
+        session.input_start += 4 + length + 16
+    }
+    else {
+        if session.fill(4 + length) is {
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+
+        start := session.input_start + 4
+        *copied: [length] u8 in #arena
+        for b, i: session.input[start:start + length] { copied[i] = b }
+        plain = copied
+        session.input_start += 4 + length
+    }
+
+    padding := i64'plain[0]
+    if padding < 4 or padding + 2 > plain.count
+        fail: protocol_error = reason(`scratch "the server sent a packet with «padding» bytes of padding")
+
+    payload = plain[1:plain.count - padding]
+    session.receive_sequence = u32''(u64'session.receive_sequence + 1)
+}
+
+// The next packet's message that the transport doesn't take itself
+// (IGNORE, DEBUG, a GLOBAL_REQUEST, or a channel's), in the current arena;
+// or, for one that it took, an empty one. A KEXINIT the server sends to
+// exchange keys again is exchanged here, and a DISCONNECT fails.
+step :: (session: *Session -> message: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    message = ⟨⟩
+    *payload: [] u8
+    if received := session.receive_packet() is protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    payload = received
+    type := payload[0]
+    if type is {
+        case DISCONNECT:
+            *r := Bytes.reader_of(payload[1:])
+            code := r.take_u32()
+            description := r.take_text()
+            fail: protocol_error = reason(`scratch "the server disconnected («code»): «description»")
+        case IGNORE, DEBUG: return
+        case UNIMPLEMENTED:
+            *r := Bytes.reader_of(payload[1:])
+            packet := r.take_u32()
+            fail: protocol_error = reason(`scratch "the server didn't know a message of this client's (packet «packet»)")
+        case KEXINIT:
+            if session.exchange_keys(⟨⟩, payload) is {
+                case unknown_host, changed_host, unsupported:
+                    fail: protocol_error = reason("the server's key exchange again didn't match its first")
+                case protocol_error: fail: protocol_error
+                case os_error: fail: os_error
+            }
+
+            return
+        case GLOBAL_REQUEST:
+            *r := Bytes.reader_of(payload[1:])
+            _ := r.take_string()
+            if r.take_bool() {
+                with scratch.rewind()
+
+                *answer: [..] u8
+                `scratch answer.put_byte(REQUEST_FAILURE)
+                if session.send_message(answer) is os_error
+                    fail: os_error
+            }
+
+            return
+        case: _
+    }
+
+    if type >= CHANNEL_FIRST and type <= CHANNEL_LAST {
+        if session.take_channel_message(payload) is {
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+
+        return
+    }
+
+    message = payload
+}
+
+// The next message `step` gives back, in the current arena.
+next_message :: (session: *Session -> message: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    message = ⟨⟩
+    loop {
+        *step_work := arena()
+        *got: [] u8
+        if m := `step_work session.step() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        got = m
+        if got.count > 0 {
+            message = copy_bytes(got)
+            return
+        }
+    }
+}
+
+// - The key exchange: curve25519-sha256 (RFC 8731), an Ed25519 host key
+// (RFC 8709), AES-256-GCM (RFC 5647)
+
+// This client's KEXINIT: a random cookie, then its name lists.
+client_kexinit :: (cookie: [16] u8 -> [] u8) #pure {
+    *out: [..] u8
+    out.put_byte(KEXINIT)
+    out.append(cookie[:])
+    out.put_string(KEX_ALGORITHMS)
+    out.put_string(HOST_KEY_ALGORITHMS)
+    out.put_string(CIPHERS)
+    out.put_string(CIPHERS)
+    out.put_string(MACS)
+    out.put_string(MACS)
+    out.put_string(COMPRESSION)
+    out.put_string(COMPRESSION)
+    out.put_string("")
+    out.put_string("")
+    out.put_bool(false)
+    out.put_u32(0)
+
+    return out
+}
+
+// What a server's KEXINIT agrees to: the key exchange it would use (or ""
+// where it has none of this client's), whether it has each of the rest,
+// each way's cipher (where `ciphers`), whether it's strict, and whether it's
+// sent a guess of the key exchange's first packet already, and guessed
+// wrong.
+Agreement :: struct {
+    kex: string
+    host_key: bool
+    ciphers: bool
+    cipher_out: Cipher
+    cipher_in: Cipher
+    compression: bool
+    strict: bool
+    wrong_guess: bool
+    readable: bool
+}
+
+agree :: (server_kexinit: [] u8 -> agreement: Agreement) #pure {
+    agreement = ⟨⟩
+    *r := Bytes.reader_of(server_kexinit)
+    _ := r.take_u8()
+    for 1 <= 16 { _ := r.take_u8() }
+    kex := r.take_text()
+    host_keys := r.take_text()
+    ciphers_out := r.take_text()
+    ciphers_in := r.take_text()
+    macs_out := r.take_text()
+    macs_in := r.take_text()
+    compression_out := r.take_text()
+    compression_in := r.take_text()
+    _ := r.take_text()
+    _ := r.take_text()
+    follows := r.take_bool()
+    _ := r.take_u32()
+    if r.overran then return
+
+    agreement.readable = true
+    for name: String.split(KEX_ALGORITHMS, ",") {
+        if String.starts_with(name, "kex-strict") then continue
+
+        if has_name(kex, name) {
+            agreement.kex = name
+            break
+        }
+    }
+
+    agreement.host_key = has_name(host_keys, "ssh-ed25519")
+    *out_agreed := true
+    *in_agreed := true
+    if out := chosen_cipher(ciphers_out, macs_out) { agreement.cipher_out = out } else if absent { out_agreed = false }
+    if in_cipher := chosen_cipher(ciphers_in, macs_in) { agreement.cipher_in = in_cipher } else if absent { in_agreed = false }
+    agreement.ciphers = out_agreed and in_agreed
+    agreement.compression = has_name(compression_out, COMPRESSION) and has_name(compression_in, COMPRESSION)
+    agreement.strict = has_name(kex, STRICT_SERVER)
+    if follows {
+        first_kex := if kex_end := String.first_index(kex, ",") is absent then kex else kex[:kex_end]
+        first_host_key := if host_key_end := String.first_index(host_keys, ",") is absent then host_keys else host_keys[:host_key_end]
+        agreement.wrong_guess = first_kex != agreement.kex or first_host_key != "ssh-ed25519"
+    }
+}
+
+// A way's cipher: the first of this client's that the server's `ciphers`
+// has (RFC 4253 section 7.1), AES-256-CTR only where its `macs` have the
+// MAC that goes with it.
+chosen_cipher :: (ciphers: string, macs: string -> cipher: Cipher) [absent] #pure {
+    cipher = .AES256_GCM
+    if has_name(ciphers, GCM) then return
+
+    if has_name(ciphers, CTR) and has_name(macs, MACS) {
+        cipher = .AES256_CTR
+        return
+    }
+
+    fail: absent
+}
+
+// A key exchange: the first (with `check.first`, `server_kexinit` empty, so
+// this client sends its KEXINIT first), or one the server's started again
+// (its KEXINIT given). On the first the server's key is checked against
+// the known hosts; on the next ones it must be the same key.
+exchange_keys :: (session: *Session, check: Host_Check, server_kexinit: [] u8) [unknown_host: Host_Key, changed_host: Host_Key, unsupported, protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    *cookie: [16] u8
+    *secret: [32] u8
+    if Random.secure_bytes(cookie) is os_error
+        fail: protocol_error = reason("the system gave no random bytes for the key exchange")
+
+    if Random.secure_bytes(secret) is os_error
+        fail: protocol_error = reason("the system gave no random bytes for the key exchange")
+
+    ours := `scratch client_kexinit(cookie)
+    if session.send_message(ours) is os_error
+        fail: os_error
+
+    // (on the first, nothing but KEXINIT may come before it, where the
+    // server's strict: IGNORE and DEBUG are skipped otherwise)
+    *theirs := server_kexinit
+    *skipped := false
+    while theirs.count == 0 {
+        *packet: [] u8
+        if p := `scratch session.receive_packet() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        packet = p
+        if packet[0] is {
+            case KEXINIT: theirs = packet
+            case IGNORE, DEBUG: skipped = true
+            case DISCONNECT:
+                *r := Bytes.reader_of(packet[1:])
+                _ := r.take_u32()
+                description := r.take_text()
+                fail: protocol_error = reason(`scratch "the server disconnected: «description»")
+            case: fail: protocol_error = reason(`scratch "the server sent message «packet[0]» before its KEXINIT")
+        }
+    }
+
+    agreement := `scratch agree(theirs)
+    if !agreement.readable then fail: protocol_error = reason("the server's KEXINIT couldn't be read")
+
+    if agreement.kex == "" or !agreement.host_key or !agreement.ciphers or !agreement.compression
+        fail: unsupported
+
+    if check.first {
+        session.strict = agreement.strict
+        if session.strict and skipped
+            fail: protocol_error = reason("the server sent messages before its KEXINIT, in a strict key exchange")
+    }
+
+    // Each side's X25519 public key; the shared secret; the hash of the
+    // exchange, which the server signs with its host key.
+    client_public := Cryptography.x25519_base(secret)
+    *init: [..] u8
+    `scratch {
+        init.put_byte(KEX_ECDH_INIT)
+        init.put_string(client_public[:])
+    }
+
+    if session.send_message(init) is os_error
+        fail: os_error
+
+    *reply: [] u8
+    *ignore_guess := agreement.wrong_guess
+    while reply.count == 0 {
+        *packet: [] u8
+        if p := `scratch session.receive_packet() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        packet = p
+        if ignore_guess {
+            ignore_guess = false
+        }
+        else if packet[0] == KEX_ECDH_REPLY {
+            reply = packet
+        }
+        else if (packet[0] == IGNORE or packet[0] == DEBUG) and !session.strict {
+        }
+        else {
+            fail: protocol_error = reason(`scratch "the server sent message «packet[0]» in the key exchange")
+        }
+    }
+
+    *r := Bytes.reader_of(reply[1:])
+    host_key_blob := r.take_string()
+    server_public := r.take_string()
+    signature_blob := r.take_string()
+    if r.overran or server_public.count != 32
+        fail: protocol_error = reason("the server's key exchange reply couldn't be read")
+
+    *k := Bytes.reader_of(host_key_blob)
+    host_key_algorithm := k.take_text()
+    host_key := k.take_string()
+    if !k.is_finished() or host_key_algorithm != "ssh-ed25519" or host_key.count != 32
+        fail: protocol_error = reason("the server's host key isn't an Ed25519 key")
+
+    *s := Bytes.reader_of(signature_blob)
+    signature_algorithm := s.take_text()
+    signature := s.take_string()
+    if !s.is_finished() or signature_algorithm != "ssh-ed25519" or signature.count != 64
+        fail: protocol_error = reason("the server's signature isn't an Ed25519 signature")
+
+    *their_point: [32] u8
+    for b, i: server_public { their_point[i] = b }
+    shared := Cryptography.x25519(secret, their_point)
+    *all_zero := true
+    for b: shared { if b != 0 then all_zero = false }
+    if all_zero then fail: protocol_error = reason("the server's X25519 key is one of small order")
+
+    *hashed: [..] u8
+    `scratch {
+        hashed.put_string(CLIENT_VERSION)
+        hashed.put_string(session.server_version[:])
+        hashed.put_string(ours)
+        hashed.put_string(theirs)
+        hashed.put_string(host_key_blob)
+        hashed.put_string(client_public[:])
+        hashed.put_string(server_public)
+        hashed.put_mpint(shared[:])
+    }
+
+    exchange_hash := Cryptography.sha256(hashed)
+    *their_key: [32] u8
+    for b, i: host_key { their_key[i] = b }
+    *their_signature: [64] u8
+    for b, i: signature { their_signature[i] = b }
+    if !Cryptography.ed25519_verify(their_key, exchange_hash[:], their_signature)
+        fail: protocol_error = reason("the server's signature of the key exchange doesn't verify")
+
+    // The server's key: the one known_hosts lists, the first time; the
+    // same one after.
+    if check.first {
+        given: Host_Key = ⟨their_key⟩
+        if host_status(check.text, check.host, check.port, given) is {
+            case .KNOWN: _
+            case .UNKNOWN: fail: unknown_host = given
+            case .CHANGED: fail: changed_host = given
+        }
+
+        session.host_key = their_key
+        session.session_id = exchange_hash
+    }
+    else if their_key != session.host_key {
+        fail: protocol_error = reason("the server's host key changed in a key exchange")
+    }
+
+    // NEWKEYS each way, each side's keys in use after its own: hashes of
+    // the secret, the exchange's hash, a letter, and the session's ID (RFC
+    // 4253 section 7.2; 32 bytes is a hash, as much as each needs). Each
+    // way's set as its NEWKEYS goes: what's received before the server's
+    // is in the old keys.
+    *newkeys := [1] u8⟦NEWKEYS⟧
+    if session.send_message(newkeys) is os_error
+        fail: os_error
+
+    send_iv := derived_key(shared, exchange_hash, "A", session.session_id)
+    receive_iv := derived_key(shared, exchange_hash, "B", session.session_id)
+    send_key := derived_key(shared, exchange_hash, "C", session.session_id)
+    receive_key := derived_key(shared, exchange_hash, "D", session.session_id)
+    session.send_cipher = agreement.cipher_out
+    if agreement.cipher_out is {
+        case .AES256_GCM:
+            session.send_key = send_key
+            for i: 0 < 12 { session.send_nonce[i] = send_iv[i] }
+        case .AES256_CTR:
+            *iv: [CTR_IV_SIZE] u8
+            for i: 0 < CTR_IV_SIZE { iv[i] = send_iv[i] }
+            session.send_stream = Cryptography.aes256_ctr(send_key, iv)
+            session.send_mac_key = derived_key(shared, exchange_hash, "E", session.session_id)
+    }
+
+    session.sending_encrypted = true
+    if session.strict then session.send_sequence = 0
+    loop {
+        *packet: [] u8
+        if p := `scratch session.receive_packet() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        packet = p
+        if packet[0] == NEWKEYS then break
+
+        if (packet[0] == IGNORE or packet[0] == DEBUG) and !session.strict
+            continue
+
+        fail: protocol_error = reason(`scratch "the server sent message «packet[0]» before its NEWKEYS")
+    }
+
+    session.receive_cipher = agreement.cipher_in
+    if agreement.cipher_in is {
+        case .AES256_GCM:
+            session.receive_key = receive_key
+            for i: 0 < 12 { session.receive_nonce[i] = receive_iv[i] }
+        case .AES256_CTR:
+            *iv: [CTR_IV_SIZE] u8
+            for i: 0 < CTR_IV_SIZE { iv[i] = receive_iv[i] }
+            session.receive_stream = Cryptography.aes256_ctr(receive_key, iv)
+            session.receive_mac_key = derived_key(shared, exchange_hash, "F", session.session_id)
+    }
+
+    session.receiving_encrypted = true
+    if session.strict then session.receive_sequence = 0
+}
+
+// HASH(K || H || letter || session_id), K as an mpint.
+derived_key :: (shared: [32] u8, exchange_hash: [32] u8, letter: string, session_id: [32] u8 -> [32] u8) #pure {
+    *work := arena()
+    *bytes: [..] u8
+    `work {
+        bytes.put_mpint(shared[:])
+        bytes.append(exchange_hash[:])
+        bytes.append([] u8'letter)
+        bytes.append(session_id[:])
+    }
+
+    return Cryptography.sha256(bytes)
+}
+
+copy_bytes :: (bytes: [] u8 -> [] u8) #pure {
+    *copied: [bytes.count] u8 in #arena
+    for b, i: bytes { copied[i] = b }
+
+    return copied
+}
+
+// - Logging in (RFC 4252)
+
+log_in :: (session: *Session, user: string, credentials: Credentials) [denied, protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    *service: [..] u8
+    `scratch {
+        service.put_byte(SERVICE_REQUEST)
+        service.put_string("ssh-userauth")
+    }
+
+    if session.send_message(service) is os_error
+        fail: os_error
+
+    loop {
+        *m: [] u8
+        if got := `scratch session.next_message() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        m = got
+        if m[0] == SERVICE_ACCEPT then break
+        if m[0] == EXT_INFO then continue
+
+        fail: protocol_error = reason(`scratch "the server answered the request to log in with message «m[0]»")
+    }
+
+    *asked: [..] u8
+    `scratch {
+        asked.put_byte(USERAUTH_REQUEST)
+        asked.put_string(user)
+        asked.put_string("ssh-connection")
+        if credentials.by_key {
+            blob := ed25519_blob(credentials.key.public_key)
+
+            // (what's signed: the session's ID, then the request so far)
+            *signed: [..] u8
+            signed.put_string(session.session_id[:])
+            signed.append(asked)
+            signed.put_string("publickey")
+            signed.put_bool(true)
+            signed.put_string(ED25519)
+            signed.put_string(blob)
+            signature := Cryptography.ed25519_sign(credentials.key.seed, signed)
+            *signature_blob: [..] u8
+            signature_blob.put_string(ED25519)
+            signature_blob.put_string(signature[:])
+            asked.put_string("publickey")
+            asked.put_bool(true)
+            asked.put_string(ED25519)
+            asked.put_string(blob)
+            asked.put_string(signature_blob)
+        }
+        else {
+            asked.put_string("password")
+            asked.put_bool(false)
+            asked.put_string(credentials.password)
+        }
+    }
+
+    if session.send_message(asked) is os_error
+        fail: os_error
+
+    loop {
+        *m: [] u8
+        if got := `scratch session.next_message() is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        m = got
+        if m[0] is {
+            case USERAUTH_SUCCESS: return
+            case USERAUTH_BANNER, EXT_INFO: continue
+            case USERAUTH_FAILURE, USERAUTH_PASSWD_CHANGEREQ: fail: denied
+            case: fail: protocol_error = reason(`scratch "the server answered the request to log in with message «m[0]»")
+        }
+    }
+}

@@ -1,0 +1,511 @@
+// Recordings saved and read back (.rrec), the last seconds kept beside a
+// dump, rain -replay:'s run, a test's replay, a range exported to MP4, and
+// the check that the recording replays alike.
+//
+// A .rrec is a few lines of text (what it is, the program, its main file,
+// its state's layout, a hash of what follows the lines), a blank line, then
+// each segment: its first frame's number, its start and length, whether it
+// was played on from a review, its keyframe, frames, touches, typed text,
+// events and markers, each a count (8 bytes) and then its bytes.
+
+MAGIC :: "rain recording 1\n"
+CHECKED :: "checked: " // the line of the hash of what follows the lines
+
+// The state's layout, as text: each part's name, size and place in order,
+// so a recording of a state laid out otherwise is refused, as is one whose
+// segments are written otherwise (LAYOUT, raised with them).
+LAYOUT :: 2
+
+layout_text :: (-> string) {
+    *b: String.Builder
+    b.add("«LAYOUT»;")
+    layout_of(State, "state", b)
+
+    return b.build_and_reset()
+}
+
+layout_of :: ($T: Type, name: string, b: *String.Builder) {
+    b.add(name, ":", "«#size_of(T)»", ";")
+    #if #type_kind(T) == .STRUCT and !#is_plain_data(T) {
+        #unroll for field: #fields_of(T) { layout_of(field.type, field.name, b) }
+    }
+    #elseif #type_kind(T) == .STRUCT {
+        #unroll for field: #fields_of(T) { b.add(field.name, ",") }
+    }
+}
+
+layout_hash :: (-> string) {
+    text := `scratch layout_text()
+    return hash_text([] u8'text)
+}
+
+HASH_DIGITS :: 32
+
+hash_text :: (bytes: [] u8 -> string) {
+    return "«Hash.meow(bytes), ⟨base: 16, width: HASH_DIGITS, pad: "0"⟩»"
+}
+
+put_count :: (out: *[..] u8, n: i64) {
+    *copy := n
+    out.append([] u8'view_from(^u8'^copy, 8))
+}
+
+put_f64 :: (out: *[..] u8, x: f64) {
+    *copy := x
+    out.append([] u8'view_from(^u8'^copy, 8))
+}
+
+put_list :: (out: *[..] u8, list: [] $T) {
+    put_count(out, list.count)
+    if list.count > 0 then out.append([] u8'view_from(^u8'list.data, list.count * #size_of(T)))
+}
+
+// The segments from `from` (from the oldest) as a .rrec.
+recording_bytes :: (from: i64 -> [] u8) {
+    // (the frame a fatal fault ended, kept beside its dump: replayed, it faults
+    // again)
+    faulted := if recording.faulted >= 0 then "faulted: «recording.faulted»\n" else ""
+    text := "«MAGIC»program: «recording.program.as_string()»\nmain: «recording.main.as_string()»\nlayout: «layout_hash()»\n«faulted»«CHECKED»"
+
+    // (measured first, as minutes of a big state are more than an array's
+    // given: each segment's four numbers and six lists' counts, and its lists)
+    *size := text.count + HASH_DIGITS + 2 + 8
+    for k: from < segment_count { size += 10 * 8 + segment_bytes(segment_at(k)) }
+    *out: [..] u8 = ⟨max_count: size⟩
+    out.append([] u8'text)
+
+    // (the hash's place, filled once what follows is there)
+    hash_at := out.count
+    for 1 <= HASH_DIGITS { out.add("0") }
+    out.append([] u8'"\n\n")
+    body := out.count
+    put_count(out, segment_count - from)
+    for k: from < segment_count {
+        s := segment_at(k)
+        put_count(out, s.first)
+        put_f64(out, s.start)
+        put_f64(out, s.seconds)
+        put_count(out, if s.played_on then 1 else 0)
+        put_list(out, s.keyframe[:])
+        put_list(out, s.frames[:])
+        put_list(out, s.touches[:])
+        put_list(out, s.typed[:])
+        put_list(out, s.events[:])
+        put_list(out, s.markers[:])
+    }
+
+    hash := `scratch hash_text(out[body:])
+    for digit, k: [] u8'hash { out[hash_at + k] = digit }
+
+    return out
+}
+
+// A .rrec's place: in the working folder, the program's name and the time.
+saved_name :: (extension: string -> string) {
+    when := `scratch Time.now().local().format("YYYYMMDD-HHmmss")
+    return "«recording.program.as_string()»-«when».«extension»"
+}
+
+save_now :: () {
+    with scratch.rewind()
+
+    path := `scratch saved_name("rrec")
+    if save(path) is absent or os_error {
+        say("can't save «path»")
+        return
+    }
+
+    give(path)
+    say("saved «path»: rain -replay:«path» replays it")
+}
+
+// A file it's saved made the user's: in a page, where the program's files are
+// the browser's own, put in their downloads.
+give :: (path: string) {
+    #if #program.os == .WEB {
+        if OS_Web.download_file(path) is { case os_error: _ } // (Node's, where it's a file already)
+    }
+}
+
+save :: (path: string) [absent, os_error: File.System_Error] {
+    with scratch.rewind()
+
+    bytes := `scratch recording_bytes(0)
+    if File.write_file(path, string'bytes) is absent { fail: absent }
+    else if os_error { fail: os_error }
+}
+
+// A fault's dump written (Record's `on_dump_written` hook): the last
+// DUMP_SECONDS kept beside it, NAME-date.rrec.
+keep_beside_dump :: (dump: string) {
+    with scratch.rewind()
+
+    if !on() or !recording.started or segment_count == 0
+        return
+
+    // (the last frame is the one that faulted: a crash, which the Runtime
+    // doesn't report, marked here)
+    recording.faulted = last_frame()
+    if !newest().markers.any((m) { m.frame == last_frame() and is_fault_mark(m) }) then mark_crash()
+    *from: i64 = 0
+    for k: 0 < segment_count {
+        if segment_at(k).start <= recording.elapsed - DUMP_SECONDS then from = k
+    }
+
+    stem := if dump.ends_with(".dmp") then dump[:dump.count - 4] else dump
+    path := `scratch "«stem».rrec"
+    bytes := `scratch recording_bytes(from)
+    if File.write_file(path, string'bytes) is absent or os_error
+        return
+
+    echo(.ERROR, "replay: ", path, " (the last ", "«DUMP_SECONDS»", " s before it: rain -replay:", path, ")")
+}
+
+// A .rrec read into the segments, in place of what's kept.
+load :: (path: string) [bad_recording: string] {
+    with scratch.rewind()
+
+    *bytes: [] u8
+    if read := `scratch File.read_file(path) is absent or os_error
+        fail: bad_recording = `global "can't read «path»"
+
+    bytes = [] u8'read
+    text := string'bytes
+    if !text.starts_with(MAGIC) then fail: bad_recording = `global "«path» isn't a recording (a .rrec starts \"rain recording 1\")"
+
+    // (its lines, to a blank one)
+    *at: i64 = 0
+    *layout := ""
+    *checked := ""
+    recording.faulted = -1
+    loop {
+        *end := at
+        while end < text.count and text[end] != "\n"[0] { end += 1 }
+        line := text[at:end]
+        at = end + 1
+        if line == "" or at >= text.count
+            break
+
+        if line.starts_with("layout: ") then layout = line[8:]
+        if line.starts_with(CHECKED) then checked = line[CHECKED.count:]
+        if line.starts_with("main: ") then recording.main.set(line[6:])
+        if line.starts_with("program: ") then recording.program.set(line[9:])
+        if line.starts_with("faulted: ") {
+            if n := String.to_i64(line[9:]) is invalid or too_big
+                fail: bad_recording = `global "«path»'s faulted: line isn't a frame's number"
+
+            recording.faulted = n
+        }
+    }
+
+    if layout != layout_hash()
+        fail: bad_recording = `global "«path» is of a state laid out otherwise (another build of the program): it can't be replayed by this one"
+
+    // (so what's read below is what was written: a frame's input where it
+    // says, each event and the state's bytes as they were)
+    if checked != (`scratch hash_text(bytes[Math.min(at, bytes.count):]))
+        fail: bad_recording = `global "«path» is damaged, or cut short"
+
+    // (its segments, in place of what's kept)
+    give_every_place()
+    for k: 0 < SEGMENTS { segments[k] = ⟨⟩ }
+    oldest = 0
+    segment_count = 0
+    count := take_count(bytes, at)
+    if count < 1 or count > SEGMENTS
+        fail: bad_recording = `global "«path» is cut short, or isn't a recording"
+
+    for k: 0 < count {
+        take_place(k)
+        take_segment(places[place_of[k]], ^segments[k], bytes, at)
+        if at > bytes.count then fail: bad_recording = `global "«path» is cut short"
+
+        segment_count += 1
+    }
+
+    last := newest()
+    next_frame = last.first + last.frames.count
+    recording.elapsed = last.start + last.seconds
+}
+
+take_segment :: (place: *Arena, s: ^Segment, bytes: [] u8, at: *i64) {
+    `place {
+        s.first = take_count(bytes, at)
+        s.start = take_f64(bytes, at)
+        s.seconds = take_f64(bytes, at)
+        s.played_on = take_count(bytes, at) != 0
+        take_list(bytes, at, s.keyframe)
+        take_list(bytes, at, s.frames)
+        take_list(bytes, at, s.touches)
+        take_list(bytes, at, s.typed)
+        take_list(bytes, at, s.events)
+        take_list(bytes, at, s.markers)
+    }
+}
+
+take_count :: (bytes: [] u8, at: *i64 -> i64) {
+    *n: i64 = 0
+    if at + 8 > bytes.count {
+        at += 8
+        return 0
+    }
+
+    read_plain(bytes, at, n)
+    at += 8
+
+    return n
+}
+
+take_f64 :: (bytes: [] u8, at: *i64 -> f64) {
+    *x: f64 = 0
+    if at + 8 > bytes.count {
+        at += 8
+        return 0
+    }
+
+    read_plain(bytes, at, x)
+    at += 8
+
+    return x
+}
+
+take_list :: (bytes: [] u8, at: *i64, list: *[..] $T) {
+    count := take_count(bytes, at)
+    if count < 0 or at > bytes.count or count > (bytes.count - at) / #size_of(T) {
+        at = bytes.count + 1
+        return
+    }
+
+    // (more than its arena's arrays reserve: a recording made elsewhere)
+    if count > list.capacity() then list = ⟨max_count: count⟩
+    for k: 0 < count {
+        *e: T
+        read_plain(bytes, at + k * #size_of(T), e)
+        list.add(e)
+    }
+
+    at += count * #size_of(T)
+}
+
+// A test's replay: every frame kept, from the first keyframe, the state as it
+// ends.
+replay :: (path: string, update: Update -> state: State) [bad_recording: string] {
+    if load(path) is bad_recording
+        fail: bad_recording
+
+    *blank: Window
+    replaying_now = true
+    defer replaying_now = false
+    for k: 0 < segment_count {
+        // (from the first keyframe, and from where it was played on)
+        s := segment_at(k)
+        if k == 0 or s.played_on then read_state(s.keyframe, state)
+        replay_frames(s, 0, s.frames.count - 1, update, state, ^blank)
+    }
+
+    return state
+}
+
+////////////////////////////////
+// rain -replay:file.rrec [-frame:N] [-snapshot:file.png]: the program run
+// with RAIN_REPLAY (and RAIN_REPLAY_FRAME, RAIN_REPLAY_SNAPSHOT) set: the
+// recording read in, the state at the frame (its last, if none's given)
+// printed as JSON, its picture saved, and the program ended.
+
+job: struct {
+    active: bool
+    frame: i64 = -1
+    snapshot: String.Array_String(400)
+} #thread_local
+
+// An environment variable's value, or "".
+set_to :: (name: string -> string) {
+    if value := System.environment(name) { return value }
+    else if absent or os_error { return "" }
+}
+
+replay_from_command_line :: () {
+    with scratch.rewind()
+
+    path := `scratch set_to("RAIN_REPLAY")
+    if path == "" then return
+
+    job.active = true
+    if load(path) is bad_recording {
+        echo(.ERROR, "error: ", bad_recording)
+        job.frame = -2
+
+        return
+    }
+
+    asked := `scratch set_to("RAIN_REPLAY_FRAME")
+    if asked != "" {
+        if n := String.to_i64(asked) { job.frame = n } else if invalid or too_big { echo(.ERROR, "error: -frame:", asked, " isn't a frame's number") }
+    }
+
+    snapshot := `scratch set_to("RAIN_REPLAY_SNAPSHOT")
+    job.snapshot.set(snapshot)
+}
+
+run_job :: (w: ^Window, state: *State -> bool) {
+    with scratch.rewind()
+
+    if job.frame == -2 then return false
+
+    *wanted := if job.frame < 0 then last_frame() else job.frame
+    if job.frame < 0 and recording.faulted == last_frame() and recording.faulted > first_frame() {
+        // (a recording kept beside a dump: its last frame faulted, so the state
+        // is the frame's before; -frame: that frame faults again, as it did)
+        wanted = recording.faulted - 1
+        *how := ""
+        for m: newest().markers {
+            if m.frame == recording.faulted and is_fault_mark(m) then how = `scratch " («m.name.as_string()»: «m.detail.as_string()»)"
+        }
+
+        echo(.ERROR, "note: frame ", "«recording.faulted»", " faulted", how, ": this is the state before it; -frame:", "«recording.faulted»", " replays it, to fault again")
+    }
+
+    if wanted < first_frame() or wanted > last_frame() {
+        echo(.ERROR, "error: the recording has frames ", "«first_frame()»", " to ", "«last_frame()»", ", not ", "«wanted»")
+        return false
+    }
+
+    seek(state, wanted, -1, w)
+    *out: String.Builder
+    Json.write_json(out, state, 2)
+    text := `scratch out.build_and_reset()
+    echo(text)
+    snapshot := job.snapshot.as_string()
+    if snapshot != "" {
+        if recording.draw == null {
+            echo(.ERROR, "error: -snapshot: draws the state, and Record.start was given no draw")
+            return false
+        }
+
+        k, i := locate(wanted)
+        size := segment_at(k).frames[i].size
+        with *canvas := Draw.create_canvas(size) {
+            recording.draw(state, canvas)
+            if canvas.save_png(snapshot) is os_error then echo(.ERROR, "error: can't write ", snapshot)
+        }
+        else if os_error {
+            echo(.ERROR, "error: no canvas for the snapshot")
+        }
+    }
+
+    return false
+}
+
+////////////////////////////////
+// E: the range (or the last ten seconds) drawn into an MP4 of 60 frames a
+// second, each the one played at its time (so it's as fast as it was played,
+// whatever the display's rate), in the current folder (a page's user's
+// downloads).
+
+EXPORT_RATE :: 60
+
+// How many of them the recording's frames from `from` to `to` come to, and
+// which of those the n-th is.
+exported_count :: (from: i64, to: i64 -> i64) {
+    return Math.max(i64'Math.round((end_of(to) - time_of(from)) * EXPORT_RATE), 1)
+}
+
+exported_frame :: (from: i64, to: i64, n: i64 -> i64) {
+    return Math.clamp(frame_at(time_of(from) + (f64'n + 0.5) / EXPORT_RATE), from, to)
+}
+
+export_now :: (state: *State, w: ^Window) {
+    with scratch.rewind()
+
+    if recording.draw == null {
+        say("exporting draws the state, and Record.start was given no draw")
+        return
+    }
+
+    from := if review.loop_from >= 0 then review.loop_from else frame_at(recording.elapsed - 10)
+    to := if review.loop_to >= 0 then review.loop_to else last_frame()
+    path := `scratch saved_name("mp4")
+    size := Wide.i32x2⟨w.size[0] & ~1, w.size[1] & ~1⟩
+    *pixels: [size[0] * size[1]] u32 in scratch
+    *failed := false
+    with *canvas := Draw.create_canvas(size) {
+        with *video := Video.create(path, ⟨size: size, frame_rate: EXPORT_RATE⟩) {
+            *at := -1
+            for n: 0 < exported_count(from, to) {
+                number := exported_frame(from, to, n)
+                if number != at {
+                    seek(state, number, at, w)
+                    at = number
+                    recording.draw(state, canvas)
+                    if canvas.read_pixels(pixels) is os_error then failed = true
+                }
+
+                video.write_frame(pixels)
+            }
+        }
+        else if os_error or unsupported {
+            failed = true
+        }
+    }
+    else if os_error {
+        failed = true
+    }
+
+    // (the state back at the frame shown)
+    seek(state, review.playhead, -1, w)
+    review.shown = review.playhead
+    if failed {
+        say("can't export «path»")
+        return
+    }
+
+    give(path)
+    say("exported frames «from» to «to»: «path»")
+}
+
+////////////////////////////////
+// D: does the recording replay alike? From the oldest keyframe, each
+// segment's frames replayed, the state as the next begins compared with
+// its keyframe (but one played on from a review, whose state isn't that):
+// the first that differs, and the first field where.
+
+check :: (state: *State, w: ^Window) {
+    with scratch.rewind()
+
+    // (the replay in the state itself, from the oldest keyframe: the state
+    // put back at the frame shown after)
+    *different: String.Array_String(80)
+    *at: i64 = -1
+    read_state(segment_at(0).keyframe, state)
+    replaying_now = true
+    for k: 0 < segment_count - 1 {
+        s := segment_at(k)
+        replay_frames(s, 0, s.frames.count - 1, recording.update, state, w)
+        next := segment_at(k + 1)
+        if next.played_on {
+            read_state(next.keyframe, state)
+            continue
+        }
+
+        with scratch.rewind() {
+            *bytes: [..] u8 = ⟨max_count: state_size(state)⟩
+            `scratch write_state(bytes, state)
+            if string'bytes[:] != string'next.keyframe[:] {
+                different.set(first_difference(state, bytes[:], next.keyframe[:]))
+                at = next.first
+            }
+        }
+
+        if at >= 0 then break
+    }
+
+    replaying_now = false
+    seek(state, review.playhead, -1, w)
+    review.shown = review.playhead
+    if at >= 0 {
+        say(`scratch "it replays otherwise by frame «at»: «different» (the update reads something that isn't kept: the clock, a global, a random number not from the state)")
+    }
+    else {
+        say(`scratch "it replays alike: «segment_count - 1» seconds' keyframes match")
+    }
+}

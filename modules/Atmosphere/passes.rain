@@ -1,0 +1,203 @@
+// Render_Graph compute shaders and pass scheduling for the 4 Hillaire LUTs.
+
+////////////////////////////////
+// Kernels
+
+// A texel's centre in [0, 1]² of an image of `size`.
+texel_uv :: (x: i32, y: i32, size: Math.Vector2(i32) -> V2) #pure {
+    return ⟨(f32'x + 0.5) / f32'size.x, (f32'y + 0.5) / f32'size.y⟩
+}
+
+// The average of a transmittance's three lanes: a LUT texel's alpha.
+average :: (v: V3 -> f32) #pure {
+    return (v.x + v.y + v.z) / 3.0
+}
+
+transmittance_lut_kernel :: (u: Shader.Uniforms(Lut_Uniforms), dst: *Shader.Image_2D(.RGBA32F)) {
+    gid := Shader.global_id()
+    sz := Shader.size(dst)
+    x := i32'gid.x
+    y := i32'gid.y
+    if x >= sz.x or y >= sz.y
+        return
+
+    r, cos_theta := rmu_from_transmittance_uv(u.atmosphere, texel_uv(x, y, sz))
+    trans := integrate_transmittance(u.atmosphere, r, cos_theta, u.transmittance_steps)
+    Shader.store(dst, ⟨x, y⟩, ⟨trans, 1.0⟩)
+}
+
+multi_scatter_lut_kernel :: (u: Shader.Uniforms(Lut_Uniforms), transmittance_lut: Shader.Texture_2D(f32), transmittance_sampler: Shader.Sampler, dst: *Shader.Image_2D(.RGBA32F)) {
+    gid := Shader.global_id()
+    sz := Shader.size(dst)
+    x := i32'gid.x
+    y := i32'gid.y
+    if x >= sz.x or y >= sz.y
+        return
+
+    // The texel's sun_cos and radius, as multi_scattering_from_lut reads
+    // them back.
+    uv := texel_uv(x, y, sz)
+    sun_cos := uv.x * 2.0 - 1.0
+    r := Math.mix(u.atmosphere.bottom_radius_km, u.atmosphere.top_radius_km, uv.y)
+    ms := multi_scattering_lut(u.atmosphere, transmittance_lut, transmittance_sampler, r, sun_cos, dir_samples: 12, march_steps: 12)
+    Shader.store(dst, ⟨x, y⟩, ⟨ms, 1.0⟩)
+}
+
+// The sky-view LUT's texel at `uv`: the sky's light from the direction it
+// stands for, about the camera's own zenith and horizon (below it, the
+// ground's too), and its transmittance's average.
+sky_view_texel :: (u: Lut_Uniforms, transmittance_lut: Shader.Texture_2D(f32), transmittance_sampler: Shader.Sampler, multi_scatter_lut: Shader.Texture_2D(f32), multi_scatter_sampler: Shader.Sampler, uv: V2 -> V4) #pure {
+    dir := dir_from_sky_view_uv(u.atmosphere, uv, u.camera_pos_km)
+    start, length, hit_ground := view_segment(u.atmosphere, u.camera_pos_km, dir)
+    *radiance, trans := integrate_scattering_luts(u.atmosphere, transmittance_lut, transmittance_sampler, multi_scatter_lut, multi_scatter_sampler, start, dir, u.sun_dir, length, u.scatter_steps)
+    if hit_ground then radiance += trans * u.atmosphere.sun_irradiance * ground_light(u.atmosphere, transmittance_lut, transmittance_sampler, 0, start + dir * length, u.sun_dir)
+
+    return ⟨radiance, average(trans)⟩
+}
+
+sky_view_lut_kernel :: (
+    u: Shader.Uniforms(Lut_Uniforms),
+    transmittance_lut: Shader.Texture_2D(f32),
+    transmittance_sampler: Shader.Sampler,
+    multi_scatter_lut: Shader.Texture_2D(f32),
+    multi_scatter_sampler: Shader.Sampler,
+    dst: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    sz := Shader.size(dst)
+    x := i32'gid.x
+    y := i32'gid.y
+    if x >= sz.x or y >= sz.y
+        return
+
+    texel := sky_view_texel(u.value, transmittance_lut, transmittance_sampler, multi_scatter_lut, multi_scatter_sampler, texel_uv(x, y, sz))
+    Shader.store(dst, ⟨x, y⟩, texel)
+}
+
+// The direction of the aerial perspective LUT's froxels at `pixel` of a
+// `size` slice: the view's ray through it (Scene_GPU.pixel_ray, rows from
+// the top).
+froxel_direction :: (u: Lut_Uniforms, pixel: Math.Vector2(i32), size: Math.Vector2(i32) -> V3) #pure {
+    _, direction := Scene_GPU.pixel_ray(u.view, pixel, size)
+    return direction
+}
+
+aerial_lut_kernel :: (
+    u: Shader.Uniforms(Lut_Uniforms),
+    transmittance_lut: Shader.Texture_2D(f32),
+    transmittance_sampler: Shader.Sampler,
+    multi_scatter_lut: Shader.Texture_2D(f32),
+    multi_scatter_sampler: Shader.Sampler,
+    dst: *Shader.Image_3D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    sz := Shader.size(dst)
+    x := i32'gid.x
+    y := i32'gid.y
+    z := i32'gid.z
+    if x >= sz.x or y >= sz.y or z >= sz.z
+        return
+
+    ray_dir := froxel_direction(u.value, ⟨x, y⟩, ⟨sz.x, sz.y⟩)
+
+    // Non-linear slice distribution (squared depth for higher near-field
+    // precision)
+    slice := (f32'z + 0.5) / f32'sz.z
+    dist_km := slice * slice * u.aerial_max_dist_km
+    inscatter, trans := integrate_scattering_luts(u.atmosphere, transmittance_lut, transmittance_sampler, multi_scatter_lut, multi_scatter_sampler, u.camera_pos_km, ray_dir, u.sun_dir, dist_km, 12)
+    Shader.store(dst, ⟨x, y, z⟩, ⟨inscatter, average(trans)⟩)
+}
+
+Transmittance_Lut_Shader :: shader { compute: transmittance_lut_kernel; workgroup: ⟨8, 8, 1⟩ }
+
+Multi_Scatter_Lut_Shader :: shader { compute: multi_scatter_lut_kernel; workgroup: ⟨8, 8, 1⟩ }
+
+Sky_View_Lut_Shader :: shader { compute: sky_view_lut_kernel; workgroup: ⟨8, 8, 1⟩ }
+
+Aerial_Lut_Shader :: shader { compute: aerial_lut_kernel; workgroup: ⟨4, 4, 4⟩ }
+
+TRANSMITTANCE_CODE :: Transmittance_Lut_Shader(Render_Graph.TARGET)
+MULTI_SCATTER_CODE :: Multi_Scatter_Lut_Shader(Render_Graph.TARGET)
+SKY_VIEW_CODE :: Sky_View_Lut_Shader(Render_Graph.TARGET)
+AERIAL_CODE :: Aerial_Lut_Shader(Render_Graph.TARGET)
+
+////////////////////////////////
+// Pipelines and passes
+
+create_lut_pipelines :: (device: *Render_Graph.Device -> pipelines: Lut_Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    pipelines = ⟨⟩
+    *ok := false
+    defer { if !ok then destroy_lut_pipelines(device, pipelines) }
+
+    if p0 := Render_Graph.create_compute_pipeline(device, TRANSMITTANCE_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.transmittance = p0
+
+    if p1 := Render_Graph.create_compute_pipeline(device, MULTI_SCATTER_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.multi_scatter = p1
+
+    if p2 := Render_Graph.create_compute_pipeline(device, SKY_VIEW_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.sky_view = p2
+
+    if p3 := Render_Graph.create_compute_pipeline(device, AERIAL_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.aerial = p3
+
+    ok = true
+}
+
+create_lut_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Lut_Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_lut_pipelines(device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    pipelines = made
+    defer destroy_lut_pipelines(device, pipelines)
+}
+
+destroy_lut_pipelines :: (device: *Render_Graph.Device, pipelines: *Lut_Pipelines) {
+    Render_Graph.destroy_pipeline(device, pipelines.transmittance)
+    Render_Graph.destroy_pipeline(device, pipelines.multi_scatter)
+    Render_Graph.destroy_pipeline(device, pipelines.sky_view)
+    Render_Graph.destroy_pipeline(device, pipelines.aerial)
+}
+
+add_lut_passes :: (g: *Render_Graph.Graph, pipelines: Lut_Pipelines, uniforms: Lut_Uniforms, transmittance_width: i32 = TRANSMITTANCE_WIDTH, transmittance_height: i32 = TRANSMITTANCE_HEIGHT, multi_scatter_size: i32 = MULTI_SCATTER_SIZE, sky_width: i32 = SKY_VIEW_WIDTH, sky_height: i32 = SKY_VIEW_HEIGHT, aerial_size: i32 = AERIAL_SIZE -> Lut_Handles) {
+    t_tex := g.create_texture(⟨name: "atmosphere_transmittance", format: .RGBA32F, width: transmittance_width, height: transmittance_height⟩)
+    ms_tex := g.create_texture(⟨name: "atmosphere_multi_scatter", format: .RGBA32F, width: multi_scatter_size, height: multi_scatter_size⟩)
+    sky_tex := g.create_texture(⟨name: "atmosphere_sky_view", format: .RGBA32F, width: sky_width, height: sky_height⟩)
+    aerial_tex := g.create_texture(⟨name: "atmosphere_aerial", format: .RGBA32F, width: aerial_size, height: aerial_size, depth: aerial_size, shape: .D3⟩)
+
+    p_trans := g.add_pass("atmosphere_transmittance", .ASYNC_COMPUTE)
+    g.set_uniforms(p_trans, TRANSMITTANCE_CODE.bindings.u, uniforms)
+    g.write_texture(p_trans, t_tex, TRANSMITTANCE_CODE.bindings.dst)
+    g.set_compute(p_trans, pipelines.transmittance, ⟦Scene_GPU.div_up_i32(transmittance_width, 8), Scene_GPU.div_up_i32(transmittance_height, 8), 1⟧)
+
+    p_ms := g.add_pass("atmosphere_multi_scatter", .ASYNC_COMPUTE)
+    g.set_uniforms(p_ms, MULTI_SCATTER_CODE.bindings.u, uniforms)
+    g.read_texture(p_ms, t_tex, MULTI_SCATTER_CODE.bindings.transmittance_lut, MULTI_SCATTER_CODE.bindings.transmittance_sampler)
+    g.write_texture(p_ms, ms_tex, MULTI_SCATTER_CODE.bindings.dst)
+    g.set_compute(p_ms, pipelines.multi_scatter, ⟦Scene_GPU.div_up_i32(multi_scatter_size, 8), Scene_GPU.div_up_i32(multi_scatter_size, 8), 1⟧)
+
+    p_sky := g.add_pass("atmosphere_sky_view", .ASYNC_COMPUTE)
+    g.set_uniforms(p_sky, SKY_VIEW_CODE.bindings.u, uniforms)
+    g.read_texture(p_sky, t_tex, SKY_VIEW_CODE.bindings.transmittance_lut, SKY_VIEW_CODE.bindings.transmittance_sampler)
+    g.read_texture(p_sky, ms_tex, SKY_VIEW_CODE.bindings.multi_scatter_lut, SKY_VIEW_CODE.bindings.multi_scatter_sampler)
+    g.write_texture(p_sky, sky_tex, SKY_VIEW_CODE.bindings.dst)
+    g.set_compute(p_sky, pipelines.sky_view, ⟦Scene_GPU.div_up_i32(sky_width, 8), Scene_GPU.div_up_i32(sky_height, 8), 1⟧)
+
+    p_aerial := g.add_pass("atmosphere_aerial", .ASYNC_COMPUTE)
+    g.set_uniforms(p_aerial, AERIAL_CODE.bindings.u, uniforms)
+    g.read_texture(p_aerial, t_tex, AERIAL_CODE.bindings.transmittance_lut, AERIAL_CODE.bindings.transmittance_sampler)
+    g.read_texture(p_aerial, ms_tex, AERIAL_CODE.bindings.multi_scatter_lut, AERIAL_CODE.bindings.multi_scatter_sampler)
+    g.write_texture(p_aerial, aerial_tex, AERIAL_CODE.bindings.dst)
+    g.set_compute(p_aerial, pipelines.aerial, ⟦Scene_GPU.div_up_i32(aerial_size, 4), Scene_GPU.div_up_i32(aerial_size, 4), Scene_GPU.div_up_i32(aerial_size, 4)⟧)
+
+    return ⟨
+        transmittance: t_tex,
+        multi_scatter: ms_tex,
+        sky_view: sky_tex,
+        aerial: aerial_tex,
+    ⟩
+}

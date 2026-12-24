@@ -1,0 +1,352 @@
+// A finite shadowed spotlight (SHADOWS: .DRAWN): perspective depth map from
+// the lamp, normal-slope bias, continuous 3x3 PCF, projected beam pattern in
+// lamp UV, and diagnostic views (visibility, depth, residual, pattern, caster
+// ID, and adjacent depth-discontinuity edge).
+
+////////////////////////////////
+// Pure projection, depth & pattern helpers
+
+// Horizontal reference axis across the entire downward hemisphere (and up to
+// ~78 deg off vertical) so a helicopter searchlight sweeping around or through
+// straight down never flips basis; switches to +Y only near horizontal +/-Z.
+spot_shadow_ref_up :: (forward: V3 -> V3) #pure {
+    return if Math.abs(forward.z) < 0.98 then V3⟨0, 0, -1⟩ else V3⟨0, 1, 0⟩
+}
+
+// Orthonormal right-handed basis for a spotlight pointing along `direction`,
+// continuous across the entire downward hemisphere.
+spot_shadow_basis :: (direction: V3 -> right: V3, up: V3, forward: V3) #pure {
+    forward = Math.normalize(direction)
+    ref_up := spot_shadow_ref_up(forward)
+    right = Math.normalize(Math.cross(forward, ref_up))
+    up = Math.cross(right, forward)
+}
+
+// The axes of a spotlight's depth map: spot_shadow_basis's, or for a wide spot,
+// across along its own `right`, so that it's wide along the map's rows.
+spot_shadow_axes :: (direction: V3, width: f32, right: V3 -> across: V3, up: V3, forward: V3) #pure {
+    across, up, forward = spot_shadow_basis(direction)
+    if width <= 1 then return
+
+    across = Math.normalize(right - forward * Math.dot(right, forward))
+    up = Math.cross(across, forward)
+}
+
+// Perspective view-projection from world (frame-relative) into the spotlight's
+// square depth map with a one-texel guard border around the outer cone. A wide
+// spot's map takes in `width` times as much along `right`; `tan_map` is the
+// other way's.
+spot_shadow_matrix :: (position: V3, direction: V3, cos_outer: f32, near_plane: f32, far_plane: f32, size: i32, width: f32 = 1, right: V3 = ⟨⟩ -> clip_from_world: M4, tan_map: f32, guard_scale: f32) #pure {
+    _, up, fwd := spot_shadow_axes(direction, width, right)
+    cos_c := Math.clamp(cos_outer, 0.001, 0.999999)
+    sin_c := Math.sqrt(Math.max(1 - cos_c * cos_c, 1e-12))
+    tan_half := sin_c / cos_c
+    guard_scale = f32'size / f32'(Math.max(size - 2, 1))
+    tan_map = tan_half * guard_scale
+    fov_y := 2 * Math.atan(tan_map)
+    view := Math.look_at(position, position + fwd, up)
+    proj := Math.perspective(fov_y, Math.max(width, 1), near_plane, far_plane)
+    clip_from_world = proj * view
+}
+
+// Convert perspective clip-space (z, w) into the depth buffer's [0, 1]
+// convention: normal depth (0 near, 1 far) or reverse depth (1 near, 0 far).
+spot_clip_depth :: (clip_z: f32, clip_w: f32, reverse_depth: bool = false -> f32) #pure {
+    ndc_z := clip_z / clip_w
+
+    return if reverse_depth then 1 - ndc_z else ndc_z
+}
+
+// True when a receiver at `receiver_depth` is occluded behind a caster at
+// `stored_depth` under either normal-depth (0 near, 1 far) or reverse-depth
+// (1 near, 0 far) convention.
+spot_depth_occluded :: (receiver_depth: f32, stored_depth: f32, reverse_depth: bool = false -> bool) #pure {
+    return if reverse_depth then receiver_depth < stored_depth else receiver_depth > stored_depth
+}
+
+// Soft, mildly asymmetric searchlight beam pattern in cone-normalised projected
+// lamp UV (`|uv| = 0` at centre, `|uv| = 1` at outer cone edge). Normalised so
+// `spot_beam_pattern(⟨0, 0⟩, strength, rotation) == 1` for every `strength`
+// and `rotation` (unchanged centre brightness), stretching naturally with the
+// receiving plane rather than forming a screen-aligned circle.
+spot_beam_pattern :: (uv: V2, strength: f32, rotation: f32 -> f32) #pure {
+    s := Math.clamp(strength, 0, 1)
+    if s <= 0 then return 1
+
+    c := Math.cos(rotation)
+    sn := Math.sin(rotation)
+    p := V2⟨c * uv.x - sn * uv.y, sn * uv.x + c * uv.y⟩
+    r2 := Math.dot(p, p)
+    r := Math.sqrt(r2)
+
+    // Mild reflector asymmetry + soft optic ring + gentle outer spill decay,
+    // every term vanishing at r = 0 so centre brightness stays exactly 1.0.
+    asym := (0.12 * p.x - 0.08 * p.y + 0.09 * (p.x * p.x - p.y * p.y)) * Math.exp(-1.5 * r2)
+    ring := Math.sin(Math.min(r, 1.2) * 6.2831853) * 0.07 * Math.smoothstep(0.05, 0.45, r) * (1 - Math.smoothstep(0.75, 1.15, r))
+    outer := -0.18 * Math.smoothstep(0.15, 0.95, r)
+
+    return Math.clamp(1 + s * (asym + ring + outer), 0.2, 1.35)
+}
+
+////////////////////////////////
+// Uniforms & shader evaluation
+
+Spot_Shadow_Uniforms :: struct {
+    clip_from_world: M4
+    pos_cos: V4 // xyz = frame-relative lamp pos, w = cos_outer
+    dir_tan: V4 // xyz = unit forward dir, w = tan_map
+    across_width: V4 // xyz = unit axis along the map's rows, w = times as wide along it (1: round)
+    planes_guard_bias: V4 // x = near, y = far, z = guard_scale, w = bias_scale
+    pattern_size: V4 // x = pattern_strength, y = pattern_rotation, z = f32'size, w = 0
+    valid: u32
+    light_index: u32
+    has_caster_id: u32
+    pad: u32
+}
+
+Spot_Output :: struct {
+    depth: Render_Graph.Texture_Handle
+    caster_id: Render_Graph.Texture_Handle
+    ran: bool
+    has_caster_id: bool
+}
+
+spot_stand_in :: (surfaces: Surfaces -> Spot_Output) #pure {
+    return ⟨depth: surfaces.world_pos, caster_id: surfaces.world_pos⟩
+}
+
+spot_shadow_uniforms :: (inputs: Frame_Inputs, view: Frame_View, spot_out: Spot_Output -> u: Spot_Shadow_Uniforms) #pure {
+    u = ⟨⟩
+    s := inputs.spot_shadow
+    if !s.enabled or !spot_out.ran
+        return
+
+    pos := LWC.to_relative(s.position, view.origin)
+    across, _, fwd := spot_shadow_axes(s.direction, s.width, s.right)
+    mat, tan_map, guard := spot_shadow_matrix(pos, fwd, s.cos_outer, s.near_plane, s.far_plane, s.size, width: s.width, right: s.right)
+    u = ⟨
+        clip_from_world: mat,
+        pos_cos: ⟨pos, s.cos_outer⟩,
+        dir_tan: ⟨fwd, tan_map⟩,
+        across_width: ⟨across, Math.max(s.width, 1)⟩,
+        planes_guard_bias: ⟨s.near_plane, s.far_plane, guard, s.bias_scale⟩,
+        pattern_size: ⟨s.pattern_strength, s.pattern_rotation, f32's.size, 0⟩,
+        valid: 1,
+        light_index: s.light_index,
+        has_caster_id: if spot_out.has_caster_id then 1 else 0,
+    ⟩
+}
+
+Spot_Sample :: struct {
+    visibility: f32
+    pattern: f32
+    map_depth: f32
+    residual: f32
+    edge: f32
+    caster_id: f32
+    lamp_uv: V2
+    in_cone: bool
+}
+
+// Continuous 3-tap box weight along one axis for sub-texel offset `f` in
+// [-0.5, 0.5]: sums to 1 and stays C0-continuous across every texel boundary.
+spot_pcf_weight :: (step: i32, f: f32 -> f32) #pure {
+    if step < 0
+        return (0.5 - f) * 0.5
+
+    if step > 0
+        return (0.5 + f) * 0.5
+
+    return 0.5
+}
+
+// Project `at` (frame-relative) with normal `normal` into the spotlight's
+// perspective depth map, returning 3x3 PCF visibility, projected beam pattern,
+// lamp-space depth/residual, adjacent depth-discontinuity edge, and (when
+// `u.has_caster_id` is set) caster instance ID.
+evaluate_spot_shadow :: (u: Spot_Shadow_Uniforms, depth_tex: Shader.Texture_2D(f32), id_tex: Shader.Texture_2D(f32), at: V3, normal: V3 -> res: Spot_Sample) {
+    res = ⟨visibility: 0, pattern: 1, map_depth: -1, caster_id: -1⟩
+    if u.valid == 0 then return
+
+    to_lamp := u.pos_cos.xyz - at
+    dist_sq := Math.dot(to_lamp, to_lamp)
+    if dist_sq <= 1e-8 then return
+
+    dist := Math.sqrt(dist_sq)
+    l_dir := to_lamp / dist
+    z := Math.dot(-to_lamp, u.dir_tan.xyz)
+    near := u.planes_guard_bias.x
+    far := u.planes_guard_bias.y
+    if z <= near or z >= far
+        return
+
+    // (a wide spot's cone as light_at cuts it)
+    cos_angle := z / dist
+    across := u.across_width.xyz
+    wide := u.across_width.w
+    cos_cone := if wide > 1 then Math.dot(Scene_GPU.drawn_in(-l_dir, across, wide), u.dir_tan.xyz) else cos_angle
+    if cos_cone <= u.pos_cos.w then return
+
+    size_f := u.pattern_size.z
+    size := i32'size_f
+    tan_map := u.dir_tan.w
+    guard := u.planes_guard_bias.z
+    bias_scale := u.planes_guard_bias.w
+
+    // World texel span at receiver lamp depth `z` (a wide spot's is `wide`
+    // times that across), normal-slope bias toward the light by the longer, and
+    // reprojection of the displaced point.
+    texel_m := 2 * z * tan_map / size_f
+    nl := Math.clamp(Math.dot(normal, l_dir), 0, 1)
+    offset := texel_m * wide * bias_scale
+    displaced := at + normal * (offset * (0.25 + 0.75 * (1 - nl))) + l_dir * (offset * 0.15)
+    clip := u.clip_from_world * V4⟨displaced, 1⟩
+    if clip.w <= 1e-5 then return
+
+    ndc := clip.xyz / clip.w
+    if Math.abs(ndc.x) > 1 or Math.abs(ndc.y) > 1 or ndc.z < 0 or ndc.z > 1
+        return
+
+    receiver_z := spot_clip_depth(clip.z, clip.w, reverse_depth: false)
+    texel := (ndc.xy * 0.5 + 0.5) * size_f - 0.5
+    centre := Math.floor(texel + 0.5)
+    cx := i32'centre.x
+    cy := i32'centre.y
+    frac := texel - centre
+
+    // Receiver-plane depth slope per shadow-map texel step (dx, dy): matches
+    // the cascaded shadow tap depth slope so a flat grazing road never
+    // self-shadows against closer neighbouring texels in the 3x3 PCF footprint.
+    up := Math.cross(across, u.dir_tan.xyz)
+    denom := Math.max(nl, 0.1)
+    dz_ndc_per_m := near * far / Math.max((far - near) * z * z, 1e-4)
+    slope_scale := texel_m * cos_angle * dz_ndc_per_m / denom
+    slope := V2⟨Math.dot(normal, across) * wide, Math.dot(normal, up)⟩ * slope_scale
+
+    *lit: f32 = 0
+    *center_d: f32 = 1
+    *max_nbr_diff: f32 = 0
+    for dy: i32'-1 <= 1 {
+        wy := spot_pcf_weight(dy, frac.y)
+        y := Math.clamp(cy + dy, 0, size - 1)
+        row := size - 1 - y
+        for dx: i32'-1 <= 1 {
+            wx := spot_pcf_weight(dx, frac.x)
+            x := Math.clamp(cx + dx, 0, size - 1)
+            d := Shader.load(depth_tex, Math.Vector2(i32)⟨x, row⟩, 0).x
+            rise := (f32'dx - frac.x) * slope.x + (f32'dy - frac.y) * slope.y
+            tap_z := receiver_z + Math.min(rise, 0)
+            if !spot_depth_occluded(tap_z, d, reverse_depth: false) then lit += wx * wy
+            if dx == 0 and dy == 0 then center_d = d
+        }
+    }
+
+    // Adjacent cardinal depth-discontinuity edge in metres at depth `z`.
+    ccx := Math.clamp(cx, 0, size - 1)
+    ccy := Math.clamp(cy, 0, size - 1)
+    c_row := size - 1 - ccy
+    dl := Shader.load(depth_tex, Math.Vector2(i32)⟨Math.clamp(ccx - 1, 0, size - 1), c_row⟩, 0).x
+    dr := Shader.load(depth_tex, Math.Vector2(i32)⟨Math.clamp(ccx + 1, 0, size - 1), c_row⟩, 0).x
+    du := Shader.load(depth_tex, Math.Vector2(i32)⟨ccx, size - 1 - Math.clamp(ccy + 1, 0, size - 1)⟩, 0).x
+    dd := Shader.load(depth_tex, Math.Vector2(i32)⟨ccx, size - 1 - Math.clamp(ccy - 1, 0, size - 1)⟩, 0).x
+    max_nbr_diff = Math.max(Math.max(Math.abs(dl - center_d), Math.abs(dr - center_d)), Math.max(Math.abs(du - center_d), Math.abs(dd - center_d)))
+    depth_jump_m := max_nbr_diff * (far - near) * z * z / Math.max(near * far, 1e-4)
+
+    res.in_cone = true
+    res.visibility = Math.clamp(lit, 0, 1)
+    res.lamp_uv = ndc.xy * guard
+    res.pattern = spot_beam_pattern(res.lamp_uv, u.pattern_size.x, u.pattern_size.y)
+    res.map_depth = center_d
+    res.residual = receiver_z - center_d
+    res.edge = Math.smoothstep(0.15, 1.5, depth_jump_m)
+    if u.has_caster_id != 0 {
+        raw_id := Shader.load(id_tex, Math.Vector2(i32)⟨ccx, c_row⟩, 0)
+        code := Math.floor(raw_id.x * 255 + 0.5) + Math.floor(raw_id.y * 255 + 0.5) * 256 + Math.floor(raw_id.z * 255 + 0.5) * 65536
+        if code >= 1 then res.caster_id = code - 1
+    }
+}
+
+////////////////////////////////
+// Perspective caster shaders & pass (SHADOWS: .DRAWN)
+
+#if SHADOWS == .DRAWN {
+    // Perspective caster vertex shader: unlike the orthographic sun cascades,
+    // never clamps z >= 0 so hardware perspective clipping clips cleanly at
+    // the near plane.
+    spot_caster_place :: (v: Caster_Vertex, view: Shader.Push_Constants(Caster_View), placed: Shader.Storage(Scene_GPU.Placed_Model) -> position: Shader.Clip_Position, lit: f32) {
+        at := view.shadow_from_world * (placed[Shader.instance_index()].world_from_model * V4⟨v.at, 1⟩)
+        position = Shader.Clip_Position'at
+        lit = 1
+    }
+
+    spot_caster_shade :: (lit: f32 -> colour: Shader.Colour) { colour = ⟨lit, lit, lit, 1⟩ }
+
+    Spot_Caster_Shader :: shader { vertex: spot_caster_place; fragment: spot_caster_shade }
+
+    SPOT_CASTER_CODE :: Spot_Caster_Shader(Render_Graph.TARGET)
+
+    // Diagnostic caster ID pass (used only when Inspection == .SPOT_CASTER),
+    // packing 24-bit instance_index + 1 into RGBA8 so both Vulkan and Software
+    // backends support it exactly.
+    spot_id_place :: (v: Caster_Vertex, view: Shader.Push_Constants(Caster_View), placed: Shader.Storage(Scene_GPU.Placed_Model) -> position: Shader.Clip_Position, id_rgb: V3) {
+        inst := Shader.instance_index()
+        at := view.shadow_from_world * (placed[inst].world_from_model * V4⟨v.at, 1⟩)
+        position = Shader.Clip_Position'at
+        code := u32'inst + 1
+        id_rgb = ⟨f32'(code & 255) / 255, f32'((code >> 8) & 255) / 255, f32'((code >> 16) & 255) / 255⟩
+    }
+
+    spot_id_shade :: (id_rgb: V3 -> colour: Shader.Colour) { colour = ⟨id_rgb, 1⟩ }
+
+    Spot_Id_Shader :: shader { vertex: spot_id_place; fragment: spot_id_shade }
+
+    SPOT_CASTER_ID_CODE :: Spot_Id_Shader(Render_Graph.TARGET)
+
+    add_spot_shadow_pass :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces -> out: Spot_Output) {
+        out = spot_stand_in(surfaces)
+        s := inputs.spot_shadow
+        if !s.enabled then return
+
+        models := inputs.models
+        if !is_given(models.places.resource) or !is_given(models.placed.resource) {
+            frame.spot_shadow_misses += 1
+            return
+        }
+
+        pos := LWC.to_relative(s.position, view.origin)
+        spot_from_world, _, _ := spot_shadow_matrix(pos, s.direction, s.cos_outer, s.near_plane, s.far_plane, s.size, width: s.width, right: s.right)
+        places := frame.bind_buffer("spot_model_places", models.places)
+        placed := frame.bind_buffer("spot_placed_models", models.placed)
+        ranges := `scratch Scene_GPU.ranges_in_view(models.draws, spot_from_world, mask: s.caster_mask, casters: false)
+        frame.spot_caster_draws = ranges.count
+
+        depth_map := frame.g.create_texture(⟨name: "spot_shadow", format: .D32F, width: s.size, height: s.size⟩)
+        if inputs.inspection == .SPOT_CASTER {
+            id_map := frame.g.create_texture(⟨name: "spot_caster_id", format: .RGBA8, width: s.size, height: s.size⟩)
+            draw := frame.g.add_pass("spot_shadow_id", .GRAPHICS)
+            frame.g.color_target(draw, id_map, clear: true, color: ⟨0, 0, 0, 0⟩)
+            frame.g.depth_target(draw, depth_map, clear: true)
+            b := SPOT_CASTER_ID_CODE.bindings
+            frame.g.set_push_constants(draw, b.view, Caster_View⟨spot_from_world⟩)
+            frame.g.read_buffer(draw, placed, b.placed)
+            frame.g.set_draws(draw, renderer.shadows.spot_id_draw, places, ranges)
+
+            return ⟨depth: depth_map, caster_id: id_map, ran: true, has_caster_id: true⟩
+        }
+
+        draw := frame.g.add_pass("spot_shadow", .GRAPHICS)
+        frame.g.depth_target(draw, depth_map, clear: true)
+        b := SPOT_CASTER_CODE.bindings
+        frame.g.set_push_constants(draw, b.view, Caster_View⟨spot_from_world⟩)
+        frame.g.read_buffer(draw, placed, b.placed)
+        frame.g.set_draws(draw, renderer.shadows.spot_draw, places, ranges)
+
+        return ⟨depth: depth_map, caster_id: surfaces.world_pos, ran: true, has_caster_id: false⟩
+    }
+}
+#else {
+    add_spot_shadow_pass :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces -> out: Spot_Output) {
+        out = spot_stand_in(surfaces)
+        if inputs.spot_shadow.enabled then frame.spot_shadow_misses += 1
+    }
+}

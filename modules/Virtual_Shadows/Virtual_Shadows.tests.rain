@@ -1,0 +1,901 @@
+#import Atomics
+#import LWC
+#import Math
+#import Page_Cache
+#import Render_Graph
+#import Scene_GPU
+#import Virtual_Shadows
+
+////////////////////////////////
+// Page table entries
+
+page_entry_packing :: () #test {
+    e := Page_Entry⟨
+        physical_index: 1234,
+        mapped: true,
+        dirty_static: true,
+        dirty_dynamic: false,
+    ⟩
+    d := unpack_page_entry(pack_page_entry(e))
+    assert(d.physical_index == 1234)
+    assert(d.mapped and d.dirty_static and !d.dirty_dynamic)
+    assert(!unpack_page_entry(UNMAPPED_PAGE).mapped)
+    assert(unpack_page_entry(UNMAPPED_PAGE).physical_index == UNMAPPED_PAGE)
+}
+
+////////////////////////////////
+// Clipmaps
+
+toroidal_clipmap_stability :: () #test {
+    sun := Math.normalize(V3⟨0.3, -0.9, 0.25⟩)
+    clips_a := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: 16, base_world_radius: 16.0, level_count: 4)
+
+    // The camera moves 3.5 m: the window moves, but the same world point
+    // is in the same page of the table.
+    clips_b := build_directional_clipmaps(sun, ⟨3.5, 0, -2.0⟩, page_size: 16, base_world_radius: 16.0, level_count: 4)
+    world_pt := V3⟨2.0, 0.5, -1.0⟩
+    _, depth_a, px_a, py_a, ok_a := project_to_virtual_page(clips_a[0], world_pt)
+    _, depth_b, px_b, py_b, ok_b := project_to_virtual_page(clips_b[0], world_pt)
+    assert(ok_a and ok_b)
+    assert(px_a == px_b and py_a == py_b, "a world point's page must stay the same as the camera moves")
+    assert(Math.abs(depth_a - depth_b) < 1e-5)
+}
+
+// A level's texel is its pages' width over the page size the caller gives
+// (once a constant 128 texels, whatever size the passes drew pages at), and
+// its depth bias is that texel's share of its depth range.
+texels_are_the_page_size_given :: () #test {
+    sun := Math.normalize(V3⟨0.3, -0.9, 0.25⟩)
+    for page_size: [3] i32⟦8, 64, 128⟧ {
+        clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: page_size, base_world_radius: 8.0, level_count: 3, depth_range: 64.0)
+        for level: 0 < 3 {
+            clip := clips[level]
+            page_width := clip.world_radius * 2 / VIRTUAL_PAGE_TABLE_DIM
+            assert(Math.abs(clip.texel_world_size - page_width / f32'page_size) < 1e-7, "level «level» of «page_size»-texel pages: a texel «clip.texel_world_size» across, not «page_width / f32'page_size»")
+            range := 64.0 * f32'(1 << level)
+            assert(Math.abs(clip.depth_bias - clip.texel_world_size * DEPTH_BIAS_TEXELS / range) < 1e-9)
+        }
+    }
+}
+
+// Each level's depth range grows with its width: a receiver far down the
+// light from the camera (60 m, past the first level's 64 m range about it)
+// is in a coarser level's range, where once every level had the first's
+// range and it fell out of them all (and was lit).
+far_receivers_are_in_a_coarser_level :: () #test {
+    sun := V3⟨0, -1, 0⟩
+    clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: 16, base_world_radius: 8.0, level_count: 4, depth_range: 64.0)
+    receiver := V3⟨1, -60, 1⟩
+    _, _, _, _, in_first := project_to_virtual_page(clips[0], receiver)
+    assert(!in_first, "the first level's range doesn't reach 60 m down")
+    *reached := -1
+    for level: 0 < 4 {
+        _, depth, _, _, inside := project_to_virtual_page(clips[level], receiver)
+        if inside {
+            reached = level
+            assert(depth > 0.5, "it's further from the light than the camera: «depth»")
+            break level
+        }
+    }
+
+    assert(reached == 1, "the second level (128 m deep) holds it, not «reached»")
+}
+
+// The camera moving along the light: within a step of the depth range,
+// nothing about the levels changes, so the cached pages are still right;
+// past it, the range moves and begin_frame makes every page dirty.
+depth_follows_the_light_in_steps :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        sun := V3⟨0, -1, 0⟩
+        clips_a := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: 16, base_world_radius: 8.0, level_count: 2, depth_range: 64.0)
+        *pool := create_page_pool(map_count: 2, atlas_pages_x: 4, atlas_pages_y: 4)
+        pool.begin_frame(clips_a[:2])
+        point := V3⟨1, -3, 1⟩
+        _, depth_a, x, y, ok := project_to_virtual_page(clips_a[0], point)
+        assert(ok)
+        if _, _ := pool.map_page(0, x, y) is full then assert(false)
+        pool.mark_page_rendered(0, x, y, static_layer: true, dynamic_layer: true)
+
+        // 3 m down the light (a step is 16): the same depth, the page clean.
+        clips_b := build_directional_clipmaps(sun, ⟨0, -3, 0⟩, page_size: 16, base_world_radius: 8.0, level_count: 2, depth_range: 64.0)
+        pool.begin_frame(clips_b[:2])
+        _, depth_b, x_b, y_b, _ := project_to_virtual_page(clips_b[0], point)
+        assert(x_b == x and y_b == y)
+        assert(depth_b == depth_a, "a world point's depth must not move with the camera inside a step")
+        entry := unpack_page_entry(pool.virtual_tables[virtual_table_index(0, x, y)])
+        assert(entry.mapped and !entry.dirty_static and !entry.dirty_dynamic)
+        assert(pool.stats.depth_invalidations == 0)
+
+        // 20 m: the range moves a step, so the page's depths are stale.
+        clips_c := build_directional_clipmaps(sun, ⟨0, -20, 0⟩, page_size: 16, base_world_radius: 8.0, level_count: 2, depth_range: 64.0)
+        assert(clips_c[0].depth_slice != clips_a[0].depth_slice)
+        pool.begin_frame(clips_c[:2])
+        _, depth_c, x_c, y_c, _ := project_to_virtual_page(clips_c[0], point)
+        assert(x_c == x and y_c == y)
+        assert(Math.abs(depth_c - depth_a) > 0.1)
+        moved := unpack_page_entry(pool.virtual_tables[virtual_table_index(0, x, y)])
+        assert(moved.mapped and moved.dirty_static and moved.dirty_dynamic, "a page whose depth range moved must be rendered again")
+        assert(pool.stats.depth_invalidations == 1)
+    }
+}
+
+// The level moving across: the pages it leaves are put out, those it keeps
+// stay mapped and clean.
+window_moves_release_pages_left_behind :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        sun := V3⟨0, -1, 0⟩
+        clips_a := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: 16, base_world_radius: 8.0, level_count: 1, depth_range: 64.0)
+        *pool := create_page_pool(map_count: 1, atlas_pages_x: 4, atlas_pages_y: 4)
+        pool.begin_frame(clips_a[:1])
+        near_point := V3⟨0.5, 0, 0.5⟩
+        far_point := V3⟨-7.5, 0, 0.5⟩
+        _, _, nx, ny, near_ok := project_to_virtual_page(clips_a[0], near_point)
+        _, _, fx, fy, far_ok := project_to_virtual_page(clips_a[0], far_point)
+        assert(near_ok and far_ok)
+        if _, _ := pool.map_page(0, nx, ny) is full then assert(false)
+        if _, _ := pool.map_page(0, fx, fy) is full then assert(false)
+        pool.mark_page_rendered(0, nx, ny, static_layer: true, dynamic_layer: true)
+
+        // 6 m along +x: the far point's page is out of the window now (it
+        // wraps to a page the window's new side covers).
+        clips_b := build_directional_clipmaps(sun, ⟨6, 0, 0⟩, page_size: 16, base_world_radius: 8.0, level_count: 1, depth_range: 64.0)
+        pool.begin_frame(clips_b[:1])
+        assert(pool.stats.released == 1)
+        assert(!unpack_page_entry(pool.virtual_tables[virtual_table_index(0, fx, fy)]).mapped)
+        kept := unpack_page_entry(pool.virtual_tables[virtual_table_index(0, nx, ny)])
+        assert(kept.mapped and !kept.dirty_static, "a page the window keeps keeps its depth")
+        _, _, nx_b, ny_b, _ := project_to_virtual_page(clips_b[0], near_point)
+        assert(nx_b == nx and ny_b == ny)
+    }
+}
+
+// Moving the frame origin (rebasing) with the camera still: the same world
+// point is the same page at the same depth, and begin_frame keeps every
+// page as it was.
+rebased_origin_finds_the_same_pages :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        sun := Math.normalize(V3⟨0.3, -0.9, 0.25⟩)
+        old_frame := LWC.Frame_Origin⟨origin: ⟨10_000, 20, -5_000⟩⟩
+        new_frame := LWC.Frame_Origin⟨origin: ⟨10_517.25, 31.5, -4_903.75⟩⟩
+        shift := LWC.origin_delta(new_frame, old_frame)
+        camera := V3⟨1.3, 2.1, -0.7⟩
+        point := V3⟨3.1, -1.2, 2.3⟩
+        clips_a := build_directional_clipmaps(sun, camera, page_size: 16, base_world_radius: 16.0, level_count: 3, frame: old_frame)
+        clips_b := build_directional_clipmaps(sun, camera + shift, page_size: 16, base_world_radius: 16.0, level_count: 3, frame: new_frame)
+
+        *pool := create_page_pool(map_count: 3, atlas_pages_x: 4, atlas_pages_y: 4)
+        pool.begin_frame(clips_a[:3])
+        _, depth_a, x_a, y_a, ok_a := project_to_virtual_page(clips_a[0], point)
+        assert(ok_a)
+        if slot, _ := pool.map_page(0, x_a, y_a) is full {
+            assert(false)
+            return
+        }
+
+        pool.mark_page_rendered(0, x_a, y_a, static_layer: true, dynamic_layer: true)
+
+        pool.begin_frame(clips_b[:3])
+        assert(pool.stats.released == 0 and pool.stats.depth_invalidations == 0)
+        _, depth_b, x_b, y_b, ok_b := project_to_virtual_page(clips_b[0], point + shift)
+        assert(ok_b and x_b == x_a and y_b == y_a, "a rebased point must look up the page it had")
+        assert(Math.abs(depth_b - depth_a) < 1e-4)
+        entry := unpack_page_entry(pool.virtual_tables[virtual_table_index(0, x_b, y_b)])
+        assert(entry.mapped and entry.physical_index == slot and !entry.dirty_static)
+    }
+}
+
+////////////////////////////////
+// The pool
+
+page_pool_lru_eviction :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *pool := create_page_pool(map_count: 2, atlas_pages_x: 2, atlas_pages_y: 2)
+        assert(pool.cache.capacity == 4)
+
+        *slots: [4] u32
+        for i: 0 < 4 {
+            if slot, newly := pool.map_page(0, 10 + i32'i, 10) is full {
+                assert(false)
+                return
+            }
+
+            assert(newly)
+            slots[i] = slot
+        }
+
+        // The next frame touches (10, 10), (12, 10) and (13, 10), so (11,
+        // 10) is the least recently used.
+        pool.begin_frame()
+        for i: [3] i32⟦0, 2, 3⟧ {
+            if slot, newly := pool.map_page(0, 10 + i, 10) is full {
+                assert(false)
+                return
+            }
+
+            assert(!newly and slot == slots[i])
+        }
+
+        assert(pool.cache.stats.hits == 3 and pool.cache.stats.misses == 0)
+
+        // A fifth page puts (11, 10) out and unmaps it.
+        if slot, newly := pool.map_page(1, 5, 5) is full {
+            assert(false)
+            return
+        }
+
+        assert(newly and slot == slots[1] and pool.cache.stats.evictions == 1)
+        assert(!unpack_page_entry(pool.virtual_tables[virtual_table_index(0, 11, 10)]).mapped)
+        assert(unpack_page_entry(pool.virtual_tables[virtual_table_index(1, 5, 5)]).mapped)
+
+        // Every page is used this frame: a sixth is refused rather than
+        // putting out one this frame needs, and its entry falls back.
+        if _, _ := pool.map_page(1, 6, 6) is full {
+            refused := unpack_page_entry(pool.virtual_tables[virtual_table_index(1, 6, 6)])
+            assert(!refused.mapped)
+            assert(pool.stats.coarse_fallbacks == 1)
+        }
+        else {
+            assert(false, "a page used this frame must not be put out")
+        }
+
+        for i: 0 < 4 { assert(unpack_page_entry(pool.virtual_tables[virtual_table_index(0, 10 + i32'i, 10)]).mapped == (i != 1)) }
+    }
+}
+
+// The coarsest map's requests are mapped first, so a fallback is there for
+// each pixel however few slots there are.
+requests_map_the_coarsest_first :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *pool := create_page_pool(map_count: 2, atlas_pages_x: 1, atlas_pages_y: 2)
+        *requests: [2 * VIRTUAL_PAGE_TABLE_DIM * VIRTUAL_PAGE_TABLE_DIM] u32 in scratch
+        for x: 0 < 2 {
+            requests[virtual_table_index(0, i32'x, 0)] = 1
+        }
+
+        requests[virtual_table_index(1, 7, 7)] = 1
+        assert(process_page_requests(pool, requests) == 2)
+        assert(unpack_page_entry(pool.virtual_tables[virtual_table_index(1, 7, 7)]).mapped)
+        assert(pool.stats.coarse_fallbacks == 1)
+    }
+}
+
+split_static_dynamic_invalidation :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        sun := Math.normalize(V3⟨0.0, -1.0, 0.01⟩)
+        clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: 16, base_world_radius: 16.0, level_count: 2)
+        *pool := create_page_pool(map_count: 2, atlas_pages_x: 4, atlas_pages_y: 4)
+        pool.begin_frame(clips[:2])
+
+        // The page holding (0, 0, 0) in level 0, rendered.
+        _, _, px, py, ok := project_to_virtual_page(clips[0], ⟨0, 0, 0⟩)
+        assert(ok)
+        if _, _ := pool.map_page(0, px, py) is full then assert(false)
+        pool.mark_page_rendered(0, px, py, static_layer: true, dynamic_layer: true)
+        idx := virtual_table_index(0, px, py)
+        assert(!unpack_page_entry(pool.virtual_tables[idx]).dirty_static)
+
+        box := LWC.Local_Bounds⟨min: ⟨-0.5, -0.5, -0.5⟩, max: ⟨0.5, 0.5, 0.5⟩⟩
+        dyn_inst := Scene_GPU.Gpu_Instance⟨
+            bounds_min_pad: ⟨-0.5, -0.5, -0.5, 0⟩,
+            bounds_max_pad: ⟨0.5, 0.5, 0.5, 0⟩,
+            flags: u32'(Scene_GPU.Instance_Flags.VISIBLE | Scene_GPU.Instance_Flags.CAST_SHADOW),
+        ⟩
+        invalidate_instance(pool, clips[:2], dyn_inst, box)
+        after_dynamic := unpack_page_entry(pool.virtual_tables[idx])
+        assert(!after_dynamic.dirty_static, "a moving actor must not make the static layer dirty")
+        assert(after_dynamic.dirty_dynamic, "a moving actor must make the dynamic layer dirty")
+        assert(pool.stats.static_invalidations == 0 and pool.stats.dynamic_invalidations == 1)
+
+        static_inst := Scene_GPU.Gpu_Instance⟨
+            bounds_min_pad: ⟨-0.5, -0.5, -0.5, 0⟩,
+            bounds_max_pad: ⟨0.5, 0.5, 0.5, 0⟩,
+            flags: u32'(Scene_GPU.Instance_Flags.VISIBLE | Scene_GPU.Instance_Flags.CAST_SHADOW | Scene_GPU.Instance_Flags.STATIC),
+        ⟩
+        invalidate_instance(pool, clips[:2], static_inst, box)
+        assert(unpack_page_entry(pool.virtual_tables[idx]).dirty_static, "a static actor must make the static layer dirty")
+        assert(pool.stats.static_invalidations == 1)
+    }
+}
+
+////////////////////////////////
+// The passes (Software, or Vulkan with -set:Render_Graph.BACKEND=.VULKAN)
+
+// Compiles a graph and runs it, asserting on any failure.
+run_graph :: (dev: *Render_Graph.Device, g: Render_Graph.Graph, bindings: Render_Graph.Execution_Bindings) {
+    with scratch.rewind()
+
+    if compiled := `scratch g.compile() {
+        if _ := `scratch Render_Graph.submit(dev, compiled, bindings) is unbound {
+            assert(false, "«unbound» is unbound")
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+    else if cycle {
+        assert(false)
+    }
+}
+
+// A caster's depth drawn by the render pass shadows the receiver under it
+// once the pass has run, and not before; the receiver beside it stays lit.
+render_pages_pass_draws_casters :: () #test {
+    W :: 3
+    LEVELS :: 2
+    ATLAS_X :: 4
+    ATLAS_Y :: 2
+    P_SIZE :: 8
+
+    with *dev := Render_Graph.create_device() {
+        with scratch.rewind()
+
+        `scratch {
+            if *pipes := create_pipelines(dev) is compile_error {
+                assert(false, compile_error)
+                return
+            }
+            else if os_error {
+                assert(false)
+                return
+            }
+
+            defer destroy_pipelines(dev, pipes)
+
+            sun := V3⟨0, -1, 0⟩
+            clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: P_SIZE, base_world_radius: 8.0, level_count: LEVELS, depth_range: 64.0)
+
+            // Under the caster, beside it, and the sky.
+            world_pos := [W] V4⟦⟨1, -4, 1, 1⟩, ⟨-2, -4, 4, 1⟩, ⟨0, 0, 0, 0⟩⟧
+            normals := [W] V4⟦⟨0, 1, 0, 0⟩, ⟨0, 1, 0, 0⟩, ⟨0, 1, 0, 0⟩⟧
+            casters := [1] Caster_Triangle⟦⟨a: ⟨-3, 0, -3⟩, b: ⟨5, 0, -3⟩, c: ⟨1, 0, 5⟩⟩⟧
+
+            table_len := i64'LEVELS * VIRTUAL_PAGE_TABLE_DIM * VIRTUAL_PAGE_TABLE_DIM
+            table_bytes := table_len * #size_of(u32)
+            clip_bytes := i64'LEVELS * #size_of(Clipmap_Level)
+            pages_bytes := i64'(ATLAS_X * ATLAS_Y) * #size_of(Dirty_Page)
+            caster_bytes := #size_of(Caster_Triangle)
+            wp_desc := Render_Graph.Texture_Desc⟨name: "world_pos", format: .RGBA32F, width: W, height: 1⟩
+            n_desc := Render_Graph.Texture_Desc⟨name: "normals", format: .RGBA32F, width: W, height: 1⟩
+            atlas_desc := Render_Graph.Texture_Desc⟨name: "vsm_atlas", format: .RGBA32F, width: ATLAS_X * P_SIZE, height: ATLAS_Y * P_SIZE⟩
+            out_desc := Render_Graph.Texture_Desc⟨name: "shadow_out", format: .RGBA32F, width: W, height: 1⟩
+
+            with ext_wp := Render_Graph.create_texture(dev, wp_desc), ext_n := Render_Graph.create_texture(dev, n_desc), ext_clips := Render_Graph.create_buffer(dev, clip_bytes), ext_reqs := Render_Graph.create_buffer(dev, table_bytes), ext_tbl := Render_Graph.create_buffer(dev, table_bytes), ext_pages := Render_Graph.create_buffer(dev, pages_bytes), ext_casters := Render_Graph.create_buffer(dev, caster_bytes), ext_atlas := Render_Graph.create_texture(dev, atlas_desc), ext_out := Render_Graph.create_texture(dev, out_desc) {
+                *zeros: [table_len] u32 in scratch
+                *far: [ATLAS_X * P_SIZE * ATLAS_Y * P_SIZE] V4 in scratch
+                for *v: far { v = ⟨1, 1, 0, 1⟩ }
+                if Render_Graph.write_texture(dev, ext_wp, [] u8''world_pos) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_n, [] u8''normals) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_clips, 0, clips[:LEVELS]) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_reqs, 0, zeros) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_casters, 0, casters) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_atlas, [] u8''far) is os_error then assert(false)
+
+                // The pages the pixels need.
+                *g1: Render_Graph.Graph
+                h_wp := g1.import_texture(wp_desc)
+                h_n1 := g1.import_texture(n_desc)
+                h_cl := g1.import_buffer(⟨name: "clips", bytes: clip_bytes⟩)
+                h_rq := g1.import_buffer(⟨name: "reqs", bytes: table_bytes⟩)
+                add_mark_pages_pass(g1, pipes, h_wp, h_n1, h_cl, h_rq, ⟨camera: ⟨0, 0, 0⟩, base_world_radius: 8.0, width: W, height: 1, level_count: LEVELS, normal_bias: 1.5⟩)
+                run_graph(dev, g1, ⟨textures: ⟦⟨h_wp, ext_wp⟩, ⟨h_n1, ext_n⟩⟧, buffers: ⟦⟨h_cl, ext_clips⟩, ⟨h_rq, ext_reqs⟩⟧⟩)
+
+                *requests: [table_len] u32 in scratch
+                if Render_Graph.read_values(dev, ext_reqs, 0, requests) is os_error then assert(false)
+                *pool := create_page_pool(map_count: LEVELS, atlas_pages_x: ATLAS_X, atlas_pages_y: ATLAS_Y)
+                pool.begin_frame(clips[:LEVELS])
+
+                // Two pixels' pages in each of the two levels.
+                assert(process_page_requests(pool, requests) == 4)
+                pages := pool.dirty_pages()
+                assert(pages.count == 4)
+                if Render_Graph.write_values(dev, ext_tbl, 0, pool.virtual_tables) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_pages, 0, pages) is os_error then assert(false)
+
+                // Projects the shadow (after rendering the pages, with
+                // render) into the output, and reads it.
+                project :: (render: bool -> [3] V4) {
+                    *g: Render_Graph.Graph
+                    h_wp2 := g.import_texture(wp_desc)
+                    h_n := g.import_texture(n_desc)
+                    h_cl2 := g.import_buffer(⟨name: "clips", bytes: clip_bytes⟩)
+                    h_tb := g.import_buffer(⟨name: "tbl", bytes: table_bytes⟩)
+                    h_pg := g.import_buffer(⟨name: "pages", bytes: pages_bytes⟩)
+                    h_ca := g.import_buffer(⟨name: "casters", bytes: caster_bytes⟩)
+                    h_at := g.import_texture(atlas_desc)
+                    h_out := g.import_texture(out_desc)
+                    if render {
+                        add_render_pages_pass(g, pipes, h_cl2, h_pg, h_ca, h_at, ⟨
+                            page_count: u32'pages.count,
+                            caster_count: 1,
+                            atlas_pages_x: ATLAS_X,
+                            page_size: P_SIZE,
+                        ⟩)
+                    }
+
+                    mask := add_project_shadow_pass(g, pipes, h_wp2, h_n, h_cl2, h_tb, h_at, ⟨
+                        camera: ⟨0, 0, 0⟩,
+                        base_world_radius: 8.0,
+                        width: W,
+                        height: 1,
+                        level_count: LEVELS,
+                        page_size: P_SIZE,
+                        atlas_pages_x: ATLAS_X,
+                        atlas_pages_y: ATLAS_Y,
+                        pcf_radius: 1,
+                        normal_bias: 1.5,
+                    ⟩)
+                    cp := g.add_pass("copy_shadow", .TRANSFER)
+                    g.set_copy_texture(cp, mask, h_out)
+                    run_graph(dev, g, ⟨
+                        textures: ⟦⟨h_wp2, ext_wp⟩, ⟨h_n, ext_n⟩, ⟨h_at, ext_atlas⟩, ⟨h_out, ext_out⟩⟧,
+                        buffers: ⟦⟨h_cl2, ext_clips⟩, ⟨h_tb, ext_tbl⟩, ⟨h_pg, ext_pages⟩, ⟨h_ca, ext_casters⟩⟧,
+                    ⟩)
+
+                    *got: [3] V4
+                    if Render_Graph.read_texture(dev, ext_out, [] *u8''got) is os_error then assert(false)
+
+                    return got
+                }
+
+                before := project(render: false)
+                assert(Math.abs(before[0].x - 1) < 0.01, "a receiver must be lit before its caster is rendered")
+                assert(Math.abs(before[1].x - 1) < 0.01)
+                assert(before[0].y == 0 and before[0].z == 0, "its own level's page is mapped")
+
+                after := project(render: true)
+                assert(after[0].x < 0.01, "the receiver under the caster must be in its shadow")
+                assert(Math.abs(after[1].x - 1) < 0.01, "the receiver beside the caster must stay lit")
+                assert(Math.abs(after[2].x - 1) < 0.01, "the sky is lit")
+
+                pool.mark_pages_rendered(pages)
+                assert(pool.dirty_pages().count == 0)
+                assert(pool.stats.pages_rendered_static == 4 and pool.stats.pages_rendered_dynamic == 4)
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// The projection over pages filled by hand: each layer's caster shadows,
+// the PCF filter's radius counts its taps, and a pixel whose fine page is
+// missing falls back to the coarsest level's.
+project_reads_both_layers_and_falls_back :: () #test {
+    W :: 4
+    LEVELS :: 2
+    ATLAS_X :: 4
+    ATLAS_Y :: 2
+    P_SIZE :: 8
+
+    with *dev := Render_Graph.create_device() {
+        with scratch.rewind()
+
+        `scratch {
+            if *pipes := create_pipelines(dev) is compile_error {
+                assert(false, compile_error)
+                return
+            }
+            else if os_error {
+                assert(false)
+                return
+            }
+
+            defer destroy_pipelines(dev, pipes)
+
+            sun := V3⟨0, -1, 0⟩
+            clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: P_SIZE, base_world_radius: 8.0, level_count: LEVELS, depth_range: 64.0)
+
+            // Lit; under a static caster; under a dynamic one; and one whose
+            // fine page is left out, under a static caster in the coarse
+            // level.
+            world_pos := [W] V4⟦⟨0, 0, 0, 1⟩, ⟨2, -4, 0, 1⟩, ⟨-2, -4, 0, 1⟩, ⟨0, -4, 3, 1⟩⟧
+            normals: [W] V4 = ⟨⟩
+            *pool := create_page_pool(map_count: LEVELS, atlas_pages_x: ATLAS_X, atlas_pages_y: ATLAS_Y)
+            pool.begin_frame(clips[:LEVELS])
+            *atlas: [ATLAS_X * P_SIZE * ATLAS_Y * P_SIZE] V4 in scratch
+            for *v: atlas { v = ⟨1, 1, 0, 1⟩ }
+
+            // Maps the page of a level holding p, every texel's depths these.
+            fill :: (level: i32, p: V3, depths: V4) {
+                _, _, x, y, ok := project_to_virtual_page(clips[level], p)
+                assert(ok)
+                if slot, _ := pool.map_page(u32'level, x, y) is full {
+                    assert(false)
+                    return
+                }
+
+                column, row := Page_Cache.place_in_atlas(i32'slot, ATLAS_X)
+                for ty: i32'0 < P_SIZE {
+                    for tx: i32'0 < P_SIZE {
+                        atlas[(row * P_SIZE + ty) * ATLAS_X * P_SIZE + column * P_SIZE + tx] = depths
+                    }
+                }
+            }
+
+            fill(0, world_pos[0].xyz, ⟨1, 1, 0, 1⟩)
+            fill(0, world_pos[1].xyz, ⟨0.45, 1, 0, 1⟩)
+            fill(0, world_pos[2].xyz, ⟨1, 0.45, 0, 1⟩)
+            fill(1, world_pos[3].xyz, ⟨0.45, 1, 0, 1⟩)
+
+            table_bytes := i64'pool.virtual_tables.count * #size_of(u32)
+            clip_bytes := i64'LEVELS * #size_of(Clipmap_Level)
+            wp_desc := Render_Graph.Texture_Desc⟨name: "world_pos", format: .RGBA32F, width: W, height: 1⟩
+            atlas_desc := Render_Graph.Texture_Desc⟨name: "vsm_atlas", format: .RGBA32F, width: ATLAS_X * P_SIZE, height: ATLAS_Y * P_SIZE⟩
+            out_desc := Render_Graph.Texture_Desc⟨name: "shadow_out", format: .RGBA32F, width: W, height: 1⟩
+
+            with ext_wp := Render_Graph.create_texture(dev, wp_desc), ext_n := Render_Graph.create_texture(dev, wp_desc), ext_clips := Render_Graph.create_buffer(dev, clip_bytes), ext_tbl := Render_Graph.create_buffer(dev, table_bytes), ext_atlas := Render_Graph.create_texture(dev, atlas_desc), ext_out := Render_Graph.create_texture(dev, out_desc) {
+                if Render_Graph.write_texture(dev, ext_wp, [] u8''world_pos) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_n, [] u8''normals) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_clips, 0, clips[:LEVELS]) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_tbl, 0, pool.virtual_tables) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_atlas, [] u8''atlas) is os_error then assert(false)
+
+                *g: Render_Graph.Graph
+                h_wp := g.import_texture(wp_desc)
+                h_n := g.import_texture(wp_desc)
+                h_cl := g.import_buffer(⟨name: "clips", bytes: clip_bytes⟩)
+                h_tb := g.import_buffer(⟨name: "tbl", bytes: table_bytes⟩)
+                h_at := g.import_texture(atlas_desc)
+                h_out := g.import_texture(out_desc)
+                mask := add_project_shadow_pass(g, pipes, h_wp, h_n, h_cl, h_tb, h_at, ⟨
+                    camera: ⟨0, 0, 0⟩,
+                    base_world_radius: 8.0,
+                    width: W,
+                    height: 1,
+                    level_count: LEVELS,
+                    page_size: P_SIZE,
+                    atlas_pages_x: ATLAS_X,
+                    atlas_pages_y: ATLAS_Y,
+                    pcf_radius: 2,
+                ⟩)
+                cp := g.add_pass("copy_shadow", .TRANSFER)
+                g.set_copy_texture(cp, mask, h_out)
+                run_graph(dev, g, ⟨
+                    textures: ⟦⟨h_wp, ext_wp⟩, ⟨h_n, ext_n⟩, ⟨h_at, ext_atlas⟩, ⟨h_out, ext_out⟩⟧,
+                    buffers: ⟦⟨h_cl, ext_clips⟩, ⟨h_tb, ext_tbl⟩⟧,
+                ⟩)
+
+                *got: [W] V4
+                if Render_Graph.read_texture(dev, ext_out, [] *u8''got) is os_error then assert(false)
+                assert(Math.abs(got[0].x - 1) < 0.01, "an unoccluded pixel must be lit")
+                assert(got[1].x < 0.01, "the static layer's caster must shadow")
+                assert(got[2].x < 0.01, "the dynamic layer's caster must shadow")
+                assert(got[3].x < 0.01 and got[3].y == 1 and got[3].z == 1, "a missing fine page must fall back to the coarse level's")
+                assert(got[0].y == 0 and got[0].z == 0)
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// The PCF kernel's radius is what it says: across a shadow's edge, a
+// radius-r filter is lit in r + 1 of its 2r + 1 columns.
+pcf_radius_counts_its_taps :: () #test {
+    with *dev := Render_Graph.create_device() {
+        with scratch.rewind()
+
+        `scratch {
+            if *pipes := create_pipelines(dev) is compile_error {
+                assert(false, compile_error)
+                return
+            }
+            else if os_error {
+                assert(false)
+                return
+            }
+
+            defer destroy_pipelines(dev, pipes)
+
+            P_SIZE :: 8
+            sun := V3⟨0, -1, 0⟩
+            clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: P_SIZE, base_world_radius: 8.0, level_count: 1, depth_range: 64.0)
+            *pool := create_page_pool(map_count: 1, atlas_pages_x: 1, atlas_pages_y: 1)
+            pool.begin_frame(clips[:1])
+
+            // A receiver in the middle of its page's column 4 (its u moves
+            // with z), the page's columns from 5 on in shadow.
+            uv_0, _, x, y, ok := project_to_virtual_page(clips[0], ⟨0, -4, 0⟩)
+            uv_1, _, _, _, _ := project_to_virtual_page(clips[0], ⟨0, -4, 1⟩)
+            assert(ok and Math.abs(uv_1.x - uv_0.x) > 0.01)
+            in_page := Math.fract(uv_0.x * VIRTUAL_PAGE_TABLE_DIM)
+            receiver := V3⟨0, -4, (4.5 / P_SIZE - in_page) / ((uv_1.x - uv_0.x) * VIRTUAL_PAGE_TABLE_DIM)⟩
+            _, _, rx, ry, _ := project_to_virtual_page(clips[0], receiver)
+            assert(rx == x and ry == y)
+            if _, _ := pool.map_page(0, x, y) is full then assert(false)
+
+            *atlas: [P_SIZE * P_SIZE] V4
+            for *v, i: atlas { v = if i % P_SIZE >= 5 then V4⟨0.45, 1, 0, 1⟩ else V4⟨1, 1, 0, 1⟩ }
+            world_pos := [1] V4⟦⟨receiver.xyz, 1⟩⟧
+            normals: [1] V4 = ⟨⟩
+            table_bytes := i64'pool.virtual_tables.count * #size_of(u32)
+            clip_bytes := #size_of(Clipmap_Level)
+            wp_desc := Render_Graph.Texture_Desc⟨name: "world_pos", format: .RGBA32F, width: 1, height: 1⟩
+            atlas_desc := Render_Graph.Texture_Desc⟨name: "vsm_atlas", format: .RGBA32F, width: P_SIZE, height: P_SIZE⟩
+
+            with ext_wp := Render_Graph.create_texture(dev, wp_desc), ext_n := Render_Graph.create_texture(dev, wp_desc), ext_clips := Render_Graph.create_buffer(dev, clip_bytes), ext_tbl := Render_Graph.create_buffer(dev, table_bytes), ext_atlas := Render_Graph.create_texture(dev, atlas_desc), ext_out := Render_Graph.create_texture(dev, wp_desc) {
+                if Render_Graph.write_texture(dev, ext_wp, [] u8''world_pos) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_n, [] u8''normals) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_clips, 0, clips[:1]) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_tbl, 0, pool.virtual_tables) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_atlas, [] u8''atlas) is os_error then assert(false)
+
+                // The receiver's visibility through a filter of the radius.
+                visibility :: (radius: u32 -> f32) {
+                    *g: Render_Graph.Graph
+                    h_wp := g.import_texture(wp_desc)
+                    h_n := g.import_texture(wp_desc)
+                    h_cl := g.import_buffer(⟨name: "clips", bytes: clip_bytes⟩)
+                    h_tb := g.import_buffer(⟨name: "tbl", bytes: table_bytes⟩)
+                    h_at := g.import_texture(atlas_desc)
+                    h_out := g.import_texture(wp_desc)
+                    mask := add_project_shadow_pass(g, pipes, h_wp, h_n, h_cl, h_tb, h_at, ⟨
+                        camera: ⟨0, 0, 0⟩,
+                        base_world_radius: 8.0,
+                        width: 1,
+                        height: 1,
+                        level_count: 1,
+                        page_size: P_SIZE,
+                        atlas_pages_x: 1,
+                        atlas_pages_y: 1,
+                        pcf_radius: radius,
+                    ⟩)
+                    cp := g.add_pass("copy_shadow", .TRANSFER)
+                    g.set_copy_texture(cp, mask, h_out)
+                    run_graph(dev, g, ⟨
+                        textures: ⟦⟨h_wp, ext_wp⟩, ⟨h_n, ext_n⟩, ⟨h_at, ext_atlas⟩, ⟨h_out, ext_out⟩⟧,
+                        buffers: ⟦⟨h_cl, ext_clips⟩, ⟨h_tb, ext_tbl⟩⟧,
+                    ⟩)
+
+                    *got: [1] V4
+                    if Render_Graph.read_texture(dev, ext_out, [] *u8''got) is os_error then assert(false)
+
+                    return got[0].x
+                }
+
+                assert(Math.abs(visibility(0) - 1) < 0.001, "one tap, its own texel, lit")
+                assert(Math.abs(visibility(1) - 2.0 / 3.0) < 0.001, "3 columns, one in shadow")
+                assert(Math.abs(visibility(2) - 3.0 / 5.0) < 0.001, "5 columns, two in shadow")
+                assert(Math.abs(visibility(9) - 4.0 / 7.0) < 0.001, "a radius past MAX_PCF_RADIUS is MAX_PCF_RADIUS's")
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// A page's rows are from its top in the atlas, as its pages are (row 0 the
+// greatest y of shadow space it covers; once its bottom, each page upside
+// down in the atlas), and the projection reads them so: a caster over the
+// upper half of a page is in the page's top rows, and shadows a receiver
+// under that half alone.
+page_rows_are_from_the_top :: () #test {
+    P_SIZE :: 8
+    ATLAS_X :: 2
+    with *dev := Render_Graph.create_device() {
+        with scratch.rewind()
+
+        `scratch {
+            sun := V3⟨0, -1, 0⟩
+            clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: P_SIZE, base_world_radius: 8.0, level_count: 1, depth_range: 64.0)
+
+            // Where the receiver's page's middle row is, along x (which
+            // shadow space's y follows, the light straight down), and which
+            // way along x is up the page.
+            p := V3⟨0.3, -4, 0.3⟩
+            uv, _, x, y, ok := project_to_virtual_page(clips[0], p)
+            uv_x, _, _, _, _ := project_to_virtual_page(clips[0], p + V3⟨1, 0, 0⟩)
+            per_metre := uv_x.y - uv.y
+            assert(ok and Math.abs(per_metre) > 0.01)
+            middle := p.x + ((Math.floor(uv.y * VIRTUAL_PAGE_TABLE_DIM) + 0.5) / VIRTUAL_PAGE_TABLE_DIM - uv.y) / per_metre
+            up: f32 = if per_metre > 0 then 1 else -1
+
+            // A caster over the upper half of the page, 4 m above it.
+            edge := middle + up * 0.01
+            casters := [1] Caster_Triangle⟦⟨a: ⟨edge, 0, -40⟩, b: ⟨edge, 0, 40⟩, c: ⟨edge + up * 40, 0, 0⟩⟩⟧
+            *pool := create_page_pool(map_count: 1, atlas_pages_x: ATLAS_X, atlas_pages_y: 1)
+            pool.begin_frame(clips[:1])
+            if slot, _ := pool.map_page(0, x, y) is full {
+                assert(false)
+                return
+            }
+
+            pages := pool.dirty_pages()
+            assert(pages.count == 1)
+            world_pos := [2] V4⟦⟨middle + up * 0.03, -4, 0.3, 1⟩, ⟨middle - up * 0.03, -4, 0.3, 1⟩⟧
+            normals: [2] V4 = ⟨⟩
+            table_bytes := i64'pool.virtual_tables.count * #size_of(u32)
+            clip_bytes := #size_of(Clipmap_Level)
+            pages_bytes := #size_of(Dirty_Page)
+            caster_bytes := #size_of(Caster_Triangle)
+            wp_desc := Render_Graph.Texture_Desc⟨name: "world_pos", format: .RGBA32F, width: 2, height: 1⟩
+            atlas_desc := Render_Graph.Texture_Desc⟨name: "vsm_atlas", format: .RGBA32F, width: ATLAS_X * P_SIZE, height: P_SIZE⟩
+            with pipes := create_pipelines(dev), ext_wp := Render_Graph.create_texture(dev, wp_desc), ext_n := Render_Graph.create_texture(dev, wp_desc), ext_clips := Render_Graph.create_buffer(dev, clip_bytes), ext_tbl := Render_Graph.create_buffer(dev, table_bytes), ext_pages := Render_Graph.create_buffer(dev, pages_bytes), ext_casters := Render_Graph.create_buffer(dev, caster_bytes), ext_atlas := Render_Graph.create_texture(dev, atlas_desc), ext_out := Render_Graph.create_texture(dev, wp_desc) {
+                *far: [ATLAS_X * P_SIZE * P_SIZE] V4 in scratch
+                for *v: far { v = ⟨1, 1, 0, 1⟩ }
+                if Render_Graph.write_texture(dev, ext_wp, [] u8''world_pos) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_n, [] u8''normals) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_clips, 0, clips[:1]) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_tbl, 0, pool.virtual_tables) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_pages, 0, pages) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_casters, 0, casters) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_atlas, [] u8''far) is os_error then assert(false)
+
+                *g: Render_Graph.Graph
+                h_wp := g.import_texture(wp_desc)
+                h_n := g.import_texture(wp_desc)
+                h_cl := g.import_buffer(⟨name: "clips", bytes: clip_bytes⟩)
+                h_tb := g.import_buffer(⟨name: "tbl", bytes: table_bytes⟩)
+                h_pg := g.import_buffer(⟨name: "pages", bytes: pages_bytes⟩)
+                h_ca := g.import_buffer(⟨name: "casters", bytes: caster_bytes⟩)
+                h_at := g.import_texture(atlas_desc)
+                h_out := g.import_texture(wp_desc)
+                add_render_pages_pass(g, pipes, h_cl, h_pg, h_ca, h_at, ⟨page_count: 1, caster_count: 1, atlas_pages_x: ATLAS_X, page_size: P_SIZE⟩)
+                mask := add_project_shadow_pass(g, pipes, h_wp, h_n, h_cl, h_tb, h_at, ⟨
+                    camera: ⟨0, 0, 0⟩,
+                    base_world_radius: 8.0,
+                    width: 2,
+                    height: 1,
+                    level_count: 1,
+                    page_size: P_SIZE,
+                    atlas_pages_x: ATLAS_X,
+                    atlas_pages_y: 1,
+                ⟩)
+                cp := g.add_pass("copy_shadow", .TRANSFER)
+                g.set_copy_texture(cp, mask, h_out)
+                run_graph(dev, g, ⟨
+                    textures: ⟦⟨h_wp, ext_wp⟩, ⟨h_n, ext_n⟩, ⟨h_at, ext_atlas⟩, ⟨h_out, ext_out⟩⟧,
+                    buffers: ⟦⟨h_cl, ext_clips⟩, ⟨h_tb, ext_tbl⟩, ⟨h_pg, ext_pages⟩, ⟨h_ca, ext_casters⟩⟧,
+                ⟩)
+
+                *atlas: [ATLAS_X * P_SIZE * P_SIZE] V4 in scratch
+                *got: [2] V4
+                if Render_Graph.read_texture(dev, ext_atlas, [] *u8''atlas) is os_error then assert(false)
+                if Render_Graph.read_texture(dev, ext_out, [] *u8''got) is os_error then assert(false)
+                column, row := Page_Cache.place_in_atlas(i32'slot, ATLAS_X)
+
+                texel :: (tx: i32, ty: i32 -> V4) {
+                    return atlas[(row * P_SIZE + ty) * ATLAS_X * P_SIZE + column * P_SIZE + tx]
+                }
+
+                assert(texel(4, 1).x < 1, "the caster over the page's upper half is in its top rows: «texel(4, 1)»")
+                assert(texel(4, 6).x == 1, "and not in its bottom rows: «texel(4, 6)»")
+                assert(got[0].x < 0.01, "the receiver under the upper half is in its shadow: «got[0]»")
+                assert(Math.abs(got[1].x - 1) < 0.01, "the one under the lower half is lit: «got[1]»")
+            }
+            else if compile_error {
+                assert(false, compile_error)
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// The mark pass asks for the page the projection will look a receiver up
+// in: its receiver_place, moved along its normal by the normal bias. A
+// receiver just inside a page's edge, whose bias moves it over the edge,
+// once had its own page asked for and the next one looked up (unmapped, so
+// lit).
+marks_the_page_the_projection_reads :: () #test {
+    P_SIZE :: 8
+    with *dev := Render_Graph.create_device() {
+        with scratch.rewind()
+
+        `scratch {
+            sun := V3⟨0, -1, 0⟩
+            clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: P_SIZE, base_world_radius: 8.0, level_count: 1, depth_range: 64.0)
+
+            // A page's edge along x (which shadow space's y follows, the
+            // light straight down), and a receiver a millimetre inside the
+            // page above it, its normal pointing back over the edge.
+            p := V3⟨0.3, -4, 0.3⟩
+            uv, _, _, _, ok := project_to_virtual_page(clips[0], p)
+            uv_x, _, _, _, _ := project_to_virtual_page(clips[0], p + V3⟨1, 0, 0⟩)
+            per_metre := uv_x.y - uv.y
+            assert(ok and Math.abs(per_metre) > 0.01)
+            up: f32 = if per_metre > 0 then 1 else -1
+            edge := p.x + (Math.floor(uv.y * VIRTUAL_PAGE_TABLE_DIM) / VIRTUAL_PAGE_TABLE_DIM - uv.y) / per_metre
+            receiver := V3⟨edge + up * 0.001, -4, 0.3⟩
+            normal := V3⟨-up, 0, 0⟩
+            BIAS :: 1.5
+            _, _, own_x, own_y, _ := project_to_virtual_page(clips[0], receiver)
+            _, _, read_x, read_y, _ := project_to_virtual_page(clips[0], receiver_place(clips[0], receiver, normal, BIAS))
+            assert(own_y != read_y and own_x == read_x, "the bias takes the receiver over the page's edge")
+
+            world_pos := [1] V4⟦⟨receiver, 1⟩⟧
+            normals := [1] V4⟦⟨normal, 0⟩⟧
+            table_len := i64'VIRTUAL_PAGE_TABLE_DIM * VIRTUAL_PAGE_TABLE_DIM
+            clip_bytes := #size_of(Clipmap_Level)
+            desc := Render_Graph.Texture_Desc⟨name: "pixels", format: .RGBA32F, width: 1, height: 1⟩
+            with pipes := create_pipelines(dev), ext_wp := Render_Graph.create_texture(dev, desc), ext_n := Render_Graph.create_texture(dev, desc), ext_clips := Render_Graph.create_buffer(dev, clip_bytes), ext_reqs := Render_Graph.create_buffer(dev, table_len * 4) {
+                *requests: [table_len] u32 in scratch
+                if Render_Graph.write_texture(dev, ext_wp, [] u8''world_pos) is os_error then assert(false)
+                if Render_Graph.write_texture(dev, ext_n, [] u8''normals) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_clips, 0, clips[:1]) is os_error then assert(false)
+                if Render_Graph.write_values(dev, ext_reqs, 0, requests) is os_error then assert(false)
+
+                *g: Render_Graph.Graph
+                h_wp := g.import_texture(desc)
+                h_n := g.import_texture(desc)
+                h_cl := g.import_buffer(⟨name: "clips", bytes: clip_bytes⟩)
+                h_rq := g.import_buffer(⟨name: "reqs", bytes: table_len * 4⟩)
+                add_mark_pages_pass(g, pipes, h_wp, h_n, h_cl, h_rq, ⟨camera: ⟨0, 0, 0⟩, base_world_radius: 8.0, width: 1, height: 1, level_count: 1, normal_bias: BIAS⟩)
+                run_graph(dev, g, ⟨textures: ⟦⟨h_wp, ext_wp⟩, ⟨h_n, ext_n⟩⟧, buffers: ⟦⟨h_cl, ext_clips⟩, ⟨h_rq, ext_reqs⟩⟧⟩)
+
+                if Render_Graph.read_values(dev, ext_reqs, 0, requests) is os_error then assert(false)
+                assert(requests[virtual_table_index(0, read_x, read_y)] != 0, "the page the projection reads is asked for")
+                assert(requests[virtual_table_index(0, own_x, own_y)] == 0, "and not the receiver's own, which nothing reads")
+            }
+            else if compile_error {
+                assert(false, compile_error)
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+////////////////////////////////
+// Benchmarks
+
+bench_sink: u64 = 0
+
+bench_invalidate_64_dynamic :: () #benchmark {
+    with scratch.rewind()
+
+    `scratch {
+        sun := Math.normalize(V3⟨0.3, -0.9, 0.2⟩)
+        clips := build_directional_clipmaps(sun, ⟨0, 0, 0⟩, page_size: 16, base_world_radius: 16.0, level_count: 4)
+        *pool := create_page_pool(map_count: 4, atlas_pages_x: 8, atlas_pages_y: 8)
+        pool.begin_frame(clips[:4])
+        for p: i32'0 < 32 {
+            if _, _ := pool.map_page(u32'(p % 4), 60 + (p % 8), 60 + (p / 8)) is full then assert(false)
+            pool.mark_page_rendered(u32'(p % 4), 60 + (p % 8), 60 + (p / 8), true, true)
+        }
+
+        for i: 0 < 64 {
+            fi := f32'i
+            inst := Scene_GPU.Gpu_Instance⟨
+                bounds_min_pad: ⟨fi * 0.2 - 6.0, -1.0, -1.0, 0⟩,
+                bounds_max_pad: ⟨fi * 0.2 - 5.0, 1.0, 1.0, 0⟩,
+                flags: u32'Scene_GPU.Instance_Flags.VISIBLE,
+            ⟩
+            invalidate_instance(pool, clips[:4], inst, ⟨min: ⟨fi * 0.2 - 6.2, -1.0, -1.0⟩, max: ⟨fi * 0.2 - 5.2, 1.0, 1.0⟩⟩)
+        }
+
+        Atomics.store(^bench_sink, u64'pool.stats.dynamic_invalidations)
+    }
+}

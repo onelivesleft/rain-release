@@ -1,0 +1,415 @@
+// Opaque metallic-roughness shading in linear RGB. Directions are unit
+// vectors pointing out from the surface. The same BRDF runs on the CPU
+// and in a shader. Bake the two specular lighting textures once, then
+// sample them with a linear, clamped sampler (linear between mips too).
+//
+// Its second stage is Substrate's: a slab of material (diffuse, specular of
+// one or two lobes, anisotropy, sheen, a medium of a mean free path) whose
+// BRDF the metallic-roughness one is the simplest case of, slabs mixed side
+// by side or layered, their packing into a G-buffer, and a deferred pass
+// lighting a G-buffer by Scene_GPU's lights and light grid.
+//
+// The declarations in its module block are the interface.
+
+
+// BEADS: slabs can have glass beads in them, as a road's paint has (a slab's
+// beads), which send a lamp's light back toward it. A fast G-buffer's pixel
+// keeps their share where it'd keep its slab's coverage.
+Materials :: module(BEADS: bool = false) {
+    #import Math
+    #import Render_Graph
+    #import Scene_GPU
+    #import Shader
+
+    ////////////////////////////////
+    // Metallic-roughness shading
+
+    // All fields range from zero to one. Base colour is diffuse albedo for
+    // an insulator and normal-incidence reflectance for a metal. Roughness
+    // is perceptual throughout the interface (GGX alpha is its square).
+    Surface :: struct {
+        base_color: Math.Vector3(f32)
+        metallic: f32 = 0
+        roughness: f32 = 0.5
+    }
+
+    // Normal-incidence reflectance, assuming an index of 1.5 for insulators.
+    reflectance :: (surface: Surface -> Math.Vector3(f32)) #pure
+
+    // GGX normal density at the cosine between normal and half vector: the
+    // isotropic case of `distribution_aniso`. Direct lighting uses a finite
+    // lobe even for a mirror.
+    distribution :: (normal_half: f32, roughness: f32 -> f32) #pure
+
+    // Height-correlated Smith masking and shadowing divided by four times
+    // the two cosines. Zero on or below the horizon.
+    visibility :: (normal_view: f32, normal_light: f32, roughness: f32 -> f32) #pure
+
+    // Schlick reflectance at the cosine between view and half vector, from
+    // `f0` at normal incidence to `f90` at grazing (white unless given).
+    fresnel :: (f0: Math.Vector3(f32), view_half: f32, f90: Math.Vector3(f32) = ⟨1, 1, 1⟩ -> Math.Vector3(f32)) #pure
+
+    // Diffuse plus single-scattering specular BRDF: `slab_brdf` of the
+    // surface's slab (`slab_from_surface`). Multiply by incident radiance
+    // and the positive cosine of the light to get outgoing light.
+    brdf :: (surface: Surface, normal: Math.Vector3(f32), view: Math.Vector3(f32), light: Math.Vector3(f32) -> Math.Vector3(f32)) #pure
+
+    // Broaden highlights using the length of a filtered normal map sample
+    // before normalizing it. A cancelled normal gives full roughness.
+    toksvig :: (roughness: f32, normal_length: f32 -> f32) #pure
+
+    // Add geometric variance to the squared GGX width. Pass the two screen
+    // derivatives of the unit geometric normal. Limit bounds the added width.
+    filtered_roughness :: (roughness: f32, dx: Math.Vector3(f32), dy: Math.Vector3(f32), variance: f32 = 0.15, limit: f32 = 0.2 -> f32) #pure
+
+    ////////////////////////////////
+    // Image-based lighting
+
+    // Split-sum specular reflection. Sample the cube in the mirror direction
+    // at roughness times its last mip index, and the table at (N.V, roughness).
+    environment :: (surface: Surface, radiance: Math.Vector3(f32), coefficients: Math.Vector2(f32) -> Math.Vector3(f32)) #pure
+
+    // The scale and bias `integrate_brdf` gives, near enough, with no table (a
+    // fit to it: an insulator's reflection and a white metal's are each within
+    // 0.1 of the table's), for a stage that has no brdf_lut to sample.
+    environment_scale :: (normal_view: f32, roughness: f32 -> Math.Vector2(f32)) #pure
+
+    // Scale and bias of normal-incidence reflectance for a white environment.
+    // The sample count sets the integration accuracy: bad_settings unless
+    // it's positive.
+    integrate_brdf :: (normal_view: f32, roughness: f32, samples: i32 -> Math.Vector2(f32)) [bad_settings] #pure
+
+    // Bake an RG32F texture in the current arena. The side must be 1..4096
+    // and the sample count positive, otherwise bad_settings.
+    brdf_lut :: (side: i32, samples: i32 = 256 -> Shader.Texture_2D(f32)) [bad_settings]
+
+    // Bake a linear RGBA32F cube in the current arena, from mirror at level
+    // zero to full roughness at the last mip. A positive levels value stops the
+    // chain early, useful on samplers that clamp at face edges. Zero builds
+    // through 1x1. The source must have six square faces of 1..4096 texels a
+    // side with readable colour data (bad_cube). Invalid level counts or sample
+    // counts outside 1..65536 fail with bad_settings.
+    prefilter :: (source: Shader.Texture_Cube(f32), samples: i32 = 256, levels: i32 = 0 -> Shader.Texture_Cube(f32)) [bad_cube, bad_settings]
+
+    ////////////////////////////////
+    // Substrate slabs
+
+    // The most slabs a Substrate material has.
+    SUBSTRATE_MAX_SLABS :: 4
+
+    // The words a fast G-buffer slab takes.
+    SUBSTRATE_FAST_WORDS :: 3
+
+    // The words a slab takes in a material's stream (`pack_substrate_stream`).
+    SUBSTRATE_SLAB_WORDS :: 7
+
+    // The most words a material's stream takes: its header and
+    // SUBSTRATE_SLAB_WORDS for each of SUBSTRATE_MAX_SLABS slabs.
+    SUBSTRATE_MAX_COMPLEX_WORDS :: 1 + SUBSTRATE_MAX_SLABS * SUBSTRATE_SLAB_WORDS
+
+    // Generalized physical Substrate BSDF slab: diffuse, f0/f90 specular,
+    // anisotropy, dual-lobe specular roughness, Charlie sheen fuzz,
+    // Beer-Lambert mean-free-path transmittance for layered media, and the
+    // light it emits (radiance, linear RGB, before its coverage).
+    Slab :: struct {
+        diffuse_albedo: Math.Vector3(f32)
+        f0: Math.Vector3(f32) = ⟨0.04, 0.04, 0.04⟩
+        f90: Math.Vector3(f32) = ⟨1, 1, 1⟩
+        roughness: f32 = 0.5
+        anisotropy: f32 = 0
+        second_roughness: f32 = 0
+        second_roughness_weight: f32 = 0
+        fuzz_amount: f32 = 0
+        fuzz_roughness: f32 = 0.5
+        fuzz_color: Math.Vector3(f32) = ⟨1, 1, 1⟩
+        mfp: Math.Vector3(f32)
+        thickness: f32 = 0.01
+        emissive: Math.Vector3(f32)
+        normal: Math.Vector3(f32) = ⟨0, 0, 1⟩
+        tangent: Math.Vector3(f32) = ⟨1, 0, 0⟩
+        coverage: f32 = 1
+
+        // How much of its emission is really what it mirrors of the sky (clouds
+        // a program works out itself), 0 to 1: Renderer_3D hides that where the
+        // sky's hidden, if it's told to split the sky's light.
+        mirrored_emission: f32 = 0
+
+        // How much of it is paint with glass beads in it, 0 to 1: that much of
+        // `bead_return` of each lamp that lights it, in its diffuse albedo's
+        // hue (`light_slab`, with BEADS; the sun has none).
+        beads: f32 = 0
+    }
+
+    // That this module takes BEADS: what builds with older copies of it too
+    // asks `#if #has(Materials, HAS_BEADS)`.
+    HAS_BEADS :: true
+
+    // The exponent of the light beads send back about the way it came: 24 for a
+    // road's ordinary glass beads (half as bright 13.7 degrees from the lamp),
+    // 68 for a tape made to be seen from its driver's own lamps (8.2 degrees).
+    BEAD_LOBE :: f32'24
+
+    // The BRDF of glass beads in paint, by the light's cosine with the normal
+    // (`facing`) and with the way to the eye (`toward`): a lobe about the way
+    // the light came, stronger the lower the light, after measured road
+    // markings. The fit goes to 85 degrees from the normal: past that it fades,
+    // to nothing at 90. Multiply by incident radiance and `facing`, as any
+    // BRDF.
+    bead_return :: (facing: f32, toward: f32, lobe: f32 = BEAD_LOBE -> f32) #pure
+
+    // How a material's slabs are put together: one alone, side by side
+    // (each covering its share), or the first layered over the second.
+    Substrate_Topology :: enum u32 {
+        SINGLE :: 0
+        HORIZONTAL_MIX :: 1
+        VERTICAL_LAYER :: 2
+    }
+
+    // A Substrate material: its slabs, how they're put together, and the
+    // mix's weight or the top layer's coverage.
+    Substrate_Material :: struct {
+        slabs: [SUBSTRATE_MAX_SLABS] Slab
+        slab_count: u32
+        topology: Substrate_Topology
+        weight: f32 = 1
+    }
+
+    // The slab of a metallic-roughness surface, facing `normal`, its
+    // anisotropy's direction `tangent`.
+    slab_from_surface :: (surface: Surface, normal: Math.Vector3(f32) = ⟨0, 0, 1⟩, tangent: Math.Vector3(f32) = ⟨1, 0, 0⟩ -> Slab) #pure
+
+    // GGX's anisotropic normal density, at the half vector's cosines with
+    // the normal (`nh`), tangent (`th`) and bitangent (`bh`), of widths `ax`
+    // and `ay` along them (alphas, roughness squared).
+    distribution_aniso :: (nh: f32, th: f32, bh: f32, ax: f32, ay: f32 -> f32) #pure
+
+    // Height-correlated anisotropic Smith visibility, at the view's and the
+    // light's cosines with the normal, tangent and bitangent.
+    visibility_aniso :: (nv: f32, nl: f32, tv: f32, bv: f32, tl: f32, bl: f32, ax: f32, ay: f32 -> f32) #pure
+
+    // Estevez and Kulla's Charlie sheen density with Ashikhmin's visibility.
+    charlie_sheen :: (nh: f32, nv: f32, nl: f32, roughness: f32 -> f32) #pure
+
+    // The slab's medium's Beer-Lambert transmittance through its thickness
+    // at `cos_theta` from its normal (1 where it has no mean free path).
+    slab_transmittance :: (slab: Slab, cos_theta: f32 -> Math.Vector3(f32)) #pure
+
+    // The slab's BRDF from `light` to `view` (unit, out from the surface):
+    // its specular lobes, its diffuse through the Fresnel interface both
+    // ways, its sheen, times its coverage. Multiply by incident radiance and
+    // the positive cosine of the light, as `light_slab` does.
+    slab_brdf :: (slab: Slab, view: Math.Vector3(f32), light: Math.Vector3(f32) -> Math.Vector3(f32)) #pure
+
+    // The light `light` (Scene_GPU's, one evaluation for every kind) sends
+    // off `slab` at `position` (camera-relative, as the light is) toward
+    // `view` (unit, from the surface toward the camera): `slab_brdf` × the
+    // light's radiance (Scene_GPU.light_at, toward the slab's normal) × N·L.
+    // With BEADS, a lamp's `bead_return` too, as far as the slab's beads (less
+    // where, with what the slab reflects itself, it'd be more than all the
+    // light).
+    light_slab :: (slab: Slab, light: Scene_GPU.Gpu_Light, position: Math.Vector3(f32), view: Math.Vector3(f32) -> Math.Vector3(f32)) #pure
+
+    // The light leaving `slab` at `position` toward `view` (as `light_slab`
+    // takes them): its emission (times its coverage), and `light_slab` of
+    // each light (of `lights`) that light grid cluster `cluster` lists (its
+    // header in `headers`, its lights' indexes in `indices`, as Scene_GPU's
+    // light grid lays them out; Scene_GPU.light_grid_cluster_index gives a
+    // pixel's). A directional light's is multiplied by `sun_visibility` (a
+    // shadow map's), and the others are left out unless `local_lights`
+    // (where another pass lights by them). One of those that's well above the
+    // surface (some metres of y) is multiplied by `overhead_visibility`: how
+    // much of what's overhead is seen from there, where nothing says what
+    // hides each light. When `spot_light` names a light index (>= 0), that
+    // light bypasses `overhead_visibility` and is multiplied once by
+    // `spot_visibility` instead. A stage calls it as the CPU does.
+    shade_slab :: (
+        slab: Slab,
+        position: Math.Vector3(f32),
+        view: Math.Vector3(f32),
+        lights: Shader.Storage(Scene_GPU.Gpu_Light),
+        headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+        indices: Shader.Storage(u32),
+        cluster: u32,
+        sun_visibility: f32 = 1,
+        local_lights: bool = true,
+        overhead_visibility: f32 = 1,
+        only_light: i32 = -1, // restrict direct light to one index, leaving emission alone
+        spot_light: i32 = -1, // index of a shadowed spotlight that bypasses overhead_visibility
+        spot_visibility: f32 = 1,
+        -> Math.Vector3(f32)) #pure
+
+    // Whether a slab is one the fast G-buffer holds: isotropic, one lobe, no
+    // sheen, no medium, white f90.
+    slab_is_simple :: (slab: Slab -> bool) #pure
+
+    // A material of one slab.
+    substrate_from_slab :: (slab: Slab -> Substrate_Material) #pure
+
+    // Two slabs side by side, `b` covering `mix_weight` of the surface and
+    // `a` the rest.
+    mix_horizontal :: (a: Slab, b: Slab, mix_weight: f32 -> Substrate_Material) #pure
+
+    // `top` layered over `bottom`, covering `top_coverage` of its own
+    // coverage (`covering`, as `mix_horizontal`'s slabs do).
+    layer_vertical :: (top: Slab, bottom: Slab, top_coverage: f32 = 1.0 -> Substrate_Material) #pure
+
+    // A material's BRDF from `light` to `view`: its slabs' put together as
+    // its topology says (a layer's light reaching the bottom slab through
+    // the top's interface and medium both ways).
+    substrate_brdf :: (mat: Substrate_Material, view: Math.Vector3(f32), light: Math.Vector3(f32) -> Math.Vector3(f32)) #pure
+
+    ////////////////////////////////
+    // Substrate G-buffers
+
+    // 12-byte fast-path Substrate G-buffer payload for single opaque slabs.
+    Fast_Gbuffer :: struct {
+        words: [SUBSTRATE_FAST_WORDS] u32
+    }
+
+    // A G-buffer's pixel, 16 bytes, as a storage buffer (std430) holds it: a
+    // Fast_Gbuffer's words, and its slab's emission (`pack_rgb9e5`).
+    Substrate_Pixel_Gbuffer :: struct {
+        w0: u32
+        w1: u32
+        w2: u32
+        emissive: u32
+    }
+
+    // A unit normal in 24 bits (two 12-bit octahedral coordinates,
+    // Math.octahedral's), and back.
+    pack_octahedral_12 :: (normal: Math.Vector3(f32) -> u32) #pure
+    unpack_octahedral_12 :: (bits: u32 -> Math.Vector3(f32)) #pure
+
+    // Three non-negative values (light: an emission) in 32 bits, as
+    // RGB9E5 holds them: a 9-bit mantissa each, of one 5-bit exponent they
+    // share, from 0 to 65408 (more is 65408), each kept to within a 512th of
+    // the largest. And back.
+    pack_rgb9e5 :: (value: Math.Vector3(f32) -> u32) #pure
+    unpack_rgb9e5 :: (bits: u32 -> Math.Vector3(f32)) #pure
+
+    // A slab in the fast G-buffer, and back: its normal, roughness, diffuse
+    // albedo, f0 and coverage, 8 bits each (the normal 24); what a simple
+    // slab hasn't (anisotropy, a second lobe, sheen, a medium, f90) isn't
+    // kept, nor its emission (the pixel's).
+    pack_fast_slab :: (slab: Slab -> Fast_Gbuffer) #pure
+    unpack_fast_slab :: (gb: Fast_Gbuffer -> Slab) #pure
+
+    // A slab as a G-buffer's pixel, and back: `pack_fast_slab`'s words and
+    // its emission, with how much of that's mirrored in 8 bits. What a stage
+    // reads from the G-buffer and what writes it. (With BEADS, its beads in
+    // the coverage's 8 bits: a pixel's slab is all of it, so what's read back
+    // has a coverage of 1.)
+    pack_fast_pixel :: (slab: Slab -> Substrate_Pixel_Gbuffer) #pure
+    unpack_fast_pixel :: (pixel: Substrate_Pixel_Gbuffer -> Slab) #pure
+
+    // A material written into `out_words` from `offset`: a header word, then
+    // SUBSTRATE_SLAB_WORDS a slab, its mean free path the average of its
+    // three, log-encoded, and its emission `pack_rgb9e5`'s (`words_written`
+    // words in all). Fails with `full` where they don't fit, writing
+    // nothing.
+    pack_substrate_stream :: (mat: Substrate_Material, out_words: [] *u32, offset: u32 -> words_written: u32) [full] #pure
+
+    // The material `pack_substrate_stream` wrote at `offset`. Fails with
+    // `invalid` where `words` holds no such material there: past its end, too
+    // many slabs, or a topology there's none of.
+    unpack_substrate_stream :: (words: [] u32, offset: u32 -> Substrate_Material) [invalid] #pure
+
+    ////////////////////////////////
+    // Deferred Substrate lighting
+
+    // The deferred lighting pipeline on `device`, destroyed by
+    // Render_Graph.destroy_pipeline, or by the `with` form as its block ends.
+    create_substrate_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_substrate_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+
+    // A compute pass lighting a `width` × `height` fast G-buffer (a
+    // Storage(Substrate_Pixel_Gbuffer), rows from the top) by the lights its
+    // pixel's cluster of Scene_GPU's light `grid` lists (of `lights`, a
+    // Storage(Gpu_Light)), with its emission (`shade_slab`): each pixel's
+    // position from `positions` (RGBA32F, xyz camera-relative, w its linear
+    // depth, 0 or less for none), seen from `view`'s camera. Gives the
+    // RGBA32F texture of the light, its alpha 1 where there's a surface and
+    // 0 where there's none.
+    add_substrate_shade_pass :: (
+        g: *Render_Graph.Graph,
+        pipeline: Render_Graph.Pipeline,
+        gbuffer: Render_Graph.Buffer_Handle,
+        positions: Render_Graph.Texture_Handle,
+        lights: Render_Graph.Buffer_Handle,
+        grid: Scene_GPU.Light_Grid,
+        view: Scene_GPU.View_Uniforms,
+        width: i32,
+        height: i32,
+        -> Render_Graph.Texture_Handle)
+}
+
+
+#include "environment.rain"
+#include "substrate.rain"
+
+V2 :: #alias Math.Vector2(f32)
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+
+reflectance :: (surface: Surface -> V3) #pure {
+    return Math.mix(V3⟨0.04, 0.04, 0.04⟩, surface.base_color, surface.metallic)
+}
+
+width_squared :: (roughness: f32 -> f32) #pure {
+    alpha := roughness * roughness
+    return alpha * alpha
+}
+
+distribution :: (normal_half: f32, roughness: f32 -> f32) #pure {
+    // Along the normal and across it the same width: the half vector's
+    // tangent part is all in one direction.
+    cosine := Math.min(normal_half, 1)
+    alpha, _ := aniso_roughness(roughness, 0)
+
+    return distribution_aniso(cosine, Math.sqrt(Math.max(1 - cosine * cosine, 0)), 0, alpha, alpha)
+}
+
+smith_root :: (cosine: f32, a2: f32 -> f32) #pure {
+    return Math.sqrt(a2 + (1 - a2) * cosine * cosine)
+}
+
+visibility :: (normal_view: f32, normal_light: f32, roughness: f32 -> f32) #pure {
+    if normal_view <= 0 or normal_light <= 0
+        return 0
+
+    a2 := width_squared(Math.max(roughness, 0.04))
+
+    return 0.5 / (normal_light * smith_root(normal_view, a2) + normal_view * smith_root(normal_light, a2))
+}
+
+grazing :: (cosine: f32 -> f32) #pure {
+    x := 1 - Math.clamp(cosine, 0, 1)
+    square := x * x
+
+    return square * square * x
+}
+
+fresnel :: (f0: V3, view_half: f32, f90: V3 = ⟨1, 1, 1⟩ -> V3) #pure {
+    return f0 + (f90 - f0) * grazing(view_half)
+}
+
+brdf :: (surface: Surface, normal: V3, view: V3, light: V3 -> V3) #pure {
+    return slab_brdf(slab_from_surface(surface, normal: normal), view, light)
+}
+
+toksvig :: (roughness: f32, normal_length: f32 -> f32) #pure {
+    if normal_length <= 0 then return 1
+
+    spread := Math.max(1 / normal_length - 1, 0)
+
+    return Math.sqrt(Math.sqrt(Math.min(width_squared(roughness) + spread, 1)))
+}
+
+filtered_roughness :: (roughness: f32, dx: V3, dy: V3, variance: f32 = 0.15, limit: f32 = 0.2 -> f32) #pure {
+    spread := 2 * variance * (Math.dot(dx, dx) + Math.dot(dy, dy))
+    return Math.sqrt(Math.sqrt(Math.clamp(width_squared(roughness) + Math.clamp(spread, 0, limit), 0, 1)))
+}
+
+environment :: (surface: Surface, radiance: V3, coefficients: V2 -> V3) #pure {
+    return radiance * (reflectance(surface) * coefficients.x + coefficients.y)
+}

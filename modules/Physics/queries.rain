@@ -1,0 +1,315 @@
+// The tree of the bodies' boxes, and the scene queries over it: raycasts,
+// sphere sweeps and overlaps, each tested exactly against each body the
+// tree gives.
+
+////////////////////////////////
+// The tree
+
+// A tree over a world's live bodies' boxes, kept to query until they move.
+Tree_Cache :: struct {
+    nodes: [..] Bvh.Node(f64)
+    items: [..] i32
+    bodies: [..] Body_Handle // each of its boxes' body: the live ones, in slot order
+    depth: i32
+    fresh: bool
+}
+
+// The tree made again over the live bodies' boxes, in slot order, where
+// it's out of date (as each substep ends; until then, after bodies come or
+// go, queries test each body).
+refresh_tree :: (world: *World) {
+    if world.tree.fresh then return
+
+    // The world's arrays grow in the caller's arena, so the tree's made in
+    // one of this call's own.
+    *work := arena()
+    *boxes: [world.bodies.count] LWC.World_Bounds in work
+    world.tree.bodies.clear()
+    for b, h: world.bodies {
+        boxes[world.tree.bodies.count] = b.bounds
+        world.tree.bodies.add(h)
+    }
+
+    built := `work Bvh.build(boxes, leaf_size: 1)
+    world.tree.nodes.clear()
+    world.tree.nodes.append(built.nodes)
+    world.tree.items.clear()
+    world.tree.items.append(built.items)
+    world.tree.depth = built.depth
+    world.tree.fresh = true
+}
+
+// The world's tree as it is (`refresh_tree` makes it up to date), its items
+// indexes of `world.tree.bodies`.
+tree_of :: (world: World #reference -> Bvh.Tree(f64)) #pure {
+    return ⟨world.tree.nodes, world.tree.items, world.tree.depth⟩
+}
+
+////////////////////////////////
+// Queries
+
+raycast :: (world: World, origin: LWC.World_Point, direction: V3, max_distance: f64 = 1e6, layer_mask: u32 = 0xFFFF_FFFF, ignore: Body_Handle = ⟨⟩ -> Ray_Hit) [absent] {
+    if hit := cast(world, origin, direction, max_distance, 0, layer_mask, ignore) is absent
+        fail: absent
+
+    return hit
+}
+
+sweep_sphere :: (world: World, origin: LWC.World_Point, radius: f64, direction: V3, max_distance: f64 = 1e6, layer_mask: u32 = 0xFFFF_FFFF, ignore: Body_Handle = ⟨⟩ -> Ray_Hit) [absent] {
+    if hit := cast(world, origin, direction, max_distance, radius, layer_mask, ignore) is absent
+        fail: absent
+
+    return hit
+}
+
+// A sphere of `radius` (a ray, for 0) cast from `origin` along `direction`
+// up to `limit`: the first thing it touches.
+cast :: (world: World, origin: LWC.World_Point, direction: V3, limit: f64, radius: f64, layer_mask: u32, ignore: Body_Handle -> Ray_Hit) [absent] {
+    size := Math.length(direction)
+    if size <= 1e-12 or limit <= 0
+        fail: absent
+
+    along := direction / size
+    *far := limit
+    *found := false
+    *best: Ray_Hit
+    if world.has_ground_plane and along.y < -1e-12 {
+        t := (world.ground_y + radius - origin.y) / along.y
+        if t >= 0 and t <= far {
+            far = t
+            found = true
+            best = ⟨.ground, origin + along * t - V3⟨0, radius, 0⟩, ⟨0, 1, 0⟩, t⟩
+        }
+    }
+
+    // A body as a candidate: the nearest hit yet where it's met.
+    meet :: (handle: Body_Handle, b: Body) {
+        if handle == ignore or (b.layer_mask & layer_mask) == 0
+            return
+
+        if t, normal := ray_body(b, origin, along, far, radius) is not absent {
+            far = t
+            found = true
+            best = ⟨.body(handle), origin + along * t - normal * radius, normal, t⟩
+        }
+    }
+
+    if world.tree.fresh {
+        tree := tree_of(world)
+        for item: tree.ray(origin, along, far, inflate: radius) {
+            handle := world.tree.bodies[item]
+            meet(handle, body_of(world, handle))
+        }
+    }
+    else {
+        for slot, i: world.bodies.slots {
+            if slot.live then meet(⟨u32'i, slot.generation⟩, slot.value)
+        }
+    }
+
+    if !found then fail: absent
+
+    return best
+}
+
+overlap_sphere :: (world: World, centre: LWC.World_Point, radius: f64, layer_mask: u32 = 0xFFFF_FFFF -> [] Body_Handle) {
+    // Whether a body is one the sphere touches.
+    touches :: (b: Body -> bool) {
+        return (b.layer_mask & layer_mask) != 0 and distance_to(b, centre) <= radius
+    }
+
+    // Gathered in scratch, then copied to the current arena at their count.
+    *found: [..] Body_Handle
+    if world.tree.fresh {
+        tree := tree_of(world)
+        for item: tree.within(centre, radius) {
+            handle := world.tree.bodies[item]
+            if touches(body_of(world, handle)) then `scratch found.add(handle)
+        }
+
+        // The tree gives them in its own order: slot order is the world's.
+        found.radix_sort(key: slot_of)
+    }
+    else {
+        for slot, i: world.bodies.slots {
+            if slot.live and touches(slot.value) then `scratch found.add(⟨u32'i, slot.generation⟩)
+        }
+    }
+
+    return found.copied()
+}
+
+// The slot a body's handle names, to sort by.
+slot_of :: (h: Body_Handle -> u32) #pure {
+    return h.index
+}
+
+////////////////////////////////
+// Shapes against rays and points
+
+// How far `p` is from the body (0 inside it).
+distance_to :: (b: Body, p: V3 -> f64) #pure {
+    if b.shape is box
+        return Math.length(p - closest_in_box(frame_of(b), p))
+
+    from, to, radius := core_of(b)
+
+    return Math.max(0.0, Math.length(p - closest_on_segment(from, to, p)) - radius)
+}
+
+// Where a ray from `origin` along unit `along` first meets the body grown
+// by `grow`, no farther than `limit`, and the surface's normal there. A ray
+// that starts inside it meets nothing.
+ray_body :: (b: Body, origin: V3, along: V3, limit: f64, grow: f64 -> distance: f64, normal: V3) [absent] #pure {
+    if b.shape is box {
+        f := frame_of(b)
+        if grow == 0 {
+            if t, face := ray_box(f, origin, along, limit) is absent
+                fail: absent
+
+            distance = t
+            normal = face
+
+            return
+        }
+
+        if t := ray_rounded_box(f, origin, along, limit, grow) is absent
+            fail: absent
+
+        hit := origin + along * t
+        distance = t
+        normal = Math.normalize(hit - closest_in_box(f, hit))
+
+        return
+    }
+
+    from, to, radius := core_of(b)
+    if t := ray_capsule(origin, along, from, to, radius + grow, limit) is absent
+        fail: absent
+
+    hit := origin + along * t
+    distance = t
+    normal = Math.normalize(hit - closest_on_segment(from, to, hit))
+}
+
+// Where a ray first meets the sphere at `centre` (no farther than `limit`;
+// none from inside it).
+ray_sphere :: (origin: V3, along: V3, centre: V3, radius: f64, limit: f64 -> f64) [absent] #pure {
+    offset := origin - centre
+    b := Math.dot(offset, along)
+    c := Math.dot(offset, offset) - radius * radius
+    if c < 0 then fail: absent
+
+    discriminant := b * b - c
+    if discriminant < 0 then fail: absent
+
+    t := -b - Math.sqrt(discriminant)
+    if t < 0 or t > limit
+        fail: absent
+
+    return t
+}
+
+// Where a ray first meets the capsule round the segment from `from` to
+// `to` (no farther than `limit`; none from inside it): its side, a
+// cylinder, by Quílez's solution, then its ends' spheres.
+ray_capsule :: (origin: V3, along: V3, from: V3, to: V3, radius: f64, limit: f64 -> f64) [absent] #pure {
+    if Math.length(origin - closest_on_segment(from, to, origin)) < radius
+        fail: absent
+
+    *best := limit
+    *found := false
+    axis := to - from
+    axis_squared := Math.dot(axis, axis)
+    if axis_squared > 1e-24 {
+        offset := origin - from
+        axis_along := Math.dot(axis, along)
+        axis_offset := Math.dot(axis, offset)
+        a := axis_squared - axis_along * axis_along
+        if a > 1e-12 * axis_squared {
+            b := axis_squared * Math.dot(along, offset) - axis_offset * axis_along
+            c := axis_squared * Math.dot(offset, offset) - axis_offset * axis_offset - radius * radius * axis_squared
+            discriminant := b * b - a * c
+            if discriminant >= 0 {
+                t := (-b - Math.sqrt(discriminant)) / a
+                height := axis_offset + t * axis_along
+                if t >= 0 and t <= best and height > 0 and height < axis_squared {
+                    best = t
+                    found = true
+                }
+            }
+        }
+    }
+
+    for end: [2] V3⟦from, to⟧ {
+        if t := ray_sphere(origin, along, end, radius, best) is not absent {
+            best = t
+            found = true
+        }
+    }
+
+    if !found then fail: absent
+
+    return best
+}
+
+// Where a ray first meets the box (no farther than `limit`; none from inside
+// it), and the normal of the face it meets.
+ray_box :: (f: Box_Frame, origin: V3, along: V3, limit: f64 -> distance: f64, normal: V3) [absent] #pure {
+    offset := origin - f.centre
+    local := V3⟨Math.dot(offset, f.axes[0]), Math.dot(offset, f.axes[1]), Math.dot(offset, f.axes[2])⟩
+    local_along := V3⟨Math.dot(along, f.axes[0]), Math.dot(along, f.axes[1]), Math.dot(along, f.axes[2])⟩
+    half := V3⟨f.half[0], f.half[1], f.half[2]⟩
+    if near, _ := LWC.ray_hit(LWC.bounds_from_centre(V3⟨0, 0, 0⟩, half), local, Math.reciprocal(local_along), from: -1e300, to: limit) is absent
+        fail: absent
+
+    if near < 0 then fail: absent
+
+    // The face: the one the hit point is nearest, for its size.
+    from_centre := offset + along * near
+    *across: [3] f64
+    *face := 0
+    for k: 0 < 3 {
+        across[k] = Math.dot(from_centre, f.axes[k]) / f.half[k]
+        if Math.abs(across[k]) > Math.abs(across[face]) then face = k
+    }
+
+    distance = near
+    normal = f.axes[face] * side_of(across[face])
+}
+
+// Where a ray first meets the box grown by `radius` all round, its edges
+// and corners rounded (a sphere of that radius swept to it): the nearest of
+// the box grown along each axis alone, and of the capsules round its edges.
+ray_rounded_box :: (f: Box_Frame, origin: V3, along: V3, limit: f64, radius: f64 -> f64) [absent] #pure {
+    if Math.length(origin - closest_in_box(f, origin)) < radius
+        fail: absent
+
+    *best := limit
+    *found := false
+    for k: 0 < 3 {
+        *grown := f
+        grown.half[k] += radius
+        if slab, _ := ray_box(grown, origin, along, best) is not absent {
+            best = slab
+            found = true
+        }
+
+        u := (k + 1) % 3
+        v := (k + 2) % 3
+        for corner: 0 < 4 {
+            su := if (corner & 1) == 1 then f.half[u] else -f.half[u]
+            sv := if (corner & 2) == 2 then f.half[v] else -f.half[v]
+            middle := f.centre + f.axes[u] * su + f.axes[v] * sv
+            reach := f.axes[k] * f.half[k]
+            if t := ray_capsule(origin, along, middle - reach, middle + reach, radius, best) is not absent {
+                best = t
+                found = true
+            }
+        }
+    }
+
+    if !found then fail: absent
+
+    return best
+}

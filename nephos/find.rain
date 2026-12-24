@@ -1,0 +1,1363 @@
+// Find and replace: a bar at the top right of the text (Control+F, or
+// Control+H with a row to replace), its query found as it's typed, from
+// where the cursor was. Matches are found in the whole file, again after
+// each change, and drawn in the text; Enter (or F3) selects the next, Shift
+// the one before, wrapping round. Options: Alt+C matches case, Alt+W whole
+// words, Alt+R a regular expression (Regex's: RE2's syntax, a replacement's
+// $1, ${1} and ${name} its groups, $$ a $). In the replace row, Enter
+// replaces the match selected and selects the next; Control+Alt+Enter
+// replaces them all (those marked), as one change to undo, which Control+Z
+// in the bar takes back. Tab goes between the fields, Escape closes it.
+// Up and Down in a field go through what was searched for (or replaced
+// with) before; Control+Enter shows every match in a list under the bar
+// (with each one's replacement, when replacing), where Control+Space marks
+// a match to replace (and Control+Shift+Space doesn't), going on to the
+// next, and Control+Shift+A marks them all or none. The options are kept in
+// %APPDATA%/nephos/find.json, the search panel's too; the bar can sit at the
+// text's bottom.
+
+Match :: struct {
+    start: i64
+    end: i64
+}
+
+// A field of the bar (and of the other panels, and the Agent panel's input):
+// its text, changed in place (in the global arena: it only ever holds a
+// query or a message), where its cursor is, what's selected, and its changes
+// to undo and redo.
+Find_Field :: struct {
+    text: [..] u8
+    cursor: i64
+    anchor: i64 = -1 // where the selection's other end is (-1, or the cursor: nothing's selected)
+    undo: [..] Field_State // what it was before each change, the latest last (in the global arena)
+    redo: [..] Field_State // what undo took back, the latest last
+    last_change: Field_Change // what the last change was: a run of typing, or of deleting, is undone as one
+}
+
+Field_State :: struct {
+    text: string
+    cursor: i64
+    anchor: i64
+}
+
+Field_Change :: enum u8 {
+    NONE // or the cursor's moved since
+    TYPING
+    DELETING
+    OTHER
+}
+
+// How many changes a field can undo.
+FIELD_UNDO_DEPTH :: 200
+
+Find_Focus :: enum u8 {
+    NONE // the text has the keys
+    FIND
+    REPLACE
+}
+
+Finder :: struct {
+    open: bool
+    replacing: bool // the replace row shown
+    focus: Find_Focus
+    query: Find_Field
+    replacement: Find_Field
+    match_case: bool
+    whole_word: bool
+    use_regex: bool
+    pattern: Regex // the query compiled, when `use_regex`
+    bad: [..] u8 // why the query isn't a pattern (empty when it is)
+    found: [..] Match // its matches in the text (none empty), in order
+    // (these two in the global arena, emptied and filled again as it's
+    // searched)
+    searched_version: i64 = -1 // the text's version they're for
+    searched_serial: i64 = -1 // and its document's
+    searched_cells: bool // ...and whether they're its cells' (a table shown as a grid: csv_find.rain)
+    changed: bool // the query or an option changed: the first match from origin is chosen
+    origin: i64 // where the cursor was as it opened
+    wrapped_at: f64 = -10 // when the next or previous match last went round the end (seconds)
+    // what was searched for and replaced with, the latest last (in the
+    // global arena), and where Up and Down have gone back to in each (-1: not
+    // back)
+    history: [..] string
+    replaced_with: [..] string
+    history_at: i64 = -1
+    replaced_at: i64 = -1
+    // every match shown in a list under the bar, from a row, and those not
+    // marked to replace (all are, unless unmarked; in the global arena)
+    show_all: bool
+    list_scroll: i64
+    unmarked: [..] bool
+    at_bottom: bool // the bar at the text's bottom
+}
+
+HISTORY_KEPT :: 50
+
+// The bar's options, and the search panel's, as find.json keeps them.
+Find_Options :: struct {
+    match_case: bool
+    whole_word: bool
+    use_regex: bool
+    at_bottom: bool
+    search_match_case: bool // the search panel's own
+    search_whole_word: bool
+    search_use_regex: bool
+}
+
+finder_options :: (fd: Finder, ps: Project_Search -> Find_Options) {
+    return ⟨fd.match_case, fd.whole_word, fd.use_regex, fd.at_bottom, ps.match_case, ps.whole_word, ps.use_regex⟩
+}
+
+use_options :: (fd: *Finder, ps: *Project_Search, options: Find_Options) {
+    fd.match_case = options.match_case
+    fd.whole_word = options.whole_word
+    fd.use_regex = options.use_regex
+    fd.at_bottom = options.at_bottom
+    ps.match_case = options.search_match_case
+    ps.whole_word = options.search_whole_word
+    ps.use_regex = options.search_use_regex
+}
+
+////////////////////////////////
+// Finding
+
+lower :: (c: u8 -> u8) {
+    return if c >= "A" and c <= "Z" then c + 32 else c
+}
+
+// Whether the query is at `at` in the text (by bytes, or ASCII letters either
+// case).
+same_at :: (text: string, at: i64, query: string, match_case: bool -> bool) {
+    for q, k: query {
+        c := text[at + k]
+        if c != q and (match_case or lower(c) != lower(q))
+            return false
+    }
+
+    return true
+}
+
+// Whether text[start:end] is a word's whole: no word's byte just outside it.
+word_edges :: (text: string, start: i64, end: i64 -> bool) {
+    if start > 0 and is_word_byte(text[start - 1])
+        return false
+
+    if end < text.count and is_word_byte(text[end])
+        return false
+
+    return true
+}
+
+// The pattern a query is, as the options say (ignoring case, whole words).
+pattern_source :: (query: string, match_case: bool, whole_word: bool -> string) {
+    *source := query
+    if whole_word then source = #"\b(?:«source»)\b"#
+    if !match_case then source = "(?i)«source»"
+
+    return source
+}
+
+// How many matches are found in one text before it stops looking (a page's
+// memory is little, and nobody goes through as many).
+MATCHES_MOST : i64 : #if ON_A_PAGE { 100_000 } #else { 0x7FFF_FFFF_FFFF }
+
+// Each place the query is in the text, in order, none overlapping and none
+// empty, in the current arena; and, as a regular expression, the pattern
+// it's compiled to, or why it can't be.
+find_matches :: (text: string, query: string, match_case: bool, whole_word: bool, use_regex: bool -> found: [..] Match, pattern: Regex, bad: string) {
+    found = ⟨⟩
+    pattern = ⟨⟩
+    bad = ""
+    if query.count == 0 then return
+
+    if use_regex {
+        if compiled := Regex.regex(`scratch pattern_source(query, match_case, whole_word)) is bad_pattern {
+            bad = String.copy(bad_pattern.why)
+            return
+        }
+
+        pattern = compiled
+    }
+
+    // (a big file's of one letter are more than a page's [..] holds)
+    found = ⟨max_count: Math.min(text.count / (if use_regex then 1 else query.count) + 1, MATCHES_MOST + 32)⟩
+    find_matches_into(text, query, match_case, whole_word, use_regex, pattern, found)
+}
+
+is_letter :: (c: u8 -> bool) {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+}
+
+// The same, added to `out` (which grows in the current arena), a regular
+// expression's pattern compiled already.
+find_matches_into :: (text: string, query: string, match_case: bool, whole_word: bool, use_regex: bool, pattern: Regex, out: *[..] Match) {
+    if query.count == 0 then return
+
+    if use_regex {
+        for f: text.matches(pattern) {
+            if out.count >= MATCHES_MOST then break
+
+            if f.end > f.start then out.add(⟨f.start, f.end⟩)
+        }
+
+        return
+    }
+
+    n := query.count
+    bytes := [] u8'text
+
+    // (a letter's case set aside, ignoring case: | 0x20 makes it small)
+    first_fold: u8 = if !match_case and is_letter(query[0]) then 0x20 else 0
+    last_fold: u8 = if !match_case and is_letter(query[n - 1]) then 0x20 else 0
+    first := query[0] | first_fold
+    last := query[n - 1] | last_fold
+    zero: Wide.u8x32 = ⟨⟩
+    *next: i64 = 0 // where the next may start (none overlap)
+    *at: i64 = 0
+
+    // 32 places at a time: only those whose first and last bytes are the
+    // query's are looked at closely
+    while at + n - 1 + 32 <= text.count {
+        if out.count >= MATCHES_MOST then return
+
+        firsts := (bytes.load(Wide.u8x32, at) | first_fold) ~ first
+        lasts := (bytes.load(Wide.u8x32, at + n - 1) | last_fold) ~ last
+        mask := Wide.equal(firsts, zero) & Wide.equal(lasts, zero)
+        if Wide.any(mask) {
+            for k: 0 < 32 {
+                start := at + k
+                if mask[k] == 0 or start < next
+                    continue k
+
+                if same_at(text, start, query, match_case) and (!whole_word or word_edges(text, start, start + n)) {
+                    out.add(⟨start, start + n⟩)
+                    next = start + n
+                }
+            }
+        }
+
+        at += 32
+    }
+
+    // the rest, one at a time
+    at = Math.max(at, next)
+    while at + n <= text.count {
+        if same_at(text, at, query, match_case) and (!whole_word or word_edges(text, at, at + n)) {
+            out.add(⟨at, at + n⟩)
+            at += n
+        }
+        else {
+            at += 1
+        }
+    }
+}
+
+// The matches found again, if the query, the options or the text changed;
+// and, if the query or an option did, the first from where it opened
+// selected.
+search :: (fd: *Finder, doc: *Document) {
+    if !fd.changed and fd.searched_version == doc.version and fd.searched_serial == doc.serial and fd.searched_cells == grid_shown(doc)
+        return
+
+    // (a grid's cells not read again yet since it changed: once they are)
+    if grid_shown(doc) and doc.grid.version != doc.version
+        return
+
+    with scratch.rewind() {
+        `scratch {
+            *found: [..] Match
+            *pattern: Regex = ⟨⟩
+            *bad := ""
+            if grid_shown(doc) { found, pattern, bad = find_in_cells(doc, string'fd.query.text, fd.match_case, fd.whole_word, fd.use_regex) }
+            else { found, pattern, bad = find_matches(string'doc.text, string'fd.query.text, fd.match_case, fd.whole_word, fd.use_regex) }
+
+            // (the marks kept while the matches are as many; else all marked)
+            if fd.changed or found.count != fd.found.count then fd.unmarked.clear()
+            fd.found.clear()
+            fd.bad.clear()
+            `global {
+                for m: found { fd.found.add(m) }
+                fd.bad.append([] u8'bad)
+                while fd.unmarked.count < fd.found.count { fd.unmarked.add(false) }
+            }
+
+            fd.pattern = pattern
+        }
+    }
+
+    fd.searched_version = doc.version
+    fd.searched_serial = doc.serial
+    fd.searched_cells = grid_shown(doc)
+    if fd.changed {
+        fd.changed = false
+        origin := Math.min(fd.origin, doc.text.count)
+        if fd.found.count > 0 {
+            *k := first_from(fd.found, origin)
+            if k >= fd.found.count then k = 0
+            select_match(doc, fd.found[k])
+        }
+        else {
+            jump_to(doc, origin, false)
+        }
+    }
+}
+
+// The first match that starts at or after `at` (`found.count` if none does).
+first_from :: (found: [] Match, at: i64 -> i64) {
+    *low: i64 = 0
+    *high := found.count
+    while low < high {
+        middle := (low + high) / 2
+        if found[middle].start < at { low = middle + 1 } else { high = middle }
+    }
+
+    return low
+}
+
+// The first match that ends after `at` (`found.count` if none does).
+first_ending_after :: (found: [] Match, at: i64 -> i64) {
+    *low: i64 = 0
+    *high := found.count
+    while low < high {
+        middle := (low + high) / 2
+        if found[middle].end <= at { low = middle + 1 } else { high = middle }
+    }
+
+    return low
+}
+
+select_match :: (doc: *Document, m: Match) {
+    jump_to(doc, m.start, false)
+    move_to(doc, m.end, true, false)
+}
+
+// The match that's selected (-1: what's selected isn't one).
+current_match :: (fd: Finder, doc: Document -> i64) {
+    from, to := selection(doc)
+    k := first_from(fd.found, from)
+    if k < fd.found.count and fd.found[k].start == from and fd.found[k].end == to
+        return k
+
+    return -1
+}
+
+// The next match after what's selected selected (or the one before it),
+// wrapping round (and saying so, a moment).
+find_next :: (fd: *Finder, doc: *Document, forward: bool) {
+    if fd.found.count == 0 then return
+
+    from, to := selection(doc)
+    *k: i64 = 0
+    if forward {
+        k = first_from(fd.found, to)
+        if k >= fd.found.count {
+            k = 0
+            fd.wrapped_at = Time.since_launch().in_seconds()
+        }
+    }
+    else {
+        k = first_from(fd.found, from) - 1
+        if k < 0 {
+            k = fd.found.count - 1
+            fd.wrapped_at = Time.since_launch().in_seconds()
+        }
+    }
+
+    select_match(doc, fd.found[k])
+    keep_in_list(fd, k)
+}
+
+// The list's rows kept showing a match.
+keep_in_list :: (fd: *Finder, k: i64) {
+    if k < fd.list_scroll then fd.list_scroll = k
+    if k >= fd.list_scroll + LIST_ROWS then fd.list_scroll = k - LIST_ROWS + 1
+}
+
+LIST_ROWS :: 12
+
+// A query kept in a history (the latest last, none twice running, at most
+// `HISTORY_KEPT`).
+remember :: (history: *[..] string, text: string) {
+    if text.count == 0 then return
+
+    if history.count > 0 and history[# - 1] == text
+        return
+
+    if history.count >= HISTORY_KEPT then remove_first(history)
+    `global history.add(String.copy(text))
+}
+
+remove_first :: (list: *[..] string) {
+    for k: 1 < list.count { list[k - 1] = list[k] }
+    _ := list.pop()
+}
+
+// Up (older) or Down (newer) in the field that has the keys: what was
+// searched for (or replaced with) before put in it.
+step_history :: (fd: *Finder, older: bool) {
+    if fd.focus == .REPLACE {
+        step_field(fd.replacement, fd.replaced_with, fd.replaced_at, older)
+    }
+    else {
+        step_field(fd.query, fd.history, fd.history_at, older)
+        fd.changed = true
+    }
+}
+
+step_field :: (f: *Find_Field, history: [] string, at: *i64, older: bool) {
+    if history.count == 0 then return
+
+    if older {
+        at = if at < 0 then history.count - 1 else Math.max(at - 1, 0)
+    }
+    else {
+        if at < 0 then return
+
+        at += 1
+        if at >= history.count {
+            at = -1
+            field_replace(f, 0, f.text.count, "")
+
+            return
+        }
+    }
+
+    field_replace(f, 0, f.text.count, history[at])
+}
+
+// How many matches are marked to replace.
+marked_count :: (fd: Finder -> i64) {
+    *n: i64 = 0
+    for _, k: fd.found { if k >= fd.unmarked.count or !fd.unmarked[k] then n += 1 }
+
+    return n
+}
+
+// The selected match marked (or not) to replace, and the next selected.
+mark_and_go_on :: (fd: *Finder, doc: *Document, marked: bool) {
+    k := current_match(fd, doc)
+    if k >= 0 and k < fd.unmarked.count then fd.unmarked[k] = !marked
+    find_next(fd, doc, true)
+}
+
+// Every match marked, or (if they all are) none.
+toggle_all_marks :: (fd: *Finder) {
+    all_marked := marked_count(fd) == fd.found.count
+    for *u: fd.unmarked { u = all_marked }
+}
+
+////////////////////////////////
+// Replacing
+
+// A regular expression's replacement for a match: with's $1, ${1} and
+// ${name} the groups' text, $$ a $.
+expand_replacement :: (found: Regex.Found, pattern: Regex, with: string -> text: string) {
+    *b: String.Builder
+    *i: i64 = 0
+    while i < with.count {
+        c := with[i]
+        if c != "$" or i + 1 >= with.count {
+            b.add_byte(c)
+            i += 1
+            continue
+        }
+
+        n := with[i + 1]
+        if n == "$" {
+            b.add_byte("$")
+            i += 2
+            continue
+        }
+
+        if n >= "0" and n <= "9" {
+            *k := i + 1
+            *number: i64 = 0
+            while k < with.count and with[k] >= "0" and with[k] <= "9" {
+                number = number * 10 + i64'(with[k] - "0")
+                k += 1
+            }
+
+            if g := Regex.group(found, number) is not absent then b.add(g)
+            i = k
+            continue
+        }
+
+        if n == "{" {
+            if close := String.first_index(with, "}", from: i + 2) is not absent {
+                name := with[i + 2:close]
+                if number := String.to_i64(name) {
+                    if g := Regex.group(found, number) is not absent then b.add(g)
+                }
+                else if invalid or too_big {
+                    if g := Regex.group(found, pattern, name) is not absent then b.add(g)
+                }
+
+                i = close + 1
+                continue
+            }
+        }
+
+        b.add_byte(c)
+        i += 1
+    }
+
+    text = b.build_and_reset()
+}
+
+// What a match is replaced with by the bar, in the current arena.
+replacement_for :: (fd: Finder, text: string, m: Match -> string) {
+    return replacement_of(text, m, fd.use_regex, fd.pattern, string'fd.replacement.text)
+}
+
+// What a match is replaced with, given the options it was found with (a
+// pattern's groups put in), in the current arena.
+replacement_of :: (text: string, m: Match, use_regex: bool, pattern: Regex, with: string -> string) {
+    if !use_regex
+        return String.copy(with)
+
+    if found := Regex.match_at(text, pattern, m.start) { return expand_replacement(found, pattern, with) }
+    else if absent { return String.copy(with) }
+}
+
+// The match selected replaced, and the next selected.
+replace_one :: (fd: *Finder, doc: *Document, text_place: *Arena) {
+    k := current_match(fd, doc)
+    remember(fd.replaced_with, string'fd.replacement.text)
+    if k >= 0 and !doc.read_only {
+        with scratch.rewind()
+
+        m := fd.found[k]
+        with := `scratch replacement_for(fd, string'doc.text, m)
+        replace(doc, text_place, m.start, m.end, with, false)
+        search(fd, doc)
+    }
+
+    find_next(fd, doc, true)
+}
+
+// Every match marked replaced, as one change.
+replace_all :: (fd: *Finder, doc: *Document, text_place: *Arena) {
+    if fd.found.count == 0 or doc.read_only
+        return
+
+    remember(fd.replaced_with, string'fd.replacement.text)
+    with scratch.rewind() {
+        text := string'doc.text
+        *changes: [..] Change
+        `scratch {
+            for m, k: fd.found {
+                if k < fd.unmarked.count and fd.unmarked[k]
+                    continue
+
+                changes.add(⟨m.start, m.end, replacement_for(fd, text, m)⟩)
+            }
+        }
+
+        if changes.count == 0 then return
+
+        apply_changes(doc, text_place, changes, false, true)
+        fd.changed = false
+        search(fd, doc)
+    }
+}
+
+////////////////////////////////
+// The fields
+
+// A field's text from `from` to `to` replaced, the cursor after what's
+// inserted.
+field_replace :: (f: *Find_Field, from: i64, to: i64, inserted: string) {
+    delta := inserted.count - (to - from)
+    count := f.text.count
+    if delta > 0 {
+        `global { for 1 <= delta { f.text.add(0) } }
+        *k := count - 1
+        while k >= to {
+            f.text[k + delta] = f.text[k]
+            k -= 1
+        }
+    }
+    else if delta < 0 {
+        for k: to < count { f.text[k + delta] = f.text[k] }
+        for 1 <= 0 - delta { _ := f.text.pop() }
+    }
+
+    for c, k: inserted { f.text[from + k] = c }
+    f.cursor = from + inserted.count
+    f.anchor = -1
+}
+
+// A field's text set (by nephos, not the user: as a panel opens, or a message
+// is sent), the cursor at its end; what it was can't be undone back to.
+field_set :: (f: *Find_Field, text: string) {
+    field_replace(f, 0, f.text.count, text)
+    f.undo.clear()
+    f.redo.clear()
+    f.last_change = .NONE
+}
+
+// All of a field's text selected (typing replaces it).
+select_all :: (f: *Find_Field) {
+    f.anchor = 0
+    f.cursor = f.text.count
+}
+
+// What's selected: from, to (the same: nothing).
+field_selection :: (f: Find_Field -> from: i64, to: i64) {
+    if f.anchor < 0 or f.anchor == f.cursor {
+        from = f.cursor
+        to = f.cursor
+
+        return
+    }
+
+    from = Math.min(f.anchor, f.cursor)
+    to = Math.max(f.anchor, f.cursor)
+}
+
+has_selection :: (f: Find_Field -> bool) {
+    return f.anchor >= 0 and f.anchor != f.cursor
+}
+
+// What the field is now, kept to undo back to before a change of `kind`
+// (a run of typing, or of deleting, kept once, at its start). What could be
+// redone is forgotten.
+remember_field :: (f: *Find_Field, kind: Field_Change) {
+    if kind == .OTHER or kind != f.last_change {
+        `global {
+            if f.undo.count >= FIELD_UNDO_DEPTH {
+                for k: 1 < f.undo.count { f.undo[k - 1] = f.undo[k] }
+                _ := f.undo.pop()
+            }
+
+            f.undo.add(⟨String.copy(string'f.text), f.cursor, f.anchor⟩)
+        }
+    }
+
+    f.redo.clear()
+    f.last_change = kind
+}
+
+// A field's change taken back (or, `redoing`, made again): whether there was
+// one.
+field_undo :: (f: *Find_Field, redoing: bool -> bool) {
+    *state: Field_State = ⟨⟩
+    `global {
+        now: Field_State = ⟨String.copy(string'f.text), f.cursor, f.anchor⟩
+        if redoing {
+            if f.redo.count == 0 then return false
+
+            state = f.redo.pop()
+            f.undo.add(now)
+        }
+        else {
+            if f.undo.count == 0 then return false
+
+            state = f.undo.pop()
+            f.redo.add(now)
+        }
+    }
+
+    field_replace(f, 0, f.text.count, state.text)
+    f.cursor = Math.clamp(state.cursor, 0, f.text.count)
+    f.anchor = Math.min(state.anchor, f.text.count)
+    f.last_change = .NONE
+
+    return true
+}
+
+// Text typed or pasted into a field: in place of what's selected.
+field_insert :: (f: *Find_Field, text: string, kind: Field_Change = .OTHER) {
+    kind_now := if has_selection(f) then Field_Change.OTHER else kind
+    remember_field(f, kind_now)
+    from, to := field_selection(f)
+    field_replace(f, from, to, text)
+}
+
+// What's selected deleted, or else from the cursor to `other` (a character
+// or a word before or after it): whether anything was.
+field_delete :: (f: *Find_Field, other: i64 -> bool) {
+    selected_from, selected_to := field_selection(f)
+    *from := selected_from
+    *to := selected_to
+    if from == to {
+        from = Math.min(f.cursor, other)
+        to = Math.max(f.cursor, other)
+    }
+
+    if from == to then return false
+
+    kind_now := if has_selection(f) then Field_Change.OTHER else .DELETING
+    remember_field(f, kind_now)
+    field_replace(f, from, to, "")
+
+    return true
+}
+
+// The cursor moved to `to`, the selection extended to it if `extending`,
+// else gone.
+field_move :: (f: *Find_Field, to: i64, extending: bool) {
+    if extending {
+        if f.anchor < 0 then f.anchor = f.cursor
+    }
+    else {
+        f.anchor = -1
+    }
+
+    f.cursor = Math.clamp(to, 0, f.text.count)
+    f.last_change = .NONE
+}
+
+// The word (or the run of anything else) a byte of a field's text is in.
+field_word_around :: (text: string, at: i64 -> start: i64, end: i64) {
+    start = Math.clamp(at, 0, text.count)
+    end = start
+    if text.count == 0 then return
+
+    if end >= text.count { start = previous_character(text, text.count); end = text.count }
+    word := is_word_byte(text[start])
+    while start > 0 and is_word_byte(text[start - 1]) == word and text[start - 1] != " " { start -= 1 }
+    while end < text.count and is_word_byte(text[end]) == word and text[end] != " " { end += 1 }
+    if end == start then end = next_character(text, start)
+}
+
+// What the keys do to a field this frame: whether its text changed. Typing
+// and pasting replace what's selected; Shift with a move selects; Control
+// moves (and Backspace and Delete delete) by words; Control+A selects all,
+// Control+C (Control+Insert) copies, Control+X (Shift+Delete) cuts, Control+V
+// (Shift+Insert) pastes, Control+Z undoes and Control+Y (Control+Shift+Z)
+// redoes, unless `undoable` is false (the keymap's is the editor's there).
+// Home and End go to `row_start` and `row_end` (-1: the text's end), the row
+// the cursor's on, where a field wraps. What's pasted is its first line alone,
+// or all its lines, a space between, if `all_lines` (a message's), or as it is
+// if it `keeps_lines` (a table's cell).
+field_keys :: (f: *Find_Field, w: ^Window, undoable := true, row_start: i64 = 0, row_end: i64 = -1, all_lines := false, keeps_lines := false -> changed: bool) {
+    changed = false
+    pressed := Window.Key_State.PRESSED | .REPEAT
+    control := w.modifiers.CONTROL
+    shift := w.modifiers.SHIFT
+    if types_text(w) and control == w.modifiers.ALT {
+        with scratch.rewind()
+
+        *b: String.Builder
+        for c: w.typed { if c >= 0x20 and c != 0x7F then b.add_byte(c) }
+        typed := `scratch b.build_and_reset()
+        if typed.count > 0 {
+            field_insert(f, typed, .TYPING)
+            changed = true
+        }
+    }
+
+    if w.keys[.BACKSPACE] & pressed {
+        other := if control then word_before(string'f.text, f.cursor) else previous_character(string'f.text, f.cursor)
+        if field_delete(f, other) then changed = true
+    }
+
+    // (Shift+Delete: cut)
+    cutting := (control and w.keys[.X] & pressed) or (shift and !control and w.keys[.DELETE] & pressed)
+    copying := control and (w.keys[.C] & pressed or w.keys[.INSERT] & pressed)
+    if (cutting or copying) and has_selection(f) {
+        from, to := field_selection(f)
+        if copied_out(string'f.text[from:to]) and cutting and field_delete(f, f.cursor) then changed = true
+    }
+
+    if w.keys[.DELETE] & pressed and !cutting {
+        other := if control then word_after(string'f.text, f.cursor) else next_character(string'f.text, f.cursor)
+        if field_delete(f, other) then changed = true
+    }
+
+    if w.keys[.LEFT] & pressed {
+        from, to := field_selection(f)
+        if control { field_move(f, word_before(string'f.text, f.cursor), shift) }
+        else if from != to and !shift { field_move(f, from, false) }
+        else { field_move(f, previous_character(string'f.text, f.cursor), shift) }
+    }
+
+    if w.keys[.RIGHT] & pressed {
+        from, to := field_selection(f)
+        if control { field_move(f, word_after(string'f.text, f.cursor), shift) }
+        else if from != to and !shift { field_move(f, to, false) }
+        else { field_move(f, next_character(string'f.text, f.cursor), shift) }
+    }
+
+    if w.keys[.HOME] & pressed {
+        start := if control then 0 else row_start
+        field_move(f, start, shift)
+    }
+
+    if w.keys[.END] & pressed {
+        end := if control or row_end < 0 then f.text.count else row_end
+        field_move(f, end, shift)
+    }
+
+    if control and w.keys[.A] & pressed {
+        select_all(f)
+        f.last_change = .NONE
+    }
+
+    if undoable and control and !shift and w.keys[.Z] & pressed {
+        if field_undo(f, false) then changed = true
+    }
+
+    if undoable and control and ((shift and w.keys[.Z] & pressed) or w.keys[.Y] & pressed) {
+        if field_undo(f, true) then changed = true
+    }
+
+    pasting := (control and w.keys[.V] & pressed) or (shift and !control and w.keys[.INSERT] & pressed)
+    if pasting {
+        with scratch.rewind()
+
+        if pasted := `scratch Window.clipboard_text() is not absent or os_error {
+            field_insert(f, `scratch(if keeps_lines then String.replace(pasted, "\r\n", "\n") else one_line(pasted, all_lines)))
+            changed = true
+        }
+    }
+}
+
+// Text as a field has it, on one line: its first, or all of them, a space
+// between each two (in the current arena).
+one_line :: (text: string, all_lines: bool -> string) {
+    plain := `scratch String.replace(text, "\r\n", "\n")
+    if all_lines
+        return String.replace(String.trim_end(plain, "\n"), "\n", " ")
+
+    end := if at := String.first_index(plain, "\n") is not absent then at else plain.count
+
+    return String.copy(plain[:end])
+}
+
+////////////////////////////////
+// Opening, the keys and the mouse
+
+// The bar opened (Control+F; Control+H with the replace row), its query
+// what's selected if that's on one line (or, with nothing selected, the
+// word at the cursor), all of it selected to type over.
+open_finder :: (fd: *Finder, doc: Document, replacing: bool) {
+    fd.open = true
+    fd.replacing = replacing
+    fd.focus = .FIND
+    fd.history_at = -1
+    fd.replaced_at = -1
+    from, to := selection(doc)
+    *seed_from := from
+    *seed_to := to
+    if from == to {
+        if start, end := word_near(doc, from) is not absent {
+            seed_from = start
+            seed_to = end
+        }
+    }
+
+    // (a grid's several cells, or a picture: nothing to look for)
+    if grid_shown(doc) {
+        cell, other := place_now(doc)
+        cell_from, cell_to := cell_bytes(doc, cell.row, cell.column)
+        if cell != other or cell_from == cell_to or holds_binary(string'doc.text[cell_from:cell_to]) then seed_to = seed_from
+    }
+
+    if seed_to > seed_from and line_of(doc, seed_from) == line_of(doc, seed_to) {
+        with scratch.rewind()
+
+        *selected := string'doc.text[seed_from:seed_to]
+        if fd.use_regex then selected = `scratch Regex.escape_pattern(selected)
+        field_replace(fd.query, 0, fd.query.text.count, selected)
+    }
+
+    select_all(fd.query)
+    fd.query.cursor = fd.query.text.count
+    fd.origin = from
+    fd.changed = true
+}
+
+close_finder :: (fd: *Finder) {
+    remember(fd.history, string'fd.query.text)
+    fd.open = false
+    fd.focus = .NONE
+    fd.show_all = false
+}
+
+// A command of the find bar's (commands.rain's): whether it's one. The
+// next and previous match work with the bar closed too, for its last query.
+finder_command :: (fd: *Finder, doc: *Document, command: Command, text_place: *Arena -> bool) {
+    if command is {
+        case .FIND:
+            if doc.path.count > 0 then open_finder(fd, doc, false)
+        case .FIND_REPLACE:
+            if doc.path.count > 0 then open_finder(fd, doc, true)
+        case .FIND_NEXT, .FIND_PREVIOUS:
+            if doc.path.count > 0 and fd.query.text.count > 0 {
+                remember(fd.history, string'fd.query.text)
+                fd.history_at = -1
+                search(fd, doc)
+                find_next(fd, doc, command == .FIND_NEXT)
+            }
+        case .FIND_HISTORY_OLDER, .FIND_HISTORY_NEWER:
+            step_history(fd, command == .FIND_HISTORY_OLDER)
+        case .FIND_SHOW_ALL:
+            if fd.open {
+                fd.show_all = !fd.show_all
+                search(fd, doc)
+                keep_in_list(fd, Math.max(current_match(fd, doc), 0))
+            }
+        case .FIND_MARK, .FIND_UNMARK:
+            if fd.open {
+                search(fd, doc)
+                mark_and_go_on(fd, doc, command == .FIND_MARK)
+            }
+        case .FIND_TOGGLE_ALL_MARKS:
+            if fd.open then toggle_all_marks(fd)
+        case .FIND_BAR_POSITION:
+            fd.at_bottom = !fd.at_bottom
+        case .REPLACE_ONE:
+            if fd.open and fd.replacing {
+                search(fd, doc)
+                replace_one(fd, doc, text_place)
+            }
+        case .REPLACE_ALL:
+            if fd.open and fd.replacing {
+                search(fd, doc)
+                replace_all(fd, doc, text_place)
+            }
+        case .FIND_TOGGLE_CASE:
+            fd.match_case = !fd.match_case
+            fd.changed = true
+        case .FIND_TOGGLE_WORD:
+            fd.whole_word = !fd.whole_word
+            fd.changed = true
+        case .FIND_TOGGLE_REGEX:
+            fd.use_regex = !fd.use_regex
+            fd.changed = true
+        case .FIND_SWITCH_FIELD:
+            if fd.replacing then fd.focus = if fd.focus == .FIND then Find_Focus.REPLACE else Find_Focus.FIND
+        case .FIND_CLOSE:
+            close_finder(fd)
+        case:
+            return false
+    }
+
+    return true
+}
+
+// A rectangle of the bar.
+Box :: struct {
+    at: Math.Vector2(f32)
+    size: Math.Vector2(f32)
+}
+
+inside :: (b: Box, p: Math.Vector2(f32) -> bool) {
+    return p.x >= b.at.x and p.y >= b.at.y and p.x < b.at.x + b.size.x and p.y < b.at.y + b.size.y
+}
+
+// Where the bar's parts are, its right edge at right.
+Finder_Layout :: struct {
+    box: Box
+    find_field: Box
+    replace_field: Box
+    case_button: Box
+    word_button: Box
+    regex_button: Box
+    count: Box
+    previous_button: Box
+    next_button: Box
+    close_button: Box
+    replace_button: Box
+    all_button: Box
+    list: Box // every match, a row each (when they're shown)
+}
+
+// The bar's parts, its top-right corner at `right` and `top`.
+finder_layout :: (fd: Finder, right: f32, top: f32, l: Layout -> fl: Finder_Layout) {
+    fl = ⟨⟩
+    pad := 6 * l.scale
+    row := l.row_height
+    button := row
+    width := 600 * l.scale
+    rows: f32 = if fd.replacing then 2 else 1
+    first := top + pad
+    fl.box = ⟨⟨right - width, top⟩, ⟨width, rows * (row + pad) + pad⟩⟩
+    *x := right - pad - button
+    fl.close_button = ⟨⟨x, first⟩, ⟨button, row⟩⟩
+    x -= button
+    fl.next_button = ⟨⟨x, first⟩, ⟨button, row⟩⟩
+    x -= button
+    fl.previous_button = ⟨⟨x, first⟩, ⟨button, row⟩⟩
+    x -= 100 * l.scale
+    fl.count = ⟨⟨x, first⟩, ⟨100 * l.scale, row⟩⟩
+    x -= button + pad
+    fl.regex_button = ⟨⟨x, first⟩, ⟨button, row⟩⟩
+    x -= button
+    fl.word_button = ⟨⟨x, first⟩, ⟨button, row⟩⟩
+    x -= button
+    fl.case_button = ⟨⟨x, first⟩, ⟨button, row⟩⟩
+    field_left := right - width + pad
+    fl.find_field = ⟨⟨field_left, first⟩, ⟨x - pad - field_left, row⟩⟩
+    if fd.replacing {
+        y := top + 2 * pad + row
+        fl.replace_field = ⟨⟨field_left, y⟩, ⟨x - pad - field_left, row⟩⟩
+        fl.replace_button = ⟨⟨x, y⟩, ⟨3 * button, row⟩⟩
+        fl.all_button = ⟨⟨x + 3 * button + pad, y⟩, ⟨4 * button, row⟩⟩
+    }
+
+    // (the list under the bar, or over it when it's at the bottom)
+    if fd.show_all {
+        height := f32'Math.max(Math.min(fd.found.count, LIST_ROWS), 1) * row + 2 * pad
+        list_top := if fd.at_bottom then top - height else top + fl.box.size.y
+        fl.list = ⟨⟨right - width, list_top⟩, ⟨width, height⟩⟩
+    }
+}
+
+// How tall the bar is (not its list).
+finder_height :: (fd: Finder, l: Layout -> f32) {
+    rows: f32 = if fd.replacing then 2 else 1
+    return rows * (l.row_height + 6 * l.scale) + 6 * l.scale
+}
+
+// The match a row of the list shows (-1: none).
+list_row_at :: (fd: Finder, fl: Finder_Layout, at: Math.Vector2(f32), l: Layout -> i64) {
+    if !fd.show_all or !inside(fl.list, at)
+        return -1
+
+    k := fd.list_scroll + i64'((at.y - fl.list.at.y - 6 * l.scale) / l.row_height)
+    if k < 0 or k >= fd.found.count
+        return -1
+
+    return k
+}
+
+// A click on the bar (or its list: a row's match selected, or, by its mark,
+// marked or not): the command it runs (NONE: what it does is done).
+finder_click :: (fd: *Finder, doc: *Document, fl: Finder_Layout, at: Math.Vector2(f32), l: Layout -> Command) {
+    search(fd, doc)
+    k := list_row_at(fd, fl, at, l)
+    if k >= 0 {
+        if fd.replacing and at.x < fl.list.at.x + 28 * l.scale and k < fd.unmarked.count {
+            fd.unmarked[k] = !fd.unmarked[k]
+        }
+        else {
+            select_match(doc, fd.found[k])
+        }
+
+        return .NONE
+    }
+
+    if inside(fl.find_field, at) {
+        fd.focus = .FIND
+        fd.query.anchor = -1
+    }
+    else if inside(fl.replace_field, at) {
+        fd.focus = .REPLACE
+        fd.replacement.anchor = -1
+    }
+    else if inside(fl.case_button, at) {
+        fd.match_case = !fd.match_case
+        fd.changed = true
+    }
+    else if inside(fl.word_button, at) {
+        fd.whole_word = !fd.whole_word
+        fd.changed = true
+    }
+    else if inside(fl.regex_button, at) {
+        fd.use_regex = !fd.use_regex
+        fd.changed = true
+    }
+    else if inside(fl.previous_button, at) {
+        find_next(fd, doc, false)
+    }
+    else if inside(fl.next_button, at) {
+        find_next(fd, doc, true)
+    }
+    else if inside(fl.close_button, at) {
+        close_finder(fd)
+    }
+    else if inside(fl.replace_button, at) {
+        return .REPLACE_ONE
+    }
+    else if inside(fl.all_button, at) {
+        return .REPLACE_ALL
+    }
+
+    return .NONE
+}
+
+////////////////////////////////
+// Drawing
+
+FOUND :: Draw.rgba(0xE5C07B, 0.25)
+FOUND_HERE :: Draw.rgba(0xE5C07B, 0.55)
+
+// The References panel's name, underlined where it's in the code.
+REFERENCE_UNDERLINE :: Draw.rgba(0xE5C07B, 0.85)
+FIELD_EDGE :: Draw.rgb(0x3E4652)
+FIELD_FOCUS :: Draw.rgb(0x61AFEF)
+FIELD_BAD :: Draw.rgb(0xE06C75)
+PLACEHOLDER :: Draw.rgb(0x6B7280)
+
+// How a field's text is coloured: plainly, as a regular expression, or as
+// a replacement ($1, ${name} and $$ its own colour).
+Field_Colours :: enum u8 {
+    PLAIN
+    PATTERN
+    REPLACEMENT
+}
+
+// A field's text in pieces, each a kind of highlighting (in the current
+// arena): a pattern's escapes, classes, groups and alternatives, repeats,
+// and anchors and dots; a replacement's groups.
+field_pieces :: (text: string, colours: Field_Colours -> pieces: [..] Highlight.Span) {
+    pieces = ⟨⟩
+    *at: i64 = 0
+    while at < text.count {
+        c := text[at]
+        *end := at + 1
+        *kind := Highlight.Kind.PLAIN
+        if colours == .REPLACEMENT {
+            if c == "$" and at + 1 < text.count {
+                next := text[at + 1]
+                if next == "$" {
+                    end = at + 2
+                }
+                else if next == "{" {
+                    end = at + 2
+                    while end < text.count and text[end] != "}" { end += 1 }
+                    end = Math.min(end + 1, text.count)
+                }
+                else {
+                    while end < text.count and is_word_byte(text[end]) { end += 1 }
+                }
+
+                kind = .ESCAPE
+            }
+        }
+        else if c == "\\" {
+            end = Math.min(at + 2, text.count)
+            kind = .ESCAPE
+        }
+        else if c == "[" {
+            // (a class, to its ], escapes and all)
+            while end < text.count and text[end] != "]" {
+                if text[end] == "\\" then end += 1
+                end += 1
+            }
+
+            end = Math.min(end + 1, text.count)
+            kind = .STRING
+        }
+        else if c == "(" or c == ")" or c == "|" {
+            if c == "(" and at + 1 < text.count and text[at + 1] == "?" {
+                end = at + 2
+                while end < text.count and text[end] != ":" and text[end] != ">" and text[end] != ")" { end += 1 }
+                if end < text.count and text[end] != ")" then end += 1
+            }
+
+            kind = .KEYWORD
+        }
+        else if c == "*" or c == "+" or c == "?" {
+            if end < text.count and text[end] == "?" then end += 1
+            kind = .OPERATOR
+        }
+        else if c == "{" {
+            while end < text.count and text[end] != "}" { end += 1 }
+            end = Math.min(end + 1, text.count)
+            kind = .OPERATOR
+        }
+        else if c == "^" or c == "$" or c == "." {
+            kind = .CONSTANT
+        }
+        else {
+            while end < text.count and !is_special(text[end]) { end += 1 }
+        }
+
+        pieces.add(⟨at, end, kind⟩)
+        at = end
+    }
+}
+
+is_special :: (c: u8 -> bool) {
+    return c == "\\" or c == "[" or c == "(" or c == ")" or c == "|" or c == "*" or c == "+" or c == "?" or c == "{" or c == "^" or c == "$" or c == "."
+}
+
+draw_field :: (canvas: *Draw.Canvas, font: Draw.Font, f: Find_Field, b: Box, focused: bool, placeholder: string, bad: bool, l: Layout, colours: Field_Colours = .PLAIN) {
+    edge := if bad then FIELD_BAD else if focused then FIELD_FOCUS else FIELD_EDGE
+    canvas.fill_rounded_rect(b.at - Math.Vector2(f32)⟨1, 1⟩, b.size + Math.Vector2(f32)⟨2, 2⟩, 4 * l.scale, edge)
+    canvas.fill_rounded_rect(b.at, b.size, 4 * l.scale, BACKGROUND)
+    text := string'f.text
+    pad := 6 * l.scale
+    baseline := b.at.y + (b.size.y + f32'font.cap_height) / 2
+    caret := f32'font.text_width(text[:f.cursor])
+    shift := Math.max(caret - (b.size.x - 2 * pad) + 2, 0)
+    canvas.clip(⟨i32'b.at.x + 1, i32'b.at.y⟩, ⟨i32'b.size.x - 2, i32'b.size.y⟩)
+    x := b.at.x + pad - shift
+    if text.count == 0 {
+        canvas.draw_text(font, ⟨b.at.x + pad, baseline⟩, placeholder, PLACEHOLDER)
+    }
+    else {
+        if focused and has_selection(f) {
+            from, to := field_selection(f)
+            x0 := x + f32'font.text_width(text[:from])
+            canvas.fill_rounded_rect(⟨x0, b.at.y + 3 * l.scale⟩, ⟨f32'font.text_width(text[from:to]), b.size.y - 6 * l.scale⟩, SELECTION_RADIUS * l.scale, SELECTION)
+        }
+
+        if colours == .PLAIN {
+            canvas.draw_text(font, ⟨x, baseline⟩, text, TREE_TEXT)
+        }
+        else {
+            with scratch.rewind()
+
+            for piece: `scratch field_pieces(text, colours) {
+                colour := if piece.kind == .PLAIN then TREE_TEXT else colour_of(piece.kind)
+                canvas.draw_text(font, ⟨x + f32'font.text_width(text[:piece.start]), baseline⟩, text[piece.start:piece.end], colour)
+            }
+        }
+    }
+
+    if focused and !has_selection(f) {
+        canvas.fill_rect(⟨x + caret, b.at.y + 4 * l.scale⟩, ⟨Math.max(f32'1, Math.round(1.5 * l.scale)), b.size.y - 8 * l.scale⟩, CURSOR)
+    }
+
+    canvas.unclip()
+}
+
+// The list of every match: each its line's number and its line, the match
+// lit (when replacing, with its replacement in its place, and its mark).
+draw_found_list :: (canvas: *Draw.Canvas, font: Draw.Font, fd: Finder, doc: Document, fl: Finder_Layout, mouse: Math.Vector2(f32), l: Layout) {
+    with scratch.rewind()
+
+    b := fl.list
+    canvas.fill_rounded_rect(b.at - Math.Vector2(f32)⟨1, 0⟩, b.size + Math.Vector2(f32)⟨2, 1⟩, 6 * l.scale, HOVER_EDGE)
+    canvas.fill_rounded_rect(b.at, b.size, 6 * l.scale, HOVER_BACK)
+    pad := 6 * l.scale
+    if fd.found.count == 0 {
+        canvas.draw_text(font, ⟨b.at.x + 2 * pad, b.at.y + pad + (l.row_height + f32'font.cap_height) / 2⟩, "No matches", PLACEHOLDER)
+        return
+    }
+
+    canvas.clip(⟨i32'b.at.x, i32'b.at.y⟩, ⟨i32'b.size.x, i32'b.size.y⟩)
+    text := string'doc.text
+    current := current_match(fd, doc)
+    for k: fd.list_scroll < Math.min(fd.found.count, fd.list_scroll + LIST_ROWS) {
+        m := fd.found[k]
+        y := b.at.y + pad + f32'(k - fd.list_scroll) * l.row_height
+        if k == current { canvas.fill_rounded_rect(⟨b.at.x + 4 * l.scale, y⟩, ⟨b.size.x - 8 * l.scale, l.row_height⟩, 4 * l.scale, CHOSEN) }
+        else if inside(⟨⟨b.at.x, y⟩, ⟨b.size.x, l.row_height⟩⟩, mouse) { canvas.fill_rounded_rect(⟨b.at.x + 4 * l.scale, y⟩, ⟨b.size.x - 8 * l.scale, l.row_height⟩, 4 * l.scale, HOVER) }
+        baseline := y + (l.row_height + f32'font.cap_height) / 2
+        *x := b.at.x + 2 * pad
+
+        // (its mark, when replacing)
+        if fd.replacing {
+            side := 12 * l.scale
+            box_at := Math.Vector2(f32)⟨x, y + (l.row_height - side) / 2⟩
+            canvas.fill_rect(box_at, ⟨side, side⟩, FIELD_EDGE)
+            if k >= fd.unmarked.count or !fd.unmarked[k] then canvas.fill_rect(box_at + Math.Vector2(f32)⟨3 * l.scale, 3 * l.scale⟩, ⟨side - 6 * l.scale, side - 6 * l.scale⟩, FIELD_FOCUS)
+            x += 22 * l.scale
+        }
+
+        // (a line's, or in a grid, a cell's, and which it is)
+        line := line_of(doc, m.start)
+        *start := doc.lines[line]
+        *end := line_end(doc, line)
+        *number := `scratch "«line + 1»"
+        if grid_shown(doc) {
+            place := cell_at(doc, m.start)
+            start, end = cell_bytes(doc, place.row, place.column)
+            number = `scratch "«`scratch column_letters(place.column)»«place.row + 1»"
+        }
+
+        canvas.draw_text(font, ⟨x, baseline⟩, number, GUTTER_TEXT)
+        x += f32'font.text_width("00000")
+        *shown_from := start
+        while shown_from < m.start and (text[shown_from] == " " or text[shown_from] == "\t") { shown_from += 1 }
+        leading := text[shown_from:m.start]
+        canvas.draw_text(font, ⟨x, baseline⟩, leading, TREE_TEXT)
+        x += f32'font.text_width(leading)
+        matched := text[m.start:Math.min(m.end, end)]
+        if fd.replacing {
+            // (what it's replaced with, in its place)
+            with := `scratch(if grid_shown(doc) then replacement_in_cell(fd, doc, m) else replacement_for(fd, text, m))
+            width := f32'font.text_width(with)
+            canvas.fill_rect(⟨x, y + 2 * l.scale⟩, ⟨width, l.row_height - 4 * l.scale⟩, Draw.rgba(0x98C379, 0.25))
+            canvas.draw_text(font, ⟨x, baseline⟩, with, Draw.rgb(0x98C379))
+            x += width
+        }
+        else {
+            width := f32'font.text_width(matched)
+            canvas.fill_rect(⟨x, y + 2 * l.scale⟩, ⟨width, l.row_height - 4 * l.scale⟩, FOUND_HERE)
+            canvas.draw_text(font, ⟨x, baseline⟩, matched, TREE_TEXT)
+            x += width
+        }
+
+        canvas.draw_text(font, ⟨x, baseline⟩, text[Math.min(m.end, end):end], TREE_TEXT)
+    }
+
+    canvas.unclip()
+}
+
+// A button: its label centred, its back lit if it's on.
+draw_button :: (canvas: *Draw.Canvas, font: Draw.Font, b: Box, label: string, on: bool, hovered: bool, l: Layout) {
+    if on then canvas.fill_rounded_rect(b.at + Math.Vector2(f32)⟨2, 2⟩, b.size - Math.Vector2(f32)⟨4, 4⟩, 4 * l.scale, CHOSEN)
+    else if hovered then canvas.fill_rounded_rect(b.at + Math.Vector2(f32)⟨2, 2⟩, b.size - Math.Vector2(f32)⟨4, 4⟩, 4 * l.scale, HOVER)
+    colour := if on then TREE_TEXT else STATUS_TEXT
+    x := b.at.x + (b.size.x - f32'font.text_width(label)) / 2
+    canvas.draw_text(font, ⟨x, b.at.y + (b.size.y + f32'font.cap_height) / 2⟩, label, colour)
+}
+
+draw_finder :: (canvas: *Draw.Canvas, code_font: Draw.Font, ui_font: Draw.Font, fd: Finder, doc: Document, fl: Finder_Layout, mouse: Math.Vector2(f32), l: Layout) {
+    with scratch.rewind()
+
+    canvas.fill_rounded_rect(fl.box.at - Math.Vector2(f32)⟨1, 0⟩, fl.box.size + Math.Vector2(f32)⟨2, 1⟩, 6 * l.scale, HOVER_EDGE)
+    canvas.fill_rounded_rect(fl.box.at, fl.box.size, 6 * l.scale, HOVER_BACK)
+    query_colours := if fd.use_regex then Field_Colours.PATTERN else .PLAIN
+    draw_field(canvas, code_font, fd.query, fl.find_field, fd.focus == .FIND, "Find", fd.bad.count > 0, l, query_colours)
+    draw_button(canvas, ui_font, fl.case_button, "Aa", fd.match_case, inside(fl.case_button, mouse), l)
+    draw_button(canvas, ui_font, fl.word_button, "ab", fd.whole_word, inside(fl.word_button, mouse), l)
+    draw_button(canvas, ui_font, fl.regex_button, ".*", fd.use_regex, inside(fl.regex_button, mouse), l)
+
+    // how many, and which is selected
+    *count := ""
+    *colour := STATUS_TEXT
+    if fd.bad.count > 0 {
+        count = "Not a pattern"
+        colour = FIELD_BAD
+    }
+    else if fd.query.text.count == 0 {
+        count = ""
+    }
+    else if fd.found.count == 0 {
+        count = "No results"
+        colour = FIELD_BAD
+    }
+    else if Time.since_launch().in_seconds() - fd.wrapped_at < 1.5 {
+        // (a moment after going round the end)
+        count = "Wrapped round"
+        colour = FIELD_FOCUS
+    }
+    else {
+        k := current_match(fd, doc)
+        count = if k >= 0 then `scratch "«k + 1» of «fd.found.count»" else `scratch "«fd.found.count» found"
+    }
+
+    canvas.draw_text(ui_font, ⟨fl.count.at.x + 6 * l.scale, fl.count.at.y + (fl.count.size.y + f32'ui_font.cap_height) / 2⟩, count, colour)
+    draw_button(canvas, ui_font, fl.previous_button, "↑", false, inside(fl.previous_button, mouse), l)
+    draw_button(canvas, ui_font, fl.next_button, "↓", false, inside(fl.next_button, mouse), l)
+    draw_button(canvas, ui_font, fl.close_button, "×", false, inside(fl.close_button, mouse), l)
+    if fd.replacing {
+        replacement_colours := if fd.use_regex then Field_Colours.REPLACEMENT else .PLAIN
+        draw_field(canvas, code_font, fd.replacement, fl.replace_field, fd.focus == .REPLACE, "Replace", false, l, replacement_colours)
+        draw_button(canvas, ui_font, fl.replace_button, "Replace", false, inside(fl.replace_button, mouse), l)
+
+        // (with some unmarked: how many of them all)
+        marked := marked_count(fd)
+        all_label := if marked == fd.found.count then "All" else `scratch "All «marked»/«fd.found.count»"
+        draw_button(canvas, ui_font, fl.all_button, all_label, false, inside(fl.all_button, mouse), l)
+    }
+
+    if fd.show_all then draw_found_list(canvas, code_font, fd, doc, fl, mouse, l)
+
+    // (why the pattern isn't one, below the bar)
+    if fd.bad.count > 0 {
+        below := fl.box.at.y + fl.box.size.y
+        why := string'fd.bad
+        width := f32'ui_font.text_width(why) + 16 * l.scale
+        canvas.fill_rect(⟨fl.box.at.x, below⟩, ⟨width, l.row_height⟩, HOVER_BACK)
+        canvas.draw_text(ui_font, ⟨fl.box.at.x + 8 * l.scale, below + (l.row_height + f32'ui_font.cap_height) / 2⟩, why, FIELD_BAD)
+    }
+}

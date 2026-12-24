@@ -1,0 +1,742 @@
+// What a profile traces by rays a pixel through the frame's acceleration
+// structure, with nothing kept beside it (no shadow map, no cards): the sun's
+// shadows (SHADOWS: .TRACED) and the sky's light (GI: .SKY_TRACED). Both
+// take a scene of any number of triangles, as the rays' tree does, and each
+// frame's rays are others, for the resolve in time to gather.
+
+#if SHADOWS == .TRACED or GI == .SKY_TRACED {
+    #import Patterns
+
+    // How far along its normal and toward the light a ray starts from its
+    // surface, so the surface doesn't stop it: RAY_OFFSET, and a share of the
+    // surface's distance (as an f32's places are coarser further out).
+    RAY_OFFSET : f32 : 0.01
+    RAY_OFFSET_SHARE : f32 : 0.0001
+
+    ray_offset :: (depth: f32 -> f32) #pure {
+        return RAY_OFFSET + depth * RAY_OFFSET_SHARE
+    }
+
+    // The nth of a pixel's pairs of numbers from 0 to 1 this frame: a hash
+    // of the pixel's, moved on by the golden ratio's plane sequence (R2,
+    // Roberts 2018) for each ray and frame, so a pixel's rays over a few
+    // frames are spread evenly.
+    ray_numbers :: (pixel: Math.Vector2(u32), n: u32 -> V2) #pure {
+        h := Patterns.hash3(pixel.x, pixel.y, 0x9E37)
+        start := V2⟨Patterns.unit_of(h), Patterns.unit_of(Patterns.hash_u32(h))⟩
+        k := f32'(n % 4096)
+
+        return Math.fract(start + V2⟨0.7548776662, 0.5698402910⟩ * k)
+    }
+
+    // Whether anything's between `from` and `far` along `toward`.
+    ray_blocked :: (scene: Shader.Acceleration_Structure, from: V3, toward: V3, far: f32, mask: u32 -> bool) {
+        *query: Shader.Ray_Query
+        query.initialize(scene, .TERMINATE_ON_FIRST_HIT, mask, from, 0, toward, far)
+        while query.proceed() { }
+
+        return query.committed_hit()
+    }
+
+    // A direction toward the sun from within its disc, `spread` the tangent
+    // of its half angle.
+    toward_sun :: (sun: V3, spread: f32, numbers: V2 -> V3) #pure {
+        tangent, bitangent := Math.tangent_basis(sun)
+        radius := spread * Math.sqrt(numbers.x)
+        angle := numbers.y * f32'Math.TAU
+
+        return Math.normalize(sun + (tangent * Math.cos(angle) + bitangent * Math.sin(angle)) * radius)
+    }
+
+    // The frame's scene of rays, imported into its graph.
+    bind_traced_scene :: (frame: *Frame_Graph, inputs: Frame_Inputs -> scene: Render_Graph.Acceleration_Structure_Handle) [bad_frame: string] {
+        if !is_given(inputs.tlas.resource) then fail: bad_frame = "traced shadows and sky light go through the scene's acceleration structure (tlas), which isn't given"
+
+        scene = frame.bind_structure(inputs.tlas)
+    }
+}
+
+////////////////////////////////
+// The sun's shadows
+
+#if SHADOWS == .TRACED {
+    // The rays' uniforms: toward the sun, with the tangent of its half angle
+    // (w); the image's size, how many rays a pixel, the frame's number, how
+    // far they reach and the instances they meet.
+    Traced_Shadow_Uniforms :: struct {
+        sun: V4
+        width: u32
+        height: u32
+        rays: u32
+        frame_index: u32
+        reach: f32
+        mask: u32
+        pad_a: u32
+        pad_b: u32
+    }
+
+    traced_shadow_kernel :: (
+        u: Shader.Uniforms(Traced_Shadow_Uniforms),
+        world_pos_tex: Shader.Texture_2D(f32),
+        gbuffer: Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+        scene: Shader.Acceleration_Structure,
+        out_mask: *Shader.Image_2D(.RGBA8),
+    ) {
+        gid := Shader.global_id()
+        if gid.x >= u.width or gid.y >= u.height
+            return
+
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        at := Shader.load(world_pos_tex, coord, 0)
+        if at.w <= 0 {
+            Shader.store(out_mask, coord, ⟨1, 0, 0, 1⟩)
+            return
+        }
+
+        // A surface turned from the sun has none of its light to lose.
+        normal := Materials.unpack_octahedral_12(gbuffer[i32'(gid.y * u.width + gid.x)].w0)
+        if Math.dot(normal, u.sun.xyz) <= 0 {
+            Shader.store(out_mask, coord, ⟨0, 0, 0, 1⟩)
+            return
+        }
+
+        offset := ray_offset(at.w)
+        from := at.xyz + (normal + u.sun.xyz) * offset
+        *lit: f32 = 0
+        for i: u32'0 < u.rays {
+            numbers := ray_numbers(gid.xy, u.frame_index * u.rays + i)
+            if !ray_blocked(scene, from, toward_sun(u.sun.xyz, u.sun.w, numbers), u.reach, u.mask) then lit += 1
+        }
+
+        Shader.store(out_mask, coord, ⟨lit / f32'u.rays, 0, 0, 1⟩)
+    }
+
+
+    Traced_Shadow_Shader :: shader {
+        compute: traced_shadow_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    TRACED_SHADOW_CODE :: Traced_Shadow_Shader(Render_Graph.TARGET)
+
+    create_shadow_state :: (renderer: *Renderer) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        if trace := Render_Graph.create_compute_pipeline(renderer.device, TRACED_SHADOW_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.trace = trace
+    }
+
+    destroy_shadow_state :: (renderer: *Renderer) { Render_Graph.destroy_pipeline(renderer.device, renderer.shadows.trace) }
+
+    // Each pixel's share of the sun's disc it sees, by rays to it.
+    add_shadow_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, geometry: Geometry_Output -> Stage_Output) [bad_frame: string, cycle, os_error: Render_Graph.Graph_Error] {
+        if scene := bind_traced_scene(frame, inputs) is bad_frame
+            fail: bad_frame
+
+        cfg := inputs.config
+        settings := renderer.settings.shadows
+        uniforms := Traced_Shadow_Uniforms⟨
+            sun: ⟨-Math.normalize(cfg.sun_direction), Math.tan(settings.sun_angular_radius)⟩,
+            width: u32'cfg.render_width,
+            height: u32'cfg.render_height,
+            rays: u32'Math.clamp(settings.rays, 1, 64),
+            frame_index: renderer.frame_index,
+            reach: settings.ray_reach,
+            mask: settings.ray_mask,
+        ⟩
+        b := TRACED_SHADOW_CODE.bindings
+        mask := frame.g.create_texture(⟨name: "shadow_mask", format: .RGBA8, width: cfg.render_width, height: cfg.render_height⟩)
+        pass := frame.g.add_pass("traced_shadows", .COMPUTE)
+        frame.g.set_uniforms(pass, b.u, uniforms)
+        frame.read_texels(pass, surfaces.world_pos, b.world_pos_tex)
+        frame.g.read_buffer(pass, surfaces.gbuffer, b.gbuffer)
+        frame.g.read_acceleration_structure(pass, scene, b.scene)
+        frame.g.write_texture(pass, mask, b.out_mask)
+        frame.g.set_compute(pass, renderer.shadows.trace, ⟦Scene_GPU.div_up_i32(cfg.render_width, 8), Scene_GPU.div_up_i32(cfg.render_height, 8), 1⟧)
+
+        return ⟨image: mask, ran: true⟩
+
+        unreachable cycle, os_error
+    }
+
+    // The rays keep nothing from frame to frame.
+    finish_shadow_frame :: (renderer: *Renderer -> pages_rendered: i64) {
+        pages_rendered = 0
+    }
+}
+
+////////////////////////////////
+// The sky's light
+
+#if GI == .SKY_TRACED {
+    // The rays' uniforms: toward the sun with its light's irradiance beside
+    // it, what the surfaces a ray meets reflect, the frame's number, how many
+    // rays a pixel, how far they reach, and the instances they meet.
+    Sky_Ray_Uniforms :: struct {
+        sun: V4 // xyz = toward it, w = the tangent of its half angle
+        sun_irradiance: V4
+        bounce_albedo: V4
+        rays: u32
+        frame_index: u32
+        reach: f32
+        mask: u32
+    }
+
+    // What a ray from `from` along `direction` brings back: the sky's light
+    // where it leaves the scene; where it meets something, what that
+    // reflects: the sun's light, where the sun's seen from there, and half
+    // the sky's overhead (its other half hidden, as most that's met is a wall
+    // or the ground beside one). What it meets is taken to be of the
+    // settings' one albedo and to face the sun as a surface does on average,
+    // as a ray's hit says neither.
+    sky_ray :: (
+        u: Shade_Uniforms,
+        r: Sky_Ray_Uniforms,
+        sky_view: Shader.Texture_2D(f32),
+        sky_sampler: Shader.Sampler,
+        scene: Shader.Acceleration_Structure,
+        from: V3,
+        direction: V3,
+        zenith: V3,
+        offset: f32,
+        -> V3) {
+        *query: Shader.Ray_Query
+        query.initialize(scene, Shader.Ray_Flags⟨⟩, r.mask, from, 0, direction, r.reach)
+        while query.proceed() { }
+
+        if !query.committed_hit() {
+            // (below the horizon, where the scene ends, the ground goes on)
+            if direction.y < 0
+                return r.bounce_albedo.xyz * (zenith + r.sun_irradiance.xyz * (Math.max(r.sun.y, 0) / f32'Math.PI))
+
+            return sky_radiance(u, sky_view, sky_sampler, direction)
+        }
+
+        *light := zenith * 0.5
+        if r.sun.y > 0 {
+            at := from + direction * Math.max(query.committed_t() - offset * 2, 0)
+            if !ray_blocked(scene, at, r.sun.xyz, r.reach, r.mask) then light += r.sun_irradiance.xyz * (0.5 / f32'Math.PI)
+        }
+
+        return r.bounce_albedo.xyz * light
+    }
+
+    sky_light_kernel :: (
+        u: Shader.Uniforms(Shade_Uniforms),
+        r: Shader.Push_Constants(Sky_Ray_Uniforms),
+        gbuffer: Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+        world_pos_tex: Shader.Texture_2D(f32),
+        sky_view: Shader.Texture_2D(f32),
+        sky_sampler: Shader.Sampler,
+        scene: Shader.Acceleration_Structure,
+        out_diffuse: *Shader.Image_2D(.RGBA16F),
+        out_mirrored: *Shader.Image_2D(.RGBA16F),
+    ) {
+        gid := Shader.global_id()
+        if gid.x >= u.width or gid.y >= u.height
+            return
+
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        at := Shader.load(world_pos_tex, coord, 0)
+        if at.w <= 0 {
+            Shader.store(out_diffuse, coord, ⟨0, 0, 0, 0⟩)
+            Shader.store(out_mirrored, coord, ⟨0, 0, 0, 0⟩)
+
+            return
+        }
+
+        slab := Materials.unpack_fast_pixel(gbuffer[i32'(gid.y * u.width + gid.x)])
+        normal := slab.normal
+        offset := ray_offset(at.w)
+        from := at.xyz + normal * offset
+        zenith := sky_radiance(u.value, sky_view, sky_sampler, Math.normalize(u.camera_km.xyz))
+
+        // The diffuse light: rays spread as the cosine is, so their mean is
+        // the irradiance over π.
+        tangent, bitangent := Math.tangent_basis(normal)
+        *gathered := V3⟨0, 0, 0⟩
+        for i: u32'0 < r.rays {
+            numbers := ray_numbers(gid.xy, r.frame_index * r.rays + i)
+            radius := Math.sqrt(numbers.x)
+            angle := numbers.y * f32'Math.TAU
+            direction := Math.normalize(tangent * (radius * Math.cos(angle)) + bitangent * (radius * Math.sin(angle)) + normal * Math.sqrt(Math.max(1 - numbers.x, 0.0001)))
+            gathered += sky_ray(u.value, r.value, sky_view, sky_sampler, scene, from, direction, zenith, offset)
+        }
+
+        gathered = gathered / f32'r.rays
+
+        // What the surface mirrors: a ray about its reflection, wider as it's
+        // rougher (GGX's half vector), or where it's so rough the two are
+        // alike, the diffuse light's.
+        eye := Math.normalize(u.view.camera_pos_near.xyz - at.xyz)
+        *mirrored := gathered
+        if slab.roughness < 0.7 {
+            numbers := ray_numbers(Math.Vector2(u32)⟨gid.y + 7919, gid.x + 104729⟩, r.frame_index)
+            alpha := slab.roughness * slab.roughness
+            cosine := Math.sqrt((1 - numbers.x) / (1 + (alpha * alpha - 1) * numbers.x))
+            sine := Math.sqrt(Math.max(1 - cosine * cosine, 0))
+            angle := numbers.y * f32'Math.TAU
+            half_vector := tangent * (sine * Math.cos(angle)) + bitangent * (sine * Math.sin(angle)) + normal * cosine
+            *direction := Math.normalize(half_vector * (2 * Math.dot(eye, half_vector)) - eye)
+
+            // (one that goes into the surface is turned back out of it)
+            into := Math.dot(direction, normal)
+            if into < 0.01 then direction = Math.normalize(direction + normal * (0.02 - into))
+            mirrored = sky_ray(u.value, r.value, sky_view, sky_sampler, scene, from, direction, zenith, offset)
+        }
+
+        Shader.store(out_diffuse, coord, ⟨gathered, 0⟩)
+        Shader.store(out_mirrored, coord, ⟨mirrored, 0⟩)
+    }
+
+
+    Sky_Light_Shader :: shader {
+        compute: sky_light_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    SKY_LIGHT_CODE :: Sky_Light_Shader(Render_Graph.TARGET)
+
+    // What the surfaces reflect of the light the rays found, once its noise is
+    // out: the diffuse light by each one's albedo, what's mirrored by its f0.
+    sky_shade_kernel :: (
+        u: Shader.Uniforms(Shade_Uniforms),
+        gbuffer: Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+        world_pos_tex: Shader.Texture_2D(f32),
+        diffuse: Shader.Texture_2D(f32),
+        mirrored: Shader.Texture_2D(f32),
+        out_light: *Shader.Image_2D(.RGBA32F),
+    ) {
+        gid := Shader.global_id()
+        if gid.x >= u.width or gid.y >= u.height
+            return
+
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        at := Shader.load(world_pos_tex, coord, 0)
+        if at.w <= 0 {
+            Shader.store(out_light, coord, ⟨0, 0, 0, 0⟩)
+            return
+        }
+
+        slab := Materials.unpack_fast_pixel(gbuffer[i32'(gid.y * u.width + gid.x)])
+        eye := Math.normalize(u.view.camera_pos_near.xyz - at.xyz)
+        facing := Math.clamp(Math.dot(slab.normal, eye), 0.001, 1)
+        share := Materials.environment_scale(facing, slab.roughness)
+        light := slab.diffuse_albedo * Shader.load(diffuse, coord, 0).xyz + Shader.load(mirrored, coord, 0).xyz * (slab.f0 * share.x + share.y)
+        Shader.store(out_light, coord, ⟨light, at.w⟩)
+    }
+
+
+    Sky_Shade_Shader :: shader {
+        compute: sky_shade_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    SKY_SHADE_CODE :: Sky_Shade_Shader(Render_Graph.TARGET)
+
+    // The sky's light each pixel reflects, by rays: what of the sky it sees,
+    // the sunlight a surface it sees instead reflects, and what it mirrors,
+    // the rays' noise taken out (Denoise) before the surface's own colour goes
+    // on, so that's as sharp as it was.
+    add_gi_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        hzb: Scene_GPU.Hzb_Pyramid,
+        geometry: Geometry_Output,
+        motion: Render_Graph.Buffer_Handle,
+        grid: Scene_GPU.Light_Grid,
+        sky: Sky_Frame,
+        -> Stage_Output) [bad_frame: string] {
+        if scene := bind_traced_scene(frame, inputs) is bad_frame
+            fail: bad_frame
+
+        cfg := inputs.config
+        settings := renderer.settings.sky_rays
+        rays := Sky_Ray_Uniforms⟨
+            sun: ⟨-Math.normalize(cfg.sun_direction), 0⟩,
+            sun_irradiance: ⟨cfg.sun_irradiance, 0⟩,
+            bounce_albedo: ⟨settings.bounce_albedo, 0⟩,
+            rays: u32'Math.clamp(settings.rays, 1, 64),
+            frame_index: renderer.frame_index,
+            reach: settings.reach,
+            mask: settings.ray_mask,
+        ⟩
+        b := SKY_LIGHT_CODE.bindings
+        uniforms := shade_uniforms(renderer, inputs, view, grid, sky, ⟨⟩)
+        groups := [3] i32⟦Scene_GPU.div_up_i32(cfg.render_width, 8), Scene_GPU.div_up_i32(cfg.render_height, 8), 1⟧
+
+        image :: (name: string, format: Shader.Texel_Format -> Render_Graph.Texture_Handle) {
+            return frame.g.create_texture(⟨name: name, format: format, width: cfg.render_width, height: cfg.render_height⟩)
+        }
+
+        *diffuse := image("sky_diffuse", .RGBA16F)
+        *mirrored := image("sky_mirrored", .RGBA16F)
+        pass := frame.g.add_pass("sky_light", .COMPUTE)
+        frame.g.set_uniforms(pass, b.u, uniforms)
+        frame.g.set_push_constants(pass, b.r, rays)
+        frame.g.read_buffer(pass, surfaces.gbuffer, b.gbuffer)
+        frame.read_texels(pass, surfaces.world_pos, b.world_pos_tex)
+        frame.g.read_texture(pass, sky.luts.sky_view, b.sky_view, b.sky_sampler)
+        frame.g.read_acceleration_structure(pass, scene, b.scene)
+        frame.g.write_texture(pass, diffuse, b.out_diffuse)
+        frame.g.write_texture(pass, mirrored, b.out_mirrored)
+        frame.g.set_compute(pass, renderer.gi.sky_light, groups)
+        if settings.denoise.frames > 1 or settings.denoise.passes > 0 {
+            kept := renderer.gi.history
+            before := kept.images_before()
+            after := kept.images_after()
+            out := frame.g.add_passes(
+                renderer.gi.denoise,
+                settings.denoise,
+                ⟨width: cfg.render_width, height: cfg.render_height, view_height: 2 * Math.tan(inputs.camera.fov_y_radians * 0.5), camera: view.camera, reset: view.history == 0⟩,
+                ⟨
+                    diffuse: diffuse,
+                    mirrored: mirrored,
+                    normal_rough: surfaces.normal_rough,
+                    place: surfaces.world_pos,
+                    motion: if is_given(inputs.motion.resource) then motion else ⟨⟩,
+                    before: ⟦DIFFUSE: frame.bind_texture("sky_diffuse_before", before[.DIFFUSE]), MIRRORED: frame.bind_texture("sky_mirrored_before", before[.MIRRORED]), SURFACE: frame.bind_texture("sky_surface_before", before[.SURFACE])⟧,
+                    after: ⟦DIFFUSE: frame.bind_texture("sky_diffuse_after", after[.DIFFUSE]), MIRRORED: frame.bind_texture("sky_mirrored_after", after[.MIRRORED]), SURFACE: frame.bind_texture("sky_surface_after", after[.SURFACE])⟧,
+                ⟩,
+                fresh: !kept.filled,
+            )
+            diffuse = out.diffuse
+            mirrored = out.mirrored
+        }
+
+        // (its pixels bigger than the picture's: the join gives it their
+        // colours)
+        if cfg.soft_light_share > 1
+            return ⟨image: diffuse, mirrored: mirrored, ran: true⟩
+
+        s := SKY_SHADE_CODE.bindings
+        light := image("sky_light", .RGBA32F)
+        shade := frame.g.add_pass("sky_shade", .COMPUTE)
+        frame.g.set_uniforms(shade, s.u, uniforms)
+        frame.g.read_buffer(shade, surfaces.gbuffer, s.gbuffer)
+        frame.read_texels(shade, surfaces.world_pos, s.world_pos_tex)
+        frame.read_texels(shade, diffuse, s.diffuse)
+        frame.read_texels(shade, mirrored, s.mirrored)
+        frame.g.write_texture(shade, light, s.out_light)
+        frame.g.set_compute(shade, renderer.gi.sky_shade, groups)
+
+        return ⟨image: light, ran: true⟩
+    }
+
+    ////////////////////////////////
+    // The soft light at fewer pixels
+
+    Soft_Params :: struct {
+        width: u32 // the picture's
+        height: u32
+        share: i32
+        has_direct: u32
+        pixel: f32 // how much of a surface one of the picture's covers, across, at a distance of 1
+        has_motion: u32
+        pad_a: u32
+        pad_b: u32
+    }
+
+    // Each square's surface: its nearest pixel's, so a pole a pixel wide has
+    // light of its own.
+    soft_surfaces_kernel :: (
+        p: Shader.Push_Constants(Soft_Params),
+        gbuffer: Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+        world_pos_tex: Shader.Texture_2D(f32),
+        motion: Shader.Storage(V4),
+        out_gbuffer: *Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+        out_motion: *Shader.Storage(V4),
+        out_world_pos: *Shader.Image_2D(.RGBA32F),
+        out_normals: *Shader.Image_2D(.RGBA16F),
+        out_albedos: *Shader.Image_2D(.RGBA16F),
+    ) {
+        gid := Shader.global_id()
+        share := u32'p.share
+        across := (p.width + share - 1) / share
+        if gid.x >= across or gid.y >= (p.height + share - 1) / share
+            return
+
+        *from := Math.Vector2(i32)⟨i32'(gid.x * share), i32'(gid.y * share)⟩
+        corner := from
+        *place := Shader.load(world_pos_tex, corner, 0)
+        for k: i32'1 < p.share * p.share {
+            at := Math.Vector2(i32)⟨Math.min(corner.x + k % p.share, i32'p.width - 1), Math.min(corner.y + k / p.share, i32'p.height - 1)⟩
+            there := Shader.load(world_pos_tex, at, 0)
+            if there.w > 0 and (place.w <= 0 or there.w < place.w) {
+                place = there
+                from = at
+            }
+        }
+
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        index := i32'(gid.y * across + gid.x)
+        source := from.y * i32'p.width + from.x
+        surface := gbuffer[source]
+        normal_rough, albedo_metal := pixel_surface(surface)
+        out_gbuffer[index] = surface
+        if p.has_motion != 0 then out_motion[index] = motion[source]
+        Shader.store(out_world_pos, coord, place)
+        Shader.store(out_normals, coord, normal_rough)
+        Shader.store(out_albedos, coord, albedo_metal)
+    }
+
+
+    Soft_Surfaces_Shader :: shader {
+        compute: soft_surfaces_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    SOFT_SURFACES_CODE :: Soft_Surfaces_Shader(Render_Graph.TARGET)
+
+    // The soft light made ready to be fitted to the picture's pixels, in as
+    // little as they can read it from: each square's place and which way it
+    // faces (w: its normal in 24 bits, and 1 more, or 0 for none), and what
+    // falls on it, the sky's and the local lights', without its colour.
+    soft_fold_kernel :: (
+        p: Shader.Push_Constants(Soft_Params),
+        places: Shader.Texture_2D(f32),
+        normals: Shader.Texture_2D(f32),
+        albedos: Shader.Texture_2D(f32),
+        diffuse: Shader.Texture_2D(f32),
+        direct: Shader.Texture_2D(f32),
+        out_guide: *Shader.Image_2D(.RGBA32F),
+        out_fallen: *Shader.Image_2D(.RGBA16F),
+    ) {
+        gid := Shader.global_id()
+        share := u32'p.share
+        if gid.x >= (p.width + share - 1) / share or gid.y >= (p.height + share - 1) / share
+            return
+
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        place := Shader.load(places, coord, 0)
+        if place.w <= 0 {
+            Shader.store(out_guide, coord, ⟨0, 0, 0, 0⟩)
+            Shader.store(out_fallen, coord, ⟨0, 0, 0, 0⟩)
+
+            return
+        }
+
+        albedo := Shader.load(albedos, coord, 0)
+        colour := Math.max(albedo.xyz, LEAST_ALBEDO)
+        *fallen := Shader.load(diffuse, coord, 0).xyz * albedo.xyz / colour * (1 - albedo.w)
+        if p.has_direct != 0 then fallen += Shader.load(direct, coord, 0).xyz / colour
+        Shader.store(out_guide, coord, ⟨place.xyz, f32'(Materials.pack_octahedral_12(Shader.load(normals, coord, 0).xyz) + 1)⟩)
+        Shader.store(out_fallen, coord, ⟨Math.min(fallen, 60000), 0⟩)
+    }
+
+    // A surface's colour is taken to be no less than this where light is taken
+    // without it, so none's divided by nothing.
+    LEAST_ALBEDO : f32 : 0.02
+
+
+    Soft_Fold_Shader :: shader {
+        compute: soft_fold_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    SOFT_FOLD_CODE :: Soft_Fold_Shader(Render_Graph.TARGET)
+
+    // The lighting where the soft light's pixels are bigger than the picture's:
+    // `shade_kernel`'s, with what each pixel reflects of the soft light, the
+    // sky's and the local lights', as the four squares about it have them, each
+    // as far as it's of the pixel's own surface (facing as it does, in its
+    // plane), or the likest of them where none is. The light's taken without
+    // its surface's colour, and given the pixel's own, so textures are as sharp
+    // as they were. (One pass, not a join and then the lighting, each reading
+    // every pixel's surface: at 4K on an RTX 4070 Super, 1.8 ms where the two
+    // were 2.5.)
+    soft_shade_kernel :: (
+        u: Shader.Uniforms(Shade_Uniforms),
+        p: Shader.Push_Constants(Soft_Params),
+        gbuffer: Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+        lights: Shader.Storage(Scene_GPU.Gpu_Light),
+        headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+        indices: Shader.Storage(u32),
+        world_pos_tex: Shader.Texture_2D(f32),
+        shadow_tex: Shader.Texture_2D(f32),
+        guide: Shader.Texture_2D(f32),
+        fallen: Shader.Texture_2D(f32),
+        mirrored: Shader.Texture_2D(f32),
+        sky_view: Shader.Texture_2D(f32),
+        sky_sampler: Shader.Sampler,
+        aerial: Shader.Texture_3D(f32),
+        aerial_sampler: Shader.Sampler,
+        out_hdr: *Shader.Storage(V4),
+    ) {
+        gid := Shader.global_id()
+        if gid.x >= p.width or gid.y >= p.height
+            return
+
+        index := i32'(gid.y * p.width + gid.x)
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        at := Shader.load(world_pos_tex, coord, 0)
+        if at.w <= 0 {
+            out_hdr[index] = sky_pixel(u.value, sky_view, sky_sampler, coord)
+            return
+        }
+
+        px := gbuffer[index]
+        slab := Materials.unpack_fast_pixel(px)
+        share := f32'p.share
+        size := Math.Vector2(i32)⟨(i32'p.width + p.share - 1) / p.share, (i32'p.height + p.share - 1) / p.share⟩
+        middle := V2⟨f32'gid.x + 0.5, f32'gid.y + 0.5⟩ / share - 0.5
+        base := Math.floor(middle)
+        part := middle - base
+        apart := at.w * p.pixel * share
+        *sum_fallen := V3⟨0, 0, 0⟩
+        *sum_mirrored := V3⟨0, 0, 0⟩
+        *weights := f32'0
+        for k: i32'0 < 4 {
+            tap := Math.Vector2(i32)⟨Math.clamp(i32'base.x + k % 2, 0, size.x - 1), Math.clamp(i32'base.y + k / 2, 0, size.y - 1)⟩
+            there := Shader.load(guide, tap, 0)
+            if there.w > 0 {
+                across := if k % 2 == 0 then 1 - part.x else part.x
+                down := if k / 2 == 0 then 1 - part.y else part.y
+                alike := Math.max(Math.dot(slab.normal, Materials.unpack_octahedral_12(u32'there.w - 1)), 0)
+                off_plane := Math.abs(Math.dot(slab.normal, there.xyz - at.xyz)) / apart
+                facing := alike * alike
+
+                // (never nothing: where none's of this surface, the likest is)
+                weight := (across * down + 0.01) * (facing * facing * facing * facing + 0.0001) / (1 + off_plane * off_plane * off_plane * off_plane)
+                sum_fallen += Shader.load(fallen, tap, 0).xyz * weight
+                sum_mirrored += Shader.load(mirrored, tap, 0).xyz * weight
+                weights += weight
+            }
+        }
+
+        each := 1 / Math.max(weights, 1e-30)
+        eye := Math.normalize(u.view.camera_pos_near.xyz - at.xyz)
+        facing := Math.clamp(Math.dot(slab.normal, eye), 0.001, 1)
+        mirrors := Materials.environment_scale(facing, slab.roughness)
+        _, albedo := pixel_surface(px)
+        light := (sum_fallen * Math.max(albedo.xyz, LEAST_ALBEDO) + sum_mirrored * (slab.f0 * mirrors.x + mirrors.y)) * each
+        shadow := if (u.features & u32'Shade_Features.SHADOWS) != 0 then Shader.load(shadow_tex, coord, 0).x else f32'1
+        out_hdr[index] = lit_pixel(u.value, lights, headers, indices, aerial, aerial_sampler, gid.xy, at, slab, eye, light, shadow)
+    }
+
+
+    Soft_Shade_Shader :: shader {
+        compute: soft_shade_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    SOFT_SHADE_CODE :: Soft_Shade_Shader(Render_Graph.TARGET)
+
+    soft_params :: (inputs: Frame_Inputs, has_direct: bool -> Soft_Params) {
+        cfg := inputs.config
+
+        return ⟨
+            width: u32'cfg.render_width,
+            height: u32'cfg.render_height,
+            share: cfg.soft_light_share,
+            has_direct: if has_direct then 1 else 0,
+            pixel: 2 * Math.tan(inputs.camera.fov_y_radians * 0.5) / f32'cfg.render_height,
+            has_motion: if is_given(inputs.motion.resource) then 1 else 0,
+        ⟩
+    }
+
+    // The surfaces the soft light's worked out for: the frame's, or where its
+    // pixels are bigger, each one's.
+    add_soft_surfaces :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, surfaces: Surfaces -> soft: Surfaces) {
+        cfg := inputs.config
+        soft = surfaces
+        if cfg.soft_light_share <= 1 then return
+
+        width := soft_light_size(cfg.render_width, cfg.soft_light_share)
+        height := soft_light_size(cfg.render_height, cfg.soft_light_share)
+        pixels := i64'width * i64'height
+
+        image :: (name: string, format: Shader.Texel_Format -> Render_Graph.Texture_Handle) {
+            return frame.g.create_texture(⟨name: name, format: format, width: width, height: height⟩)
+        }
+
+        // (with no motion vectors the G-buffer stands in for them, never read)
+        has_motion := is_given(inputs.motion.resource)
+        motion := if has_motion then surfaces.motion else surfaces.gbuffer
+        soft.gbuffer = frame.g.create_buffer(⟨name: "soft_gbuffer", bytes: pixels * #size_of(Materials.Substrate_Pixel_Gbuffer)⟩)
+        soft.motion = frame.g.create_buffer(⟨name: "soft_motion", bytes: pixels * 16⟩)
+        soft.world_pos = image("soft_world_pos", .RGBA32F)
+        soft.normal_rough = image("soft_normal_rough", .RGBA16F)
+        soft.albedo_metal = image("soft_albedo_metal", .RGBA16F)
+        b := SOFT_SURFACES_CODE.bindings
+        pass := frame.g.add_pass("soft_surfaces", .COMPUTE)
+        frame.g.set_push_constants(pass, b.p, soft_params(inputs, has_direct: false))
+        frame.g.read_buffer(pass, surfaces.gbuffer, b.gbuffer)
+        frame.read_texels(pass, surfaces.world_pos, b.world_pos_tex)
+        frame.g.read_buffer(pass, motion, b.motion)
+        frame.g.write_buffer(pass, soft.gbuffer, b.out_gbuffer)
+        frame.g.write_buffer(pass, soft.motion, b.out_motion)
+        frame.g.write_texture(pass, soft.world_pos, b.out_world_pos)
+        frame.g.write_texture(pass, soft.normal_rough, b.out_normals)
+        frame.g.write_texture(pass, soft.albedo_metal, b.out_albedos)
+        frame.g.set_compute(pass, renderer.gi.soft_surfaces, ⟦Scene_GPU.div_up_i32(width, 8), Scene_GPU.div_up_i32(height, 8), 1⟧)
+    }
+
+    // The frame lit, the soft light fitted to the picture's pixels as they're
+    // lit, where its own are bigger.
+    add_lighting_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, soft: Surfaces, grid: Scene_GPU.Light_Grid, sky: Sky_Frame, stages: Stage_Images -> Render_Graph.Buffer_Handle) {
+        cfg := inputs.config
+        if cfg.soft_light_share <= 1
+            return add_shade_pass(frame, renderer, inputs, view, surfaces, grid, sky, stages)
+
+        // (with no direct light the places stand in for it, never read)
+        params := soft_params(inputs, has_direct: stages.direct.ran)
+        width := soft_light_size(cfg.render_width, cfg.soft_light_share)
+        height := soft_light_size(cfg.render_height, cfg.soft_light_share)
+        guide := frame.g.create_texture(⟨name: "soft_guide", format: .RGBA32F, width: width, height: height⟩)
+        fallen := frame.g.create_texture(⟨name: "soft_fallen", format: .RGBA16F, width: width, height: height⟩)
+        f := SOFT_FOLD_CODE.bindings
+        fold := frame.g.add_pass("soft_fold", .COMPUTE)
+        frame.g.set_push_constants(fold, f.p, params)
+        frame.read_texels(fold, soft.world_pos, f.places)
+        frame.read_texels(fold, soft.normal_rough, f.normals)
+        frame.read_texels(fold, soft.albedo_metal, f.albedos)
+        frame.read_texels(fold, stages.indirect.image, f.diffuse)
+        frame.read_texels(fold, if stages.direct.ran then stages.direct.image else soft.world_pos, f.direct)
+        frame.g.write_texture(fold, guide, f.out_guide)
+        frame.g.write_texture(fold, fallen, f.out_fallen)
+        frame.g.set_compute(fold, renderer.gi.soft_fold, ⟦Scene_GPU.div_up_i32(width, 8), Scene_GPU.div_up_i32(height, 8), 1⟧)
+
+        *features: Shade_Features
+        features.SHADOWS = stages.shadow.ran
+        features.STOCHASTIC = stages.direct.ran
+        b := SOFT_SHADE_CODE.bindings
+        headers, indices := lighting_lists(frame, renderer, inputs, surfaces, grid, stages)
+        lit := frame.g.create_buffer(⟨name: "lit", bytes: i64'cfg.render_width * i64'cfg.render_height * 16⟩)
+        pass := frame.g.add_pass("soft_lighting", .COMPUTE)
+        frame.g.set_uniforms(pass, b.u, shade_uniforms(renderer, inputs, view, grid, sky, features))
+        frame.g.set_push_constants(pass, b.p, params)
+        frame.g.read_buffer(pass, surfaces.gbuffer, b.gbuffer)
+        frame.g.read_buffer(pass, surfaces.lights, b.lights)
+        frame.g.read_buffer(pass, headers, b.headers)
+        frame.g.read_buffer(pass, indices, b.indices)
+        frame.read_texels(pass, surfaces.world_pos, b.world_pos_tex)
+        frame.read_texels(pass, stages.shadow.image, b.shadow_tex)
+        frame.read_texels(pass, guide, b.guide)
+        frame.read_texels(pass, fallen, b.fallen)
+        frame.read_texels(pass, stages.indirect.mirrored, b.mirrored)
+        frame.g.read_texture(pass, sky.luts.sky_view, b.sky_view, b.sky_sampler)
+        frame.g.read_texture(pass, sky.luts.aerial, b.aerial, b.aerial_sampler)
+        frame.g.write_buffer(pass, lit, b.out_hdr)
+        frame.g.set_compute(pass, renderer.gi.soft_shade, ⟦Scene_GPU.div_up_i32(cfg.render_width, 8), Scene_GPU.div_up_i32(cfg.render_height, 8), 1⟧)
+
+        return lit
+    }
+}
+#else {
+    // The soft light's pixels are the picture's, in any profile but the traced
+    // sky's.
+    add_soft_surfaces :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, surfaces: Surfaces -> Surfaces) { return surfaces }
+
+    add_lighting_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, soft: Surfaces, grid: Scene_GPU.Light_Grid, sky: Sky_Frame, stages: Stage_Images -> Render_Graph.Buffer_Handle) {
+        return add_shade_pass(frame, renderer, inputs, view, surfaces, grid, sky, stages)
+    }
+}

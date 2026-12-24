@@ -1,0 +1,191 @@
+// Virtual_Shadows: a frame of a directional light's virtual shadow map, on
+// Render_Graph's software backend. Two pixels, one under a roof and one
+// beside it: the mark pass asks for their pages (and the coarsest level's),
+// the pool maps them, the render pass draws the roof's depth into them, and
+// the projection says which pixel the roof shadows. Then a moving actor
+// makes only the dynamic layer of its pages dirty, and the camera moving
+// keeps the pages the clipmap still covers.
+
+#import Console
+#import LWC
+#import Math
+#import Render_Graph
+#import Scene_GPU
+#import Virtual_Shadows
+
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+
+LEVELS :: 4
+ATLAS_X :: 4
+ATLAS_Y :: 4
+PAGE :: 16
+
+// Compiles a graph and runs it.
+run_graph :: (device: *Render_Graph.Device, g: Render_Graph.Graph, bindings: Render_Graph.Execution_Bindings) [failed: string] {
+    with scratch.rewind()
+
+    if compiled := `scratch g.compile() is cycle
+        fail: failed = "the graph has a cycle"
+
+    if _ := `scratch Render_Graph.submit(device, compiled, bindings) is unbound {
+        fail: failed = "a resource the graph uses is unbound"
+    }
+    else if os_error {
+        fail: failed = "the device failed to run the graph"
+    }
+}
+
+main :: () [failed: string] {
+    with *device := Render_Graph.create_device() {
+        with scratch.rewind()
+
+        if *pipelines := Virtual_Shadows.create_pipelines(device) is compile_error {
+            fail: failed = compile_error
+        }
+        else if os_error {
+            fail: failed = "the device failed to make the pipelines"
+        }
+
+        defer Virtual_Shadows.destroy_pipelines(device, pipelines)
+
+        // The world far from its origin: the frame origin near the camera.
+        camera_world := LWC.World_Point⟨250_000, 12, -80_000⟩
+        frame := LWC.make_origin(camera_world, tile_size: 1024)
+        camera := V3⟨f32'(camera_world.x - frame.origin.x), f32'(camera_world.y - frame.origin.y), f32'(camera_world.z - frame.origin.z)⟩
+        sun := Math.normalize(V3⟨0.2, -1, 0.1⟩)
+        clips := Virtual_Shadows.build_directional_clipmaps(sun, camera, page_size: PAGE, base_world_radius: 8, level_count: LEVELS, depth_range: 64, frame: frame)
+
+        // Pixels on the ground under the roof and beside it, the roof two
+        // triangles 3 m up.
+        ground := camera + V3⟨0, -2, 0⟩
+        world_pos := [2] V4⟦⟨(ground + V3⟨0.5, 0, 0.5⟩).xyz, 1⟩, ⟨(ground + V3⟨-5, 0, 0⟩).xyz, 1⟩⟧
+        normals := [2] V4⟦⟨0, 1, 0, 0⟩, ⟨0, 1, 0, 0⟩⟧
+        roof := ground + V3⟨0, 3, 0⟩
+        casters := [2] Virtual_Shadows.Caster_Triangle⟦
+            ⟨a: roof + V3⟨-2, 0, -2⟩, b: roof + V3⟨2, 0, -2⟩, c: roof + V3⟨2, 0, 2⟩⟩,
+            ⟨a: roof + V3⟨-2, 0, -2⟩, b: roof + V3⟨2, 0, 2⟩, c: roof + V3⟨-2, 0, 2⟩⟩,
+        ⟧
+
+        table_len := i64'LEVELS * Virtual_Shadows.VIRTUAL_PAGE_TABLE_DIM * Virtual_Shadows.VIRTUAL_PAGE_TABLE_DIM
+        table_bytes := table_len * #size_of(u32)
+        clip_bytes := i64'LEVELS * #size_of(Virtual_Shadows.Clipmap_Level)
+        pages_bytes := i64'(ATLAS_X * ATLAS_Y) * #size_of(Virtual_Shadows.Dirty_Page)
+        caster_bytes := #size_of(#type_of(casters))
+        pixels_desc := Render_Graph.Texture_Desc⟨name: "world_pos", format: .RGBA32F, width: 2, height: 1⟩
+        atlas_desc := Render_Graph.Texture_Desc⟨name: "vsm_atlas", format: .RGBA32F, width: ATLAS_X * PAGE, height: ATLAS_Y * PAGE⟩
+
+        with world := Render_Graph.create_texture(device, pixels_desc), normal := Render_Graph.create_texture(device, pixels_desc), levels := Render_Graph.create_buffer(device, clip_bytes), requests := Render_Graph.create_buffer(device, table_bytes), table := Render_Graph.create_buffer(device, table_bytes), dirty := Render_Graph.create_buffer(device, pages_bytes), roof_triangles := Render_Graph.create_buffer(device, caster_bytes), atlas := Render_Graph.create_texture(device, atlas_desc), shadow := Render_Graph.create_texture(device, pixels_desc) {
+            *nothing: [table_len] u32 in scratch
+            *far: [ATLAS_X * PAGE * ATLAS_Y * PAGE] V4 in scratch
+            for *v: far { v = ⟨1, 1, 0, 1⟩ }
+            if Render_Graph.write_texture(device, world, [] u8''world_pos) is os_error
+                fail: failed = "writing the pixels failed"
+
+            if Render_Graph.write_texture(device, normal, [] u8''normals) is os_error
+                fail: failed = "writing the normals failed"
+
+            if Render_Graph.write_values(device, levels, 0, clips[:LEVELS]) is os_error
+                fail: failed = "writing the levels failed"
+
+            if Render_Graph.write_values(device, requests, 0, nothing) is os_error
+                fail: failed = "clearing the requests failed"
+
+            if Render_Graph.write_values(device, roof_triangles, 0, casters) is os_error
+                fail: failed = "writing the roof failed"
+
+            if Render_Graph.write_texture(device, atlas, [] u8''far) is os_error
+                fail: failed = "clearing the atlas failed"
+
+            // 1. The pages the pixels need.
+            *marking: Render_Graph.Graph
+            h_world := marking.import_texture(pixels_desc)
+            h_normal := marking.import_texture(pixels_desc)
+            h_levels := marking.import_buffer(⟨name: "levels", bytes: clip_bytes⟩)
+            h_requests := marking.import_buffer(⟨name: "requests", bytes: table_bytes⟩)
+            Virtual_Shadows.add_mark_pages_pass(marking, pipelines, h_world, h_normal, h_levels, h_requests, ⟨camera: camera, base_world_radius: 8, width: 2, height: 1, level_count: LEVELS, normal_bias: 1.5⟩)
+            if run_graph(device, marking, ⟨textures: ⟦⟨h_world, world⟩, ⟨h_normal, normal⟩⟧, buffers: ⟦⟨h_levels, levels⟩, ⟨h_requests, requests⟩⟧⟩) is failed
+                fail: failed
+
+            // 2. Slots for them, and the list of those to render.
+            *asked: [table_len] u32 in scratch
+            if Render_Graph.read_values(device, requests, 0, asked) is os_error
+                fail: failed = "reading the requests failed"
+
+            *pool := Virtual_Shadows.create_page_pool(LEVELS, ATLAS_X, ATLAS_Y)
+            pool.begin_frame(clips[:LEVELS])
+            mapped := Virtual_Shadows.process_page_requests(pool, asked)
+            pages := pool.dirty_pages()
+            echo("mapped «mapped» pages, «pages.count» to render")
+            if Render_Graph.write_values(device, table, 0, pool.virtual_tables) is os_error
+                fail: failed = "writing the page table failed"
+
+            if Render_Graph.write_values(device, dirty, 0, pages) is os_error
+                fail: failed = "writing the pages failed"
+
+            // 3. The roof's depth into them, then each pixel's shadow.
+            *drawing: Render_Graph.Graph
+            d_world := drawing.import_texture(pixels_desc)
+            d_normal := drawing.import_texture(pixels_desc)
+            d_levels := drawing.import_buffer(⟨name: "levels", bytes: clip_bytes⟩)
+            d_table := drawing.import_buffer(⟨name: "table", bytes: table_bytes⟩)
+            d_pages := drawing.import_buffer(⟨name: "pages", bytes: pages_bytes⟩)
+            d_roof := drawing.import_buffer(⟨name: "roof", bytes: caster_bytes⟩)
+            d_atlas := drawing.import_texture(atlas_desc)
+            d_shadow := drawing.import_texture(pixels_desc)
+            Virtual_Shadows.add_render_pages_pass(drawing, pipelines, d_levels, d_pages, d_roof, d_atlas, ⟨
+                page_count: u32'pages.count,
+                caster_count: 2,
+                atlas_pages_x: ATLAS_X,
+                page_size: PAGE,
+            ⟩)
+            mask := Virtual_Shadows.add_project_shadow_pass(drawing, pipelines, d_world, d_normal, d_levels, d_table, d_atlas, ⟨
+                camera: camera,
+                base_world_radius: 8,
+                width: 2,
+                height: 1,
+                level_count: LEVELS,
+                page_size: PAGE,
+                atlas_pages_x: ATLAS_X,
+                atlas_pages_y: ATLAS_Y,
+                pcf_radius: 1,
+                normal_bias: 1.5,
+            ⟩)
+            copy := drawing.add_pass("copy_shadow", .TRANSFER)
+            drawing.set_copy_texture(copy, mask, d_shadow)
+            textures := [4] Render_Graph.Texture_Binding⟦⟨d_world, world⟩, ⟨d_normal, normal⟩, ⟨d_atlas, atlas⟩, ⟨d_shadow, shadow⟩⟧
+            buffers := [4] Render_Graph.Buffer_Binding⟦⟨d_levels, levels⟩, ⟨d_table, table⟩, ⟨d_pages, dirty⟩, ⟨d_roof, roof_triangles⟩⟧
+            if run_graph(device, drawing, ⟨textures: textures, buffers: buffers⟩) is failed
+                fail: failed
+
+            pool.mark_pages_rendered(pages)
+            *seen: [2] V4
+            if Render_Graph.read_texture(device, shadow, [] *u8''seen) is os_error
+                fail: failed = "reading the shadow failed"
+
+            echo("under the roof: «seen[0].x, ⟨precision: 2⟩» lit (level «seen[0].y»); beside it: «seen[1].x, ⟨precision: 2⟩» lit (level «seen[1].y»)")
+
+            // 4. An actor moving under the roof dirties only its pages'
+            // dynamic layer.
+            actor := Scene_GPU.Gpu_Instance⟨
+                bounds_min_pad: ⟨ground.xyz, 0⟩,
+                bounds_max_pad: ⟨(ground + V3⟨1, 1, 1⟩).xyz, 0⟩,
+                flags: u32'Scene_GPU.Instance_Flags.VISIBLE,
+            ⟩
+            Virtual_Shadows.invalidate_instance(pool, clips[:LEVELS], actor, ⟨min: ground + V3⟨-1, 0, 0⟩, max: ground + V3⟨0, 1, 1⟩⟩)
+            echo("the actor: «pool.stats.dynamic_invalidations» dynamic layers dirty, «pool.stats.static_invalidations» static")
+
+            // 5. The camera walking a metre: the pages the levels still cover
+            // keep their depth.
+            moved := Virtual_Shadows.build_directional_clipmaps(sun, camera + V3⟨1, 0, 0⟩, page_size: PAGE, base_world_radius: 8, level_count: LEVELS, depth_range: 64, frame: frame)
+            pool.begin_frame(moved[:LEVELS])
+            echo("after a metre: «pool.stats.released» pages put out, «pool.stats.depth_invalidations» re-rendered for depth, «pool.cache.count» kept")
+        }
+        else if os_error {
+            fail: failed = "the device failed to make the resources"
+        }
+    }
+    else if unsupported or os_error {
+        fail: failed = "no Render_Graph device"
+    }
+}

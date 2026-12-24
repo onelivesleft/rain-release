@@ -1,0 +1,947 @@
+// Deflate: compressed data as zip and PNG hold it (RFC 1951), raw or in
+// zlib's framing (RFC 1950), gzip's files (RFC 1952, inflated), and the
+// checksums that go with them.
+//
+//     if bytes := Deflate.inflate(compressed) { ... } else if bad_data { ... }
+//     png_data := Deflate.deflate_zlib(rows)
+//     check := Deflate.crc32(bytes)
+//
+// Inflating reads every kind of block (stored, fixed and dynamic Huffman
+// codes), a code of 9 bits or fewer by a table (twice as fast as a bit at a
+// time: a 24 MB winmd from 6.5 MB in 117 ms, against 232, optimized).
+// Deflating finds matches by a hash of each place's three bytes, and writes
+// blocks of codes made for what's in each (or the fixed codes, where those take
+// less): near what zlib makes, though not its best.
+//
+// The declarations in its module block are the interface.
+
+
+Deflate :: module {
+    // Raw deflate data (as a zip entry holds it), inflated, in the current
+    // arena. It fails with `bad_data` for `data` that isn't deflate's, or stops
+    // short, or inflates to more than `most` bytes (a few of data someone else
+    // made can be thousands times as many).
+    inflate :: (data: [] u8, most: i64 = ANY_SIZE -> bytes: [] u8) [bad_data]
+
+    ANY_SIZE :: 0x7FFF_FFFF_FFFF_FFFF
+
+    // A zlib stream (as PNG's image data is: a two-byte header, the deflate
+    // data, then the Adler-32 of what it inflates to), inflated, in the
+    // current arena. It fails with `bad_data` for a header that isn't zlib's,
+    // data that isn't deflate's or inflates to more than `most` bytes, or a
+    // checksum that doesn't match.
+    inflate_zlib :: (data: [] u8, most: i64 = ANY_SIZE -> bytes: [] u8) [bad_data]
+
+    // A gzip file (RFC 1952: a header, which may name the file and hold a
+    // comment, the deflate data, then the CRC-32 of what it inflates to and
+    // its size), inflated, in the current arena: each member of it, one after
+    // another, as gzip itself inflates a file of several. It fails with
+    // `bad_data` for a header that isn't gzip's, data that isn't deflate's, or
+    // a checksum or size that doesn't match.
+    //
+    //     if bytes := Deflate.inflate_gzip(File.read_file("net.bin.gz")) { ... }
+    inflate_gzip :: (data: [] u8 -> bytes: [] u8) [bad_data]
+
+    // The `data` deflated, raw, in the current arena.
+    deflate :: (data: [] u8 -> stream: [] u8)
+
+    // The `data` deflated as a zlib stream, in the current arena.
+    deflate_zlib :: (data: [] u8 -> stream: [] u8)
+
+    // The CRC-32 of the `bytes`, as zip, PNG and gzip check data (the
+    // polynomial 0xEDB88320, inverted before and after). A check of data in
+    // pieces goes on from the last piece's: crc32(b, crc32(a)) is a and b's.
+    crc32 :: (bytes: [] u8, crc: u32 = 0 -> u32) #pure
+
+    // The Adler-32 of the `bytes`, as zlib checks data; adler32(b, adler32(a))
+    // is a and b's.
+    adler32 :: (bytes: [] u8, adler: u32 = 1 -> u32) #pure
+}
+
+
+#import Bytes
+
+////////////////////////////////
+// Huffman codes, read by Bytes' Bit_Reader, its least significant bit first:
+// a code of `FAST_BITS` or fewer (most of them) looked up by its first bits
+// as read, and a longer one as zlib's puff decodes them, a bit at a time by
+// each length's count
+
+FAST_BITS :: 9
+
+Huffman :: struct {
+    counts: [16] u16 // how many codes of each length
+    symbols: [320] u16 // the symbols, by code
+    fast: [512] u16 // by a code's first FAST_BITS bits as read: its symbol << 4 | its length, or 0
+}
+
+// The canonical code for each symbol's code length (0 for none): false if
+// the `lengths` are too many for one.
+build_huffman :: (h: *Huffman, lengths: [] u8 -> bool) {
+    h.counts = ⟨⟩
+    for length: lengths { h.counts[length] += 1 }
+    h.counts[0] = 0
+    *offsets: [16] u16
+    *left: i64 = 1
+    for len: 1 < 16 {
+        left = left * 2 - i64'h.counts[len]
+        if left < 0 then return false
+
+        if len < 15 then offsets[len + 1] = offsets[len] + h.counts[len]
+    }
+
+    for length, symbol: lengths {
+        if length != 0 {
+            h.symbols[offsets[length]] = u16'symbol
+            offsets[length] += 1
+        }
+    }
+
+    // The fast table: each short code (deflate's codes are sent their first
+    // bit first, so it's its bits reversed) in every entry it begins.
+    h.fast = ⟨⟩
+    *next_code: [16] u32
+    *code: u32 = 0
+    for len: 1 < 16 {
+        code = (code + u32'h.counts[len - 1]) << 1
+        next_code[len] = code
+    }
+
+    for length, symbol: lengths {
+        if length == 0 then continue
+
+        assigned := next_code[length]
+        next_code[length] += 1
+        if i64'length > FAST_BITS
+            continue
+
+        *reversed: u32 = 0
+        for k: 0 < i64'length { reversed = (reversed << 1) | ((assigned >> u32'k) & 1) }
+        entry := u16'((u32'symbol << 4) | u32'length)
+        *fill := i64'reversed
+        while fill < 512 {
+            h.fast[fill] = entry
+            fill += i64'1 << i64'length
+        }
+    }
+
+    return true
+}
+
+decode_symbol :: (r: *Bytes.Bit_Reader, h: *Huffman -> i64) {
+    // (past the data's end its bits are zeros: a code that takes them sets
+    // `r.overran`, which the caller checks)
+    entry := h.fast[r.peek_bits(FAST_BITS)]
+    if entry != 0 {
+        r.skip_bits(i64'(entry & 15))
+
+        return i64'(entry >> 4)
+    }
+
+    *code: i64 = 0
+    *first: i64 = 0
+    *index: i64 = 0
+    for len: 1 < 16 {
+        code |= i64'r.take_bits(1)
+        count := i64'h.counts[len]
+        if code - count < first
+            return i64'h.symbols[index + (code - first)]
+
+        index += count
+        first = (first + count) << 1
+        code <<= 1
+    }
+
+    return -1
+}
+
+LENGTH_BASE :: [29] u16⟦3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258⟧
+LENGTH_EXTRA :: [29] u8⟦0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0⟧
+DISTANCE_BASE :: [30] u16⟦1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577⟧
+DISTANCE_EXTRA :: [30] u8⟦0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13⟧
+CODE_LENGTH_ORDER :: [19] u8⟦16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15⟧
+
+inflate :: (data: [] u8, most: i64 = ANY_SIZE -> bytes: [] u8) [bad_data] {
+    bytes = ⟨⟩
+    *r := Bytes.bit_reader_of(data, .LEAST_FIRST)
+    *out := output(data.count, most)
+    if append_inflated(out, r) is bad_data
+        fail: bad_data
+
+    bytes = out.bytes
+}
+
+inflate_zlib :: (data: [] u8, most: i64 = ANY_SIZE -> bytes: [] u8) [bad_data] {
+    bytes = ⟨⟩
+    if data.count < 6 or data[0] & 0x0F != 8 or data[0] >> 4 > 7 or data[1] & 0x20 != 0
+        fail: bad_data
+
+    if ((u32'data[0] << 8) | u32'data[1]) % 31 != 0
+        fail: bad_data
+
+    *r := Bytes.bit_reader_of(data, .LEAST_FIRST, at: 2)
+    *out := output(data.count, most)
+    if append_inflated(out, r) is bad_data
+        fail: bad_data
+
+    bytes = out.bytes
+
+    // The Adler-32 follows, from the next whole byte, high byte first.
+    at := r.byte_place()
+    if at + 4 > data.count or Bytes.load_u32_be(data, at) != adler32(bytes)
+        fail: bad_data
+}
+
+// A gzip header's flags (RFC 1952's FLG): what follows its ten bytes.
+GZIP_HEADER_CRC :: 2
+GZIP_EXTRA :: 4
+GZIP_NAME :: 8
+GZIP_COMMENT :: 16
+
+inflate_gzip :: (data: [] u8 -> bytes: [] u8) [bad_data] {
+    bytes = ⟨⟩
+    if data.count < 18 then fail: bad_data
+
+    // (room made for as many bytes as the file says it inflates to, its last
+    // member's size in its last four bytes, where that's likely)
+    last_size := i64'Bytes.load_u32_le(data, data.count - 4)
+    *out := output(data.count)
+    if last_size <= data.count * 64 then out.make_room(last_size)
+    *at := 0
+    loop {
+        if at + 18 > data.count or data[at] != 0x1F or data[at + 1] != 0x8B or data[at + 2] != 8
+            fail: bad_data
+
+        flags := data[at + 3]
+        if flags & 0xE0 != 0
+            fail: bad_data
+
+        *place := at + 10
+        if flags & GZIP_EXTRA != 0 {
+            if place + 2 > data.count
+                fail: bad_data
+
+            place += 2 + i64'Bytes.load_u16_le(data, place)
+        }
+
+        // A name and a comment end with a zero byte.
+        if flags & GZIP_NAME != 0 {
+            while place < data.count and data[place] != 0 { place += 1 }
+            place += 1
+        }
+
+        if flags & GZIP_COMMENT != 0 {
+            while place < data.count and data[place] != 0 { place += 1 }
+            place += 1
+        }
+
+        if flags & GZIP_HEADER_CRC != 0 {
+            if place + 2 > data.count or u32'Bytes.load_u16_le(data, place) != crc32(data[at:place]) & 0xFFFF
+                fail: bad_data
+
+            place += 2
+        }
+
+        if place >= data.count then fail: bad_data
+
+        start := out.bytes.count
+        *r := Bytes.bit_reader_of(data, .LEAST_FIRST, at: place)
+        if append_inflated(out, r) is bad_data
+            fail: bad_data
+
+        // The CRC-32 and the size (mod 2^32) follow, from the next whole
+        // byte, low byte first.
+        trailer := r.byte_place()
+        if trailer + 8 > data.count
+            fail: bad_data
+
+        member := out.bytes[start:]
+        if Bytes.load_u32_le(data, trailer) != crc32(member) or Bytes.load_u32_le(data, trailer + 4) != u32''member.count
+            fail: bad_data
+
+        // (zeros after the last pad the file, as gzip itself has it)
+        at = trailer + 8
+        *more := false
+        for b: data[at:] { if b != 0 then more = true }
+        if !more then break
+    }
+
+    bytes = out.bytes
+}
+
+// What's inflated, and the room it has: an array is never moved, so one that
+// fills its room goes on in another of twice it (an arena's own reserve,
+// 64 MB in scratch, is less than some data needs, and more than most does).
+Output :: struct {
+    bytes: [..] u8
+    room: i64
+    most: i64
+}
+
+output :: (compressed: i64, most: i64 = ANY_SIZE -> Output) {
+    return ⟨bytes: ⟨max_count: compressed * 4 + 4096⟩, room: compressed * 4 + 4096, most: most⟩
+}
+
+// Room for `count` more bytes.
+make_room :: (out: *Output, count: i64) {
+    if out.bytes.count + count <= out.room
+        return
+
+    room := if out.bytes.count + count > out.room * 2 then out.bytes.count + count else out.room * 2
+    *bytes: [..] u8 = ⟨max_count: room⟩
+    bytes.append(out.bytes)
+    out.bytes = bytes
+    out.room = room
+}
+
+// The deflate blocks from where the reader is, inflated onto the end of
+// `out`'s bytes (whose matches reach back only into what this inflates).
+append_inflated :: (out: *Output, r: *Bytes.Bit_Reader) [bad_data] {
+    data := r.bytes
+    begin := out.bytes.count
+    *literals: Huffman
+    *distances: Huffman
+    loop {
+        last := r.take_bits(1)
+        kind := r.take_bits(2)
+        if kind is {
+            case 0:
+                // Stored: from the next byte, its length (and that's
+                // complement), then its bytes, then bits again.
+                at := r.byte_place()
+                if at + 4 > data.count
+                    fail: bad_data
+
+                length := i64'Bytes.load_u16_le(data, at)
+                complement := i64'Bytes.load_u16_le(data, at + 2)
+                if length ~ complement != 0xFFFF
+                    fail: bad_data
+
+                start := at + 4
+                if start + length > data.count
+                    fail: bad_data
+
+                if out.bytes.count - begin + length > out.most
+                    fail: bad_data
+
+                out.make_room(length)
+                out.bytes.append(data[start:start + length])
+                r.go_to_byte(start + length)
+            case 1, 2:
+                if kind == 1 {
+                    *lengths: [288] u8
+                    for k: 0 < 144 { lengths[k] = 8 }
+                    for k: 144 < 256 { lengths[k] = 9 }
+                    for k: 256 < 280 { lengths[k] = 7 }
+                    for k: 280 < 288 { lengths[k] = 8 }
+                    if !literals.build_huffman(lengths) then unreachable "the fixed code's lengths make a code"
+                    *distance_lengths: [30] u8
+                    for k: 0 < 30 { distance_lengths[k] = 5 }
+                    if !distances.build_huffman(distance_lengths) then unreachable "the fixed code's lengths make a code"
+                }
+                else {
+                    literal_count := i64'r.take_bits(5) + 257
+                    distance_count := i64'r.take_bits(5) + 1
+                    code_count := i64'r.take_bits(4) + 4
+                    *code_lengths: [19] u8
+                    for k: 0 < code_count { code_lengths[CODE_LENGTH_ORDER[k]] = u8'r.take_bits(3) }
+                    *codes: Huffman
+                    if !codes.build_huffman(code_lengths) then fail: bad_data
+
+                    *lengths: [320] u8
+                    *n := 0
+                    while n < literal_count + distance_count {
+                        symbol := r.decode_symbol(codes)
+                        if symbol < 0 then fail: bad_data
+
+                        if symbol < 16 {
+                            lengths[n] = u8'symbol
+                            n += 1
+                        }
+                        else {
+                            *repeat: i64 = 0
+                            *value: u8 = 0
+                            if symbol is {
+                                case 16:
+                                    if n == 0 then fail: bad_data
+
+                                    value = lengths[n - 1]
+                                    repeat = 3 + i64'r.take_bits(2)
+                                case 17:
+                                    repeat = 3 + i64'r.take_bits(3)
+                                case:
+                                    repeat = 11 + i64'r.take_bits(7)
+                            }
+
+                            if n + repeat > literal_count + distance_count
+                                fail: bad_data
+
+                            for 1 <= repeat {
+                                lengths[n] = value
+                                n += 1
+                            }
+                        }
+                    }
+
+                    if !literals.build_huffman(lengths[:literal_count])
+                        fail: bad_data
+
+                    if !distances.build_huffman(lengths[literal_count:literal_count + distance_count])
+                        fail: bad_data
+                }
+
+                loop symbols: {
+                    if out.bytes.count - begin > out.most
+                        fail: bad_data
+
+                    // (a match's most)
+                    if out.bytes.count + 258 > out.room then out.make_room(258)
+                    symbol := r.decode_symbol(literals)
+                    if symbol < 0 or r.overran
+                        fail: bad_data
+
+                    if symbol < 256 {
+                        out.bytes.add(u8'symbol)
+                    }
+                    else if symbol == 256 {
+                        break symbols
+                    }
+                    else {
+                        s := symbol - 257
+                        if s >= 29 then fail: bad_data
+
+                        length := i64'LENGTH_BASE[s] + i64'r.take_bits(i64'LENGTH_EXTRA[s])
+                        d := r.decode_symbol(distances)
+                        if d < 0 or d >= 30
+                            fail: bad_data
+
+                        distance := i64'DISTANCE_BASE[d] + i64'r.take_bits(i64'DISTANCE_EXTRA[d])
+                        if distance > out.bytes.count - begin
+                            fail: bad_data
+
+                        for 1 <= length { out.bytes.add(out.bytes[# - distance]) }
+                    }
+                }
+            case:
+                fail: bad_data
+        }
+
+        if last == 1 then break
+        if r.overran then fail: bad_data
+    }
+}
+
+////////////////////////////////
+// Checksums
+
+crc_table :: (-> table: [256] u32) #pure {
+    table = ⟨⟩
+    for n: 0 < 256 {
+        *c := u32'n
+        for 1 <= 8 {
+            c = if c & 1 != 0 then 0xEDB8_8320 ~ (c >> 1) else c >> 1
+        }
+
+        table[n] = c
+    }
+}
+
+CRC_TABLE :: crc_table()
+
+crc32 :: (bytes: [] u8, crc: u32 = 0 -> u32) #pure {
+    *c := crc ~ 0xFFFF_FFFF
+    for b: bytes { c = CRC_TABLE[(c ~ u32'b) & 0xFF] ~ (c >> 8) }
+
+    return c ~ 0xFFFF_FFFF
+}
+
+adler32 :: (bytes: [] u8, adler: u32 = 1 -> u32) #pure {
+    *a := adler & 0xFFFF
+    *b := adler >> 16
+    for byte: bytes {
+        a = (a + u32'byte) % 65521
+        b = (b + a) % 65521
+    }
+
+    return (b << 16) | a
+}
+
+////////////////////////////////
+// Writing, by Bytes' Bit_Writer, its least significant bit first, a chunk of
+// bytes at a time
+
+// Room for `count` bytes deflated (an array is never moved, so it's reserved
+// whole, and holds what's written): the fixed codes' longest is 9 bits a byte
+// (a match takes fewer, and a block's own codes are used only where they take
+// less), then a few bytes more for each block's first and last bits and a
+// stream's header and checksum.
+output_for :: (count: i64 -> [..] u8) {
+    return ⟨max_count: count + count / 8 + count / BLOCK_TOKENS * 2 + 16⟩
+}
+
+// A literal's byte, or a match: how long it is and how far back.
+Token :: #alias u32
+
+match_token :: (length: i64, distance: i64 -> Token) {
+    return 0x8000_0000 | u32'length << 16 | u32'(distance - 1)
+}
+
+// How many a block's written from. Each block has codes of its own, so fewer
+// suit data that changes, and more cost less in codes.
+BLOCK_TOKENS :: 32768
+
+// Each match length's symbol, from 257.
+length_symbols :: (-> symbols: [259] u8) #pure {
+    symbols = ⟨⟩
+    for length: 3 < 259 {
+        *l := 28
+        while i64'LENGTH_BASE[l] > length { l -= 1 }
+        symbols[length] = u8'l
+    }
+}
+
+LENGTH_SYMBOLS :: length_symbols()
+
+distance_symbol :: (distance: i64 -> i64) {
+    // (halving the table, as there are tens of thousands a block)
+    *low := 0
+    *high := 30
+    while high - low > 1 {
+        middle := (low + high) / 2
+        if i64'DISTANCE_BASE[middle] <= distance { low = middle }
+        else { high = middle }
+    }
+
+    return low
+}
+
+// A code to write by: each symbol's bits, in the order they're written, and
+// how many (0 for a symbol that isn't in it).
+Code :: struct {
+    bits: [288] u16
+    lengths: [288] u8
+}
+
+// The canonical code of some lengths, as build_huffman reads it.
+code_of :: (lengths: [] u8 -> code: Code) {
+    code = ⟨⟩
+    *counts: [16] u32
+    for length: lengths { counts[length] += 1 }
+    counts[0] = 0
+    *next: [16] u32
+    *first: u32 = 0
+    for len: 1 < 16 {
+        first = (first + counts[len - 1]) << 1
+        next[len] = first
+    }
+
+    for length, symbol: lengths {
+        if length == 0 then continue
+
+        assigned := next[length]
+        next[length] += 1
+        *reversed: u32 = 0
+        for k: 0 < i64'length { reversed = (reversed << 1) | ((assigned >> u32'k) & 1) }
+        code.bits[symbol] = u16'reversed
+        code.lengths[symbol] = length
+    }
+}
+
+// How long each symbol's code is, none over `most`, for the fewest bits in all
+// (or within a few of it, where `most` is in the way): `counts` is how often
+// each is written. At least two have one, as some readers want.
+fit_lengths :: (counts: [] u32, most: i64, lengths: [] *u8) {
+    // The symbols that are used, the rarest first.
+    *order: [288] u16
+    *used := 0
+    for count, symbol: counts {
+        lengths[symbol] = 0
+        if count == 0 then continue
+
+        *k := used
+        while k > 0 and counts[order[k - 1]] > count {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+
+        order[k] = u16'symbol
+        used += 1
+    }
+
+    if used < 2 {
+        lengths[0] = 1
+        lengths[1] = 1
+        if used == 1 and order[0] > 1 {
+            lengths[1] = 0
+            lengths[order[0]] = 1
+        }
+
+        return
+    }
+
+    // Huffman's: the two rarest joined, over and over. What's joined comes out
+    // rarest first too, so each pick's the next symbol or the next joined.
+    *weights: [576] u64
+    *parents: [576] i32
+    for k: 0 < used { weights[k] = u64'counts[order[k]] }
+    *leaf := 0
+    *joined := used
+    root := used * 2 - 2
+    for node: used <= root {
+        for 1 <= 2 {
+            pick := if leaf < used and (joined >= node or weights[leaf] <= weights[joined]) then leaf else joined
+            if pick == leaf { leaf += 1 }
+            else { joined += 1 }
+            weights[node] += weights[pick]
+            parents[pick] = i32'node
+        }
+    }
+
+    *depths: [576] i64
+    *per_length: [17] i64
+    for k: 1 <= root {
+        node := root - k
+        depths[node] = depths[parents[node]] + 1
+        if node < used then per_length[minimum(depths[node], most)] += 1
+    }
+
+    // Where cutting the longest to `most` leaves too many for a code, a shorter
+    // one's made longer, until they fit.
+    *taken := 0
+    for len: 1 <= most { taken += per_length[len] << (most - len) }
+    while taken > 1 << most {
+        per_length[most] -= 1
+        *len := most - 1
+        while per_length[len] == 0 { len -= 1 }
+        per_length[len] -= 1
+        per_length[len + 1] += 2
+        taken -= 1
+    }
+
+    *k := 0
+    for back: 0 < most {
+        for 1 <= per_length[most - back] {
+            lengths[order[k]] = u8'(most - back)
+            k += 1
+        }
+    }
+}
+
+HASH_BITS :: 15
+WINDOW :: 32768
+MAX_CHAIN :: 32
+
+minimum :: (a: i64, b: i64 -> i64) {
+    return if a < b then a else b
+}
+
+// How many bytes the bits are written into before they're put in the output.
+CHUNK :: 8192
+
+// A chunk that's nearly full put in the output, with room left for the next few
+// symbols.
+spill :: (out: *[..] u8, w: *Bytes.Bit_Writer) {
+    if w.at > CHUNK - 32 then out.append(w.take_written())
+}
+
+// One of a dynamic block's own codes' lengths, as they're written: a length, or
+// how many more there are like the last one or of none.
+Length_Run :: struct {
+    symbol: u8
+    extra: u8 // how many bits `more` is
+    more: u8
+}
+
+// The lengths run together, into `runs`: how many there are.
+run_lengths :: (lengths: [] u8, runs: [] *Length_Run -> count: i64) {
+    count = 0
+    *i := 0
+    while i < lengths.count {
+        length := lengths[i]
+        *same := 1
+        while i + same < lengths.count and lengths[i + same] == length { same += 1 }
+        i += same
+        if length == 0 {
+            while same >= 3 {
+                n := minimum(same, 138)
+                runs[count] = if n < 11 then ⟨17, 3, u8'(n - 3)⟩ else ⟨18, 7, u8'(n - 11)⟩
+                count += 1
+                same -= n
+            }
+        }
+        else {
+            runs[count] = ⟨length, 0, 0⟩
+            count += 1
+            same -= 1
+            while same >= 3 {
+                n := minimum(same, 6)
+                runs[count] = ⟨16, 2, u8'(n - 3)⟩
+                count += 1
+                same -= n
+            }
+        }
+
+        for 1 <= same {
+            runs[count] = ⟨length, 0, 0⟩
+            count += 1
+        }
+    }
+}
+
+// The fixed code's lengths.
+fixed_lengths :: (-> lengths: [288] u8) #pure {
+    lengths = ⟨⟩
+    for *length, symbol: lengths { length = if symbol < 144 then 8 else if symbol < 256 then 9 else if symbol < 280 then 7 else 8 }
+}
+
+FIXED_LENGTHS :: fixed_lengths()
+
+// How often each symbol's written for some tokens, and how many bits more their
+// lengths and distances take.
+count_symbols :: (tokens: [] Token, literals: *[286] u32, distances: *[30] u32 -> extra: i64) {
+    literals = ⟨⟩
+    distances = ⟨⟩
+    literals[256] = 1 // the block's end
+    extra = 0
+    for token: tokens {
+        if token < 256 {
+            literals[token] += 1
+            continue
+        }
+
+        l := i64'LENGTH_SYMBOLS[token >> 16 & 0x1FF]
+        d := distance_symbol(i64'(token & 0xFFFF) + 1)
+        literals[257 + l] += 1
+        distances[d] += 1
+        extra += i64'LENGTH_EXTRA[l] + i64'DISTANCE_EXTRA[d]
+    }
+}
+
+// The longest match that's weighed against its bytes written out.
+WEIGHED :: 16
+
+// The tokens again, into `kept`, with each short match that takes more bits
+// than its bytes would, by the codes these suit, as its bytes: how many there
+// are. They're of `data` from its start.
+weigh_matches :: (tokens: [] Token, data: [] u8, kept: [] *Token -> count: i64) {
+    *literals: [286] u32
+    *distances: [30] u32
+    _ := count_symbols(tokens, literals, distances)
+
+    // (the bytes as if they were all written out: by what few are left once
+    // matches have the rest, each would seem to cost more than it would)
+    for *literal: literals[:256] { literal = 0 }
+    for b: data { literals[b] += 1 }
+    *lengths: [286] u8
+    *distance_lengths: [30] u8
+    fit_lengths(literals, 15, lengths)
+    fit_lengths(distances, 15, distance_lengths)
+    count = 0
+    *at := 0
+    for token: tokens {
+        length := if token < 256 then 1 else i64'(token >> 16 & 0x1FF)
+        *apart := false
+        if token >= 256 and length <= WEIGHED {
+            l := i64'LENGTH_SYMBOLS[length]
+            d := distance_symbol(i64'(token & 0xFFFF) + 1)
+            *spelt := 0
+            for b: data[at:at + length] { spelt += i64'lengths[b] }
+            apart = spelt <= i64'lengths[257 + l] + i64'LENGTH_EXTRA[l] + i64'distance_lengths[d] + i64'DISTANCE_EXTRA[d]
+        }
+
+        if apart {
+            for b: data[at:at + length] {
+                kept[count] = u32'b
+                count += 1
+            }
+        }
+        else {
+            kept[count] = token
+            count += 1
+        }
+
+        at += length
+    }
+}
+
+// A block of these tokens, by codes of its own or by the fixed ones, whichever
+// takes fewer bits.
+put_block :: (out: *[..] u8, w: *Bytes.Bit_Writer, tokens: [] Token, last: bool) {
+    *literals: [286] u32
+    *distances: [30] u32
+    extra := count_symbols(tokens, literals, distances)
+
+    *lengths: [316] u8
+    fit_lengths(literals, 15, lengths[:286])
+    *distance_lengths: [30] u8
+    fit_lengths(distances, 15, distance_lengths)
+    *literal_count := 286
+    while literal_count > 257 and lengths[literal_count - 1] == 0 { literal_count -= 1 }
+    *distance_count := 30
+    while distance_count > 1 and distance_lengths[distance_count - 1] == 0 { distance_count -= 1 }
+
+    *own := 14 + extra
+    *fixed := extra
+    for count, symbol: literals {
+        own += i64'count * i64'lengths[symbol]
+        fixed += i64'count * i64'FIXED_LENGTHS[symbol]
+    }
+
+    for count, symbol: distances {
+        own += i64'count * i64'distance_lengths[symbol]
+        fixed += i64'count * 5
+    }
+
+    // The lengths, the distances' straight after the literals', by a code of
+    // their own too.
+    *both: [316] u8
+    for k: 0 < literal_count { both[k] = lengths[k] }
+    for k: 0 < distance_count { both[literal_count + k] = distance_lengths[k] }
+    *runs: [316] Length_Run
+    run_count := run_lengths(both[:literal_count + distance_count], runs)
+    *run_symbols: [19] u32
+    for run: runs[:run_count] { run_symbols[run.symbol] += 1 }
+    *run_code_lengths: [19] u8
+    fit_lengths(run_symbols, 7, run_code_lengths)
+    *code_count := 19
+    while code_count > 4 and run_code_lengths[CODE_LENGTH_ORDER[code_count - 1]] == 0 { code_count -= 1 }
+    own += code_count * 3
+    for run: runs[:run_count] { own += i64'run_code_lengths[run.symbol] + i64'run.extra }
+
+    w.put_bits(if last then 1 else 0, 1)
+    *literal_code: Code
+    *distance_code: Code
+    if own < fixed {
+        w.put_bits(2, 2)
+        w.put_bits(u32'(literal_count - 257), 5)
+        w.put_bits(u32'(distance_count - 1), 5)
+        w.put_bits(u32'(code_count - 4), 4)
+        for k: 0 < code_count { w.put_bits(u32'run_code_lengths[CODE_LENGTH_ORDER[k]], 3) }
+        run_code := code_of(run_code_lengths)
+        for run: runs[:run_count] {
+            w.put_bits(u32'run_code.bits[run.symbol], i64'run_code.lengths[run.symbol])
+            w.put_bits(u32'run.more, i64'run.extra)
+            spill(out, w)
+        }
+
+        literal_code = code_of(lengths[:286])
+        distance_code = code_of(distance_lengths)
+    }
+    else {
+        w.put_bits(1, 2)
+        literal_code = code_of(FIXED_LENGTHS)
+        *fives: [30] u8
+        for *five: fives { five = 5 }
+        distance_code = code_of(fives)
+    }
+
+    for token: tokens {
+        spill(out, w)
+        if token < 256 {
+            w.put_bits(u32'literal_code.bits[token], i64'literal_code.lengths[token])
+            continue
+        }
+
+        length := i64'(token >> 16 & 0x1FF)
+        distance := i64'(token & 0xFFFF) + 1
+        l := i64'LENGTH_SYMBOLS[length]
+        d := distance_symbol(distance)
+        w.put_bits(u32'literal_code.bits[257 + l], i64'literal_code.lengths[257 + l])
+        w.put_bits(u32'(length - i64'LENGTH_BASE[l]), i64'LENGTH_EXTRA[l])
+        w.put_bits(u32'distance_code.bits[d], i64'distance_code.lengths[d])
+        w.put_bits(u32'(distance - i64'DISTANCE_BASE[d]), i64'DISTANCE_EXTRA[d])
+    }
+
+    spill(out, w)
+    w.put_bits(u32'literal_code.bits[256], i64'literal_code.lengths[256])
+}
+
+// The `data` as deflate's blocks, onto the end of `out`.
+deflate_into :: (out: *[..] u8, data: [] u8) {
+    *chunk: [CHUNK] u8
+    *w := Bytes.bit_writer_of(chunk, .LEAST_FIRST)
+    {
+        *temp := arena() // the hash's, gone as the block ends
+        *head: [1 << HASH_BITS] i64 in temp
+        *previous: [WINDOW] i64 in temp
+        for *h: head { h = -1 }
+        *tokens: [BLOCK_TOKENS] Token in temp
+        *kept: [BLOCK_TOKENS * WEIGHED] Token in temp
+        *held := 0
+        *start := 0
+        *i := 0
+        while i < data.count {
+            if held == BLOCK_TOKENS {
+                count := weigh_matches(tokens, data[start:i], kept)
+                put_block(out, w, kept[:count], last: false)
+                held = 0
+                start = i
+            }
+
+            *best_length := 0
+            *best_distance := 0
+            if i + 2 < data.count {
+                h := i64'(((u32'data[i] << 10) ~ (u32'data[i + 1] << 5) ~ u32'data[i + 2]) & ((1 << HASH_BITS) - 1))
+                *candidate := head[h]
+                *chain := 0
+                while candidates: candidate >= 0 and i - candidate <= WINDOW and chain < MAX_CHAIN {
+                    *length := 0
+                    limit := minimum(258, data.count - i)
+                    while length < limit and data[candidate + length] == data[i + length] { length += 1 }
+                    if length > best_length {
+                        best_length = length
+                        best_distance = i - candidate
+                        if length == limit then break candidates
+                    }
+
+                    candidate = previous[candidate % WINDOW]
+                    chain += 1
+                }
+
+                previous[i % WINDOW] = head[h]
+                head[h] = i
+            }
+
+            if best_length >= 3 {
+                tokens[held] = match_token(best_length, best_distance)
+
+                // The places a match passes over are hashed too, for later
+                // matches.
+                for k: i + 1 < minimum(i + best_length, data.count - 2) {
+                    h := i64'(((u32'data[k] << 10) ~ (u32'data[k + 1] << 5) ~ u32'data[k + 2]) & ((1 << HASH_BITS) - 1))
+                    previous[k % WINDOW] = head[h]
+                    head[h] = k
+                }
+
+                i += best_length
+            }
+            else {
+                tokens[held] = u32'data[i]
+                i += 1
+            }
+
+            held += 1
+        }
+
+        count := weigh_matches(tokens[:held], data[start:], kept)
+        put_block(out, w, kept[:count], last: true)
+    }
+
+    w.align_to_byte()
+    out.append(w.written())
+}
+
+deflate :: (data: [] u8 -> stream: [] u8) {
+    *out := output_for(data.count)
+    out.deflate_into(data)
+    stream = out
+}
+
+deflate_zlib :: (data: [] u8 -> stream: [] u8) {
+    *out := output_for(data.count)
+    out.add(0x78)
+    out.add(0x01)
+    out.deflate_into(data)
+    Bytes.append_u32_be(out, adler32(data))
+    stream = out
+}

@@ -1,0 +1,816 @@
+// Atlas: deterministic multi-page rectangle packing with padding, alignment,
+// optional 90-degree rotation, and mip-safe neighbour isolation.
+//
+// `pack` is purely geometric (independent of pixels, GPUs, or files) so it
+// works equally for texture sprites, font glyphs, and document contact sheets.
+// Optional ARGB8 helpers (`blit_and_pad`, `build_mip_chain`) extrude gutters
+// per sprite and stop mip generation at `layout.promised_mip_levels` where
+// adjacent sprites can no longer stay isolated.
+//
+// See examples/storefront_signs.rain for storefront signs and a contact sheet.
+
+
+Atlas :: module {
+    Size :: struct {
+        width: i64
+        height: i64
+    }
+
+    Rect :: struct {
+        x: i64
+        y: i64
+        width: i64
+        height: i64
+    }
+
+    // One input rectangle to pack. `id` must be unique across the batch.
+    Item :: struct {
+        id: i64
+        width: i64
+        height: i64
+        allow_rotate: bool = true // only rotates when Options.allow_rotate is also true
+    }
+
+    Options :: struct {
+        allow_rotate: bool = false // default: no rotation
+        alignment: i64 = 1 // outer rect x, y, width, height alignment in texels (>= 1)
+        max_pages: i64 = 1 // maximum number of atlas pages (>= 1)
+        mip_levels: i64 = 1 // requested bleed-free mip levels (>= 1, <= 16)
+    }
+
+    // One placed item. `outer` includes padding and alignment; `inner` is the
+    // exact content area inside `outer`. When `rotated` is true, `inner.width`
+    // equals the input height and `inner.height` equals the input width.
+    Placement :: struct {
+        id: i64
+        page: i64
+        outer: Rect
+        inner: Rect
+        rotated: bool
+    }
+
+    Page_Stats :: struct {
+        page: i64
+        item_count: i64
+        content_area: i64
+        padded_area: i64
+        used_width: i64
+        used_height: i64
+        content_occupancy: f64
+        padded_occupancy: f64
+    }
+
+    // Deterministic packing result. `placements` is ordered by ascending id so
+    // output is invariant under any permutation of input rectangles.
+    // `promised_mip_levels` is the number of mip levels (0 .. promised-1) with
+    // guaranteed neighbour isolation: for every level L in 1 .. promised-1,
+    // each placement's outer rect is 2^L-aligned and `effective_padding >=
+    // 2^L`, so every 2^L x 2^L mip block inside outer belongs exclusively to
+    // that item and at least one full mip-L gutter texel surrounds inner on all
+    // four sides.
+    Layout :: struct {
+        page_size: Size
+        page_count: i64
+        requested_padding: i64
+        effective_padding: i64
+        effective_alignment: i64
+        promised_mip_levels: i64 // guaranteed neighbour-isolated mip levels (0..promised-1)
+        content_area: i64
+        padded_area: i64
+        total_page_area: i64
+        content_occupancy: f64
+        padded_occupancy: f64
+        placements: [] Placement
+        pages: [] Page_Stats
+    }
+
+    // One ARGB8 (0xAARRGGBB: A in bits 24..31, R 16..23, G 8..15, B 0..7)
+    // straight-alpha mip level image in the caller's encoded byte space.
+    Mip_Level :: struct {
+        level: i64
+        width: i64
+        height: i64
+        pixels: [] u32
+    }
+
+    // Pack `rectangles` deterministically into up to `options.max_pages` pages
+    // of `page_size`, with `padding` texels of gutter on all four sides.
+    // When `options.mip_levels > 1`, effective alignment is raised to
+    // lcm(options.alignment, 2^(mip_levels - 1)) and effective padding is
+    // raised to at least 2^(mip_levels - 1) so all requested mip levels stay
+    // neighbour-isolated.
+    // Fails:
+    // - `bad_size`: non-positive page/item size, negative padding, invalid
+    //   alignment/max_pages/mip_levels, duplicate item IDs, overflow, or a page
+    //   size not divisible by 2^(mip_levels - 1).
+    // - `too_large`: an item (with padding & alignment) cannot fit on a single
+    //   empty page in any permitted orientation.
+    // - `full`: items individually fit, but exceed `options.max_pages`.
+    pack :: (rectangles: [] Item, page_size: Size, padding: i64 = 0, options: Options = ⟨⟩ -> layout: Layout) [too_large, full, bad_size]
+
+    // Look up a placed item by its stable `id` (O(log N) binary search).
+    find :: (layout: Layout, id: i64 -> Placement) [absent]
+
+    // Copy an ARGB8 (`0xAARRGGBB`, encoded straight-alpha bytes) source tile
+    // into `placement.inner` (rotating 90 deg clockwise if `placement.rotated`)
+    // and clamp its edge pixels across the entire `placement.outer` gutter so
+    // mip filtering stays neighbour-free.
+    blit_and_pad :: (dst: [] *u32, page_size: Size, placement: Placement, src: [] u32, src_width: i64, src_height: i64) [bad_size]
+
+    // Construct ARGB8 (`0xAARRGGBB`) mip levels `0 .. mip_levels - 1` from a
+    // padded base page, stopping at `mip_levels` (pass
+    // `layout.promised_mip_levels`). Each 2x2 block averages alpha directly and
+    // weights RGB by each texel's encoded alpha (returning 0x00000000 when all
+    // four alphas are 0) so hidden RGB of clear texels never bleeds into mip
+    // levels. Averaging operates on encoded byte values (not sRGB-decoded
+    // linear light); callers needing linear-light mip filtering should filter
+    // in linear space directly.
+    build_mip_chain :: (base: [] u32, page_size: Size, mip_levels: i64 -> levels: [] Mip_Level) [bad_size]
+}
+
+
+#import Array
+#import Math
+
+I64_MAX :: i64'0x7FFF_FFFF_FFFF_FFFF
+
+Sky_Node :: struct {
+    x: i64
+    y: i64
+    width: i64
+}
+
+Sort_Entry :: struct {
+    id: i64
+    width: i64
+    height: i64
+    longest: i64
+    area: i64
+    allow_rotate: bool
+}
+
+gcd_pos :: (a_in: i64, b_in: i64 -> i64) #pure {
+    *a := a_in
+    *b := b_in
+    while b != 0 {
+        t := a % b
+        a = b
+        b = t
+    }
+
+    return a
+}
+
+lcm_checked :: (a: i64, b: i64 -> i64) [bad_size] {
+    if a <= 0 or b <= 0
+        fail: bad_size
+
+    g := gcd_pos(a, b)
+    q := a / g
+    if q > I64_MAX / b
+        fail: bad_size
+
+    return q * b
+}
+
+align_up_checked :: (v: i64, align: i64 -> i64) [bad_size] {
+    if v < 0 or align <= 0
+        fail: bad_size
+
+    if align == 1 then return v
+
+    rem := v % align
+    if rem == 0 then return v
+
+    add := align - rem
+    if v > I64_MAX - add
+        fail: bad_size
+
+    return v + add
+}
+
+padded_span_checked :: (dim: i64, padding: i64, align: i64 -> i64) [bad_size] {
+    if dim <= 0 or padding < 0
+        fail: bad_size
+
+    if padding > I64_MAX / 2
+        fail: bad_size
+
+    pad2 := padding * 2
+    if dim > I64_MAX - pad2
+        fail: bad_size
+
+    if aligned := align_up_checked(dim + pad2, align) is bad_size
+        fail: bad_size
+
+    return aligned
+}
+
+compute_promised_mips :: (page_size: Size, eff_padding: i64, eff_align: i64 -> i64) #pure {
+    *mips := i64'1
+    for l: i64'2 <= 16 {
+        block := i64'1 << (l - 1)
+        if block > eff_padding or eff_align % block != 0
+            break l
+
+        if page_size.width < block or page_size.height < block
+            break l
+
+        if page_size.width % block != 0 or page_size.height % block != 0
+            break l
+
+        mips = l
+    }
+
+    return mips
+}
+
+// Strict total order: longest side desc, area desc, width desc, id asc.
+// Because IDs are unique, this makes packing completely shuffle-invariant.
+sort_entry_before :: (a: Sort_Entry, b: Sort_Entry -> bool) #pure {
+    if a.longest != b.longest
+        return a.longest > b.longest
+
+    if a.area != b.area
+        return a.area > b.area
+
+    if a.width != b.width
+        return a.width > b.width
+
+    return a.id < b.id
+}
+
+placement_id_before :: (a: Placement, b: Placement -> bool) #pure {
+    return a.id < b.id
+}
+
+// Find the lowest aligned y where a box of width `bw` starting at `bx` clears
+// all skyline segments overlapping [bx, bx + bw), aborting early once any
+// overlapping segment exceeds `max_y_limit`.
+skyline_y_at :: (sky: [] Sky_Node, start_idx: i64, bx: i64, bw: i64, align: i64, page_h: i64, bh: i64, max_y_limit: i64 -> y: i64, ok: bool) #pure {
+    *max_y := i64'0
+    end_x := bx + bw
+    for k: start_idx < sky.count {
+        node := sky[k]
+        if node.x >= end_x then break k
+
+        if node.x + node.width > bx {
+            if node.y > max_y_limit {
+                y = 0
+                ok = false
+
+                return
+            }
+
+            max_y = Math.max(max_y, node.y)
+        }
+    }
+
+    if aligned := align_up_checked(max_y, align) is bad_size {
+        y = 0
+        ok = false
+
+        return
+    }
+    else {
+        y = aligned
+        ok = y <= page_h - bh and y <= max_y_limit
+    }
+}
+
+// Binary search for the first segment with `s.x + s.width > x`.
+skyline_lower_bound :: (sky: [] Sky_Node, x: i64 -> i64) #pure {
+    *lo := i64'0
+    *hi := sky.count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2
+        if sky[mid].x + sky[mid].width <= x then lo = mid + 1 else hi = mid
+    }
+
+    return lo
+}
+
+// Binary search for the first segment starting at or past `end_x`.
+skyline_upper_bound :: (sky: [] Sky_Node, start: i64, end_x: i64 -> i64) #pure {
+    *lo := start
+    *hi := sky.count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2
+        if sky[mid].x < end_x then lo = mid + 1 else hi = mid
+    }
+
+    return lo
+}
+
+// Update one page's skyline in place inside the flat `sky_nodes` pool after
+// placing `[bx, bx + bw)` with top edge `new_y`. Maintains an exact partition
+// of `[0, page_w)`, merges equal-height neighbours, grows per-page capacity by
+// doubling (in place when at the pool tail), and compacts dead space across
+// multi-page pools so total memory stays O(live skyline segments).
+skyline_insert_in_place :: (sky_nodes: *[..] Sky_Node, page_sky_start: *[..] i64, page_sky_len: *[..] i64, page_sky_cap: *[..] i64, total_sky_cap: *i64, open_pages: i64, page: i64, bx: i64, bw: i64, new_y: i64, scratch_buf: *[..] Sky_Node) {
+    *p_start := page_sky_start[page]
+    p_len := page_sky_len[page]
+    *p_cap := page_sky_cap[page]
+    end_x := bx + bw
+
+    sky := sky_nodes[p_start:p_start + p_len]
+    lo := skyline_lower_bound(sky, bx)
+    hi := skyline_upper_bound(sky, lo, end_x)
+
+    rep_lo := if lo > 0 then lo - 1 else lo
+    rep_hi := if hi < p_len then hi + 1 else hi
+
+    *rep: [5] Sky_Node
+    *rep_n := i64'0
+
+    push_rep :: (arr: *[5] Sky_Node, count: *i64, seg: Sky_Node) {
+        if seg.width <= 0 then return
+
+        if count > 0 and arr[count - 1].y == seg.y {
+            arr[count - 1].width += seg.width
+        }
+        else {
+            arr[count] = seg
+            count += 1
+        }
+    }
+
+    if lo > 0 then push_rep(rep, rep_n, sky[lo - 1])
+    if sky[lo].x < bx then push_rep(rep, rep_n, ⟨sky[lo].x, sky[lo].y, bx - sky[lo].x⟩)
+    push_rep(rep, rep_n, ⟨bx, new_y, bw⟩)
+    last_end := sky[hi - 1].x + sky[hi - 1].width
+    if last_end > end_x then push_rep(rep, rep_n, ⟨end_x, sky[hi - 1].y, last_end - end_x⟩)
+    if hi < p_len then push_rep(rep, rep_n, sky[hi])
+
+    delta := rep_n - (rep_hi - rep_lo)
+    new_len := p_len + delta
+
+    if new_len > p_cap {
+        new_cap := Math.max(new_len, p_cap * 2)
+        if p_start + p_cap == sky_nodes.count {
+            // Tail page grows in place with zero copying or dead slots.
+            extra := new_cap - p_cap
+            for 1 <= extra { sky_nodes.add(⟨⟩) }
+            total_sky_cap += extra
+            page_sky_cap[page] = new_cap
+            p_cap = new_cap
+        }
+        else if sky_nodes.count + new_cap > total_sky_cap * 2 + 1024 {
+            // Compact all live pages into a tight pool before growing.
+            scratch_buf.clear()
+            *new_total_cap := i64'0
+            for p: 0 < open_pages {
+                s := page_sky_start[p]
+                l := page_sky_len[p]
+                c := if p == page then new_cap else page_sky_cap[p]
+                dst_s := scratch_buf.count
+                for k: 0 < l { scratch_buf.add(sky_nodes[s + k]) }
+                for l < c { scratch_buf.add(⟨⟩) }
+                page_sky_start[p] = dst_s
+                page_sky_cap[p] = c
+                new_total_cap += c
+            }
+
+            sky_nodes.clear()
+            for n: scratch_buf { sky_nodes.add(n) }
+            total_sky_cap = new_total_cap
+            p_start = page_sky_start[page]
+            p_cap = new_cap
+        }
+        else {
+            new_start := sky_nodes.count
+            for k: 0 < p_len { sky_nodes.add(sky_nodes[p_start + k]) }
+            for p_len < new_cap { sky_nodes.add(⟨⟩) }
+            total_sky_cap += new_cap - p_cap
+            page_sky_start[page] = new_start
+            page_sky_cap[page] = new_cap
+            p_start = new_start
+            p_cap = new_cap
+        }
+    }
+
+    tail_count := p_len - rep_hi
+    if delta > 0 {
+        for k: tail_count - 1 >= 0 {
+            sky_nodes[p_start + rep_hi + delta + k] = sky_nodes[p_start + rep_hi + k]
+        }
+    }
+    else if delta < 0 {
+        for k: 0 < tail_count {
+            sky_nodes[p_start + rep_hi + delta + k] = sky_nodes[p_start + rep_hi + k]
+        }
+    }
+
+    for k: 0 < rep_n {
+        sky_nodes[p_start + rep_lo + k] = rep[k]
+    }
+
+    page_sky_len[page] = new_len
+}
+
+pack :: (rectangles: [] Item, page_size: Size, padding: i64 = 0, options: Options = ⟨⟩ -> layout: Layout) [too_large, full, bad_size] {
+    layout = ⟨⟩
+    if page_size.width <= 0 or page_size.height <= 0
+        fail: bad_size
+
+    if page_size.width > I64_MAX / page_size.height
+        fail: bad_size
+
+    if padding < 0 or options.alignment <= 0 or options.max_pages <= 0 or options.mip_levels < 1 or options.mip_levels > 16
+        fail: bad_size
+
+    req_block := i64'1 << (options.mip_levels - 1)
+    if options.mip_levels > 1 {
+        if page_size.width < req_block or page_size.height < req_block
+            fail: bad_size
+
+        if page_size.width % req_block != 0 or page_size.height % req_block != 0
+            fail: bad_size
+    }
+
+    if eff_align := lcm_checked(options.alignment, req_block) is bad_size
+        fail: bad_size
+
+    eff_padding := Math.max(padding, if options.mip_levels > 1 then req_block else i64'0)
+    promised_mips := compute_promised_mips(page_size, eff_padding, eff_align)
+
+    if rectangles.count == 0 {
+        layout = ⟨
+            page_size: page_size,
+            page_count: 0,
+            requested_padding: padding,
+            effective_padding: eff_padding,
+            effective_alignment: eff_align,
+            promised_mip_levels: promised_mips,
+            placements: ⟦⟧,
+            pages: ⟦⟧,
+        ⟩
+
+        return
+    }
+
+    *work := arena()
+
+    // Validate every item & check for duplicate IDs before packing.
+    *sorted: [rectangles.count] Sort_Entry in work
+    *id_check: [rectangles.count] i64 in work
+    for item, i: rectangles {
+        if item.width <= 0 or item.height <= 0
+            fail: bad_size
+
+        if item.width > I64_MAX / item.height
+            fail: bad_size
+
+        id_check[i] = item.id
+        sorted[i] = ⟨
+            id: item.id,
+            width: item.width,
+            height: item.height,
+            longest: Math.max(item.width, item.height),
+            area: item.width * item.height,
+            allow_rotate: options.allow_rotate and item.allow_rotate,
+        ⟩
+    }
+
+    Array.merge_sort(id_check)
+    for i: 1 < id_check.count {
+        if id_check[i] == id_check[i - 1]
+            fail: bad_size
+    }
+
+    Array.merge_sort(sorted, sort_entry_before)
+
+    // Pre-validate that every item fits on at least one empty page.
+    for s: sorted {
+        if ow0 := padded_span_checked(s.width, eff_padding, eff_align) is bad_size
+            fail: bad_size
+
+        if oh0 := padded_span_checked(s.height, eff_padding, eff_align) is bad_size
+            fail: bad_size
+
+        fits0 := ow0 <= page_size.width and oh0 <= page_size.height
+        fits1 := s.allow_rotate and oh0 <= page_size.width and ow0 <= page_size.height
+        if !fits0 and !fits1
+            fail: too_large
+    }
+
+    // Store all open pages' skylines in one flat pool with per-page doubling
+    // capacities and compaction (avoids both per-page [..] arena reservations
+    // and O(n^2) skyline-growth memory blowups on adversarial slivers).
+    *sky_nodes: [..] Sky_Node in work
+    *page_sky_start: [..] i64 in work
+    *page_sky_len: [..] i64 in work
+    *page_sky_cap: [..] i64 in work
+    *sky_tmp: [..] Sky_Node in work
+    *total_sky_cap := i64'0
+
+    *out_places: [rectangles.count] Placement in #arena
+    *page_stats_buf: [..] Page_Stats in work
+    *open_pages := i64'0
+
+    for item, idx: sorted {
+        if ow0 := padded_span_checked(item.width, eff_padding, eff_align) is bad_size
+            fail: bad_size
+
+        if oh0 := padded_span_checked(item.height, eff_padding, eff_align) is bad_size
+            fail: bad_size
+
+        *best_found := false
+        *best_top := I64_MAX
+        *best_x := I64_MAX
+        *best_y := i64'0
+        *best_page := i64'-1
+        *best_rot := false
+        *best_ow := ow0
+        *best_oh := oh0
+
+        orient_count := if item.allow_rotate and ow0 != oh0 then i64'2 else i64'1
+        min_bh := if orient_count == 2 then Math.min(ow0, oh0) else oh0
+
+        // Search all open pages, choosing lowest top edge, then x, then page,
+        // then unrotated before rotated.
+        for p: 0 < open_pages {
+            p_start := page_sky_start[p]
+            p_len := page_sky_len[p]
+            sky := sky_nodes[p_start:p_start + p_len]
+
+            for s_idx: 0 < sky.count {
+                seg := sky[s_idx]
+                top_cap_any := if best_found then Math.min(page_size.height, best_top) else page_size.height
+                if eff_align == 1 and seg.y > top_cap_any - min_bh
+                    continue s_idx
+
+                seg_end := seg.x + seg.width
+
+                // Orientation 0 (unrotated) and optionally 1 (rotated 90 deg).
+                for ori: 0 < orient_count {
+                    rot := ori == 1
+                    bw := if rot then oh0 else ow0
+                    bh := if rot then ow0 else oh0
+                    max_y_limit := if best_found then Math.min(page_size.height - bh, best_top - bh) else page_size.height - bh
+                    if max_y_limit < 0 then continue ori
+
+                    // Candidate 1: left-aligned to segment start.
+                    if lx := align_up_checked(seg.x, eff_align) is not bad_size {
+                        if lx <= page_size.width - bw and (seg.y <= max_y_limit or lx >= seg_end) {
+                            by, ok := skyline_y_at(sky, s_idx, lx, bw, eff_align, page_size.height, bh, max_y_limit)
+                            if ok {
+                                top := by + bh
+                                better := !best_found or top < best_top or (top == best_top and lx < best_x) or (top == best_top and lx == best_x and p < best_page) or (top == best_top and lx == best_x and p == best_page and !rot and best_rot)
+                                if better {
+                                    best_found = true
+                                    best_top = top
+                                    best_x = lx
+                                    best_y = by
+                                    best_page = p
+                                    best_rot = rot
+                                    best_ow = bw
+                                    best_oh = bh
+                                }
+                            }
+                        }
+                    }
+
+                    // Candidate 2: right-aligned against segment end (packs
+                    // valleys bounded by a taller right neighbour).
+                    if seg_end >= bw {
+                        rx := ((seg_end - bw) / eff_align) * eff_align
+                        max_y_r := if best_found then Math.min(page_size.height - bh, best_top - bh) else page_size.height - bh
+                        if rx != seg.x and rx <= page_size.width - bw and (seg.y <= max_y_r or rx + bw <= seg.x) {
+                            *r_start := s_idx
+                            while r_start > 0 and sky[r_start].x > rx { r_start -= 1 }
+                            by, ok := skyline_y_at(sky, r_start, rx, bw, eff_align, page_size.height, bh, max_y_r)
+                            if ok {
+                                top := by + bh
+                                better := !best_found or top < best_top or (top == best_top and rx < best_x) or (top == best_top and rx == best_x and p < best_page) or (top == best_top and rx == best_x and p == best_page and !rot and best_rot)
+                                if better {
+                                    best_found = true
+                                    best_top = top
+                                    best_x = rx
+                                    best_y = by
+                                    best_page = p
+                                    best_rot = rot
+                                    best_ow = bw
+                                    best_oh = bh
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !best_found {
+            if open_pages >= options.max_pages then fail: full
+
+            // Open a new empty page and choose the permitted orientation with
+            // the lowest resulting top edge (unrotated on tie).
+            new_p := open_pages
+            open_pages += 1
+            `work {
+                INIT_CAP :: i64'16
+                p_start := sky_nodes.count
+                sky_nodes.add(⟨0, 0, page_size.width⟩)
+                for 1 < INIT_CAP { sky_nodes.add(⟨⟩) }
+                page_sky_start.add(p_start)
+                page_sky_len.add(1)
+                page_sky_cap.add(INIT_CAP)
+                total_sky_cap += INIT_CAP
+                page_stats_buf.add(⟨page: new_p⟩)
+            }
+
+            fits0 := ow0 <= page_size.width and oh0 <= page_size.height
+            fits1 := item.allow_rotate and oh0 <= page_size.width and ow0 <= page_size.height
+            rot := if !fits0 then true else if fits1 and ow0 < oh0 then true else false
+            best_page = new_p
+            best_x = 0
+            best_y = 0
+            best_rot = rot
+            best_ow = if rot then oh0 else ow0
+            best_oh = if rot then ow0 else oh0
+            best_top = best_oh
+        }
+
+        // Update the chosen page's skyline in place in the flat pool.
+        `work {
+            skyline_insert_in_place(sky_nodes, page_sky_start, page_sky_len, page_sky_cap, total_sky_cap, open_pages, best_page, best_x, best_ow, best_top, sky_tmp)
+        }
+
+        iw := if best_rot then item.height else item.width
+        ih := if best_rot then item.width else item.height
+        outer := Rect⟨best_x, best_y, best_ow, best_oh⟩
+        inner := Rect⟨best_x + eff_padding, best_y + eff_padding, iw, ih⟩
+        out_places[idx] = ⟨
+            id: item.id,
+            page: best_page,
+            outer: outer,
+            inner: inner,
+            rotated: best_rot,
+        ⟩
+
+        page_stats_buf[best_page].item_count += 1
+        page_stats_buf[best_page].content_area += iw * ih
+        page_stats_buf[best_page].padded_area += best_ow * best_oh
+        page_stats_buf[best_page].used_width = Math.max(page_stats_buf[best_page].used_width, best_x + best_ow)
+        page_stats_buf[best_page].used_height = Math.max(page_stats_buf[best_page].used_height, best_top)
+    }
+
+    // Sort placements by ascending stable ID for permutation-invariant lookup.
+    Array.merge_sort(out_places, placement_id_before)
+
+    page_area := page_size.width * page_size.height
+    if open_pages > I64_MAX / page_area
+        fail: bad_size
+
+    *out_pages: [open_pages] Page_Stats in #arena
+    *total_content := i64'0
+    *total_padded := i64'0
+    for p: 0 < open_pages {
+        *ps := page_stats_buf[p]
+        ps.content_occupancy = f64'ps.content_area / f64'page_area
+        ps.padded_occupancy = f64'ps.padded_area / f64'page_area
+        out_pages[p] = ps
+        total_content += ps.content_area
+        total_padded += ps.padded_area
+    }
+
+    total_area := open_pages * page_area
+    layout = ⟨
+        page_size: page_size,
+        page_count: open_pages,
+        requested_padding: padding,
+        effective_padding: eff_padding,
+        effective_alignment: eff_align,
+        promised_mip_levels: promised_mips,
+        content_area: total_content,
+        padded_area: total_padded,
+        total_page_area: total_area,
+        content_occupancy: if total_area > 0 then f64'total_content / f64'total_area else 0.0,
+        padded_occupancy: if total_area > 0 then f64'total_padded / f64'total_area else 0.0,
+        placements: out_places,
+        pages: out_pages,
+    ⟩
+}
+
+find :: (layout: Layout, id: i64 -> Placement) [absent] {
+    *lo := i64'0
+    *hi := layout.placements.count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2
+        cur := layout.placements[mid].id
+        if cur == id
+            return layout.placements[mid]
+
+        if cur < id then lo = mid + 1 else hi = mid
+    }
+
+    fail: absent
+}
+
+rect_in_bounds :: (r: Rect, sz: Size -> bool) #pure {
+    return r.x >= 0 and r.y >= 0 and r.width > 0 and r.height > 0 and r.x <= sz.width - r.width and r.y <= sz.height - r.height
+}
+
+blit_and_pad :: (dst: [] *u32, page_size: Size, placement: Placement, src: [] u32, src_width: i64, src_height: i64) [bad_size] {
+    if page_size.width <= 0 or page_size.height <= 0 or page_size.width > I64_MAX / page_size.height
+        fail: bad_size
+
+    if dst.count != page_size.width * page_size.height
+        fail: bad_size
+
+    if src_width <= 0 or src_height <= 0 or src_width > I64_MAX / src_height
+        fail: bad_size
+
+    if src.count != src_width * src_height
+        fail: bad_size
+
+    if !rect_in_bounds(placement.outer, page_size) or !rect_in_bounds(placement.inner, page_size)
+        fail: bad_size
+
+    in_r := placement.inner
+    out_r := placement.outer
+    if in_r.x < out_r.x or in_r.y < out_r.y or in_r.x + in_r.width > out_r.x + out_r.width or in_r.y + in_r.height > out_r.y + out_r.height
+        fail: bad_size
+
+    exp_w := if placement.rotated then src_height else src_width
+    exp_h := if placement.rotated then src_width else src_height
+    if in_r.width != exp_w or in_r.height != exp_h
+        fail: bad_size
+
+    // Fill the entire outer allocation by clamping each coordinate into inner,
+    // writing inner content and its edge-extruded mip-safe gutter in one pass.
+    for dy: out_r.y < out_r.y + out_r.height {
+        iy := Math.clamp(dy - in_r.y, i64'0, in_r.height - 1)
+        for dx: out_r.x < out_r.x + out_r.width {
+            ix := Math.clamp(dx - in_r.x, i64'0, in_r.width - 1)
+            sx := if placement.rotated then iy else ix
+            sy := if placement.rotated then src_height - 1 - ix else iy
+            dst[dy * page_size.width + dx] = src[sy * src_width + sx]
+        }
+    }
+}
+
+// Alpha-weighted 2x2 downsample on encoded straight-alpha ARGB8 bytes:
+// alpha is averaged directly and RGB is weighted by each texel's alpha so
+// transparent texels (alpha == 0) never leak hidden colour into mip levels.
+avg_argb4 :: (p0: u32, p1: u32, p2: u32, p3: u32 -> u32) #pure {
+    a0 := (p0 >> 24) & 255
+    a1 := (p1 >> 24) & 255
+    a2 := (p2 >> 24) & 255
+    a3 := (p3 >> 24) & 255
+    a_sum := a0 + a1 + a2 + a3
+    if a_sum == 0 then return 0
+
+    a := (a_sum + 2) >> 2
+    half := a_sum >> 1
+    r := (((p0 >> 16) & 255) * a0 + ((p1 >> 16) & 255) * a1 + ((p2 >> 16) & 255) * a2 + ((p3 >> 16) & 255) * a3 + half) / a_sum
+    g := (((p0 >> 8) & 255) * a0 + ((p1 >> 8) & 255) * a1 + ((p2 >> 8) & 255) * a2 + ((p3 >> 8) & 255) * a3 + half) / a_sum
+    b := ((p0 & 255) * a0 + (p1 & 255) * a1 + (p2 & 255) * a2 + (p3 & 255) * a3 + half) / a_sum
+
+    return (a << 24) | (r << 16) | (g << 8) | b
+}
+
+build_mip_chain :: (base: [] u32, page_size: Size, mip_levels: i64 -> levels: [] Mip_Level) [bad_size] {
+    levels = ⟦⟧
+    if page_size.width <= 0 or page_size.height <= 0 or page_size.width > I64_MAX / page_size.height
+        fail: bad_size
+
+    if base.count != page_size.width * page_size.height
+        fail: bad_size
+
+    if mip_levels < 1 or mip_levels > 16
+        fail: bad_size
+
+    block := i64'1 << (mip_levels - 1)
+    if page_size.width < block or page_size.height < block or page_size.width % block != 0 or page_size.height % block != 0
+        fail: bad_size
+
+    *out: [mip_levels] Mip_Level in #arena
+    *lvl0: [base.count] u32 in #arena
+    for px, i: base { lvl0[i] = px }
+    out[0] = ⟨0, page_size.width, page_size.height, lvl0⟩
+
+    for l: i64'1 < mip_levels {
+        prev := out[l - 1]
+        nw := prev.width / 2
+        nh := prev.height / 2
+        *dst: [nw * nh] u32 in #arena
+        for y: 0 < nh {
+            y0 := y * 2
+            y1 := y0 + 1
+            for x: 0 < nw {
+                x0 := x * 2
+                x1 := x0 + 1
+                p00 := prev.pixels[y0 * prev.width + x0]
+                p10 := prev.pixels[y0 * prev.width + x1]
+                p01 := prev.pixels[y1 * prev.width + x0]
+                p11 := prev.pixels[y1 * prev.width + x1]
+                dst[y * nw + x] = avg_argb4(p00, p10, p01, p11)
+            }
+        }
+
+        out[l] = ⟨l, nw, nh, dst⟩
+    }
+
+    levels = out
+}

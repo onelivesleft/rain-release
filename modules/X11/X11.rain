@@ -1,0 +1,2719 @@
+// X11: a connection to an X server, in X11's own protocol (no Xlib or XCB
+// between): connecting, with the MIT-MAGIC-COOKIE-1 a .Xauthority file
+// gives; the core protocol's requests, named as it names them (CreateWindow
+// is create_window), with its constants, and the SHAPE extension's
+// ShapeRectangles; their replies; and the events and
+// errors the server sends. Window uses it on Linux, and Draw to put a
+// window's pixels on the screen.
+//
+// A connection belongs to one thread (the main one, as windows do).
+// Requests are kept until flush, or until a reply is waited for; events
+// that come meanwhile are kept, in order, for next_event. An error the
+// server reports for a request that has no reply is counted (error_count),
+// kept (last_error) and given to the connection's on_error handler as it's
+// read (a debug build's exits, saying what happened); one for a request
+// whose reply is waited for is that wait's x_error.
+//
+//     if c := connect() is not absent or os_error or refused {
+//         window := c.new_id()
+//         *values: Values
+//         values.set(CW_BACK_PIXEL, 0x262633)
+//         values.set(CW_EVENT_MASK, KEY_PRESS_MASK | EXPOSURE_MASK)
+//         c.create_window(window, c.root, ⟨0, 0⟩, ⟨640, 480⟩, values)
+//         c.map_window(window)
+//         loop {
+//             if event := c.next_event(wait: true) {
+//                 if event.code() == KEY_PRESS then break
+//             }
+//             else if none or os_error { break }
+//         }
+//     }
+//
+// The declarations in its module block are the interface.
+
+
+X11 :: module {
+    #import OS_Linux
+    #import Wide
+
+    Atom :: #alias u32 // a name the server keeps (intern_atoms), or one of the predefined ones
+    Resource :: #alias u32 // a window, pixmap, cursor, font or graphics context: new_id makes one
+
+    Connection :: struct {
+        socket: i64
+        root: Resource // the screen's root window
+        root_visual: u32
+        root_depth: u8
+        bits_per_pixel: u8 // a pixel's bits at root_depth, in a ZPixmap image (put_image's)
+        screen_size: Wide.i32x2 // in pixels
+        screen_size_mm: Wide.i32x2
+        white_pixel: u32
+        black_pixel: u32
+        min_keycode: u8
+        max_keycode: u8
+        maximum_request: i64 // in bytes
+        error_count: i64 // errors for requests with no reply
+        last_error: X_Error
+        on_error: X_Error_Handler // what's done with each of them as it's read (after it's counted and kept)
+
+        // The module's own.
+        id_base: u32
+        id_mask: u32
+        id_shift: u32
+        next_id: u32
+        sequence: u64 // how many requests have been sent (their numbers' low 16 bits are the server's)
+        output: [..] u8 // requests not sent yet
+        input: [..] u8 // what's been read and not taken yet, from input_start
+        input_start: i64
+        events: [..] Event // events read while waiting for a reply, from event_start
+        event_start: i64
+        broken: OS_Linux.Linux_Error // why writing failed, if it did (requests can't fail, so the next wait does)
+        is_broken: bool
+        said: [64] u32 // report_x_error_once's: each request and error code it has said
+        said_count: i64
+        // Present's frames: its opcode once present_pixmap has been sent on
+        // the connection, the last one's serial, the last whose
+        // CompleteNotify has been read (and when), and the pixmaps an
+        // IdleNotify has freed, not yet taken (take_idle). Present's events
+        // are noted here as they're read, not given to next_event.
+        present_opcode: u8
+        present_sent: u32
+        present_completed: u32
+        present_ust: u64
+        // (and the last present_notify_msc's frame read: its serial, when, and
+        // its count, which an Event has no room for)
+        frame_serial: u32
+        frame_ust: u64
+        frame_msc: u64
+        idle_pixmaps: [8] Resource
+        idle_count: i64
+        freed_ids: [..] Resource // given back, for new_id once it has given every one
+    }
+
+    // What's done with an error the server reports for a request with no
+    // reply. A debug build's connection starts with exit_on_x_error, and a
+    // release build's with none (null): the error is only counted and kept.
+    X_Error_Handler :: #signature (c: ^Connection, error: X_Error)
+
+    // X11's handlers, for a connection's on_error: exit_on_x_error says what
+    // happened on stderr (as write_x_error does) and exits with code 4;
+    // report_x_error_once says it the first time a request and an error code
+    // come together on the connection, and report_x_error_always each time,
+    // and the program goes on. The error comes after the request (when the
+    // program next reads), so it's named by its request and number:
+    //     X11 error: BAD_LENGTH for PutImage (request 72, number 1234 on this connection)
+    //     X11 error: BAD_WINDOW for ChangeProperty (request 18, number 87 on this connection), value 0x00400007
+    exit_on_x_error :: (c: ^Connection, error: X_Error)
+    report_x_error_once :: (c: ^Connection, error: X_Error)
+    report_x_error_always :: (c: ^Connection, error: X_Error)
+
+    // What happened, on stderr, as they say it (without the line's end), for a
+    // handler of a program's own.
+    write_x_error :: (error: X_Error)
+
+    // An error the server reports: which request (its major and minor opcode),
+    // the error's code (BAD_WINDOW, BAD_MATCH...), and the bad value (the
+    // resource or atom) if there is one.
+    X_Error :: struct {
+        code: u8
+        sequence: u16
+        bad_value: u32
+        minor: u16
+        major: u8
+    }
+
+    // An event as the server sends it: 32 bytes, its code in the first (with
+    // 0x80 added if another client sent it). The structs below are the events'
+    // layouts, each a field over the same bytes: event.input for a key or a
+    // button, event.configure for a CONFIGURE_NOTIFY, and so on.
+    Event :: struct #c {
+        words: [8] u32 // (the bytes' storage, aligned as the layouts are)
+        bytes: [32] u8 #overlay(words)
+        input: Input_Event #overlay(words)
+        focus: Focus_Event #overlay(words)
+        configure: Configure_Event #overlay(words)
+        window: Window_Event #overlay(words)
+        client_message: Client_Message #overlay(words)
+        property: Property_Event #overlay(words)
+        mapping: Mapping_Event #overlay(words)
+        selection_request: Selection_Request #overlay(words)
+        selection_notify: Selection_Notify #overlay(words)
+        selection_clear: Selection_Clear #overlay(words)
+    }
+
+    code :: (event: Event -> u8) // the event's code: KEY_PRESS, EXPOSE...
+    sent :: (event: Event -> bool) // sent by a client (send_event), not the server
+
+    // KEY_PRESS, KEY_RELEASE, BUTTON_PRESS, BUTTON_RELEASE and MOTION_NOTIFY
+    // (detail is the keycode or button), and ENTER_NOTIFY and LEAVE_NOTIFY
+    // (detail is how the pointer went; mode, in same_screen's place, NORMAL
+    // or a grab's).
+    Input_Event :: struct #c {
+        code: u8
+        detail: u8
+        sequence: u16
+        time: u32
+        root: Resource
+        window: Resource
+        child: Resource
+        root_x: i16
+        root_y: i16
+        x: i16
+        y: i16
+        state: u16 // the modifiers and buttons held: SHIFT_MASK, CONTROL_MASK, BUTTON1_MASK...
+        same_screen: u8
+        pad: u8
+    }
+
+    Focus_Event :: struct #c { // FOCUS_IN, FOCUS_OUT
+        code: u8
+        detail: u8
+        sequence: u16
+        window: Resource
+        mode: u8 // NORMAL, or GRAB or UNGRAB for a grab's coming and going
+    }
+
+    Configure_Event :: struct #c { // CONFIGURE_NOTIFY
+        code: u8
+        pad: u8
+        sequence: u16
+        event: Resource
+        window: Resource
+        above: Resource
+        x: i16 // from the parent's top-left (a window manager's frame), or the root's if sent
+        y: i16
+        width: u16
+        height: u16
+        border: u16
+        override_redirect: u8
+    }
+
+    Window_Event :: struct #c { // MAP_NOTIFY, UNMAP_NOTIFY, DESTROY_NOTIFY: the window
+        code: u8
+        pad: u8
+        sequence: u16
+        event: Resource
+        window: Resource
+    }
+
+    Client_Message :: struct #c { // CLIENT_MESSAGE
+        code: u8
+        format: u8 // 32 for data as five u32s
+        sequence: u16
+        window: Resource
+        type: Atom
+        data: [5] u32
+    }
+
+    Property_Event :: struct #c { // PROPERTY_NOTIFY
+        code: u8
+        pad: u8
+        sequence: u16
+        window: Resource
+        atom: Atom
+        time: u32
+        state: u8 // NEW_VALUE or DELETED
+    }
+
+    Mapping_Event :: struct #c { // MAPPING_NOTIFY
+        code: u8
+        pad: u8
+        sequence: u16
+        request: u8 // MAPPING_KEYBOARD when the keyboard's mapping changed
+        first_keycode: u8
+        count: u8
+    }
+
+    // SELECTION_REQUEST: another client asks the selection's owner for it
+    // as target, to be put in property on requestor (NONE: an old client's,
+    // for the target's own name), then told by a SELECTION_NOTIFY.
+    Selection_Request :: struct #c {
+        code: u8
+        pad: u8
+        sequence: u16
+        time: u32
+        owner: Resource
+        requestor: Resource
+        selection: Atom
+        target: Atom
+        property: Atom
+    }
+
+    // SELECTION_NOTIFY: what convert_selection asked for is in property on
+    // requestor (NONE: the owner couldn't give it, or there's no owner).
+    Selection_Notify :: struct #c {
+        code: u8
+        pad: u8
+        sequence: u16
+        time: u32
+        requestor: Resource
+        selection: Atom
+        target: Atom
+        property: Atom
+    }
+
+    // SELECTION_CLEAR: owner no longer owns the selection (another client took
+    // it).
+    Selection_Clear :: struct #c {
+        code: u8
+        pad: u8
+        sequence: u16
+        time: u32
+        owner: Resource
+        selection: Atom
+    }
+
+    // A request's values (a window's attributes, a graphics context's, a
+    // configure_window's changes): each set with its bit, and sent in the bits'
+    // order, as the protocol lists them.
+    Values :: struct {
+        mask: u32
+        values: [32] u32 // by bit: a GC's run to bit 22
+    }
+
+    set :: (values: *Values, bit: u32, value: u32)
+
+    ////////////////////////////////
+    // Connecting
+
+    // Connects to the display: display, or the DISPLAY variable (":0", or
+    // ":1.0" for screen 0 of display 1). A display on another machine
+    // (host:0) isn't one it can reach: only the local socket, the abstract one,
+    // or WSLg's. It fails with absent if there's none to reach, os_error
+    // if the socket can't be had, and refused (with the server's reason) if
+    // the server won't have it.
+    connect :: (display: string = "" -> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string]
+
+    // The program's connection, which modules share (Window's windows are on
+    // it, and Draw presents to them on it): connect()'s, made the first time.
+    shared :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string]
+
+    // Closes the connection: the server destroys what it made.
+    disconnect :: (c: ^Connection)
+
+    // A new resource ID, for a window, pixmap, cursor, font or graphics
+    // context.
+    new_id :: (c: ^Connection -> Resource)
+
+    // Sends what requests are kept.
+    flush :: (c: ^Connection) [os_error: OS_Linux.Linux_Error]
+
+    // Waits until the server has handled every request sent (a round trip).
+    sync :: (c: ^Connection) [os_error: OS_Linux.Linux_Error]
+
+    // The next event: one kept, or one read. With wait, it waits for one;
+    // without, it fails with none if none has come. (Requests kept are sent
+    // first.)
+    next_event :: (c: ^Connection, wait: bool = false -> event: Event) [none, os_error: OS_Linux.Linux_Error]
+
+    // Whether an event is kept or can be read without waiting.
+    has_event :: (c: ^Connection -> bool)
+
+    ////////////////////////////////
+    // Requests
+
+    // CreateWindow: an InputOutput window, child of parent, at position (from
+    // the parent's top-left) and size; values are CW_ bits'. depth and visual
+    // are the parent's unless given.
+    create_window :: (c: ^Connection, window: Resource, parent: Resource, position: Wide.i32x2, size: Wide.i32x2, values: Values, border: u16 = 0, depth: u8 = 0, visual: u32 = 0)
+    change_window_attributes :: (c: ^Connection, window: Resource, values: Values)
+    destroy_window :: (c: ^Connection, window: Resource)
+    map_window :: (c: ^Connection, window: Resource)
+    unmap_window :: (c: ^Connection, window: Resource)
+
+    // ReparentWindow: the window put in another, `at` from its top-left; and
+    // QueryTree's parent, the window one's in.
+    reparent_window :: (c: ^Connection, window: Resource, parent: Resource, at: Wide.i32x2)
+    query_parent :: (c: ^Connection, window: Resource -> parent: Resource) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // ConfigureWindow: values are CONFIG_ bits' (CONFIG_X and the like).
+    configure_window :: (c: ^Connection, window: Resource, values: Values)
+
+    // InternAtom for each name, all sent before the replies are waited for: the
+    // atoms, in the current arena. only_if_exists gives NONE for a name the
+    // server hasn't got rather than making it.
+    intern_atoms :: (c: ^Connection, names: [] string, only_if_exists: bool = false -> atoms: [] Atom) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // ChangeProperty: data as format-bit items (8, 16 or 32), REPLACE, PREPEND
+    // or APPEND.
+    change_property :: (c: ^Connection, window: Resource, property: Atom, type: Atom, format: u8, data: [] u8, mode: u8 = PROP_MODE_REPLACE)
+    // change_property with 32-bit items (atoms, numbers, windows).
+    change_property_32 :: (c: ^Connection, window: Resource, property: Atom, type: Atom, items: [] u32, mode: u8 = PROP_MODE_REPLACE)
+    delete_property :: (c: ^Connection, window: Resource, property: Atom)
+
+    // GetProperty: its type, format and value (in the current arena), up to
+    // length 4-byte units. A property that isn't there has type NONE and no
+    // value.
+    get_property :: (c: ^Connection, window: Resource, property: Atom, type: Atom = ANY_PROPERTY_TYPE, length: u32 = 0x10_0000 -> value_type: Atom, format: u8, value: [] u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // SendEvent: the event to destination (a window, or POINTER_WINDOW), to
+    // the clients that selected event_mask on it (or its owner, for 0).
+    send_event :: (c: ^Connection, destination: Resource, event_mask: u32, event: Event, propagate: bool = false)
+
+    // A CLIENT_MESSAGE about window, of type, with five 32-bit items, sent to
+    // destination with event_mask: as a window manager wants _NET_WM_STATE and
+    // the like, sent to the root with SUBSTRUCTURE_REDIRECT_MASK |
+    // SUBSTRUCTURE_NOTIFY_MASK.
+    send_client_message :: (c: ^Connection, destination: Resource, window: Resource, type: Atom, data: [5] u32, event_mask: u32 = SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK)
+
+    ungrab_pointer :: (c: ^Connection, time: u32 = CURRENT_TIME)
+
+    // GrabKeyboard: the keyboard's events go to window (none to the client's
+    // other windows, and processed as they come) until ungrab_keyboard:
+    // GRAB_SUCCESS, or why not. Under Xwayland, keys still come only while
+    // one of the client's windows has the compositor's keyboard focus.
+    grab_keyboard :: (c: ^Connection, window: Resource, time: u32 = CURRENT_TIME -> status: u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+    ungrab_keyboard :: (c: ^Connection, time: u32 = CURRENT_TIME)
+    GRAB_SUCCESS : u8 : 0
+    ALREADY_GRABBED : u8 : 1
+    GRAB_NOT_VIEWABLE : u8 : 3
+
+    // Present (query_extension's "Present"), for the screen's frames: a
+    // window's next frame is asked for with present_notify_msc, and comes as
+    // a GenericEvent, a PresentCompleteNotify, for the window's event ID
+    // (present_select_input's, with PRESENT_COMPLETE_NOTIFY_MASK).
+    // (next_event keeps a GenericEvent's first 32 bytes, its event: what's
+    // after them, a CompleteNotify's MSC, isn't kept.)
+    present_query_version :: (c: ^Connection, opcode: u8, major: u32 = 1, minor: u32 = 2 -> server_major: u32, server_minor: u32) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+    present_select_input :: (c: ^Connection, opcode: u8, event_id: Resource, window: Resource, mask: u32)
+    PRESENT_COMPLETE_NOTIFY_MASK : u32 : 0x2
+
+    // PresentNotifyMSC: a PresentCompleteNotify of serial when the window's
+    // monitor's frame count (MSC) reaches target_msc (divisor 0), or, with a
+    // divisor, the first count from target_msc where msc % divisor ==
+    // remainder (which may be the current one). The next frame is the last
+    // CompleteNotify's msc + 1; target 0 is the current one's, at once.
+    present_notify_msc :: (c: ^Connection, opcode: u8, window: Resource, serial: u32, target_msc: u64 = 0, divisor: u64 = 0, remainder: u64 = 0)
+
+    // Waits up to milliseconds for serial's PresentCompleteNotify, keeping
+    // every other event, in order, for next_event: when the frame came, in
+    // the server's microseconds (UST), and its count (MSC). timed_out if it
+    // doesn't come.
+    wait_for_present_complete :: (c: ^Connection, opcode: u8, serial: u32, milliseconds: i64 -> ust: u64, msc: u64) [timed_out, os_error: OS_Linux.Linux_Error]
+
+    GENERIC_EVENT : u8 : 35
+
+    // PresentPixmap: the pixmap's pixels shown in window, its top-left at at,
+    // at the frame count target_msc (or, with a divisor, the first from it
+    // where msc % divisor == remainder): 0, 0 is the next frame. Its
+    // CompleteNotify (of serial) says when it was; its IdleNotify, when the
+    // server's done with the pixmap.
+    present_pixmap :: (c: ^Connection, opcode: u8, window: Resource, pixmap: Resource, serial: u32, at: Wide.i32x2 = ⟨0, 0⟩, target_msc: u64 = 0, divisor: u64 = 0, remainder: u64 = 0, options: u32 = 0)
+    PRESENT_IDLE_NOTIFY_MASK : u32 : 0x4
+
+    // Waits up to milliseconds for the last present_pixmap's CompleteNotify
+    // (at once if it's been read): whether it came. false at once if
+    // there's none waiting (every one sent has completed, or none has been
+    // sent).
+    wait_for_presented :: (c: ^Connection, milliseconds: i64 -> bool) [os_error: OS_Linux.Linux_Error]
+
+    // Whether an IdleNotify has said the server's done with pixmap (since
+    // it was last presented): taken, so it's said once.
+    take_idle :: (c: ^Connection, pixmap: Resource -> bool)
+
+    // Present's frames forgotten (for a client that's stopped presenting
+    // with it): wait_for_presented has none to wait for.
+    forget_presents :: (c: ^Connection)
+
+    // Waits up to milliseconds for an IdleNotify of one of pixmaps: which.
+    wait_for_idle :: (c: ^Connection, pixmaps: [] Resource, milliseconds: i64 -> pixmap: Resource) [timed_out, os_error: OS_Linux.Linux_Error]
+
+    // MIT-SHM (query_extension's "MIT-SHM"): pixels in memory the client
+    // and the server share, put into a drawable with no copy through the
+    // socket. ShmQueryVersion: its version, and whether it makes pixmaps of
+    // shared memory. attach_fd needs 1.2.
+    shm_query_version :: (c: ^Connection, opcode: u8 -> major: u16, minor: u16, shared_pixmaps: bool) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // ShmAttachFd: the memory file (OS_Linux.create_memory_file's) the
+    // server maps too, as segment (a new_id).
+    shm_attach_fd :: (c: ^Connection, opcode: u8, segment: Resource, descriptor: i64, read_only: bool = false) [os_error: OS_Linux.Linux_Error]
+    shm_detach :: (c: ^Connection, opcode: u8, segment: Resource)
+
+    // ShmPutImage: size pixels from source_at of the segment's image (from
+    // offset, total_size pixels, a ZPixmap at the root's depth), to at in
+    // drawable. The server reads the memory as it handles the request: sync
+    // before changing it.
+    shm_put_image :: (c: ^Connection, opcode: u8, drawable: Resource, gc: Resource, total_size: Wide.i32x2, source_at: Wide.i32x2, size: Wide.i32x2, at: Wide.i32x2, segment: Resource, offset: u32 = 0)
+
+    // MIT-SCREEN-SAVER's QueryInfo (query_extension's "MIT-SCREEN-SAVER"
+    // opcode): how long since the last keyboard or pointer input the server
+    // saw, in milliseconds. On an X11 session that's all of it; under
+    // Xwayland, only what went to X windows.
+    screensaver_idle :: (c: ^Connection, opcode: u8 -> milliseconds: u32) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // The XTEST extension's FakeInput (query_extension's "XTEST" opcode): a
+    // key or button pressed or released (KEY_PRESS and the like, and a
+    // keycode or button), as if from the hardware, so it goes where a real
+    // one would (a grab's window, the focus): for tests.
+    xtest_fake_input :: (c: ^Connection, opcode: u8, type: u8, detail: u8)
+
+    // QueryPointer: where the pointer is on the root, and in window, and the
+    // modifiers and buttons held.
+    query_pointer :: (c: ^Connection, window: Resource -> root_position: Wide.i32x2, position: Wide.i32x2, state: u16) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // TranslateCoordinates: a point in one window as another sees it.
+    translate_coordinates :: (c: ^Connection, from: Resource, to: Resource, point: Wide.i32x2 -> translated: Wide.i32x2) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // GetInputFocus: the window with the focus.
+    get_input_focus :: (c: ^Connection -> focus: Resource) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // Selections (the clipboard is the selection named CLIPBOARD, an atom).
+    // SetSelectionOwner: owner (or NONE) owns the selection from time
+    // (CURRENT_TIME: now), and is sent its SELECTION_REQUESTs.
+    set_selection_owner :: (c: ^Connection, owner: Resource, selection: Atom, time: u32 = CURRENT_TIME)
+
+    // GetSelectionOwner: the window that owns the selection, or NONE.
+    get_selection_owner :: (c: ^Connection, selection: Atom -> owner: Resource) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // ConvertSelection: the selection's owner is asked to put it, as target
+    // (UTF8_STRING, TARGETS...), in property on requestor, which is then sent
+    // a SELECTION_NOTIFY (at once, its property NONE, if there's no owner).
+    convert_selection :: (c: ^Connection, requestor: Resource, selection: Atom, target: Atom, property: Atom, time: u32 = CURRENT_TIME)
+
+    // A SELECTION_NOTIFY sent to requestor, as an owner answers a
+    // SELECTION_REQUEST: property NONE if it couldn't give the target.
+    send_selection_notify :: (c: ^Connection, requestor: Resource, selection: Atom, target: Atom, property: Atom, time: u32)
+
+    // Waits up to milliseconds for requestor's SELECTION_NOTIFY, keeping
+    // every other event, in order, for next_event.
+    wait_for_selection_notify :: (c: ^Connection, requestor: Resource, milliseconds: i64 -> notify: Selection_Notify) [timed_out, os_error: OS_Linux.Linux_Error]
+
+    // Waits up to milliseconds for a PROPERTY_NOTIFY of window's property
+    // in state (NEW_VALUE or DELETED), keeping every other event for
+    // next_event: as a selection given INCR, a piece at a time, is read.
+    wait_for_property :: (c: ^Connection, window: Resource, property: Atom, state: u8, milliseconds: i64) [timed_out, os_error: OS_Linux.Linux_Error]
+
+    // QueryExtension: whether the server has the extension named ("SHAPE",
+    // say), the major opcode its requests are sent with, and the code of the
+    // first of its events (its others follow).
+    query_extension :: (c: ^Connection, name: string -> present: bool, opcode: u8, first_event: u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // RandR (query_extension's "RANDR"), its requests sent with its opcode.
+    // RRQueryVersion: the version the server has, given the one asked for.
+    randr_query_version :: (c: ^Connection, opcode: u8, major: u32 = 1, minor: u32 = 5 -> server_major: u32, server_minor: u32) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // RRSelectInput: RandR's events for window (RR_SCREEN_CHANGE_NOTIFY_MASK:
+    // the screen's size or monitors changed, as the first of RandR's events).
+    randr_select_input :: (c: ^Connection, opcode: u8, window: Resource, mask: u16)
+    RR_SCREEN_CHANGE_NOTIFY_MASK : u16 : 0x1
+
+    // A monitor: a part of the screen RandR 1.5 names, its place on the
+    // screen, its size in pixels and in millimetres (0 if unknown).
+    Monitor :: struct {
+        name: Atom
+        primary: bool
+        at: Wide.i32x2
+        size: Wide.i32x2
+        size_mm: Wide.i32x2
+    }
+
+    // RRGetMonitors (RandR 1.5): the screen's active monitors, in the
+    // server's order, in the current arena.
+    randr_get_monitors :: (c: ^Connection, opcode: u8, window: Resource -> monitors: [] Monitor) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // An RRGetMonitors reply's monitors (randr_get_monitors's reading of it),
+    // in the current arena.
+    monitors_from_reply :: (bytes: [] u8 -> monitors: [] Monitor)
+
+    // A rectangle of a window's: its top-left (from the window's) and size.
+    Rectangle :: struct {
+        at: Wide.i32x2
+        size: Wide.i32x2
+    }
+
+    // The SHAPE extension's ShapeRectangles, sent with its opcode
+    // (query_extension's for "SHAPE"): the window's shape of kind
+    // (SHAPE_BOUNDING, where the window is at all, or SHAPE_INPUT, where it
+    // takes the pointer) set to the rectangles. Outside them, what's behind
+    // the window shows.
+    shape_rectangles :: (c: ^Connection, opcode: u8, window: Resource, kind: u8, rectangles: [] Rectangle)
+
+    open_font :: (c: ^Connection, font: Resource, name: string)
+    close_font :: (c: ^Connection, font: Resource)
+    create_pixmap :: (c: ^Connection, pixmap: Resource, drawable: Resource, size: Wide.i32x2, depth: u8)
+    free_pixmap :: (c: ^Connection, pixmap: Resource)
+    // CreateColormap: a colormap for windows of a visual, on the screen of
+    // window (its root, say), with no entries allocated (a TrueColor visual
+    // needs none): what a window of another visual than its parent's must
+    // be given (CW_COLORMAP).
+    create_colormap :: (c: ^Connection, colormap: Resource, window: Resource, visual: u32)
+    free_colormap :: (c: ^Connection, colormap: Resource)
+    create_gc :: (c: ^Connection, gc: Resource, drawable: Resource, values: Values)
+    free_gc :: (c: ^Connection, gc: Resource)
+
+    // PolyFillRectangle: one rectangle, in the graphics context's foreground.
+    fill_rectangle :: (c: ^Connection, drawable: Resource, gc: Resource, at: Wide.i32x2, size: Wide.i32x2)
+
+    // PutImage, as a ZPixmap at the root's depth: rows of pixels, each pitch
+    // bytes, sent in as many requests as the server's longest allows.
+    put_image :: (c: ^Connection, drawable: Resource, gc: Resource, size: Wide.i32x2, at: Wide.i32x2, pixels: [] u8, pitch: i64)
+
+    // GetImage, as a ZPixmap: what's in drawable from at, size pixels, rows
+    // of the server's padded length (size[0] * 4 bytes at depth 24 or 32),
+    // in the current arena.
+    get_image :: (c: ^Connection, drawable: Resource, at: Wide.i32x2, size: Wide.i32x2 -> pixels: [] u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // CreateGlyphCursor from the cursor font (open_font "cursor"): its glyph
+    // (CURSOR_ARROW and the like) with the mask glyph after it, black on white.
+    create_glyph_cursor :: (c: ^Connection, cursor: Resource, font: Resource, glyph: u16)
+    // CreateCursor from 1-bit pixmaps: as a hidden cursor is made, from an
+    // empty one.
+    create_cursor :: (c: ^Connection, cursor: Resource, source: Resource, mask: Resource, hot_spot: Wide.i32x2)
+    free_cursor :: (c: ^Connection, cursor: Resource)
+
+    // GetKeyboardMapping for every keycode, min_keycode to max_keycode: the
+    // keysyms, keysyms_per_keycode to a keycode, in the current arena.
+    get_keyboard_mapping :: (c: ^Connection -> keysyms: [] u32, keysyms_per_keycode: i64) [os_error: OS_Linux.Linux_Error, x_error: X_Error]
+
+    // The Unicode code point a keysym types (a Latin-1 one is its own,
+    // 0x0100_0000 + c is c, and a legacy one, Cyrillic_a's 0x6C1 say, is
+    // keysymdef.h's), or 0 for one that types none (Shift, F1, a dead key).
+    keysym_to_unicode :: (keysym: u32 -> u32)
+
+    // The keysym a name gives, as XStringToKeysym takes it: keysymdef.h's
+    // names without XK_ ("dead_acute", "Multi_key", "a"), "U20AC" for a code
+    // point, or "0x1234".
+    keysym_from_name :: (name: string -> keysym: u32) [absent]
+
+    // Whether a keysym is a modifier's (Shift, Control, Alt, AltGr, Num
+    // Lock...), as Xlib's IsModifierKey says.
+    is_modifier_keysym :: (keysym: u32 -> bool) #pure
+
+    ////////////////////////////////
+    // Compose: what a sequence of keys types, as the locale's Compose file
+    // says (libX11's): a dead key and a letter (<dead_acute> <e> is é), the
+    // Compose key and two more (<Multi_key> <o> <c> is ©), or one key that
+    // types several characters. The file is $XCOMPOSEFILE, else
+    // ~/.XCompose, else the system's for the locale (LC_ALL, LC_CTYPE or
+    // LANG, through /usr/share/X11/locale's locale.alias and compose.dir;
+    // one that isn't UTF-8 takes en_US.UTF-8's, since what's typed is
+    // UTF-8), with what it includes.
+    //
+    //     *table: Compose_Table
+    //     load_compose(table)                     // (in the current arena)
+    //     *state: Compose_State
+    //     result, text := compose(table, state, keysym)   // each key press's
+    //
+    // A modifier's keysym leaves a sequence as it was.
+
+    Compose_Node :: struct {
+        keysym: u32
+        first_child: i32 = -1
+        next: i32 = -1 // the next of its parent's children
+        text_start: i32 // what it types, in the table's text
+        text_count: i32
+    }
+
+    Compose_Table :: struct #sealed {
+        nodes: [..] Compose_Node // nodes[0] is the root, the sequences a tree below it
+        text: [..] u8
+    }
+
+    // Where a sequence has got to.
+    Compose_State :: struct {
+        node: i64 // 0: none begun
+    }
+
+    Composed :: enum {
+        UNCHANGED // the keysym begins no sequence: it types what it types
+        PENDING // it began one or went on with it: it types nothing yet
+        COMPOSED // it ended one: text is what's typed
+        CANCELLED // it broke one off: it, and the sequence, type nothing
+    }
+
+    // The sequences of the Compose file (see above), added to table; none if
+    // there's no file. table's arrays are in the arena current as it's
+    // first loaded.
+    load_compose :: (table: *Compose_Table)
+
+    // The sequences in a Compose file's text, added to table (include lines
+    // read the files they name).
+    add_compose_text :: (table: *Compose_Table, text: string)
+
+    // The next key press's keysym, in the sequence state holds: text is a
+    // view of table's text.
+    compose :: (table: Compose_Table, state: *Compose_State, keysym: u32 -> result: Composed, text: string)
+
+    ////////////////////////////////
+    // The protocol's constants
+
+    NONE : u32 : 0
+    CURRENT_TIME : u32 : 0
+    ANY_PROPERTY_TYPE : Atom : 0
+    POINTER_WINDOW : Resource : 0
+
+    // Predefined atoms.
+    ATOM_PRIMARY : Atom : 1
+    ATOM_ATOM : Atom : 4
+    ATOM_CARDINAL : Atom : 6
+    ATOM_RESOURCE_MANAGER : Atom : 23
+    ATOM_STRING : Atom : 31
+    ATOM_WINDOW : Atom : 33
+    ATOM_WM_HINTS : Atom : 35
+    ATOM_WM_NAME : Atom : 39
+    ATOM_WM_NORMAL_HINTS : Atom : 40
+    ATOM_WM_SIZE_HINTS : Atom : 41
+    ATOM_WM_CLASS : Atom : 67
+
+    // Event codes.
+    KEY_PRESS : u8 : 2
+    KEY_RELEASE : u8 : 3
+    BUTTON_PRESS : u8 : 4
+    BUTTON_RELEASE : u8 : 5
+    MOTION_NOTIFY : u8 : 6
+    ENTER_NOTIFY : u8 : 7
+    LEAVE_NOTIFY : u8 : 8
+    FOCUS_IN : u8 : 9
+    FOCUS_OUT : u8 : 10
+    EXPOSE : u8 : 12
+    DESTROY_NOTIFY : u8 : 17
+    UNMAP_NOTIFY : u8 : 18
+    MAP_NOTIFY : u8 : 19
+    REPARENT_NOTIFY : u8 : 21
+    CONFIGURE_NOTIFY : u8 : 22
+    PROPERTY_NOTIFY : u8 : 28
+    CLIENT_MESSAGE : u8 : 33
+    MAPPING_NOTIFY : u8 : 34
+    SELECTION_CLEAR : u8 : 29
+    SELECTION_REQUEST : u8 : 30
+    SELECTION_NOTIFY : u8 : 31
+
+    // Event masks.
+    KEY_PRESS_MASK : u32 : 0x1
+    KEY_RELEASE_MASK : u32 : 0x2
+    BUTTON_PRESS_MASK : u32 : 0x4
+    BUTTON_RELEASE_MASK : u32 : 0x8
+    ENTER_WINDOW_MASK : u32 : 0x10
+    LEAVE_WINDOW_MASK : u32 : 0x20
+    POINTER_MOTION_MASK : u32 : 0x40
+    EXPOSURE_MASK : u32 : 0x8000
+    STRUCTURE_NOTIFY_MASK : u32 : 0x2_0000
+    SUBSTRUCTURE_NOTIFY_MASK : u32 : 0x8_0000
+    SUBSTRUCTURE_REDIRECT_MASK : u32 : 0x10_0000
+    FOCUS_CHANGE_MASK : u32 : 0x20_0000
+    PROPERTY_CHANGE_MASK : u32 : 0x40_0000
+
+    // An event's state: the modifiers and buttons held.
+    SHIFT_MASK : u16 : 0x1
+    LOCK_MASK : u16 : 0x2
+    CONTROL_MASK : u16 : 0x4
+    MOD1_MASK : u16 : 0x8 // Alt, as servers map it
+    MOD2_MASK : u16 : 0x10 // Num Lock
+    MOD4_MASK : u16 : 0x40 // Super (the Windows key)
+    MOD5_MASK : u16 : 0x80 // AltGr (ISO_Level3_Shift)
+    BUTTON1_MASK : u16 : 0x100
+
+    // Focus and crossing modes, and property states.
+    NOTIFY_NORMAL : u8 : 0
+    NOTIFY_GRAB : u8 : 1
+    NOTIFY_UNGRAB : u8 : 2
+    NEW_VALUE : u8 : 0
+    DELETED : u8 : 1
+    MAPPING_KEYBOARD : u8 : 1
+
+    // Window attributes' bits (CreateWindow, ChangeWindowAttributes).
+    CW_BACK_PIXEL : u32 : 0x2
+    CW_BORDER_PIXEL : u32 : 0x8
+    CW_BIT_GRAVITY : u32 : 0x10
+    CW_WIN_GRAVITY : u32 : 0x20
+    CW_OVERRIDE_REDIRECT : u32 : 0x200
+    CW_SAVE_UNDER : u32 : 0x400
+    CW_EVENT_MASK : u32 : 0x800
+    CW_COLORMAP : u32 : 0x2000
+    CW_CURSOR : u32 : 0x4000
+
+    // ConfigureWindow's bits.
+    CONFIG_X : u32 : 0x1
+    CONFIG_Y : u32 : 0x2
+    CONFIG_WIDTH : u32 : 0x4
+    CONFIG_HEIGHT : u32 : 0x8
+    CONFIG_STACK_MODE : u32 : 0x40
+    STACK_ABOVE : u32 : 0
+
+    // A graphics context's bits.
+    GC_FOREGROUND : u32 : 0x4
+    GC_BACKGROUND : u32 : 0x8
+    GC_GRAPHICS_EXPOSURES : u32 : 0x1_0000
+
+    PROP_MODE_REPLACE : u8 : 0
+    PROP_MODE_PREPEND : u8 : 1
+    PROP_MODE_APPEND : u8 : 2
+
+    // The SHAPE extension's kinds of shape.
+    SHAPE_BOUNDING : u8 : 0
+    SHAPE_INPUT : u8 : 2
+
+    // Error codes.
+    BAD_REQUEST : u8 : 1
+    BAD_VALUE : u8 : 2
+    BAD_WINDOW : u8 : 3
+    BAD_PIXMAP : u8 : 4
+    BAD_ATOM : u8 : 5
+    BAD_CURSOR : u8 : 6
+    BAD_FONT : u8 : 7
+    BAD_MATCH : u8 : 8
+    BAD_DRAWABLE : u8 : 9
+    BAD_ACCESS : u8 : 10
+    BAD_ALLOC : u8 : 11
+    BAD_COLORMAP : u8 : 12
+    BAD_GCONTEXT : u8 : 13
+    BAD_ID_CHOICE : u8 : 14
+    BAD_NAME : u8 : 15
+    BAD_LENGTH : u8 : 16
+    BAD_IMPLEMENTATION : u8 : 17
+
+    // The cursor font's glyphs (each with its mask glyph after it).
+    CURSOR_ARROW : u16 : 68 // left_ptr
+    CURSOR_HAND : u16 : 60 // hand2
+    CURSOR_TEXT : u16 : 152 // xterm
+    CURSOR_SIZE_WE : u16 : 108 // sb_h_double_arrow
+    CURSOR_SIZE_NS : u16 : 116 // sb_v_double_arrow
+    CURSOR_SIZE_ALL : u16 : 52 // fleur
+}
+
+
+#import Bytes
+#import Intrinsics
+#import String
+
+////////////////////////////////
+// Events and values
+
+code :: (event: Event -> u8) { return event.bytes[0] & 0x7F }
+sent :: (event: Event -> bool) { return event.bytes[0] & 0x80 != 0 }
+
+layouts_are_the_protocols :: () #test {
+    assert(#size_of(Event) == 32 and #size_of(Input_Event) == 32 and #size_of(Client_Message) == 32)
+    assert(#size_of(Configure_Event) == 28 and #size_of(Focus_Event) == 12)
+    assert(#size_of(Selection_Request) == 28 and #size_of(Selection_Notify) == 24 and #size_of(Selection_Clear) == 16)
+}
+
+// Each layout reads the event's bytes where the protocol puts its fields.
+layouts_read_the_bytes :: () #test {
+    *event: Event
+    event.bytes[0] = KEY_PRESS
+    event.bytes[1] = 38 // the keycode
+    event.bytes[12] = 0x07 // the window, at 12
+    event.bytes[13] = 0x00
+    event.bytes[14] = 0x40
+    event.bytes[24] = 0xFE // x, at 24: -2
+    event.bytes[25] = 0xFF
+    event.bytes[28] = u8'SHIFT_MASK // the state, at 28
+    assert(event.input.detail == 38 and event.input.window == 0x40_0007)
+    assert(event.input.x == -2 and event.input.state == SHIFT_MASK and code(event) == KEY_PRESS)
+    event.bytes[0] = CONFIGURE_NOTIFY
+    assert(event.configure.window == 0 and event.configure.above == 0x40_0007 and event.configure.border == 0xFFFE)
+}
+
+bit_index :: (bit: u32 -> i64) {
+    *i := 0
+    while i < 32 and (bit >> u32'i) & 1 == 0 { i += 1 }
+
+    return i
+}
+
+set :: (values: *Values, bit: u32, value: u32) {
+    values.mask |= bit
+    values.values[bit_index(bit)] = value
+}
+
+count_of :: (values: Values -> i64) {
+    *n := 0
+    for i: 0 < 32 { if (values.mask >> u32'i) & 1 != 0 then n += 1 }
+
+    return n
+}
+
+values_go_in_order :: () #test {
+    *v: Values
+    v.set(CW_EVENT_MASK, 7)
+    v.set(CW_BACK_PIXEL, 9)
+    assert(v.mask == CW_EVENT_MASK | CW_BACK_PIXEL and count_of(v) == 2)
+    assert(v.values[1] == 9 and v.values[11] == 7)
+}
+
+// A GC's values go past bit 15: each bit in the mask has its value.
+high_values_are_kept :: () #test {
+    *v: Values
+    v.set(GC_GRAPHICS_EXPOSURES, 5)
+    assert(v.mask == GC_GRAPHICS_EXPOSURES and count_of(v) == 1)
+    assert(v.values[16] == 5)
+}
+
+////////////////////////////////
+// Bytes
+
+padded :: (n: i64 -> i64) { return (n + 3) & ~3 }
+
+put8 :: (c: ^Connection, value: u8) { c.output.add(value) }
+
+put16 :: (c: ^Connection, value: u16) {
+    c.output.add(u8''value)
+    c.output.add(u8''(value >> 8))
+}
+
+put32 :: (c: ^Connection, value: u32) {
+    c.output.add(u8''value)
+    c.output.add(u8''(value >> 8))
+    c.output.add(u8''(value >> 16))
+    c.output.add(u8''(value >> 24))
+}
+
+put_bytes :: (c: ^Connection, bytes: [] u8) {
+    c.output.append(bytes)
+    while c.output.count % 4 != 0 { c.output.add(0) }
+}
+
+put_values :: (c: ^Connection, values: Values) {
+    for i: 0 < 32 {
+        if (values.mask >> u32'i) & 1 != 0 then c.put32(values.values[i])
+    }
+}
+
+// A request's header (its length filled in by finish), and where it starts.
+begin :: (c: ^Connection, opcode: u8, data: u8 = 0 -> at: i64) {
+    at = c.output.count
+    c.output.add(opcode)
+    c.output.add(data)
+    c.output.add(0)
+    c.output.add(0)
+}
+
+finish :: (c: ^Connection, at: i64) {
+    while c.output.count % 4 != 0 { c.output.add(0) }
+    units := (c.output.count - at) / 4
+    assert(units <= 0xFFFF, "an X11 request of «units * 4» bytes: 262,140 is the most its length says")
+    c.output[at + 2] = u8''units
+    c.output[at + 3] = u8''(units >> 8)
+    c.sequence += 1
+    if c.output.count >= 64 * 1024 {
+        if c.flush() is { case os_error: _ }
+    }
+}
+
+////////////////////////////////
+// Connecting
+
+// The MIT-MAGIC-COOKIE-1 for the display's number, from XAUTHORITY's file
+// or ~/.Xauthority: each entry is a family, an address, a display number, a
+// name and data, each but the family a big-endian length and its bytes.
+// Nothing if there's none (the server may need none, as WSLg's doesn't).
+read_cookie :: (number: string -> cookie: [] u8) {
+    cookie = ⟨⟩
+    *path := ""
+    if given := `scratch OS_Linux.environment("XAUTHORITY") {
+        path = given
+    }
+    else if absent {
+        if home := `scratch OS_Linux.environment("HOME") is absent
+            return
+
+        path = `scratch "«home»/.Xauthority"
+    }
+
+    if file := OS_Linux.read_whole_file(path) is os_error
+        return
+
+    bytes := [] u8'file
+    *at := 0
+    while at + 2 <= bytes.count {
+        *fields: [4] [] u8
+        at += 2 // the family: any (local, or wild) will do
+        *complete := true
+        for k: 0 < 4 {
+            if at + 2 > bytes.count {
+                complete = false
+                break k
+            }
+
+            n := i64'Bytes.load_u16_be(bytes, at)
+            at += 2
+            if at + n > bytes.count {
+                complete = false
+                break k
+            }
+
+            fields[k] = bytes[at:at + n]
+            at += n
+        }
+
+        if !complete then return
+
+        // An entry with no number is for any display (as mutter writes
+        // Xwayland's), as Xlib takes it.
+        if (fields[1].count == 0 or string'fields[1] == number) and string'fields[2] == "MIT-MAGIC-COOKIE-1" {
+            cookie = fields[3]
+            return
+        }
+    }
+}
+
+connect :: (display: string = "" -> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string] {
+    c = null
+    *name := display
+    if name.count == 0 {
+        `scratch {
+            if found := OS_Linux.environment("DISPLAY") is absent
+                fail: absent
+
+            name = found
+        }
+    }
+
+    *colon := -1
+    for ch, i: name { if ch == ":" then colon = i }
+    if colon < 0 then fail: absent
+
+    host := name[:colon]
+    if host.count > 0 and host != "unix"
+        fail: absent
+
+    *number := name[colon + 1:]
+    *screen := 0
+    if dot := String.first_index(number, ".") is not absent {
+        if n := String.to_i64(number[dot + 1:]) is not invalid or too_big then screen = n
+        number = number[:dot]
+    }
+
+    if number.count == 0 then fail: absent
+
+    // The local socket, the same name in the abstract namespace (which a
+    // sandbox may leave when the file's gone), then WSLg's.
+    *socket: i64 = -1
+    *error := OS_Linux.Linux_Error.ENOENT
+    for path: [] string⟦"/tmp/.X11-unix/X«number»", "@/tmp/.X11-unix/X«number»", "/mnt/wslg/.X11-unix/X«number»"⟧ {
+        if s := OS_Linux.connect_unix(path) {
+            socket = s
+            break
+        }
+        else if os_error {
+            // (none there, or one its server left behind; what else goes
+            // wrong is what's said, the first of them)
+            if error == .ENOENT and os_error != .ECONNREFUSED then error = os_error
+        }
+    }
+
+    if socket < 0 {
+        if error == .ENOENT then fail: absent
+
+        fail: os_error = error
+    }
+
+    *connection: Connection in global
+    `global {
+        connection.output.add(0)
+        connection.output.clear()
+        connection.input.add(0)
+        connection.input.clear()
+        connection.events.add(⟨⟩)
+        connection.events.clear()
+        connection.freed_ids.add(NONE)
+        connection.freed_ids.clear()
+    }
+
+    c = ^connection
+    c.socket = socket
+    if #program.mode == .DEBUG then c.on_error = exit_on_x_error
+
+    // The setup: little-endian, version 11.0, and the cookie if there is one
+    // (its file read in the scratch arena: the cookie's copied into output).
+    with scratch.rewind() {
+        cookie := `scratch read_cookie(number)
+        auth_name := if cookie.count > 0 then "MIT-MAGIC-COOKIE-1" else ""
+        c.put8(0x6C) // 'l'
+        c.put8(0)
+        c.put16(11)
+        c.put16(0)
+        c.put16(u16'auth_name.count)
+        c.put16(u16'cookie.count)
+        c.put16(0)
+        c.put_bytes([] u8'auth_name)
+        c.put_bytes(cookie)
+    }
+
+    if c.flush() is os_error {
+        OS_Linux.close(socket)
+        fail: os_error
+    }
+
+    // Its reply: 8 bytes, then as many 4-byte units more as they say.
+    *head: [8] u8
+    if c.read_exactly(head) is os_error {
+        OS_Linux.close(socket)
+        fail: os_error
+    }
+
+    extra := i64'Bytes.load_u16_le(head, 6) * 4
+    if head[0] != 1 {
+        *body: [extra] u8 in scratch
+        if c.read_exactly(body) is os_error {
+            OS_Linux.close(socket)
+            fail: os_error
+        }
+
+        OS_Linux.close(socket)
+        reason := String.copy(string'body[:i64'head[1]])
+        if head[0] == 2 then fail: refused = "the server asks for more authentication: «String.trim(string'body)»"
+
+        fail: refused = reason
+    }
+
+    // A setup that worked is only read here, in the scratch.
+    with scratch.rewind() {
+        *setup: [extra] u8 in scratch
+        if c.read_exactly(setup) is os_error {
+            OS_Linux.close(socket)
+            fail: os_error
+        }
+
+        c.read_setup(setup, screen)
+    }
+}
+
+shared_connection: ^Connection
+
+shared :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string] {
+    c = shared_connection
+    if c != null then return
+
+    if made := connect() is absent {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+    else if refused {
+        fail: refused
+    }
+
+    c = made
+
+    shared_connection = c
+}
+
+// read: exactly as many bytes as buffer holds.
+read_exactly :: (c: ^Connection, buffer: [] *u8) [os_error: OS_Linux.Linux_Error] {
+    *got := 0
+    while got < buffer.count {
+        if n := OS_Linux.read(c.socket, buffer[got:]) is os_error
+            fail: os_error
+
+        if n == 0 then fail: os_error = .EPIPE
+
+        got += n
+    }
+}
+
+// The setup reply's body, after its first 8 bytes: the IDs' base and mask,
+// the vendor, the pixmap formats, then each screen (with its depths and
+// their visuals).
+read_setup :: (c: ^Connection, body: [] u8, screen: i64) {
+    c.id_base = Bytes.load_u32_le(body, 4)
+    c.id_mask = Bytes.load_u32_le(body, 8)
+    c.id_shift = u32'bit_index(c.id_mask & (~c.id_mask + 1))
+    vendor_length := i64'Bytes.load_u16_le(body, 16)
+    c.maximum_request = i64'Bytes.load_u16_le(body, 18) * 4
+    screen_count := i64'body[20]
+    format_count := i64'body[21]
+    c.min_keycode = body[26]
+    c.max_keycode = body[27]
+    *at := 32 + padded(vendor_length)
+    formats := at
+    at += format_count * 8
+    chosen := if screen >= screen_count then 0 else screen
+    for s: 0 < screen_count {
+        depth_count := i64'body[at + 39]
+        if s == chosen {
+            c.root = Bytes.load_u32_le(body, at)
+            c.white_pixel = Bytes.load_u32_le(body, at + 8)
+            c.black_pixel = Bytes.load_u32_le(body, at + 12)
+            c.screen_size = ⟨i32'Bytes.load_u16_le(body, at + 20), i32'Bytes.load_u16_le(body, at + 22)⟩
+            c.screen_size_mm = ⟨i32'Bytes.load_u16_le(body, at + 24), i32'Bytes.load_u16_le(body, at + 26)⟩
+            c.root_visual = Bytes.load_u32_le(body, at + 32)
+            c.root_depth = body[at + 38]
+        }
+
+        at += 40
+        for 1 <= depth_count {
+            visual_count := i64'Bytes.load_u16_le(body, at + 2)
+            at += 8 + visual_count * 24
+        }
+    }
+
+    c.bits_per_pixel = 32
+    for f: 0 < format_count {
+        if body[formats + f * 8] == c.root_depth then c.bits_per_pixel = body[formats + f * 8 + 1]
+    }
+}
+
+disconnect :: (c: ^Connection) {
+    if c.flush() is { case os_error: _ }
+    OS_Linux.close(c.socket)
+    c.socket = -1
+}
+
+// (Those freed are given again only once each has been given, so that what the
+// server still has to say of one isn't taken for its next owner's.)
+new_id :: (c: ^Connection -> Resource) {
+    if c.next_id > (c.id_mask >> c.id_shift) and c.freed_ids.count > 0
+        return c.freed_ids.pop()
+
+    id := c.id_base | ((c.next_id << c.id_shift) & c.id_mask)
+    c.next_id += 1
+
+    return id
+}
+
+#include "../OS_Linux/stream.rain"
+
+////////////////////////////////
+// Reading
+
+// How long the next thing read is (an event, an error, or a reply, with its
+// length), if all of it's there: else 0.
+whole_size :: (c: ^Connection -> i64) {
+    available := c.input.count - c.input_start
+    if available < 32 then return 0
+
+    // A reply, or a GenericEvent (an extension's, Present's say), says how
+    // much follows its first 32 bytes.
+    kind := c.input[c.input_start] & 0x7F
+    size := if kind == 1 or kind == GENERIC_EVENT then 32 + i64'Bytes.load_u32_le(c.input, c.input_start + 4) * 4 else 32
+
+    return if available < size then 0 else size
+}
+
+// The next whole thing read, if one's there: its bytes, a view of input until
+// the next fill.
+take :: (c: ^Connection -> bytes: [] u8) [none] {
+    bytes = ⟨⟩
+    size := whole_size(c)
+    if size == 0 then fail: none
+
+    bytes = c.input[c.input_start:c.input_start + size]
+    c.input_start += size
+}
+
+// An error, for a request with no reply: counted, kept, and given to the
+// connection's handler.
+note_error :: (c: ^Connection, bytes: [] u8) {
+    c.error_count += 1
+    c.last_error = error_from(bytes)
+    if c.on_error != null then c.on_error(c, c.last_error)
+}
+
+exit_on_x_error :: (c: ^Connection, error: X_Error) {
+    write_x_error(error)
+    say("\n")
+    OS_Linux.exit(4)
+}
+
+report_x_error_always :: (c: ^Connection, error: X_Error) {
+    write_x_error(error)
+    say("\n")
+}
+
+report_x_error_once :: (c: ^Connection, error: X_Error) {
+    key := (u32'error.major << 24) | (u32'error.code << 16) | u32'error.minor
+    for k: c.said[:c.said_count] { if k == key then return }
+    if c.said_count == c.said.count then return
+
+    c.said[c.said_count] = key
+    c.said_count += 1
+    write_x_error(error)
+    say("\n")
+}
+
+write_x_error :: (error: X_Error) {
+    kind := if error.code >= 1 and error.code <= BAD_IMPLEMENTATION then ERROR_NAMES[error.code] else "error «error.code»"
+    say("X11 error: «kind» for ")
+    if error.major < 128 and REQUEST_NAMES[error.major].count > 0 {
+        say("«REQUEST_NAMES[error.major]» (request «error.major», ")
+    }
+    else if error.major < 128 {
+        say("request «error.major» (")
+    }
+    else {
+        say("extension request «error.major».«error.minor» (")
+    }
+
+    say("number «error.sequence» on this connection)")
+    if has_value(error.code) then say(", value 0x«error.bad_value, ⟨base: 16, width: 8, pad: "0"⟩»")
+}
+
+// Whether an error code's bad value means something: a resource or atom,
+// or Value's value.
+has_value :: (error_code: u8 -> bool) {
+    e := error_code
+    return e == BAD_VALUE or e == BAD_WINDOW or e == BAD_PIXMAP or e == BAD_ATOM or e == BAD_CURSOR or e == BAD_FONT or e == BAD_DRAWABLE or e == BAD_COLORMAP or e == BAD_GCONTEXT or e == BAD_ID_CHOICE
+}
+
+say :: (text: string) {
+    if OS_Linux.write_all(2, [] u8'text) is { case os_error: _ }
+}
+
+// The error codes' names.
+ERROR_NAMES :: [18] string⟦"", "BAD_REQUEST", "BAD_VALUE", "BAD_WINDOW", "BAD_PIXMAP", "BAD_ATOM", "BAD_CURSOR", "BAD_FONT", "BAD_MATCH", "BAD_DRAWABLE", "BAD_ACCESS", "BAD_ALLOC", "BAD_COLORMAP", "BAD_GCONTEXT", "BAD_ID_CHOICE", "BAD_NAME", "BAD_LENGTH", "BAD_IMPLEMENTATION"⟧
+
+// The core protocol's requests, by major opcode (as the protocol names them).
+REQUEST_NAMES :: [128] string⟦"", "CreateWindow", "ChangeWindowAttributes", "GetWindowAttributes", "DestroyWindow", "DestroySubwindows", "ChangeSaveSet", "ReparentWindow", "MapWindow", "MapSubwindows", "UnmapWindow", "UnmapSubwindows", "ConfigureWindow", "CirculateWindow", "GetGeometry", "QueryTree", "InternAtom", "GetAtomName", "ChangeProperty", "DeleteProperty", "GetProperty", "ListProperties", "SetSelectionOwner", "GetSelectionOwner", "ConvertSelection", "SendEvent", "GrabPointer", "UngrabPointer", "GrabButton", "UngrabButton", "ChangeActivePointerGrab", "GrabKeyboard", "UngrabKeyboard", "GrabKey", "UngrabKey", "AllowEvents", "GrabServer", "UngrabServer", "QueryPointer", "GetMotionEvents", "TranslateCoordinates", "WarpPointer", "SetInputFocus", "GetInputFocus", "QueryKeymap", "OpenFont", "CloseFont", "QueryFont", "QueryTextExtents", "ListFonts", "ListFontsWithInfo", "SetFontPath", "GetFontPath", "CreatePixmap", "FreePixmap", "CreateGC", "ChangeGC", "CopyGC", "SetDashes", "SetClipRectangles", "FreeGC", "ClearArea", "CopyArea", "CopyPlane", "PolyPoint", "PolyLine", "PolySegment", "PolyRectangle", "PolyArc", "FillPoly", "PolyFillRectangle", "PolyFillArc", "PutImage", "GetImage", "PolyText8", "PolyText16", "ImageText8", "ImageText16", "CreateColormap", "FreeColormap", "CopyColormapAndFree", "InstallColormap", "UninstallColormap", "ListInstalledColormaps", "AllocColor", "AllocNamedColor", "AllocColorCells", "AllocColorPlanes", "FreeColors", "StoreColors", "StoreNamedColor", "QueryColors", "LookupColor", "CreateCursor", "CreateGlyphCursor", "FreeCursor", "RecolorCursor", "QueryBestSize", "QueryExtension", "ListExtensions", "ChangeKeyboardMapping", "GetKeyboardMapping", "ChangeKeyboardControl", "GetKeyboardControl", "Bell", "ChangePointerControl", "GetPointerControl", "SetScreenSaver", "GetScreenSaver", "ChangeHosts", "ListHosts", "SetAccessControl", "SetCloseDownMode", "KillClient", "RotateProperties", "ForceScreenSaver", "SetPointerMapping", "GetPointerMapping", "SetModifierMapping", "GetModifierMapping", "", "", "", "", "", "", "", "NoOperation"⟧
+
+names_are_the_protocols :: () #test {
+    assert(REQUEST_NAMES[1] == "CreateWindow" and REQUEST_NAMES[18] == "ChangeProperty" and REQUEST_NAMES[72] == "PutImage")
+    assert(REQUEST_NAMES[101] == "GetKeyboardMapping" and REQUEST_NAMES[119] == "GetModifierMapping" and REQUEST_NAMES[127] == "NoOperation")
+    assert(ERROR_NAMES[BAD_LENGTH] == "BAD_LENGTH" and ERROR_NAMES[BAD_IMPLEMENTATION] == "BAD_IMPLEMENTATION")
+}
+
+error_from :: (bytes: [] u8 -> X_Error) {
+    return ⟨code: bytes[1], sequence: Bytes.load_u16_le(bytes, 2), bad_value: Bytes.load_u32_le(bytes, 4), minor: Bytes.load_u16_le(bytes, 8), major: bytes[10]⟩
+}
+
+keep_event :: (c: ^Connection, bytes: [] u8) {
+    if c.note_present(bytes) then return
+
+    *event: Event
+    for i: 0 < 32 { event.bytes[i] = bytes[i] }
+    if c.event_start == c.events.count {
+        c.events.clear()
+        c.event_start = 0
+    }
+
+    c.events.add(event)
+}
+
+// Waits for the reply to the request numbered sequence: its bytes, in the
+// current arena. Events that come first are kept; so are errors for other
+// requests.
+reply :: (c: ^Connection, sequence: u64 -> bytes: [] u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    bytes = ⟨⟩
+    if c.flush() is os_error
+        fail: os_error
+
+    wanted := u16''sequence
+    loop {
+        if got := c.take() {
+            kind := got[0]
+            if kind is {
+                case 1:
+                    if Bytes.load_u16_le(got, 2) == wanted {
+                        *kept: [got.count] u8 in #arena
+                        for i: 0 < got.count { kept[i] = got[i] }
+                        bytes = kept
+
+                        return
+                    }
+                case 0:
+                    if Bytes.load_u16_le(got, 2) == wanted
+                        fail: x_error = error_from(got)
+
+                    c.note_error(got)
+                case:
+                    c.keep_event(got)
+            }
+        }
+        else if none {
+            if c.fill(-1) is none or os_error {
+                if os_error then fail: os_error
+            }
+        }
+    }
+}
+
+sync :: (c: ^Connection) [os_error: OS_Linux.Linux_Error] {
+    if _ := c.get_input_focus() is {
+        case os_error: fail: os_error
+        case x_error: _
+    }
+}
+
+next_event :: (c: ^Connection, wait: bool = false -> event: Event) [none, os_error: OS_Linux.Linux_Error] {
+    event = ⟨⟩
+    if c.flush() is os_error
+        fail: os_error
+
+    loop {
+        if c.event_start < c.events.count {
+            event = c.events[c.event_start]
+            c.event_start += 1
+
+            return
+        }
+
+        if got := c.take() {
+            if got[0] == 0 {
+                c.note_error(got)
+            }
+            else if got[0] != 1 and !c.note_present(got) {
+                for i: 0 < 32 { event.bytes[i] = got[i] }
+                return
+            }
+        }
+        else if none {
+            if c.fill(if wait then -1 else 0) is {
+                case none: fail: none
+                case os_error: fail: os_error
+            }
+        }
+    }
+}
+
+has_event :: (c: ^Connection -> bool) {
+    if c.event_start < c.events.count then return true
+
+    if whole_size(c) > 0
+        return true
+
+    if c.flush() is os_error
+        return false
+
+    if ready := OS_Linux.wait_readable(c.socket, 0) { return ready }
+    else if os_error { return false }
+}
+
+////////////////////////////////
+// Requests
+
+create_window :: (c: ^Connection, window: Resource, parent: Resource, position: Wide.i32x2, size: Wide.i32x2, values: Values, border: u16 = 0, depth: u8 = 0, visual: u32 = 0) {
+    at := c.begin(1, depth)
+    c.put32(window)
+    c.put32(parent)
+    c.put16(u16''position[0])
+    c.put16(u16''position[1])
+    c.put16(u16'size[0])
+    c.put16(u16'size[1])
+    c.put16(border)
+    c.put16(1) // InputOutput
+    c.put32(visual)
+    c.put32(values.mask)
+    c.put_values(values)
+    c.finish(at)
+}
+
+change_window_attributes :: (c: ^Connection, window: Resource, values: Values) {
+    at := c.begin(2)
+    c.put32(window)
+    c.put32(values.mask)
+    c.put_values(values)
+    c.finish(at)
+}
+
+one_resource :: (c: ^Connection, opcode: u8, resource: Resource) {
+    at := c.begin(opcode)
+    c.put32(resource)
+    c.finish(at)
+}
+
+destroy_window :: (c: ^Connection, window: Resource) { c.one_resource(4, window) }
+map_window :: (c: ^Connection, window: Resource) { c.one_resource(8, window) }
+unmap_window :: (c: ^Connection, window: Resource) { c.one_resource(10, window) }
+close_font :: (c: ^Connection, font: Resource) { c.one_resource(46, font) }
+
+// A request that frees a resource of the connection's, whose ID new_id may give
+// again.
+free_one :: (c: ^Connection, opcode: u8, resource: Resource) {
+    c.one_resource(opcode, resource)
+    if resource != NONE then `global c.freed_ids.add(resource)
+}
+
+free_pixmap :: (c: ^Connection, pixmap: Resource) { c.free_one(54, pixmap) }
+free_colormap :: (c: ^Connection, colormap: Resource) { c.free_one(79, colormap) }
+free_gc :: (c: ^Connection, gc: Resource) { c.free_one(60, gc) }
+free_cursor :: (c: ^Connection, cursor: Resource) { c.free_one(95, cursor) }
+ungrab_pointer :: (c: ^Connection, time: u32 = CURRENT_TIME) { c.one_resource(27, time) }
+
+grab_keyboard :: (c: ^Connection, window: Resource, time: u32 = CURRENT_TIME -> status: u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    status = ALREADY_GRABBED
+    at := c.begin(31, 0) // owner_events false
+    c.put32(window)
+    c.put32(time)
+    c.put8(1) // the pointer: asynchronous
+    c.put8(1) // the keyboard: asynchronous
+    c.put16(0)
+    c.finish(at)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        status = bytes[1]
+    }
+}
+
+ungrab_keyboard :: (c: ^Connection, time: u32 = CURRENT_TIME) { c.one_resource(32, time) }
+
+get_image :: (c: ^Connection, drawable: Resource, at: Wide.i32x2, size: Wide.i32x2 -> pixels: [] u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    pixels = ⟨⟩
+    start := c.begin(73, 2) // GetImage, ZPixmap
+    c.put32(drawable)
+    c.put16(u16''at[0])
+    c.put16(u16''at[1])
+    c.put16(u16'size[0])
+    c.put16(u16'size[1])
+    c.put32(0xFFFF_FFFF) // every plane
+    c.finish(start)
+
+    // The reply's read in an arena of its own; the pixels are copied from it.
+    *temp := arena()
+    *bytes: [] u8
+    if answer := `temp c.reply(c.sequence) is os_error {
+        fail: os_error
+    }
+    else if x_error {
+        fail: x_error
+    }
+
+    bytes = answer
+
+    n := bytes.count - 32
+    *got: [n] u8 in #arena
+    for i: 0 < n { got[i] = bytes[32 + i] }
+    pixels = got
+}
+
+present_query_version :: (c: ^Connection, opcode: u8, major: u32 = 1, minor: u32 = 2 -> server_major: u32, server_minor: u32) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    server_major = 0
+    server_minor = 0
+    at := c.begin(opcode, 0) // PresentQueryVersion
+    c.put32(major)
+    c.put32(minor)
+    c.finish(at)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        server_major = Bytes.load_u32_le(bytes, 8)
+        server_minor = Bytes.load_u32_le(bytes, 12)
+    }
+}
+
+present_select_input :: (c: ^Connection, opcode: u8, event_id: Resource, window: Resource, mask: u32) {
+    at := c.begin(opcode, 3) // PresentSelectInput
+    c.put32(event_id)
+    c.put32(window)
+    c.put32(mask)
+    c.finish(at)
+}
+
+present_notify_msc :: (c: ^Connection, opcode: u8, window: Resource, serial: u32, target_msc: u64 = 0, divisor: u64 = 0, remainder: u64 = 0) {
+    c.present_opcode = opcode
+    at := c.begin(opcode, 2) // PresentNotifyMSC
+    c.put32(window)
+    c.put32(serial)
+    c.put32(0)
+    c.put32(u32''target_msc)
+    c.put32(u32''(target_msc >> 32))
+    c.put32(u32''divisor)
+    c.put32(u32''(divisor >> 32))
+    c.put32(u32''remainder)
+    c.put32(u32''(remainder >> 32))
+    c.finish(at)
+}
+
+present_pixmap :: (c: ^Connection, opcode: u8, window: Resource, pixmap: Resource, serial: u32, at: Wide.i32x2 = ⟨0, 0⟩, target_msc: u64 = 0, divisor: u64 = 0, remainder: u64 = 0, options: u32 = 0) {
+    c.present_opcode = opcode
+    c.present_sent = serial
+    at_start := c.begin(opcode, 1) // PresentPixmap
+    c.put32(window)
+    c.put32(pixmap)
+    c.put32(serial)
+    c.put32(NONE) // valid: all of it
+    c.put32(NONE) // update: all of it
+    c.put16(u16''at[0])
+    c.put16(u16''at[1])
+    c.put32(NONE) // the window's CRTC
+    c.put32(NONE) // no fences
+    c.put32(NONE)
+    c.put32(options)
+    c.put32(0)
+    c.put32(u32''target_msc)
+    c.put32(u32''(target_msc >> 32))
+    c.put32(u32''divisor)
+    c.put32(u32''(divisor >> 32))
+    c.put32(u32''remainder)
+    c.put32(u32''(remainder >> 32))
+    c.finish(at_start)
+}
+
+// One of Present's events for a present_pixmap (a CompleteNotify of kind
+// PIXMAP, or an IdleNotify), noted on the connection: whether it was one.
+note_present :: (c: ^Connection, bytes: [] u8 -> bool) {
+    if c.present_opcode == 0 or bytes.count < 32 or bytes[0] & 0x7F != GENERIC_EVENT or bytes[1] != c.present_opcode
+        return false
+
+    evtype := Bytes.load_u16_le(bytes, 8)
+    if evtype == 1 and bytes[10] == 0 { // CompleteNotify, of a PresentPixmap
+        c.present_completed = Bytes.load_u32_le(bytes, 20)
+        c.present_ust = u64'Bytes.load_u32_le(bytes, 24) | (u64'Bytes.load_u32_le(bytes, 28) << 32)
+
+        return true
+    }
+
+    if evtype == 1 and bytes[10] == 1 { // ... of a PresentNotifyMSC, an event of the program's too
+        c.frame_serial = Bytes.load_u32_le(bytes, 20)
+        c.frame_ust = Bytes.load_u64_le(bytes, 24)
+        c.frame_msc = Bytes.load_u64_le_or_zero(bytes, 32)
+
+        return false
+    }
+
+    if evtype == 2 { // IdleNotify: the pixmap at 24
+        if c.idle_count == c.idle_pixmaps.count {
+            for i: 1 < c.idle_count { c.idle_pixmaps[i - 1] = c.idle_pixmaps[i] }
+            c.idle_count -= 1
+        }
+
+        c.idle_pixmaps[c.idle_count] = Bytes.load_u32_le(bytes, 24)
+        c.idle_count += 1
+
+        return true
+    }
+
+    return false
+}
+
+// What's come, read once something has (up to milliseconds): each message
+// handled (an error noted, Present's events noted, other events kept).
+// timed_out if nothing came.
+read_for :: (c: ^Connection, milliseconds: i64) [timed_out, os_error: OS_Linux.Linux_Error] {
+    if c.flush() is os_error
+        fail: os_error
+
+    if whole_size(c) == 0 {
+        if c.fill(if milliseconds > 0 then milliseconds else 0) is {
+            case none: fail: timed_out
+            case os_error: fail: os_error
+        }
+    }
+
+    loop {
+        if got := c.take() is none
+            break
+
+        if got[0] == 0 {
+            c.note_error(got)
+        }
+        else if got[0] != 1 {
+            c.keep_event(got)
+        }
+    }
+}
+
+// `read_for`, till a time of `OS_Linux.clock_milliseconds`: timed_out once
+// it's come.
+read_until :: (c: ^Connection, deadline: i64) [timed_out, os_error: OS_Linux.Linux_Error] {
+    left := deadline - OS_Linux.clock_milliseconds()
+    if left <= 0 then fail: timed_out
+
+    if c.read_for(left) is {
+        case timed_out: fail: timed_out
+        case os_error: fail: os_error
+    }
+}
+
+wait_for_presented :: (c: ^Connection, milliseconds: i64 -> bool) [os_error: OS_Linux.Linux_Error] {
+    if c.present_opcode == 0 or c.present_completed == c.present_sent
+        return false
+
+    deadline := OS_Linux.clock_milliseconds() + milliseconds
+    loop {
+        if c.present_completed == c.present_sent then return true
+
+        if c.read_until(deadline) is {
+            case timed_out: return false
+            case os_error: fail: os_error
+        }
+    }
+}
+
+forget_presents :: (c: ^Connection) {
+    c.present_completed = c.present_sent
+    c.idle_count = 0
+}
+
+take_idle :: (c: ^Connection, pixmap: Resource -> bool) {
+    for i: 0 < c.idle_count {
+        if c.idle_pixmaps[i] == pixmap {
+            for j: i + 1 < c.idle_count { c.idle_pixmaps[j - 1] = c.idle_pixmaps[j] }
+            c.idle_count -= 1
+
+            return true
+        }
+    }
+
+    return false
+}
+
+wait_for_idle :: (c: ^Connection, pixmaps: [] Resource, milliseconds: i64 -> pixmap: Resource) [timed_out, os_error: OS_Linux.Linux_Error] {
+    pixmap = NONE
+    deadline := OS_Linux.clock_milliseconds() + milliseconds
+    loop {
+        for p: pixmaps {
+            if c.take_idle(p) {
+                pixmap = p
+                return
+            }
+        }
+
+        if c.read_until(deadline) is {
+            case timed_out: fail: timed_out
+            case os_error: fail: os_error
+        }
+    }
+}
+
+// The most of a property's bytes a ChangeProperty is given.
+PROPERTY_MOST :: 256 * 1024 - 64
+
+// A connection that reads a pipe, and the pipe's other end.
+piped_connection :: (-> c: ^Connection, feed: i64) {
+    *connection: Connection in #arena
+    connection.socket = -1
+    feed = -1
+    if read_end, write_end := OS_Linux.pipe() is not os_error {
+        connection.socket = read_end
+        feed = write_end
+    }
+
+    c = ^connection
+}
+
+// A CompleteNotify of 40 bytes: of a pixmap's present (kind 0) or a frame's
+// count (1), whose count is 9.
+complete_event :: (kind: u8, serial: u8 -> [40] u8) {
+    *e: [40] u8
+    e[0] = GENERIC_EVENT
+    e[1] = 140
+    e[4] = 2 // 8 bytes past the first 32
+    e[8] = 1
+    e[10] = kind
+    e[20] = serial
+    e[32] = 9
+
+    return e
+}
+
+// A message partly read waits for the rest of it, rather than for its time to
+// run out.
+waits_read_the_rest_of_a_message :: () #test {
+    `scratch {
+        c, feed := piped_connection()
+        c.present_opcode = 140
+        c.present_sent = 5
+        event := complete_event(0, 5)
+        c.input.append(event[:36])
+        assert(whole_size(c) == 0)
+        if _ := OS_Linux.write(feed, event[36:]) is os_error then assert(false)
+        if shown := c.wait_for_presented(1000) { assert(shown) } else if os_error { assert(false) }
+    }
+}
+
+// A frame's event another wait read is found where it was kept, once.
+frames_read_already_are_found :: () #test {
+    `scratch {
+        c, _ := piped_connection()
+        c.present_opcode = 140
+        *other: [32] u8
+        other[0] = 12 // an Expose
+        c.keep_event(other)
+        c.keep_event(complete_event(1, 6))
+        c.keep_event(other)
+        if ust, msc := c.wait_for_present_complete(140, 6, 50) { assert(ust == 0 and msc == 9) } else if timed_out or os_error { assert(false) }
+        assert(c.events.count == 2)
+        if _, _ := c.wait_for_present_complete(140, 6, 1) is { case timed_out: _; case os_error: assert(false) } else { assert(false) }
+    }
+}
+
+// Requests to a server that's gone aren't kept.
+a_server_gone_is_asked_nothing :: () #test {
+    `scratch {
+        c, _ := piped_connection()
+        c.is_broken = true
+        c.broken = .EPIPE
+        for 1 <= 100_000 { c.map_window(1) }
+        assert(c.output.count <= 64 * 1024, "«c.output.count» bytes kept")
+    }
+}
+
+// A property of more than a request holds is all there, in the order it was
+// given, and before or after what was (where there's a server to ask).
+long_properties_are_whole :: () #test {
+    if c := connect() is absent or os_error or refused
+        return
+
+    window := c.new_id()
+    c.create_window(window, c.root, ⟨0, 0⟩, ⟨1, 1⟩, ⟨⟩)
+    `scratch {
+        *data: [300_000] u8 in #arena
+        for *b, i: data { b = u8''(i / 1000) }
+        c.change_property(window, ATOM_WM_NAME, ATOM_STRING, 8, data)
+        c.change_property(window, ATOM_WM_NAME, ATOM_STRING, 8, data, PROP_MODE_APPEND)
+        c.change_property(window, ATOM_WM_NAME, ATOM_STRING, 8, data, PROP_MODE_PREPEND)
+        if _, _, value := c.get_property(window, ATOM_WM_NAME) is os_error or x_error {
+            assert(false)
+        }
+        else {
+            assert(value.count == 900_000, "«value.count» bytes")
+            for b, i: value { assert(b == data[i % 300_000], "byte «i»") }
+        }
+    }
+
+    c.disconnect()
+}
+
+// A display nobody serves is absent.
+no_server_is_absent :: () #test {
+    if c := connect(":4093") is {
+        case absent: _
+        case os_error: assert(false, "«os_error»")
+        case refused: assert(false, refused)
+    }
+    else {
+        c.disconnect()
+        assert(false)
+    }
+}
+
+// IDs are given again only once every one has been, and then freed ones.
+freed_ids_are_given_last :: () #test {
+    `scratch {
+        c, _ := piped_connection()
+        c.id_base = 0x40_0000
+        c.id_mask = 0x1F_FFFF
+        first := c.new_id()
+        c.free_pixmap(first)
+        assert(c.new_id() != first)
+        c.next_id = 0x20_0000
+        assert(c.new_id() == first)
+    }
+}
+
+present_notes_its_events :: () #test {
+    *c: Connection
+    c.present_opcode = 140
+    *complete: [40] u8
+    complete[0] = GENERIC_EVENT
+    complete[1] = 140
+    complete[8] = 1 // CompleteNotify
+    complete[10] = 0 // of a pixmap
+    complete[20] = 5
+    complete[24] = 0x10
+    assert(note_present(^c, complete) and c.present_completed == 5 and c.present_ust == 0x10)
+    complete[10] = 1 // a NotifyMSC's: not noted
+    assert(!note_present(^c, complete))
+    *idle: [32] u8
+    idle[0] = GENERIC_EVENT
+    idle[1] = 140
+    idle[8] = 2 // IdleNotify
+    idle[24] = 0x42
+    assert(note_present(^c, idle))
+    assert(take_idle(^c, 0x42) and !take_idle(^c, 0x42) and !take_idle(^c, 0x43))
+    *other: [32] u8
+    other[0] = 12 // an Expose
+    assert(!note_present(^c, other))
+}
+
+shm_query_version :: (c: ^Connection, opcode: u8 -> major: u16, minor: u16, shared_pixmaps: bool) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    major = 0
+    minor = 0
+    shared_pixmaps = false
+    at := c.begin(opcode, 0) // ShmQueryVersion
+    c.finish(at)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        shared_pixmaps = bytes[1] != 0
+        major = Bytes.load_u16_le(bytes, 8)
+        minor = Bytes.load_u16_le(bytes, 10)
+    }
+}
+
+shm_attach_fd :: (c: ^Connection, opcode: u8, segment: Resource, descriptor: i64, read_only: bool = false) [os_error: OS_Linux.Linux_Error] {
+    // Its own message, with the descriptor: what's waiting goes first.
+    if c.flush() is os_error
+        fail: os_error
+
+    at := c.begin(opcode, 6) // ShmAttachFd
+    c.put32(segment)
+    only: u8 = if read_only then 1 else 0
+    c.put8(only)
+    c.put8(0)
+    c.put16(0)
+    c.finish(at)
+    if OS_Linux.send_with_descriptor(c.socket, c.output, descriptor) is os_error {
+        c.is_broken = true
+        c.broken = os_error
+        fail: os_error
+    }
+
+    c.output.clear()
+}
+
+shm_detach :: (c: ^Connection, opcode: u8, segment: Resource) {
+    at := c.begin(opcode, 2) // ShmDetach
+    c.put32(segment)
+    c.finish(at)
+}
+
+shm_put_image :: (c: ^Connection, opcode: u8, drawable: Resource, gc: Resource, total_size: Wide.i32x2, source_at: Wide.i32x2, size: Wide.i32x2, at: Wide.i32x2, segment: Resource, offset: u32 = 0) {
+    start := c.begin(opcode, 3) // ShmPutImage
+    c.put32(drawable)
+    c.put32(gc)
+    c.put16(u16'total_size[0])
+    c.put16(u16'total_size[1])
+    c.put16(u16'source_at[0])
+    c.put16(u16'source_at[1])
+    c.put16(u16'size[0])
+    c.put16(u16'size[1])
+    c.put16(u16''at[0])
+    c.put16(u16''at[1])
+    c.put8(c.root_depth)
+    c.put8(2) // ZPixmap
+    c.put8(0) // no ShmCompletion
+    c.put8(0)
+    c.put32(segment)
+    c.put32(offset)
+    c.finish(start)
+}
+
+// A PresentCompleteNotify: a GenericEvent of Present's (its opcode at 1),
+// evtype 1 at 8, the serial at 20, the UST at 24, the MSC at 32.
+is_present_complete :: (bytes: [] u8, opcode: u8, serial: u32 -> bool) {
+    return bytes.count >= 32 and bytes[0] & 0x7F == GENERIC_EVENT and bytes[1] == opcode and Bytes.load_u16_le(bytes, 8) == 1 and Bytes.load_u32_le(bytes, 20) == serial
+}
+
+wait_for_present_complete :: (c: ^Connection, opcode: u8, serial: u32, milliseconds: i64 -> ust: u64, msc: u64) [timed_out, os_error: OS_Linux.Linux_Error] {
+    ust = 0
+    msc = 0
+    c.present_opcode = opcode
+    deadline := OS_Linux.clock_milliseconds() + milliseconds
+    loop {
+        // (one read already, by another wait, is among the events kept)
+        for e, i: c.events {
+            if i < c.event_start or !is_present_complete(e.bytes, opcode, serial)
+                continue e
+
+            ust = Bytes.load_u64_le(e.bytes, 24)
+            if c.frame_serial == serial then msc = c.frame_msc
+            remove e
+
+            return
+        }
+
+        if c.read_until(deadline) is {
+            case timed_out: fail: timed_out
+            case os_error: fail: os_error
+        }
+    }
+}
+
+present_events_are_known :: () #test {
+    *event: [40] u8
+    event[0] = GENERIC_EVENT
+    event[1] = 140 // Present's opcode, say
+    event[4] = 2 // 8 bytes after the first 32
+    event[8] = 1 // PresentCompleteNotify
+    event[20] = 7 // serial 7
+    assert(is_present_complete(event, 140, 7))
+    assert(!is_present_complete(event, 141, 7) and !is_present_complete(event, 140, 8))
+    event[0] = GENERIC_EVENT | 0x80 // sent by a client: still one
+    assert(is_present_complete(event, 140, 7))
+}
+
+screensaver_idle :: (c: ^Connection, opcode: u8 -> milliseconds: u32) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    milliseconds = 0
+    at := c.begin(opcode, 1) // ScreenSaverQueryInfo
+    c.put32(c.root)
+    c.finish(at)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        milliseconds = Bytes.load_u32_le(bytes, 16) // ms_since_user_input
+    }
+}
+
+xtest_fake_input :: (c: ^Connection, opcode: u8, type: u8, detail: u8) {
+    at := c.begin(opcode, 2) // FakeInput
+    c.put8(type)
+    c.put8(detail)
+    c.put16(0)
+    c.put32(CURRENT_TIME)
+    c.put32(NONE) // root: unused for keys and buttons
+    c.put32(0)
+    c.put32(0)
+    c.put16(0) // root x and y: the same
+    c.put16(0)
+    c.put32(0)
+    c.put16(0)
+    c.put8(0)
+    c.put8(0) // the core devices
+    c.finish(at)
+}
+
+configure_window :: (c: ^Connection, window: Resource, values: Values) {
+    at := c.begin(12)
+    c.put32(window)
+    c.put16(u16''values.mask)
+    c.put16(0)
+    c.put_values(values)
+    c.finish(at)
+}
+
+intern_atoms :: (c: ^Connection, names: [] string, only_if_exists: bool = false -> atoms: [] Atom) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    *got: [names.count] Atom in #arena
+    atoms = got
+    first := c.sequence + 1
+    if_exists: u8 = if only_if_exists then 1 else 0
+    for name: names {
+        at := c.begin(16, if_exists)
+        c.put16(u16'name.count)
+        c.put16(0)
+        c.put_bytes([] u8'name)
+        c.finish(at)
+    }
+
+    for i: 0 < names.count {
+        // (each reply only read here, in the scratch arena)
+        with scratch.rewind()
+
+        if bytes := `scratch c.reply(first + u64'i) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        got[i] = Bytes.load_u32_le(bytes, 8)
+    }
+}
+
+change_property :: (c: ^Connection, window: Resource, property: Atom, type: Atom, format: u8, data: [] u8, mode: u8 = PROP_MODE_REPLACE) {
+    // (more than a request holds is its start, then the rest of it appended;
+    // or, before what's there, its end first)
+    if data.count > PROPERTY_MOST {
+        if mode == PROP_MODE_PREPEND {
+            cut := data.count - PROPERTY_MOST
+            c.change_property(window, property, type, format, data[cut:], mode)
+            c.change_property(window, property, type, format, data[:cut], mode)
+        }
+        else {
+            c.change_property(window, property, type, format, data[:PROPERTY_MOST], mode)
+            c.change_property(window, property, type, format, data[PROPERTY_MOST:], PROP_MODE_APPEND)
+        }
+
+        return
+    }
+
+    at := c.begin(18, mode)
+    c.put32(window)
+    c.put32(property)
+    c.put32(type)
+    c.put8(format)
+    c.put8(0)
+    c.put16(0)
+    c.put32(u32'(data.count / i64'(format / 8)))
+    c.put_bytes(data)
+    c.finish(at)
+}
+
+change_property_32 :: (c: ^Connection, window: Resource, property: Atom, type: Atom, items: [] u32, mode: u8 = PROP_MODE_REPLACE) {
+    c.change_property(window, property, type, 32, [] u8''items, mode)
+}
+
+delete_property :: (c: ^Connection, window: Resource, property: Atom) {
+    at := c.begin(19)
+    c.put32(window)
+    c.put32(property)
+    c.finish(at)
+}
+
+get_property :: (c: ^Connection, window: Resource, property: Atom, type: Atom = ANY_PROPERTY_TYPE, length: u32 = 0x10_0000 -> value_type: Atom, format: u8, value: [] u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    value_type = NONE
+    format = 0
+    value = ⟨⟩
+    at := c.begin(20, 0)
+    c.put32(window)
+    c.put32(property)
+    c.put32(type)
+    c.put32(0)
+    c.put32(length)
+    c.finish(at)
+    if bytes := c.reply(c.sequence) is os_error {
+        fail: os_error
+    }
+    else if x_error {
+        fail: x_error
+    }
+
+    format = bytes[1]
+    value_type = Bytes.load_u32_le(bytes, 8)
+    items := i64'Bytes.load_u32_le(bytes, 16)
+    *size := items
+    if format == 16 then size = items * 2
+    if format == 32 then size = items * 4
+    if 32 + size > bytes.count then size = bytes.count - 32
+    value = bytes[32:32 + size]
+}
+
+send_event :: (c: ^Connection, destination: Resource, event_mask: u32, event: Event, propagate: bool = false) {
+    flag: u8 = if propagate then 1 else 0
+    at := c.begin(25, flag)
+    c.put32(destination)
+    c.put32(event_mask)
+    c.output.append(event.bytes)
+    c.finish(at)
+}
+
+send_client_message :: (c: ^Connection, destination: Resource, window: Resource, type: Atom, data: [5] u32, event_mask: u32 = SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK) {
+    event := Event⟨client_message: ⟨code: CLIENT_MESSAGE, format: 32, window: window, type: type, data: data⟩⟩
+    c.send_event(destination, event_mask, event)
+}
+
+query_pointer :: (c: ^Connection, window: Resource -> root_position: Wide.i32x2, position: Wide.i32x2, state: u16) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    root_position = ⟨0, 0⟩
+    position = ⟨0, 0⟩
+    state = 0
+    c.one_resource(38, window)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        root_position = ⟨i32'i16''Bytes.load_u16_le(bytes, 16), i32'i16''Bytes.load_u16_le(bytes, 18)⟩
+        position = ⟨i32'i16''Bytes.load_u16_le(bytes, 20), i32'i16''Bytes.load_u16_le(bytes, 22)⟩
+        state = Bytes.load_u16_le(bytes, 24)
+    }
+}
+
+translate_coordinates :: (c: ^Connection, from: Resource, to: Resource, point: Wide.i32x2 -> translated: Wide.i32x2) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    translated = point
+    at := c.begin(40)
+    c.put32(from)
+    c.put32(to)
+    c.put16(u16''point[0])
+    c.put16(u16''point[1])
+    c.finish(at)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        translated = ⟨i32'i16''Bytes.load_u16_le(bytes, 12), i32'i16''Bytes.load_u16_le(bytes, 14)⟩
+    }
+}
+
+reparent_window :: (c: ^Connection, window: Resource, parent: Resource, at: Wide.i32x2) {
+    start := c.begin(7)
+    c.put32(window)
+    c.put32(parent)
+    c.put16(u16''at[0])
+    c.put16(u16''at[1])
+    c.finish(start)
+}
+
+query_parent :: (c: ^Connection, window: Resource -> parent: Resource) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    parent = NONE
+    c.one_resource(15, window)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        parent = Bytes.load_u32_le(bytes, 12)
+    }
+}
+
+get_input_focus :: (c: ^Connection -> focus: Resource) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    focus = NONE
+    at := c.begin(43)
+    c.finish(at)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        focus = Bytes.load_u32_le(bytes, 8)
+    }
+}
+
+set_selection_owner :: (c: ^Connection, owner: Resource, selection: Atom, time: u32 = CURRENT_TIME) {
+    at := c.begin(22)
+    c.put32(owner)
+    c.put32(selection)
+    c.put32(time)
+    c.finish(at)
+}
+
+get_selection_owner :: (c: ^Connection, selection: Atom -> owner: Resource) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    owner = NONE
+    c.one_resource(23, selection)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        owner = Bytes.load_u32_le(bytes, 8)
+    }
+}
+
+convert_selection :: (c: ^Connection, requestor: Resource, selection: Atom, target: Atom, property: Atom, time: u32 = CURRENT_TIME) {
+    at := c.begin(24)
+    c.put32(requestor)
+    c.put32(selection)
+    c.put32(target)
+    c.put32(property)
+    c.put32(time)
+    c.finish(at)
+}
+
+send_selection_notify :: (c: ^Connection, requestor: Resource, selection: Atom, target: Atom, property: Atom, time: u32) {
+    event := Event⟨selection_notify: ⟨code: SELECTION_NOTIFY, time: time, requestor: requestor, selection: selection, target: target, property: property⟩⟩
+    c.send_event(requestor, 0, event)
+}
+
+// The events sent are as the protocol lays them out: after SendEvent's 12
+// bytes, a CLIENT_MESSAGE's format, window, type and data, and a
+// SELECTION_NOTIFY's time, requestor, selection, target and property.
+events_sent_are_laid_out :: () #test {
+    *c: Connection
+    send_client_message(^c, 0x100, 0x40_0007, 0x55, ⟦1, 2, 3, 4, 0xA0B0_C0D0⟧)
+    message := c.output[12:44]
+    assert(message[0] == CLIENT_MESSAGE and message[1] == 32 and Bytes.load_u32_le(message, 4) == 0x40_0007 and Bytes.load_u32_le(message, 8) == 0x55)
+    assert(Bytes.load_u32_le(message, 12) == 1 and Bytes.load_u32_le(message, 24) == 4 and Bytes.load_u32_le(message, 28) == 0xA0B0_C0D0)
+    c.output.clear()
+    send_selection_notify(^c, 0x40_0009, 0x11, 0x22, 0x33, 1234)
+    notify := c.output[12:44]
+    assert(notify[0] == SELECTION_NOTIFY and Bytes.load_u32_le(notify, 4) == 1234 and Bytes.load_u32_le(notify, 8) == 0x40_0009)
+    assert(Bytes.load_u32_le(notify, 12) == 0x11 and Bytes.load_u32_le(notify, 16) == 0x22 and Bytes.load_u32_le(notify, 20) == 0x33 and Bytes.load_u32_le(notify, 24) == 0)
+}
+
+// The first kept event that matches (taken out, the others kept in order),
+// as wait_for_selection_notify and wait_for_property look for theirs.
+take_kept_event :: (c: ^Connection, kind: u8, window: Resource, window_at: i64, atom: Atom = NONE, atom_at: i64 = 0, state: u8 = 0 -> event: Event) [none] {
+    event = ⟨⟩
+    for i: c.event_start < c.events.count {
+        e := c.events[i]
+        if e.bytes[0] & 0x7F != kind or Bytes.load_u32_le(e.bytes, window_at) != window
+            continue
+
+        if atom != NONE and (Bytes.load_u32_le(e.bytes, atom_at) != atom or e.bytes[16] != state)
+            continue
+
+        event = e
+        *j := i
+        while j > c.event_start {
+            c.events[j] = c.events[j - 1]
+            j -= 1
+        }
+
+        c.event_start += 1
+
+        return
+    }
+
+    fail: none
+}
+
+wait_for_selection_notify :: (c: ^Connection, requestor: Resource, milliseconds: i64 -> notify: Selection_Notify) [timed_out, os_error: OS_Linux.Linux_Error] {
+    notify = ⟨⟩
+    deadline := OS_Linux.clock_milliseconds() + milliseconds
+    loop {
+        if event := c.take_kept_event(SELECTION_NOTIFY, requestor, 8) is not none {
+            notify = event.selection_notify
+            return
+        }
+
+        if c.read_until(deadline) is {
+            case timed_out: fail: timed_out
+            case os_error: fail: os_error
+        }
+    }
+}
+
+wait_for_property :: (c: ^Connection, window: Resource, property: Atom, state: u8, milliseconds: i64) [timed_out, os_error: OS_Linux.Linux_Error] {
+    deadline := OS_Linux.clock_milliseconds() + milliseconds
+    loop {
+        // (a PROPERTY_NOTIFY: the window at 4, the atom at 8, the state at 16)
+        if _ := c.take_kept_event(PROPERTY_NOTIFY, window, 4, atom: property, atom_at: 8, state: state) is not none {
+            return
+        }
+
+        if c.read_until(deadline) is {
+            case timed_out: fail: timed_out
+            case os_error: fail: os_error
+        }
+    }
+}
+
+query_extension :: (c: ^Connection, name: string -> present: bool, opcode: u8, first_event: u8) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    present = false
+    opcode = 0
+    first_event = 0
+    at := c.begin(98)
+    c.put16(u16'name.count)
+    c.put16(0)
+    c.put_bytes([] u8'name)
+    c.finish(at)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        present = bytes[8] != 0
+        opcode = bytes[9]
+        first_event = bytes[10]
+    }
+}
+
+randr_query_version :: (c: ^Connection, opcode: u8, major: u32 = 1, minor: u32 = 5 -> server_major: u32, server_minor: u32) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    server_major = 0
+    server_minor = 0
+    at := c.begin(opcode, 0) // RRQueryVersion
+    c.put32(major)
+    c.put32(minor)
+    c.finish(at)
+    with scratch.rewind() {
+        if bytes := `scratch c.reply(c.sequence) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: x_error
+        }
+
+        server_major = Bytes.load_u32_le(bytes, 8)
+        server_minor = Bytes.load_u32_le(bytes, 12)
+    }
+}
+
+randr_select_input :: (c: ^Connection, opcode: u8, window: Resource, mask: u16) {
+    at := c.begin(opcode, 4) // RRSelectInput
+    c.put32(window)
+    c.put16(mask)
+    c.put16(0)
+    c.finish(at)
+}
+
+randr_get_monitors :: (c: ^Connection, opcode: u8, window: Resource -> monitors: [] Monitor) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    monitors = ⟨⟩
+    at := c.begin(opcode, 42) // RRGetMonitors
+    c.put32(window)
+    c.put8(1) // the active ones
+    c.put8(0)
+    c.put16(0)
+    c.finish(at)
+
+    // The reply's read in an arena of its own; the monitors are made from it.
+    *temp := arena()
+    *bytes: [] u8
+    if answer := `temp c.reply(c.sequence) is os_error {
+        fail: os_error
+    }
+    else if x_error {
+        fail: x_error
+    }
+
+    bytes = answer
+
+    monitors = monitors_from_reply(bytes)
+}
+
+// The reply: its count at 12, then from 32 each monitor's 24 bytes (name,
+// primary, automatic, its outputs' count, x, y, width, height, and the
+// millimetres) and its outputs.
+monitors_from_reply :: (bytes: [] u8 -> monitors: [] Monitor) {
+    *count := if bytes.count >= 16 then i64'Bytes.load_u32_le(bytes, 12) else 0
+
+    // (as many as the reply holds)
+    *at := 32
+    *fit := 0
+    while fit < count and at + 24 <= bytes.count {
+        at += 24 + 4 * i64'Bytes.load_u16_le(bytes, at + 6)
+        fit += 1
+    }
+
+    count = fit
+    *got: [count] Monitor in #arena
+    at = 32
+    for i: 0 < count {
+        got[i] = ⟨name: Bytes.load_u32_le(bytes, at), primary: bytes[at + 4] != 0, at: ⟨i32'i16''Bytes.load_u16_le(bytes, at + 8), i32'i16''Bytes.load_u16_le(bytes, at + 10)⟩, size: ⟨i32'Bytes.load_u16_le(bytes, at + 12), i32'Bytes.load_u16_le(bytes, at + 14)⟩, size_mm: ⟨i32''Bytes.load_u32_le(bytes, at + 16), i32''Bytes.load_u32_le(bytes, at + 20)⟩⟩
+        at += 24 + 4 * i64'Bytes.load_u16_le(bytes, at + 6)
+    }
+
+    monitors = got
+}
+
+monitors_read_from_a_reply :: () #test {
+    // Two monitors, the second primary, with one output and none.
+    *answer: [32 + 28 + 24] u8
+
+    put :: (bytes: [] *u8, at: i64, value: u32, size: i64) {
+        for k: 0 < size { bytes[at + k] = u8'((value >> u32'(8 * k)) & 0xFF) }
+    }
+
+    put(answer, 12, 2, 4)
+    put(answer, 32, 0x101, 4)
+    put(answer, 32 + 6, 1, 2) // one output
+    put(answer, 32 + 8, 0, 2)
+    put(answer, 32 + 10, 0, 2)
+    put(answer, 32 + 12, 1920, 2)
+    put(answer, 32 + 14, 1080, 2)
+    put(answer, 32 + 16, 527, 4)
+    put(answer, 32 + 20, 296, 4)
+    second := 32 + 28
+    put(answer, second, 0x102, 4)
+    answer[second + 4] = 1 // primary
+    put(answer, second + 8, 1920, 2)
+    put(answer, second + 10, 0xFF38, 2) // y -200
+    put(answer, second + 12, 2560, 2)
+    put(answer, second + 14, 1440, 2)
+    got := monitors_from_reply(answer)
+    assert(got.count == 2, "«got.count» monitors")
+    assert(got[0].name == 0x101 and !got[0].primary and got[0].size == ⟨1920, 1080⟩ and got[0].size_mm == ⟨527, 296⟩)
+    assert(got[1].name == 0x102 and got[1].primary and got[1].at == ⟨1920, -200⟩ and got[1].size == ⟨2560, 1440⟩)
+
+    // A reply cut short gives the monitors it holds.
+    assert(monitors_from_reply(answer[:32 + 28]).count == 1)
+}
+
+shape_rectangles :: (c: ^Connection, opcode: u8, window: Resource, kind: u8, rectangles: [] Rectangle) {
+    at := c.begin(opcode, 1) // ShapeRectangles
+    c.put8(0) // Set: the shape is the rectangles
+    c.put8(kind)
+    c.put8(0) // UnSorted: the server sorts them
+    c.put8(0)
+    c.put32(window)
+    c.put16(0) // no offset
+    c.put16(0)
+    for r: rectangles {
+        c.put16(u16''r.at[0])
+        c.put16(u16''r.at[1])
+        c.put16(u16'r.size[0])
+        c.put16(u16'r.size[1])
+    }
+
+    c.finish(at)
+}
+
+open_font :: (c: ^Connection, font: Resource, name: string) {
+    at := c.begin(45)
+    c.put32(font)
+    c.put16(u16'name.count)
+    c.put16(0)
+    c.put_bytes([] u8'name)
+    c.finish(at)
+}
+
+create_colormap :: (c: ^Connection, colormap: Resource, window: Resource, visual: u32) {
+    at := c.begin(78, 0) // alloc None
+    c.put32(colormap)
+    c.put32(window)
+    c.put32(visual)
+    c.finish(at)
+}
+
+create_pixmap :: (c: ^Connection, pixmap: Resource, drawable: Resource, size: Wide.i32x2, depth: u8) {
+    at := c.begin(53, depth)
+    c.put32(pixmap)
+    c.put32(drawable)
+    c.put16(u16'size[0])
+    c.put16(u16'size[1])
+    c.finish(at)
+}
+
+create_gc :: (c: ^Connection, gc: Resource, drawable: Resource, values: Values) {
+    at := c.begin(55)
+    c.put32(gc)
+    c.put32(drawable)
+    c.put32(values.mask)
+    c.put_values(values)
+    c.finish(at)
+}
+
+fill_rectangle :: (c: ^Connection, drawable: Resource, gc: Resource, at: Wide.i32x2, size: Wide.i32x2) {
+    start := c.begin(70)
+    c.put32(drawable)
+    c.put32(gc)
+    c.put16(u16''at[0])
+    c.put16(u16''at[1])
+    c.put16(u16'size[0])
+    c.put16(u16'size[1])
+    c.finish(start)
+}
+
+put_image :: (c: ^Connection, drawable: Resource, gc: Resource, size: Wide.i32x2, at: Wide.i32x2, pixels: [] u8, pitch: i64) {
+    if size[0] <= 0 or size[1] <= 0
+        return
+
+    row_bytes := i64'size[0] * i64'c.bits_per_pixel / 8
+    fit := (c.maximum_request - 24) / row_bytes
+    rows_each := if fit < 1 then 1 else fit
+    *row := 0
+    while row < i64'size[1] {
+        left := i64'size[1] - row
+        rows := if left > rows_each then rows_each else left
+        start := c.begin(72, 2) // ZPixmap
+        c.put32(drawable)
+        c.put32(gc)
+        c.put16(u16'size[0])
+        c.put16(u16'rows)
+        c.put16(u16''at[0])
+        c.put16(u16''(at[1] + i32'row))
+        c.put8(0)
+        c.put8(c.root_depth)
+        c.put16(0)
+        for r: 0 < rows {
+            from := (row + r) * pitch
+            c.output.append(pixels[from:from + row_bytes])
+        }
+
+        c.finish(start)
+        row += rows
+    }
+}
+
+create_glyph_cursor :: (c: ^Connection, cursor: Resource, font: Resource, glyph: u16) {
+    at := c.begin(94)
+    c.put32(cursor)
+    c.put32(font)
+    c.put32(font)
+    c.put16(glyph)
+    c.put16(glyph + 1)
+    for 1 <= 3 { c.put16(0) } // black
+    for 1 <= 3 { c.put16(0xFFFF) } // on white
+    c.finish(at)
+}
+
+create_cursor :: (c: ^Connection, cursor: Resource, source: Resource, mask: Resource, hot_spot: Wide.i32x2) {
+    at := c.begin(93)
+    c.put32(cursor)
+    c.put32(source)
+    c.put32(mask)
+    for 1 <= 6 { c.put16(0) }
+    c.put16(u16'hot_spot[0])
+    c.put16(u16'hot_spot[1])
+    c.finish(at)
+}
+
+get_keyboard_mapping :: (c: ^Connection -> keysyms: [] u32, keysyms_per_keycode: i64) [os_error: OS_Linux.Linux_Error, x_error: X_Error] {
+    keysyms = ⟨⟩
+    keysyms_per_keycode = 0
+    count := i64'c.max_keycode - i64'c.min_keycode + 1
+    at := c.begin(101)
+    c.put8(c.min_keycode)
+    c.put8(u8'count)
+    c.put16(0)
+    c.finish(at)
+
+    // The reply's only read here, in an arena of its own (the keysyms are
+    // made after, from it).
+    *temp := arena()
+    *bytes: [] u8
+    if answer := `temp c.reply(c.sequence) is os_error {
+        fail: os_error
+    }
+    else if x_error {
+        fail: x_error
+    }
+
+    bytes = answer
+
+    keysyms_per_keycode = i64'bytes[1]
+    n := i64'Bytes.load_u32_le(bytes, 4)
+    *got: [n] u32 in #arena
+    for i: 0 < n { got[i] = Bytes.load_u32_le(bytes, 32 + i * 4) }
+    keysyms = got
+}
+
+////////////////////////////////
+// Keysyms
+
+// A keysym and the character it types.
+Keysym_Character :: struct {
+    keysym: u32
+    character: u32
+}
+
+// A keysym's name (keysymdef.h's, without XK_).
+Keysym_Name :: struct {
+    name: string
+    keysym: u32
+}
+
+// KEYSYM_NAMES and LEGACY_KEYSYMS, generated from keysymdef.h.
+#include "keysyms.rain"
+
+// Compose files.
+#include "compose.rain"
+
+// The keypad's and the editing keys' keysyms that type a character (which
+// keysymdef.h gives no character).
+KEYSYM_CHARACTERS :: [] Keysym_Character⟦
+    ⟨0xFF08, 8⟩,
+    ⟨0xFF09, 9⟩,
+    ⟨0xFF0D, 13⟩,
+    ⟨0xFF1B, 27⟩,
+    ⟨0xFFFF, 127⟩,
+    ⟨0xFF80, 32⟩,
+    ⟨0xFF89, 9⟩,
+    ⟨0xFF8D, 13⟩,
+    ⟨0xFFBD, 61⟩,
+    ⟨0xFFAA, 42⟩,
+    ⟨0xFFAB, 43⟩,
+    ⟨0xFFAC, 44⟩,
+    ⟨0xFFAD, 45⟩,
+    ⟨0xFFAE, 46⟩,
+    ⟨0xFFAF, 47⟩,
+    ⟨0xFFB0, 48⟩,
+    ⟨0xFFB1, 49⟩,
+    ⟨0xFFB2, 50⟩,
+    ⟨0xFFB3, 51⟩,
+    ⟨0xFFB4, 52⟩,
+    ⟨0xFFB5, 53⟩,
+    ⟨0xFFB6, 54⟩,
+    ⟨0xFFB7, 55⟩,
+    ⟨0xFFB8, 56⟩,
+    ⟨0xFFB9, 57⟩,
+⟧
+
+keysym_to_unicode :: (keysym: u32 -> u32) {
+    if (keysym >= 0x20 and keysym <= 0x7E) or (keysym >= 0xA0 and keysym <= 0xFF)
+        return keysym
+
+    if keysym & 0xFF00_0000 == 0x0100_0000 {
+        c := keysym & 0x00FF_FFFF
+        if c <= 0x10_FFFF then return c
+
+        return 0
+    }
+
+    // LEGACY_KEYSYMS is sorted by keysym.
+    *low := 0
+    *high := LEGACY_KEYSYMS.count
+    while low < high {
+        middle := (low + high) / 2
+        k := LEGACY_KEYSYMS[middle]
+        if k.keysym == keysym
+            return k.character
+
+        if k.keysym < keysym then low = middle + 1 else high = middle
+    }
+
+    for k: KEYSYM_CHARACTERS {
+        if k.keysym == keysym
+            return k.character
+    }
+
+    return 0
+}
+
+is_modifier_keysym :: (keysym: u32 -> bool) #pure {
+    return (keysym >= 0xFFE1 and keysym <= 0xFFEE) or // Shift_L to Hyper_R
+        (keysym >= 0xFE01 and keysym <= 0xFE13) or // ISO_Lock to ISO_Level5_Lock
+        keysym == 0xFF7E or keysym == 0xFF7F // Mode_switch, Num_Lock
+}
+
+keysym_from_name :: (name: string -> keysym: u32) [absent] {
+    keysym = 0
+
+    // KEYSYM_NAMES is sorted by name.
+    *low := 0
+    *high := KEYSYM_NAMES.count
+    while low < high {
+        middle := (low + high) / 2
+        k := KEYSYM_NAMES[middle]
+        if k.name == name
+            return k.keysym
+
+        if k.name < name then low = middle + 1 else high = middle
+    }
+
+    // A code point, U0020 to U10FFFF (Latin-1's are their own keysyms), or a
+    // keysym's number.
+    if name.count >= 5 and name[0] == "U" {
+        if c := String.to_i64(name[1:], 16) {
+            if c < 0x20 or (c > 0x7E and c < 0xA0) or c > 0x10_FFFF
+                fail: absent
+
+            if c <= 0xFF
+                return u32'c
+
+            return 0x0100_0000 | u32'c
+        }
+        else if invalid or too_big {
+            fail: absent
+        }
+    }
+
+    if name.count > 2 and name[0] == "0" and (name[1] == "x" or name[1] == "X") {
+        if n := String.to_i64(name[2:], 16) is not invalid or too_big {
+            if n > 0 and n <= 0x1FFF_FFFF
+                return u32'n
+        }
+    }
+
+    fail: absent
+}
+
+keysyms_give_characters :: () #test {
+    assert(keysym_to_unicode(0x61) == 0x61 and keysym_to_unicode(0xE9) == 0xE9)
+    assert(keysym_to_unicode(0x0100_20AC) == 0x20AC and keysym_to_unicode(0xFF0D) == 13)
+    assert(keysym_to_unicode(0xFFE1) == 0 and keysym_to_unicode(0xFFBE) == 0) // Shift_L, F1
+    assert(keysym_to_unicode(0x6C1) == 0x430 and keysym_to_unicode(0x7E1) == 0x3B1) // Cyrillic_a, Greek_alpha
+    assert(keysym_to_unicode(0x4A5) == 0x30FB and keysym_to_unicode(0x20AC) == 0x20AC) // kana_middledot, EuroSign
+    assert(keysym_to_unicode(0xFE51) == 0) // dead_acute types nothing
+}
+
+names_give_keysyms :: () #test {
+    expect :: (name: string, keysym: u32) {
+        if got := keysym_from_name(name) {
+            assert(got == keysym, "«name» gives 0x«got, ⟨base: 16⟩»")
+        }
+        else if absent {
+            assert(false, "«name» isn't found")
+        }
+    }
+
+    expect("a", 0x61)
+    expect("Multi_key", 0xFF20)
+    expect("dead_acute", 0xFE51)
+    expect("Cyrillic_a", 0x6C1)
+    expect("U20AC", 0x0100_20AC)
+    expect("U00E9", 0xE9)
+    expect("0xfe51", 0xFE51)
+    if _ := keysym_from_name("no_such_keysym") is not absent then assert(false, "a name that isn't one")
+    if _ := keysym_from_name("U0007") is not absent then assert(false, "a control character")
+}

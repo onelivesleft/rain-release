@@ -1,0 +1,1175 @@
+// The Agent panel: a console to the agent the user works with. What it says
+// (its text, the tools it uses, when it's done) is shown as it comes; what
+// the user types below is sent to it with Enter. A click on code while
+// viewing (viewer.rain) puts that code's region in the input as a capsule
+// (its file, line and column, and the start of its text), which the text
+// typed after it follows; a capsule clicked with nothing typed since the last
+// replaces it. Sent, each capsule is its place and its code, in a block.
+//
+// Until an agent's connected, the panel's a Connect button alone. Pressed,
+// Claude Code's started in a terminal of its own, in the project's folder,
+// with nephos as its channel (`start_claude`): its MCP server's nephos run
+// as a stub (mcp.rain), which watches this window as the session connects,
+// and the panel's the console while it does. What the user sends is pushed
+// to the session as the channel's events; it answers with say. An agent the
+// user already has running can reach the panel over MCP too, with no
+// channel: it writes to the console with a tool, and waits for the user's
+// next message with another.
+
+// Code put in the input: where it starts, a short piece of it to show, and
+// all of it, to send.
+Capsule :: struct {
+    path: string
+    line: i64 // from 1
+    column: i64 // from 1, in code points
+    snippet: string
+    text: string
+    region: Match = ⟨-1, -1⟩ // the code's bytes in its document, as shown: kept lit there
+    note: string // a problem's: what's wrong with the code ("error: ..."), sent with it
+}
+
+// A piece of the input: a capsule, or text typed before the next.
+Input_Piece :: struct {
+    is_capsule: bool
+    capsule: Capsule
+    text: string
+}
+
+Entry_Kind :: enum u8 {
+    USER
+    AGENT
+    TOOL
+    NOTE
+    ERROR
+}
+
+Agent_Entry :: struct {
+    kind: Entry_Kind
+    text: string // what was said (and, the user's, sent)
+    shown: string // how the log shows it, if not as its text: a message's capsules as lozenges, each a line of its own starting CAPSULE_MARK
+}
+
+// A line of an entry's shown text that's a capsule's label, drawn as one.
+CAPSULE_MARK : u8 : 0x01
+
+Agent_Console :: struct {
+    entries: [..] Agent_Entry // (in its arena, as the pieces are)
+    pieces: [..] Input_Piece
+    field: Find_Field // what's being typed, after the pieces
+    scroll: f32 // how far down it's scrolled, in pixels (-1: to its end, following what comes)
+    overscroll: f32 // how far it's been pulled past an end, in pixels (past the top, above 0), springing back
+    waiting: bool // a message sent, its answer not finished: the agent's working (a channel's from a message sent, or a tool it says it's using, to an answer it says)
+    selection_from: Log_Place // the log's text selected (a drag), from where it began
+    selection_to: Log_Place // ...to where it is
+    selecting: bool // the drag's going on
+    input_selecting: bool // a drag over what's typed going on
+    goal_x: f32 = -1 // Up and Down's: the x the cursor keeps to, row to row (-1: where it is)
+    rows: [..] Log_Row // the log wrapped, kept between frames (in rows_place): `keep_rows`
+    rows_place: Arena
+    rows_entries: i64 = -1 // how many entries, how wide and in which font they were wrapped for
+    rows_width: f32
+    rows_key: f32
+}
+
+// A place in the log's text: a row, and a byte of the row's text.
+Log_Place :: struct {
+    row: i64 = -1
+    at: i64
+}
+
+// The folder everything said in the panel is written to too, a file a day,
+// <date>.md (2026-11-25.md, the local date), newest last (none: not
+// written), and the project it's said of: set as nephos starts, the
+// messages folder beside nephos.exe.
+transcript_folder: string
+transcript_project: string
+
+SNIPPET_COLUMNS :: 28
+
+// A region of a document made a capsule (in the current arena): its place
+// and code as its file has them (a 'rain file shown in the user's style is
+// saved in the canonical one: shown.rain).
+capsule_of :: (doc: Document, region: Match -> Capsule) {
+    *line: i64 = 1
+    *column: i64 = 1
+    *text := ""
+    if styled(doc) {
+        `scratch {
+            places := places_of(doc)
+            from := saved_from_shown(doc, places, region.start)
+            to := saved_from_shown(doc, places, region.end)
+            line, column = line_column_in(places.saved, from)
+            text = dedented(places.saved, from, Math.max(to, from))
+        }
+    }
+    else {
+        l := line_of(doc, region.start)
+        line = l + 1
+        column = column_at(string'doc.text, doc.lines[l], region.start)
+        text = `scratch dedented(string'doc.text, region.start, region.end)
+    }
+
+    return ⟨String.copy(doc.path), line, column, snippet_of(text), String.copy(text), region⟩
+}
+
+// A problem's capsule: its code's, labelled and sent with what's wrong (in
+// the current arena).
+problem_capsule_of :: (doc: Document, problem: Problem -> capsule: Capsule) {
+    end := Math.min(Math.max(problem.end, problem.at + 1), doc.text.count)
+    capsule = capsule_of(doc, ⟨problem.at, end⟩)
+    capsule.note = "«severity_name(problem.severity)»: «problem.message»"
+    capsule.snippet = snippet_of(capsule.note)
+}
+
+// The start of a text, on one line, cut short: a capsule's label's (in the
+// current arena).
+snippet_of :: (text: string -> string) {
+    *snippet: String.Builder
+    *shown: i64 = 0
+    *last_space := false
+    for c: text {
+        if shown >= SNIPPET_COLUMNS {
+            snippet.add("…")
+            break
+        }
+
+        space := c == " " or c == "\n" or c == "\t"
+        if space and last_space
+            continue
+
+        shown_byte: u8 = if space then " " else c
+        snippet.add_byte(shown_byte)
+        last_space = space
+        if (c & 0xC0) != 0x80 then shown += 1
+    }
+
+    return snippet.build_and_reset()
+}
+
+// The code from `from` to `to` of a file's text, its lines' indents as they
+// are to each other's, the least of them none: its first line given its
+// indent if it starts at the line's first character, and the indent all
+// its lines share taken off (in the current arena).
+dedented :: (whole: string, from: i64, to: i64 -> string) {
+    *line_start := from
+    while line_start > 0 and whole[line_start - 1] != "\n" { line_start -= 1 }
+    *indent_end := line_start
+    while indent_end < whole.count and (whole[indent_end] == " " or whole[indent_end] == "\t") { indent_end += 1 }
+
+    // (starting mid-line: the first line kept as it is, the rest set by its
+    // line's indent)
+    at_indent := from <= indent_end
+    first_indent := Math.min(from, indent_end) - line_start
+    *least := indent_end - line_start
+    lines := `scratch whole[from:to].split("\n")
+    for text, i: lines {
+        if i == 0 then continue
+
+        *k: i64 = 0
+        while k < text.count and (text[k] == " " or text[k] == "\t") { k += 1 }
+        if k < text.count then least = Math.min(least, k)
+    }
+
+    if at_indent then least = Math.min(least, first_indent)
+    *b: String.Builder
+    for text, i: lines {
+        if i > 0 then b.add("\n")
+        if i == 0 {
+            if at_indent { for least < first_indent { b.add(" ") } }
+            b.add(text)
+        }
+        else {
+            b.add(text[Math.min(least, text.count):])
+        }
+    }
+
+    return b.build_and_reset()
+}
+
+// A region clicked, toggled in the input: the capsule of the same code taken
+// out if there's one, else one put in, after what's been typed (in place).
+// Whether it was put in.
+toggle_capsule :: (console: *Agent_Console, place: *Arena, capsule: Capsule -> bool) {
+    *found: i64 = -1
+    for p, i: console.pieces {
+        if p.is_capsule and same_code(p.capsule, capsule) then found = i
+    }
+
+    if found >= 0 {
+        remove_piece(console, found)
+        return false
+    }
+
+    add_capsule(console, place, capsule)
+
+    return true
+}
+
+// A region clicked: its capsule in place of those in the input, where the last
+// of them was among what's been typed; or, `adding` (Shift held), toggled
+// beside them. The only one there, clicked again, is taken out either way.
+// Whether it was put in.
+click_capsule :: (console: *Agent_Console, place: *Arena, capsule: Capsule, adding: bool -> bool) {
+    *count: i64 = 0
+    *last: i64 = -1
+    *same := false
+    for p, i: console.pieces {
+        if !p.is_capsule then continue
+
+        count += 1
+        last = i
+        same = same_code(p.capsule, capsule)
+    }
+
+    if adding or count == 0 or (count == 1 and same)
+        return toggle_capsule(console, place, capsule)
+
+    console.pieces[last].capsule = `place kept_capsule(capsule)
+    *k := last - 1
+    while k >= 0 {
+        if console.pieces[k].is_capsule then remove_piece(console, k)
+        k -= 1
+    }
+
+    return true
+}
+
+// The input as it was before a click, to put back as the click turns out to be
+// a double-click's first (in the global arena).
+Kept_Input :: struct {
+    pieces: [..] Input_Piece
+    typed: [..] u8
+}
+
+keep_input :: (kept: *Kept_Input, console: Agent_Console) {
+    kept.pieces.clear()
+    kept.typed.clear()
+    `global {
+        kept.pieces.append(console.pieces)
+        kept.typed.append(console.field.text)
+    }
+}
+
+put_back_input :: (kept: Kept_Input, console: *Agent_Console, place: *Arena) {
+    console.pieces.clear()
+    `place console.pieces.append(kept.pieces)
+    if string'kept.typed != string'console.field.text then field_set(console.field, string'kept.typed)
+}
+
+same_code :: (a: Capsule, b: Capsule -> bool) {
+    return a.path == b.path and a.line == b.line and a.column == b.column and a.text == b.text
+}
+
+// A capsule copied into the current arena.
+kept_capsule :: (capsule: Capsule -> Capsule) {
+    return ⟨String.copy(capsule.path), capsule.line, capsule.column, String.copy(capsule.snippet), String.copy(capsule.text), capsule.region, String.copy(capsule.note)⟩
+}
+
+// A capsule put in the input (in place), after what's been typed.
+add_capsule :: (console: *Agent_Console, place: *Arena, capsule: Capsule) {
+    typed := string'console.field.text
+    `place {
+        kept := kept_capsule(capsule)
+        if typed.count > 0 then console.pieces.add(⟨false, ⟨⟩, String.copy(typed)⟩)
+        console.pieces.add(⟨true, kept, ""⟩)
+    }
+
+    field_set(console.field, "")
+}
+
+// A piece taken out of the input (a capsule clicked there, or toggled off
+// in the code).
+remove_piece :: (console: *Agent_Console, at: i64) {
+    for k: at + 1 < console.pieces.count { console.pieces[k - 1] = console.pieces[k] }
+    _ := console.pieces.pop()
+}
+
+// The regions of a document its capsules keep lit, and `hovered` (if it's
+// one), in the current arena.
+lit_regions_of :: (console: Agent_Console, path: string, hovered: Match -> [] Match) {
+    *regions: [..] Match
+    if hovered.end > hovered.start then regions.add(hovered)
+    for p: console.pieces {
+        if !p.is_capsule or p.capsule.path != path or p.capsule.region.end <= p.capsule.region.start
+            continue
+
+        r := p.capsule.region
+        if r.start == hovered.start and r.end == hovered.end
+            continue
+
+        regions.add(r)
+    }
+
+    return regions
+}
+
+// Backspace in an empty field: the last piece taken back (a capsule, or the
+// text typed before it, back in the field).
+take_back_piece :: (console: *Agent_Console) {
+    if console.pieces.count == 0 then return
+
+    last := console.pieces.pop()
+    if !last.is_capsule then field_set(console.field, last.text)
+}
+
+// The message the input makes: its text, each capsule its place and its
+// code (in the current arena).
+message_of :: (console: Agent_Console, project: string -> string) {
+    *b: String.Builder
+    for p: console.pieces {
+        if !p.is_capsule {
+            b.add(p.text)
+            continue
+        }
+
+        c := p.capsule
+        where := relative_to(c.path, project)
+        b.add("\n`", where, ":", `scratch "«c.line»:«c.column»", "`")
+        if c.note.count > 0 then b.add(" (", c.note, ")")
+        b.add(":\n```rain\n", c.text, "\n```\n")
+    }
+
+    b.add(string'console.field.text)
+
+    return String.trim(b.build_and_reset())
+}
+
+// The message the input makes as the log shows it: its text, each capsule a
+// line of its own, its label after CAPSULE_MARK (in the current arena).
+shown_message_of :: (console: Agent_Console -> string) {
+    *b: String.Builder
+    *at_line_start := true
+    for p: console.pieces {
+        if !p.is_capsule {
+            b.add(p.text)
+            at_line_start = p.text.count == 0 or String.ends_with(p.text, "\n")
+            continue
+        }
+
+        if !at_line_start then b.add("\n")
+        b.add_byte(CAPSULE_MARK)
+        b.add(capsule_label(p.capsule), "\n")
+        at_line_start = true
+    }
+
+    b.add(String.trim_start(string'console.field.text))
+
+    return String.trim(b.build_and_reset())
+}
+
+// A message from the Agent panel as the agent's given it: which nephos it's
+// from (its process's ID), then what the user sent, and where they are (the
+// live editor's file and place: `here`, "" for none) when they've put no
+// capsule in it, as what it may be about (in the current arena).
+sent_message :: (message: string, here := "" -> string) {
+    pid := process_id()
+    if here.count == 0
+        return String.copy("From nephos (process «pid»):\n\n«message»")
+
+    return String.copy("From nephos (process «pid»):\n\n«message»\n\n(The user is at `«here»`, which may be relevant; or they may be asking in general.)")
+}
+
+// Whether the input has a capsule in it.
+has_capsule :: (console: Agent_Console -> bool) {
+    for p: console.pieces { if p.is_capsule then return true }
+    return false
+}
+
+// The input emptied, once it's sent.
+clear_input :: (console: *Agent_Console) {
+    console.pieces.clear()
+    field_set(console.field, "")
+}
+
+add_entry :: (console: *Agent_Console, place: *Arena, kind: Entry_Kind, text: string, shown := "") {
+    if text.count == 0 then return
+
+    `place { console.entries.add(⟨kind, String.copy(text), String.copy(shown)⟩) }
+    console.scroll = -1
+    write_transcript(kind, text)
+}
+
+// An entry added to the day's transcript: its time, the project, who said it
+// (the user's with the nephos it's from, its process's ID), then what (each
+// a section of a Markdown file).
+write_transcript :: (kind: Entry_Kind, text: string) {
+    if transcript_folder.count == 0 then return
+
+    with scratch.rewind() {
+        who := `scratch speaker(kind)
+        when := `scratch Time.now().local().format("YYYY-MM-DDTHH:mm:ss.SSSZ")
+
+        // (the day's file: the time's date, 2026-11-25)
+        path := `scratch "«transcript_folder»/«when[:Math.min(10, when.count)]».md"
+        if File.append_file(path, `scratch "## «when» · «transcript_project» · «who»\n\n«text»\n\n") is { case absent, os_error: _ }
+    }
+}
+
+// Who said an entry, as the transcript names them (in the current arena).
+speaker :: (kind: Entry_Kind -> string) {
+    return if kind is {
+        case .USER: String.copy(`scratch "the user, in nephos «process_id()»")
+        case .AGENT: "the agent"
+        case .TOOL: "the agent's tool"
+        case .NOTE: "a note"
+        case .ERROR: "an error"
+    }
+}
+
+// The console's last `count` entries, oldest first, as the transcript has
+// them, each a section (in the current arena): the agent's transcript tool.
+transcript_text :: (console: Agent_Console, count: i64 -> string) {
+    if console.entries.count == 0 then return "Nothing's been said in the Agent panel yet."
+
+    *b: String.Builder
+    from := Math.max(console.entries.count - Math.max(count, 1), 0)
+    for e: console.entries[from:] {
+        b.add("## ", `scratch speaker(e.kind), "\n\n", e.text, "\n\n")
+    }
+
+    return String.trim_end(b.build_and_reset())
+}
+
+////////////////////////////////
+// The panel: a console. The log, then the prompt after its last line (›,
+// the capsules, then what's typed, wrapping), typed in place. It scrolls as
+// one, following the end until it's scrolled up. The log's text is selected
+// with a drag and copied with Control+C.
+
+AGENT_USER :: Draw.rgb(0x61AFEF)
+AGENT_TOOL :: Draw.rgb(0x7F8896)
+CAPSULE_BACK :: Draw.rgba(0x61AFEF, 0.18)
+CAPSULE_EDGE :: Draw.rgba(0x61AFEF, 0.5)
+
+// The spinner while the agent's working: its dots, and how many times a
+// second it goes round.
+SPINNER_DOTS :: 8
+SPINNER_TURNS :: 1.0
+
+// A piece of the prompt laid out: its box, and which (-1: a row of what's
+// typed, `from`..`to` of its text).
+Flow_Item :: struct {
+    box: Box
+    piece: i64
+    from: i64
+    to: i64
+}
+
+// A capsule's label: where it starts, then the start of its text.
+capsule_label :: (c: Capsule -> string) {
+    return `scratch "«File.file_name(c.path)»:«c.line»:«c.column»  «c.snippet»"
+}
+
+// The prompt laid out from `at`, `width` wide, wrapping: each capsule's and
+// piece of text's box, then what's typed, a row at a time (its first row the
+// rest of the last piece's, if there's room); in the current arena; and how
+// tall it all is.
+input_flow :: (console: Agent_Console, font: Draw.Font, at: Math.Vector2(f32), width: f32, l: Layout -> items: [..] Flow_Item, height: f32) {
+    items = ⟨⟩
+    gap := 4 * l.scale
+    row := l.row_height
+    *x := at.x
+    *y := at.y
+    for p, i: console.pieces {
+        w := if p.is_capsule then f32'font.text_width(capsule_label(p.capsule)) + 16 * l.scale else f32'font.text_width(p.text) + gap
+        if x > at.x and x + w > at.x + width {
+            x = at.x
+            y += row + gap
+        }
+
+        items.add(⟨⟨⟨x, y⟩, ⟨Math.min(w, width), row⟩⟩, i, 0, 0⟩)
+        x += w + gap
+    }
+
+    // (what's typed: from the rest of the row, if there's room for some)
+    text := string'console.field.text
+    *room := at.x + width - x
+    if x > at.x and room < 60 * l.scale {
+        x = at.x
+        y += row + gap
+        room = width
+    }
+
+    *start: i64 = 0
+    loop {
+        end := fitting_end(font, text, start, room)
+        items.add(⟨⟨⟨x, y⟩, ⟨room, row⟩⟩, -1, start, end⟩)
+        if end >= text.count then break
+
+        start = end
+        x = at.x
+        y += row
+        room = width
+    }
+
+    height = y + row - at.y
+}
+
+// How much of `text`, from `start`, fits in `width`: to after the last space
+// that does, if there's one, else to the last character that does (one at
+// least).
+fitting_end :: (font: Draw.Font, text: string, start: i64, width: f32 -> i64) {
+    *k := start
+    *space: i64 = -1
+    while k < text.count {
+        next := next_character(text, k)
+        if f32'font.text_width(text[start:next]) > width and k > start
+            break
+
+        if text[k] == " " then space = next
+        k = next
+    }
+
+    if k < text.count and space > start
+        return space
+
+    return k
+}
+
+// The log's rows: each entry's text wrapped, with its kind (in the current
+// arena). A Markdown fence's lines (```rain ... ```) are its code, in the
+// language it names, highlighted as they're drawn; the fences themselves
+// are drawn dim.
+Log_Row :: struct {
+    kind: Entry_Kind
+    text: string
+    first: bool // an entry's first row
+    continued: bool // a line's wrapped on from the row before (a space between)
+    language := Highlight.Language.PLAIN // a fenced block's code's
+    fence: bool // a fence: ``` and the language
+    capsule: bool // a capsule's label, drawn as one (the user's message's)
+}
+
+log_rows :: (console: Agent_Console, font: Draw.Font, width: f32 -> rows: [..] Log_Row) {
+    rows = ⟨⟩
+    for e: console.entries {
+        *first := true
+        *in_block := false
+        *language := Highlight.Language.PLAIN
+        as_shown := if e.shown.count > 0 then e.shown else e.text
+        for line: as_shown.split("\n") {
+            if line.count > 0 and line[0] == CAPSULE_MARK {
+                rows.add(⟨kind: e.kind, text: line[1:], first: first, capsule: true⟩)
+                first = false
+                continue line
+            }
+
+            fence := String.starts_with(String.trim(line), "```")
+            if fence and !in_block {
+                // (the language by its name, as a file's extension names it:
+                // ```rain)
+                language = Highlight.language_of(`scratch "code.«String.trim(String.trim(line)[3:])»")
+            }
+
+            row_language := if in_block and !fence then language else .PLAIN
+            if fence then in_block = !in_block
+            *any := false
+            for piece: wrapped_lines(font, line, width) {
+                rows.add(⟨e.kind, piece, first, any, row_language, fence⟩)
+                first = false
+                any = true
+            }
+
+            if !any {
+                rows.add(⟨e.kind, "", first, false, row_language, fence⟩)
+                first = false
+            }
+        }
+    }
+}
+
+// A row of code drawn highlighted, its pieces where they'd be drawn whole
+// (so a selection's ends line up with them).
+draw_highlighted :: (canvas: *Draw.Canvas, font: Draw.Font, at: Math.Vector2(f32), text: string, language: Highlight.Language) {
+    spans := `scratch Highlight.highlight(language, text)
+    *k: i64 = 0
+    *s: i64 = 0
+    while k < text.count {
+        *end := text.count
+        *kind := Highlight.Kind.PLAIN
+        if s < spans.count {
+            span := spans[s]
+            if span.end <= k { s += 1; continue }
+            if span.start > k {
+                end = span.start
+            }
+            else {
+                end = Math.min(span.end, text.count)
+                kind = span.kind
+            }
+        }
+
+        canvas.draw_text(font, ⟨at.x + f32'font.text_width(text[:k]), at.y⟩, text[k:end], colour_of(kind))
+        k = end
+    }
+}
+
+// The panel laid out, as it's scrolled: the log's rows, the prompt's items,
+// where the rows' text starts and the first row's top, and how far it's
+// scrolled, of how far it can be.
+Console_View :: struct {
+    box: Box
+    rows: [] Log_Row
+    items: [] Flow_Item
+    text_x: f32
+    top: f32
+    line: f32
+    offset: f32
+    most: f32
+}
+
+// How wide the log's rows are, in the panel's box.
+log_width :: (box: Box, l: Layout -> f32) {
+    return Math.max(box.size.x - 2 * pad_of(l) - 14 * l.scale, 40 * l.scale)
+}
+
+pad_of :: (l: Layout -> f32) {
+    return 8 * l.scale
+}
+
+// What tells one font's wrapping from another's: its line's height and a
+// word's width.
+font_key :: (font: Draw.Font -> f32) {
+    return f32'font.line_height * 1000 + f32'font.text_width("wrapping")
+}
+
+// The log's rows wrapped again, if an entry's been added or the panel's
+// width or font has changed since they were (wrapping them is the panel's
+// costliest work: each frame's views use the rows kept).
+keep_rows :: (console: *Agent_Console, font: Draw.Font, box: Box, l: Layout) {
+    width := log_width(box, l)
+    key := font_key(font)
+    if console.rows_entries == console.entries.count and console.rows_width == width and console.rows_key == key
+        return
+
+    reset(console.rows_place)
+    `console.rows_place { console.rows = log_rows(console, font, width) }
+    console.rows_entries = console.entries.count
+    console.rows_width = width
+    console.rows_key = key
+}
+
+// The panel in `box` laid out (in the current arena).
+console_view :: (console: Agent_Console #reference, font: Draw.Font, box: Box, l: Layout -> v: Console_View) {
+    pad := 8 * l.scale
+    marker := 14 * l.scale
+    width := log_width(box, l)
+    v.box = box
+
+    // (the rows kept, if they're the log's as it is at this width: `keep_rows`)
+    if console.rows_entries == console.entries.count and console.rows_width == width and console.rows_key == font_key(font) { v.rows = console.rows }
+    else { v.rows = log_rows(console, font, width) }
+    v.line = f32'font.line_height
+    v.text_x = box.at.x + pad + marker
+    log_height := f32'v.rows.count * v.line
+    gap := if v.rows.count > 0 then 6 * l.scale else 0
+    *flow_height: f32 = 0
+    `scratch {
+        _, made_height := input_flow(console, font, ⟨0, 0⟩, width, l)
+        flow_height = made_height
+    }
+
+    v.most = Math.max(log_height + gap + flow_height - (box.size.y - 2 * pad), 0)
+    v.offset = if console.scroll < 0 then v.most else Math.min(console.scroll, v.most)
+
+    // (pulled past an end: drawn that far, resisted)
+    v.top = box.at.y + pad - v.offset + rubber_band(console.overscroll, box.size.y)
+    made_items, _ := input_flow(console, font, ⟨v.text_x, v.top + log_height + gap⟩, width, l)
+    v.items = made_items
+}
+
+// The panel scrolled by pixels (up if `by` < 0); at its end, it follows what
+// comes again. Past either end it's pulled into overscroll (by `resistance`
+// of it), out of which it comes back first.
+scroll_console :: (console: *Agent_Console, v: Console_View, by: f32, resistance: f32 = 1) {
+    *rest := by
+    if console.overscroll > 0 and rest > 0 {
+        take := Math.min(rest, console.overscroll)
+        console.overscroll -= take
+        rest -= take
+    }
+    else if console.overscroll < 0 and rest < 0 {
+        take := Math.min(0 - rest, 0 - console.overscroll)
+        console.overscroll += take
+        rest += take
+    }
+
+    if rest == 0 then return
+
+    if console.overscroll != 0 {
+        console.overscroll -= rest * resistance
+        return
+    }
+
+    wanted := v.offset + rest
+    to := Math.clamp(wanted, 0, v.most)
+    console.overscroll -= (wanted - to) * resistance
+    console.scroll = if to >= v.most then -1 else to
+}
+
+// The place in the log's text at a point (row -1: there's no log).
+log_place_at :: (v: Console_View, font: Draw.Font, point: Math.Vector2(f32) -> place: Log_Place) {
+    place = ⟨⟩
+    if v.rows.count == 0 then return
+
+    place.row = Math.clamp(i64'Math.floor((point.y - v.top) / v.line), 0, v.rows.count - 1)
+    text := v.rows[place.row].text
+    x := point.x - v.text_x
+    *k: i64 = 0
+    while k < text.count {
+        next := next_character(text, k)
+        middle := (f32'font.text_width(text[:k]) + f32'font.text_width(text[:next])) / 2
+        if x < middle then break
+
+        k = next
+    }
+
+    place.at = k
+}
+
+// Which of the prompt's items the cursor's row is (a row of what's typed:
+// the one it's in, or at the end of, if it's the last).
+cursor_item :: (console: Agent_Console, v: Console_View -> i64) {
+    cursor := console.field.cursor
+    *found: i64 = -1
+    for item, i: v.items {
+        if item.piece >= 0 then continue
+
+        if found < 0 and cursor >= item.from and cursor <= item.to then found = i
+        if cursor >= item.from and cursor < item.to
+            return i
+    }
+
+    return found
+}
+
+// The byte of a row of what's typed nearest an x.
+byte_in_item :: (console: Agent_Console, item: Flow_Item, font: Draw.Font, x: f32 -> i64) {
+    text := string'console.field.text
+    *k := item.from
+
+    // (a row that wrapped after a space: its end's before it, so the cursor's
+    // on this row)
+    *stop := item.to
+    if stop < text.count and stop > item.from and text[stop - 1] == " " then stop -= 1
+    while k < stop {
+        next := next_character(text, k)
+        middle := item.box.at.x + (f32'font.text_width(text[item.from:k]) + f32'font.text_width(text[item.from:next])) / 2
+        if x < middle then break
+
+        k = next
+    }
+
+    return k
+}
+
+// Where the cursor goes with Up (or Down): to the row above's byte nearest
+// the x it keeps to (to what's typed's start, from its first row; to its
+// end, from its last), and that x.
+input_row_move :: (console: Agent_Console, v: Console_View, font: Draw.Font, down: bool -> to: i64, goal: f32) {
+    text := string'console.field.text
+    to = console.field.cursor
+    goal = console.goal_x
+    at := cursor_item(console, v)
+    if at < 0 then return
+
+    item := v.items[at]
+    if goal < 0 then goal = item.box.at.x + f32'font.text_width(text[item.from:Math.clamp(to, item.from, item.to)])
+    step: i64 = if down then 1 else -1
+    other := at + step
+    if other < 0 or other >= v.items.count or v.items[other].piece >= 0 {
+        to = if down then text.count else 0
+        return
+    }
+
+    to = byte_in_item(console, v.items[other], font, goal)
+}
+
+// The row of what's typed the cursor's on: where it starts and ends (Home
+// and End's).
+cursor_row :: (console: Agent_Console, v: Console_View -> start: i64, end: i64) {
+    start = 0
+    end = -1
+    at := cursor_item(console, v)
+    if at < 0 then return
+
+    item := v.items[at]
+    text: [] u8 = console.field.text
+    start = item.from
+    end = item.to
+    if end < text.count and end > start and text[end - 1] == " " then end -= 1
+}
+
+// The byte of what's typed at a point in the prompt (-1: it's not on a row
+// of it), the nearest row's if it's below them, or right of the last.
+input_byte_at :: (console: Agent_Console, v: Console_View, font: Draw.Font, point: Math.Vector2(f32) -> i64) {
+    *last: i64 = -1
+    for item, i: v.items {
+        if item.piece >= 0 then continue
+
+        last = i
+        b := item.box
+        if point.y >= b.at.y and point.y < b.at.y + b.size.y and point.x >= b.at.x - 4
+            return byte_in_item(console, item, font, point.x)
+    }
+
+    if last >= 0 and point.y >= v.items[last].box.at.y + v.items[last].box.size.y
+        return byte_in_item(console, v.items[last], font, point.x)
+
+    return -1
+}
+
+// The capsule (its piece) at a point in the prompt (-1: none).
+capsule_at :: (console: Agent_Console, v: Console_View, point: Math.Vector2(f32) -> i64) {
+    for item: v.items {
+        if item.piece >= 0 and console.pieces[item.piece].is_capsule and inside(item.box, point)
+            return item.piece
+    }
+
+    return -1
+}
+
+// Whether a point is on the log (above the prompt).
+on_log :: (v: Console_View, point: Math.Vector2(f32) -> bool) {
+    if v.rows.count == 0 or v.items.count == 0
+        return false
+
+    return point.y < v.items[0].box.at.y
+}
+
+// The selection's two ends, in order (the first row -1: nothing's selected).
+selection_span :: (console: Agent_Console -> from: Log_Place, to: Log_Place) {
+    from = console.selection_from
+    to = console.selection_to
+    if from.row < 0 or to.row < 0
+        return
+
+    if to.row < from.row or (to.row == from.row and to.at < from.at) {
+        from, to = to, from
+    }
+
+    if from.row == to.row and from.at == to.at then from = ⟨⟩
+}
+
+// The log's text selected (in the current arena): each row's part, a line's
+// wrapped rows joined by a space, its lines by a newline.
+selected_text :: (console: Agent_Console, v: Console_View -> string) {
+    from, to := selection_span(console)
+    if from.row < 0 or to.row >= v.rows.count
+        return ""
+
+    *b: String.Builder
+    for r: from.row < to.row + 1 {
+        text := v.rows[r].text
+        start := if r == from.row then Math.min(from.at, text.count) else 0
+        end := if r == to.row then Math.min(to.at, text.count) else text.count
+        separator := if v.rows[r].continued then " " else "\n"
+        if r > from.row then b.add(separator)
+        b.add(text[start:Math.max(end, start)])
+    }
+
+    return b.build_and_reset()
+}
+
+// The log's selected text's pieces, on the rows in view and one either side (in
+// the current arena).
+log_selection :: (font: Draw.Font, v: Console_View, from: Log_Place, to: Log_Place -> pieces: [..] Selection_Piece) {
+    pieces = ⟨⟩
+    if from.row < 0 then return
+
+    for k: from.row < Math.min(to.row + 1, v.rows.count) {
+        y := v.top + f32'k * v.line
+        if y + 2 * v.line < v.box.at.y or y - v.line > v.box.at.y + v.box.size.y
+            continue
+
+        text := v.rows[k].text
+        start := if k == from.row then Math.min(from.at, text.count) else 0
+        end := if k == to.row then Math.min(to.at, text.count) else text.count
+        x0 := v.text_x + f32'font.text_width(text[:start])
+        *x1 := v.text_x + f32'font.text_width(text[:Math.max(end, start)])
+        if k < to.row then x1 += f32'font.text_width(" ")
+        pieces.add(⟨k, Math.round(x0), Math.round(x1), y, 0⟩)
+    }
+}
+
+draw_agent :: (canvas: *Draw.Canvas, font: Draw.Font, console: Agent_Console, v: Console_View, focused: bool, status: string, l: Layout) {
+    with scratch.rewind()
+
+    pad := 8 * l.scale
+    box := v.box
+    canvas.clip(⟨i32'box.at.x, i32'box.at.y⟩, ⟨i32'box.size.x, i32'box.size.y⟩)
+
+    // the log, the rows in view, the selection behind them
+    from, to := selection_span(console)
+    draw_selection(canvas, `scratch log_selection(font, v, from, to), v.line, SELECTION, l)
+    for r, k: v.rows {
+        y := v.top + f32'k * v.line
+        if y + v.line < box.at.y or y > box.at.y + box.size.y
+            continue
+
+        colour := if r.kind is {
+            case .USER: AGENT_USER
+            case .TOOL, .NOTE: AGENT_TOOL
+            case .ERROR: ERROR_COLOUR
+            case .AGENT: TREE_TEXT
+        }
+
+        if r.first {
+            mark := if r.kind is {
+                case .USER: "›"
+                case .TOOL: "•"
+                case .ERROR: "!"
+                case .AGENT, .NOTE: ""
+            }
+
+            canvas.draw_text(font, ⟨box.at.x + pad, y + f32'font.ascent⟩, mark, colour)
+        }
+
+        // (a capsule: drawn as in the input, its label fitted)
+        if r.capsule {
+            room := box.at.x + box.size.x - pad - v.text_x
+            label := fit_text(font, r.text, room - 16 * l.scale)
+            size: Math.Vector2(f32) = ⟨Math.min(f32'font.text_width(label) + 16 * l.scale, room), v.line - 2 * l.scale⟩
+            corner := Math.Vector2(f32)⟨v.text_x, y + l.scale⟩
+            canvas.fill_rounded_rect(corner - Math.Vector2(f32)⟨1, 1⟩, size + Math.Vector2(f32)⟨2, 2⟩, size.y / 2, CAPSULE_EDGE)
+            canvas.fill_rounded_rect(corner, size, size.y / 2, CAPSULE_BACK)
+            canvas.draw_text(font, ⟨v.text_x + 8 * l.scale, y + f32'font.ascent⟩, label, TREE_TEXT)
+            continue
+        }
+
+        // (a fenced block's code highlighted, its fences dim)
+        at := Math.Vector2(f32)⟨v.text_x, y + f32'font.ascent⟩
+        if r.language != .PLAIN { draw_highlighted(canvas, font, at, r.text, r.language) }
+        else if r.fence { canvas.draw_text(font, at, r.text, GUTTER_TEXT) }
+        else { canvas.draw_text(font, at, r.text, colour) }
+    }
+
+    // the prompt, after it: ›, the capsules and pieces, then what's typed
+    text := string'console.field.text
+    for item, i: v.items {
+        b := item.box
+        baseline := b.at.y + (b.size.y + f32'font.cap_height) / 2
+        if i == 0 then canvas.draw_text(font, ⟨box.at.x + pad, baseline⟩, "›", AGENT_USER)
+        if item.piece < 0 {
+            if text.count == 0 and console.pieces.count == 0 {
+                canvas.draw_text(font, ⟨b.at.x, baseline⟩, "Ask the agent, or click code while viewing it", PLACEHOLDER)
+            }
+
+            row := text[item.from:item.to]
+
+            // (what's selected of the row)
+            selected_from, selected_to := field_selection(console.field)
+            if focused and selected_to > item.from and selected_from < item.to {
+                a := Math.max(selected_from, item.from)
+                z := Math.min(selected_to, item.to)
+                x0 := b.at.x + f32'font.text_width(text[item.from:a])
+                canvas.fill_rounded_rect(⟨x0, b.at.y + 3 * l.scale⟩, ⟨f32'font.text_width(text[a:z]), b.size.y - 6 * l.scale⟩, SELECTION_RADIUS * l.scale, SELECTION)
+            }
+
+            canvas.draw_text(font, ⟨b.at.x, baseline⟩, row, TREE_TEXT)
+
+            // (the caret, on the row it's in: the last, at its end)
+            cursor := console.field.cursor
+            last_row := i == v.items.count - 1
+            if focused and !has_selection(console.field) and cursor >= item.from and (cursor < item.to or (cursor == item.to and last_row)) {
+                x := b.at.x + f32'font.text_width(text[item.from:cursor])
+                canvas.fill_rect(⟨x, b.at.y + 4 * l.scale⟩, ⟨Math.max(f32'1, Math.round(1.5 * l.scale)), b.size.y - 8 * l.scale⟩, CURSOR)
+            }
+
+            continue
+        }
+
+        p := console.pieces[item.piece]
+        if p.is_capsule {
+            canvas.fill_rounded_rect(b.at - Math.Vector2(f32)⟨1, 1⟩, b.size + Math.Vector2(f32)⟨2, 2⟩, b.size.y / 2, CAPSULE_EDGE)
+            canvas.fill_rounded_rect(b.at, b.size, b.size.y / 2, CAPSULE_BACK)
+            canvas.draw_text(font, ⟨b.at.x + 8 * l.scale, baseline⟩, fit_text(font, capsule_label(p.capsule), b.size.x - 16 * l.scale), TREE_TEXT)
+        }
+        else {
+            canvas.draw_text(font, ⟨b.at.x, baseline⟩, fit_text(font, p.text, b.size.x), TREE_TEXT)
+        }
+    }
+
+    // (what the agent's doing: under the prompt, at the right)
+    if status.count > 0 and v.items.count > 0 {
+        last := v.items[v.items.count - 1].box
+        width := f32'font.text_width(status)
+        baseline := last.at.y + last.size.y + f32'font.ascent + 2 * l.scale
+        text_x := box.at.x + box.size.x - pad - width
+        canvas.draw_text(font, ⟨text_x, baseline⟩, status, GUTTER_TEXT)
+
+        // (working: a spinner before it, a ring of dots, the brightest going
+        // round)
+        if console.waiting {
+            radius := f32'font.cap_height * 0.6
+            centre := Math.Vector2(f32)⟨text_x - radius - 8 * l.scale, baseline - f32'font.cap_height / 2⟩
+            turn := Time.since_launch().in_seconds() * SPINNER_TURNS
+            lead := i64'((turn - Math.floor(turn)) * SPINNER_DOTS)
+            for k: 0 < SPINNER_DOTS {
+                angle := f32'k / f32'SPINNER_DOTS * Math.TAU - Math.PI / 2
+                behind := (lead - k + SPINNER_DOTS) % SPINNER_DOTS
+                fade := 1 - f32'behind / f32'SPINNER_DOTS
+                at := centre + Math.Vector2(f32)⟨Math.cos(angle), Math.sin(angle)⟩ * radius
+                canvas.fill_circle(at, Math.max(1.2 * l.scale, radius * 0.22), Draw.rgba(0x61AFEF, 0.15 + 0.85 * fade))
+            }
+        }
+    }
+
+    canvas.unclip()
+}
+
+////////////////////////////////
+// Connecting: Claude Code started in a terminal, with nephos as its channel
+
+// The Connect button's state: when it was last pressed (-1: not since the
+// panel was last connected), and why the terminal couldn't be started.
+Connecting :: struct {
+    pressed_at: f64 = -1
+    failed: string
+}
+
+// How long the note under the button says Claude Code's starting, in
+// seconds (it asks the user, in its terminal, to allow the channel first).
+CONNECT_NOTE_SECONDS :: 30.0
+
+// The Connect button, in the middle of the panel.
+connect_button :: (box: Box, font: Draw.Font, l: Layout -> Box) {
+    size: Math.Vector2(f32) = ⟨f32'font.text_width("Connect") + 48 * l.scale, 32 * l.scale⟩
+    return ⟨Math.round(box.at + (box.size - size) / 2), size⟩
+}
+
+// The panel, not connected: the button, and under it what's happened since
+// it was pressed.
+draw_connect :: (canvas: *Draw.Canvas, font: Draw.Font, box: Box, connecting: Connecting, mouse: Math.Vector2(f32), l: Layout) {
+    with scratch.rewind()
+
+    canvas.clip(⟨i32'box.at.x, i32'box.at.y⟩, ⟨i32'box.size.x, i32'box.size.y⟩)
+    b := connect_button(box, font, l)
+    hovered := inside(b, mouse)
+    canvas.fill_rounded_rect(b.at - Math.Vector2(f32)⟨1, 1⟩, b.size + Math.Vector2(f32)⟨2, 2⟩, 6 * l.scale, CAPSULE_EDGE)
+    back := if hovered then CAPSULE_EDGE else CAPSULE_BACK
+    canvas.fill_rounded_rect(b.at, b.size, 6 * l.scale, back)
+    x := b.at.x + (b.size.x - f32'font.text_width("Connect")) / 2
+    canvas.draw_text(font, ⟨x, b.at.y + (b.size.y + f32'font.cap_height) / 2⟩, "Connect", TREE_TEXT)
+    *note := ""
+    *colour := GUTTER_TEXT
+    if connecting.failed.count > 0 {
+        note = connecting.failed
+        colour = ERROR_COLOUR
+    }
+    else if connecting.pressed_at >= 0 and Time.since_launch().in_seconds() - connecting.pressed_at < CONNECT_NOTE_SECONDS {
+        note = "Claude Code's starting in a terminal: allow nephos's channel there"
+    }
+
+    if note.count > 0 {
+        shown := fit_text(font, note, box.size.x - 16 * l.scale)
+        canvas.draw_text(font, ⟨box.at.x + (box.size.x - f32'font.text_width(shown)) / 2, b.at.y + b.size.y + 12 * l.scale + f32'font.ascent⟩, shown, colour)
+    }
+
+    canvas.unclip()
+}
+
+// Claude Code started in a terminal of its own (Windows Terminal's, else a
+// console's), in the project's folder, with nephos as its development
+// channel: its MCP server this nephos.exe, `--mcp --channel`, given it by a
+// file beside nephos.exe (channel.json), so nothing in the project or the
+// user's settings is changed. The terminal's PATH is the registry's as it
+// is now (`fresh_environment`), not nephos's, which may be older than
+// Claude Code. Its cmd stays when Claude Code ends, to show why.
+start_claude :: (project: string) [failed: string] {
+    #if #program.os == .WEB {
+        _ := project
+        fail: failed = "a page can't start Claude Code"
+    }
+    #else {
+        *exe := ""
+        if found := `scratch nephos_exe() is os_error
+            fail: failed = "nephos.exe wasn't found"
+
+        exe = found
+        config := `scratch "«File.folder_of(exe)»/channel.json"
+        server: Channel_Server = ⟨command: exe⟩
+        servers: Channel_Config = ⟨⟨server⟩⟩
+        if File.write_file(config, `scratch Json.to_json(servers)) is absent or os_error {
+            fail: failed = `scratch "«config» couldn't be written"
+        }
+
+        folder := `scratch String.replace(project, "/", "\\")
+
+        // (cmd /k takes a command with quotes in it whole only in a pair of its
+        // own)
+        line := `scratch "claude --mcp-config «quoted(config)» --dangerously-load-development-channels server:nephos"
+        claude := if String.contains(line, "\"") then `scratch #"cmd.exe /k "«line»""# else `scratch "cmd.exe /k «line»"
+        environment := `scratch fresh_environment()
+        for terminal: [] string⟦`scratch #"wt.exe -d "«folder»" «claude»"#, claude⟧ {
+            if launch(terminal, true, console: true, folder: folder, environment: environment)
+                return
+        }
+
+        fail: failed = "a terminal couldn't be started for Claude Code"
+    }
+}
+
+// A command line's argument, in quotes if it has a space (in the current
+// arena).
+quoted :: (argument: string -> string) {
+    if String.contains(argument, " ")
+        return String.copy(`scratch "\"«argument»\"")
+
+    return argument
+}
+
+// This process's ID (none for a page's).
+process_id :: (-> u32) {
+    #if #program.os == .WEB { return 0 }
+    #else { return OS_Windows.current_process_id() }
+}
+
+// This process's environment with the PATH a fresh login has: the
+// computer's, then the user's, as the registry has them now. A process's
+// environment is a copy of its parent's as it was when it started, and
+// isn't changed after, so nephos's PATH lacks a folder added since whatever
+// started it (Explorer, the Claude app) last read the registry. In the
+// current arena; none (nephos's own, unchanged) if the registry has neither.
+fresh_environment :: (-> entries: [] string) {
+    entries = ⟨⟩
+    #if #program.os == .WINDOWS {
+        *path := ""
+        `scratch {
+            *parts: [..] string
+            machine_key := #"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"#
+            if machine := OS_Windows.registry_text(OS_Windows.LOCAL_MACHINE, machine_key, "Path") is not absent then parts.add(String.trim_end(machine, ";"))
+            if user := OS_Windows.registry_text(OS_Windows.CURRENT_USER, "Environment", "Path") is not absent then parts.add(String.trim_end(user, ";"))
+            for part: parts {
+                if part.count == 0 then continue
+
+                path = if path.count == 0 then part else "«path»;«part»"
+            }
+        }
+
+        if path.count == 0 then return
+
+        *list: [..] string
+        for entry: OS_Windows.environment_strings() {
+            if !String.starts_with(entry, "PATH=", .IGNORING_CASE) then list.add(entry)
+        }
+
+        list.add("Path=«path»")
+        entries = list
+    }
+}
+
+// channel.json: nephos, the MCP server Claude Code's channel is.
+Channel_Config :: struct {
+    mcp_servers: Channel_Servers ⌈json: "mcpServers"⌋
+}
+
+Channel_Servers :: struct {
+    nephos: Channel_Server
+}
+
+Channel_Server :: struct {
+    type: string = "stdio"
+    command: string
+    args: [] string = [] string⟦"--mcp", "--channel"⟧
+}

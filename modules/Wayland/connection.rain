@@ -1,0 +1,257 @@
+// Wayland's connection: libwayland-client's display, the registry's
+// globals bound, xdg_wm_base's pings answered, and the outputs kept.
+
+////////////////////////////////
+// libwayland-client's own (wayland-client-core.h's)
+
+wl_display_connect :: (name: ^u8 -> ^void) #foreign wayland_client
+wl_display_disconnect :: (display: ^void) #foreign wayland_client
+wl_display_get_fd :: (display: ^void -> i32) #foreign wayland_client
+wl_display_dispatch_pending :: (display: ^void -> i32) #foreign wayland_client
+wl_display_flush :: (display: ^void -> i32) #foreign wayland_client
+wl_display_roundtrip :: (display: ^void -> i32) #foreign wayland_client
+wl_display_prepare_read :: (display: ^void -> i32) #foreign wayland_client
+wl_display_read_events :: (display: ^void -> i32) #foreign wayland_client
+wl_display_cancel_read :: (display: ^void) #foreign wayland_client
+wl_proxy_marshal_array_flags :: (proxy: ^void, opcode: u32, interface: ^Wl_Interface, version: u32, flags: u32, arguments: ^u64 -> ^void) #foreign wayland_client
+wl_proxy_add_dispatcher :: (proxy: ^void, dispatcher: Dispatcher, implementation: ^void, data: ^void -> i32) #foreign wayland_client
+wl_proxy_destroy :: (proxy: ^void) #foreign wayland_client
+wl_proxy_get_version :: (proxy: ^void -> u32) #foreign wayland_client
+wl_proxy_get_user_data :: (proxy: ^void -> ^void) #foreign wayland_client
+wl_display_get_error :: (display: ^void -> i32) #foreign wayland_client
+
+// What ended the connection (libwayland's errno for it), or 0 while it's
+// whole (a flush that couldn't send everything yet, say).
+last_error :: (display: ^void -> OS_Linux.Linux_Error) { return OS_Linux.Linux_Error'wl_display_get_error(display) }
+
+// The connection's end, as a failure's detail: a protocol error is EPROTO.
+ended :: (display: ^void -> OS_Linux.Linux_Error) {
+    error := last_error(display)
+    return if i32'error == 0 then .EPROTO else error
+}
+
+////////////////////////////////
+// The connection
+
+// The versions bound, at most (a newer compositor's are taken down to these).
+COMPOSITOR_VERSION : u32 : 6 // 4 at least: damage_buffer
+WM_BASE_VERSION : u32 : 6
+SEAT_VERSION : u32 : 9
+OUTPUT_VERSION : u32 : 4
+DATA_DEVICE_VERSION : u32 : 3
+
+the_connection: Connection
+connected: bool
+tried: bool
+
+shared :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error] {
+    c = ^the_connection
+    if connected then return
+    if tried then fail: absent
+
+    tried = true
+
+    // (libwayland would try wayland-0 without WAYLAND_DISPLAY: a program
+    // under X alone isn't to use a compositor it wasn't started under.)
+    if _ := `scratch OS_Linux.environment("WAYLAND_DISPLAY") is absent
+        fail: absent
+
+    display := wl_display_connect(null)
+    if display == null then fail: absent
+
+    fill_interfaces()
+    the_connection.display = Wl_Display'display
+    the_connection.socket = wl_display_get_fd(display)
+    the_connection.registry = the_connection.display.get_registry()
+    the_connection.registry.listen(on_registry)
+
+    // The globals, then what each bound says of itself (the outputs).
+    for 1 <= 2 {
+        if wl_display_roundtrip(display) < 0 {
+            error := ended(display)
+            wl_display_disconnect(display)
+            the_connection = ⟨⟩
+            fail: os_error = error
+        }
+    }
+
+    if the_connection.compositor == null or the_connection.shm == null or the_connection.wm_base == null {
+        wl_display_disconnect(display)
+        the_connection = ⟨⟩
+        fail: absent
+    }
+
+    connected = true
+}
+
+min_version :: (a: u32, b: u32 -> u32) #pure { return if a < b then a else b }
+
+// The registry's globals: those a window needs bound as they're announced,
+// and an output gone let go.
+on_registry :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wl_Message, arguments: ^u64 -> i32) #c {
+    c := ^the_connection
+    if opcode == u32'Wl_Registry_Event.GLOBAL {
+        name := argument_u32(arguments, 0)
+        interface := argument_string(arguments, 1)
+        version := argument_u32(arguments, 2)
+        if interface is {
+            case "wl_compositor":
+                if version >= 4 {
+                    c.compositor_version = min_version(version, COMPOSITOR_VERSION)
+                    c.compositor = Wl_Compositor'c.registry.bind(name, ^wl_compositor_interface, c.compositor_version)
+                }
+            case "wl_subcompositor":
+                c.subcompositor = Wl_Subcompositor'c.registry.bind(name, ^wl_subcompositor_interface, 1)
+            case "wl_shm":
+                c.shm = Wl_Shm'c.registry.bind(name, ^wl_shm_interface, 1)
+            case "xdg_wm_base":
+                c.wm_base = Xdg_Wm_Base'c.registry.bind(name, ^xdg_wm_base_interface, min_version(version, WM_BASE_VERSION))
+                c.wm_base.listen(on_wm_base)
+            case "wl_seat":
+                if c.seat == null {
+                    c.seat_version = min_version(version, SEAT_VERSION)
+                    c.seat = Wl_Seat'c.registry.bind(name, ^wl_seat_interface, c.seat_version)
+                    c.seat_name = name
+                    c.seat.listen(on_seat)
+                }
+            case "wl_output":
+                output := Wl_Output'c.registry.bind(name, ^wl_output_interface, min_version(version, OUTPUT_VERSION))
+                output.listen(on_output)
+                `global c.outputs.add(⟨name: name, output: output, scale: 1⟩) // (whichever arena's current as it's heard of)
+            case "wp_viewporter":
+                c.viewporter = Wp_Viewporter'c.registry.bind(name, ^wp_viewporter_interface, 1)
+            case "wp_fractional_scale_manager_v1":
+                c.fractional = Wp_Fractional_Scale_Manager_V1'c.registry.bind(name, ^wp_fractional_scale_manager_v1_interface, 1)
+            case "wp_cursor_shape_manager_v1":
+                c.cursor_shape = Wp_Cursor_Shape_Manager_V1'c.registry.bind(name, ^wp_cursor_shape_manager_v1_interface, 1)
+            case "zxdg_decoration_manager_v1":
+                c.decorations = Zxdg_Decoration_Manager_V1'c.registry.bind(name, ^zxdg_decoration_manager_v1_interface, 1)
+            case "wl_data_device_manager":
+                c.data_devices = Wl_Data_Device_Manager'c.registry.bind(name, ^wl_data_device_manager_interface, min_version(version, DATA_DEVICE_VERSION))
+            case: _
+        }
+    }
+    else if opcode == u32'Wl_Registry_Event.GLOBAL_REMOVE {
+        name := argument_u32(arguments, 0)
+        for o: c.outputs {
+            if o.name == name {
+                if version_of(^void'o.output) >= 3 { o.output.release() } else { o.output.destroy() }
+                remove o
+            }
+        }
+    }
+
+    return 0
+}
+
+// What the seat has (a pointer, a keyboard), kept for Window.
+on_seat :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wl_Message, arguments: ^u64 -> i32) #c {
+    if opcode == u32'Wl_Seat_Event.CAPABILITIES then the_connection.seat_capabilities = argument_u32(arguments, 0)
+    return 0
+}
+
+// The compositor's ping, answered (or it takes the program for hung).
+on_wm_base :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wl_Message, arguments: ^u64 -> i32) #c {
+    if opcode == u32'Xdg_Wm_Base_Event.PING then the_connection.wm_base.pong(argument_u32(arguments, 0))
+    return 0
+}
+
+// An output's scale, as it describes itself.
+on_output :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wl_Message, arguments: ^u64 -> i32) #c {
+    o := output_of(^the_connection, target)
+    if o == null then return 0
+
+    if opcode == u32'Wl_Output_Event.GEOMETRY {
+        // (make and model: WSLg's is "weston", "rdp")
+        if argument_string(arguments, 5) == "weston" and argument_string(arguments, 6) == "rdp" then the_connection.remote_desktop = true
+    }
+    else if opcode == u32'Wl_Output_Event.SCALE {
+        o.scale = argument_i32(arguments, 0)
+    }
+    else if opcode == u32'Wl_Output_Event.DONE {
+        o.done = true
+    }
+
+    return 0
+}
+
+output_of :: (c: ^Connection, output: ^void -> ^Output) {
+    for *o: c.outputs {
+        if ^void'o.output == output
+            return ^o
+    }
+
+    return null
+}
+
+flush :: (c: ^Connection) [os_error: OS_Linux.Linux_Error] {
+    if wl_display_flush(^void'c.display) < 0 {
+        // (Full, the connection still whole: the rest goes with the next.)
+        if i32'last_error(^void'c.display) != 0
+            fail: os_error = last_error(^void'c.display)
+    }
+}
+
+dispatch :: (c: ^Connection) [os_error: OS_Linux.Linux_Error] {
+    display := ^void'c.display
+
+    // (What's read and not yet dispatched goes first: only then can the
+    // socket be read.)
+    while wl_display_prepare_read(display) != 0 {
+        if wl_display_dispatch_pending(display) < 0
+            fail: os_error = ended(display)
+    }
+
+    if flush(c) is os_error {
+        wl_display_cancel_read(display)
+        fail: os_error
+    }
+
+    if ready := OS_Linux.wait_readable(i64'c.socket, 0) is os_error {
+        wl_display_cancel_read(display)
+        fail: os_error
+    }
+
+    if ready {
+        if wl_display_read_events(display) < 0
+            fail: os_error = ended(display)
+    }
+    else {
+        wl_display_cancel_read(display)
+    }
+
+    if wl_display_dispatch_pending(display) < 0
+        fail: os_error = ended(display)
+}
+
+roundtrip :: (c: ^Connection) [os_error: OS_Linux.Linux_Error] {
+    if wl_display_roundtrip(^void'c.display) < 0
+        fail: os_error = ended(^void'c.display)
+}
+
+////////////////////////////////
+// Events' arguments: each a union wl_argument, 8 bytes
+
+argument_u32 :: (arguments: ^u64, index: i64 -> u32) { return u32'((arguments ++ index)^ & 0xFFFF_FFFF) }
+argument_i32 :: (arguments: ^u64, index: i64 -> i32) { return i32''argument_u32(arguments, index) }
+argument_fd :: (arguments: ^u64, index: i64 -> i32) { return argument_i32(arguments, index) }
+
+// (wl_fixed_t: an i32 of 24.8 bits)
+argument_fixed :: (arguments: ^u64, index: i64 -> f64) { return f64'argument_i32(arguments, index) / 256.0 }
+
+argument_object :: (arguments: ^u64, index: i64 -> ^void) { return ^void'(arguments ++ index)^ }
+
+argument_string :: (arguments: ^u64, index: i64 -> string) {
+    return String.from_c(^u8'(arguments ++ index)^)
+}
+
+argument_array :: (arguments: ^u64, index: i64 -> [] u8) {
+    array := ^Wl_Array'(arguments ++ index)^
+    if array == null or array.data == null
+        return ⟨⟩
+
+    return view_from(^u8'array.data, i64'array.size)
+}
+
+user_data :: (object: ^void -> ^void) { return wl_proxy_get_user_data(object) }
+version_of :: (object: ^void -> u32) { return wl_proxy_get_version(object) }

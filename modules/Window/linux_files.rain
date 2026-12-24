@@ -1,0 +1,357 @@
+// The file dialog on Linux: the desktop's own, asked for over the session's bus
+// of its portal (xdg-desktop-portal, which GNOME, KDE and the rest have): its
+// FileChooser's OpenFile or SaveFile gives a request, whose Response signal,
+// once the user's done, has what they chose.
+
+PORTAL :: "org.freedesktop.portal.Desktop"
+PORTAL_PATH :: "/org/freedesktop/portal/desktop"
+REQUEST_INTERFACE :: "org.freedesktop.portal.Request"
+
+// How many have been asked for: each request's token is its own.
+portal_requests: i64
+
+choose_file :: (w: ^Window, choice: File_Choice -> path: string) [cancelled, os_error: Window_Error] {
+    path = ""
+
+    // (a folder to save into isn't a thing a dialog asks: nothing's chosen)
+    if choice.save and choice.choose_folder
+        fail: cancelled
+
+    *asked := choice
+    *chosen: String.Array_String(LONGEST_PATH)
+    with scratch.rewind() {
+        loop {
+            if given := `scratch ask_portal(w, asked) is cancelled { fail: cancelled }
+            else if os_error { fail: os_error }
+
+            chosen.set(given)
+            full := `scratch with_extension(choice, given)
+            if full == given then break
+
+            // (a name typed without its extension: where there's a file of the
+            // name with it, the dialog asks again, of that, as it asks before
+            // one's written over)
+            chosen.set(full)
+            if !file_is_there(full) then break
+
+            *slash := full.count
+            while slash > 0 and full[slash - 1] != "/" { slash -= 1 }
+            asked.folder = full[:slash]
+            asked.file_name = full[slash:]
+        }
+    }
+
+    path = String.copy(chosen.as_string())
+}
+
+// The longest path the system takes (PATH_MAX).
+LONGEST_PATH :: 4096
+
+file_is_there :: (path: string -> bool) {
+    if _ := OS_Linux.status(path) is os_error
+        return false
+
+    return true
+}
+
+// What the portal's answer says was chosen, in the current arena.
+ask_portal :: (w: ^Window, choice: File_Choice -> path: string) [cancelled, os_error: Window_Error] {
+    with heartbeat_paused()
+
+    path = ""
+    if bus := `scratch DBus.connect_session() is absent or refused { fail: os_error = .ENOSYS }
+    else if os_error { fail: os_error }
+
+    // (a connection of its own, so the tray's isn't held up by it)
+    defer DBus.disconnect(bus)
+
+    // The request's signals asked for before it's made, so its answer can't
+    // come first.
+    *match := DBus.begin_call(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", signature: "s")
+    match.put_string("type='signal',interface='«REQUEST_INTERFACE»',member='Response'")
+    if _ := `scratch match.call() is { case timed_out, bus_error: fail: os_error = .ENOSYS; case os_error: fail: os_error }
+
+    portal_requests += 1
+    *ask := DBus.begin_call(bus, PORTAL, PORTAL_PATH, "org.freedesktop.portal.FileChooser", if choice.save then "SaveFile" else "OpenFile", signature: "ssa{sv}")
+    put_choice(ask, choice, `scratch parent_for_portal(w), `scratch "rain«portal_requests»")
+
+    // (it may have to be started)
+    if made := `scratch ask.call(25_000) is timed_out { fail: os_error = .ETIMEDOUT }
+    else if bus_error { fail: os_error = .ENOSYS }
+    else if os_error { fail: os_error }
+
+    *r := made.reader()
+    if request := r.read_string() is invalid
+        fail: os_error = .EPROTO
+
+    loop {
+        if message := `scratch DBus.next_message(bus) is none {
+            wait_for_portal(bus)
+            continue
+        }
+        else if os_error {
+            fail: os_error
+        }
+
+        if message.type != .SIGNAL or message.interface != REQUEST_INTERFACE or message.path != request
+            continue
+
+        if uri := read_choice(message) is cancelled { fail: cancelled }
+        else if invalid { fail: os_error = .EPROTO }
+
+        path = path_of_uri(uri)
+
+        return
+    }
+}
+
+// Waits a moment for the portal's bus; what Wayland's compositor asks of the
+// program meanwhile (whether it's still there) is answered.
+wait_for_portal :: (bus: ^DBus.Connection) {
+    if DBus.has_message(bus) then return
+
+    *wait: i64 = 100
+    #if Wayland.USED {
+        if wayland_windows.count > 0 {
+            c := wayland_connection()
+            if c != null {
+                if Wayland.wait_and_dispatch(c, 20) is { case os_error: _ }
+                wait = 20
+            }
+        }
+    }
+
+    serve_tray()
+    if _ := OS_Linux.wait_readable(bus.socket, wait) is { case os_error: _ }
+}
+
+// The window the dialog's over, as the portal names one: X11's by its number.
+// (Wayland's needs a name the compositor gives it, which isn't asked for: the
+// dialog's then a window of its own.)
+parent_for_portal :: (w: ^Window -> string) {
+    if w == null or w.native.wayland != 0
+        return ""
+
+    return "x11:«w.top_level(), ⟨base: 16⟩»"
+}
+
+// The call's arguments: the parent, the title, and what's asked.
+put_choice :: (out: *DBus.Writer, choice: File_Choice, parent: string, token: string) {
+    fallback := if choice.save then "Save As" else if choice.choose_folder then "Choose a Folder" else "Open"
+    out.put_string(parent)
+    out.put_string(if choice.title == "" then fallback else choice.title)
+    options := out.begin_array("{sv}")
+
+    text :: (name: string, value: string) {
+        out.begin_struct()
+        out.put_string(name)
+        out.begin_variant("s")
+        out.put_string(value)
+    }
+
+    flag :: (name: string) {
+        out.begin_struct()
+        out.put_string(name)
+        out.begin_variant("b")
+        out.put_bool(true)
+    }
+
+    text("handle_token", token)
+    flag("modal")
+    if choice.choose_folder then flag("directory")
+    if choice.save and choice.file_name != "" then text("current_name", choice.file_name)
+    if choice.folder != "" {
+        // (bytes, as a path is, with C's 0)
+        out.begin_struct()
+        out.put_string("current_folder")
+        out.begin_variant("ay")
+        bytes := out.begin_array("y")
+        for b: [] u8'choice.folder { out.put_byte(b) }
+        out.put_byte(0)
+        out.end_array(bytes)
+    }
+
+    if choice.filters.count > 0 {
+        out.begin_struct()
+        out.put_string("filters")
+        out.begin_variant("a(sa(us))")
+        filters := out.begin_array("(sa(us))")
+        for f: choice.filters {
+            out.begin_struct()
+            out.put_string(f.name)
+            patterns := out.begin_array("(us)")
+            for pattern: f.patterns.split(";", skip_empty: true) { put_pattern(out, pattern.trim()) }
+            out.end_array(patterns)
+        }
+
+        out.end_array(filters)
+    }
+
+    out.end_array(options)
+}
+
+// A pattern as a filter's (a glob, kind 0), and in capitals too: they match by
+// case, as Windows' don't.
+put_pattern :: (out: *DBus.Writer, pattern: string) {
+    with scratch.rewind()
+
+    every := if pattern == "*.*" then "*" else pattern
+    capitals := `scratch String.to_upper(every)
+    for p, i: [2] string⟦every, capitals⟧ {
+        if i == 1 and capitals == every
+            break
+
+        out.begin_struct()
+        out.put_u32(0)
+        out.put_string(p)
+    }
+}
+
+// What a Response says: the first of the URIs chosen (a view of the message).
+read_choice :: (message: DBus.Message -> uri: string) [cancelled, invalid] {
+    *r := message.reader()
+    if response := r.read_u32() is invalid
+        fail: invalid
+
+    if response != 0 then fail: cancelled
+
+    if end := r.begin_array("{sv}") is invalid
+        fail: invalid
+
+    while r.at < end {
+        if r.begin_struct() is invalid
+            fail: invalid
+
+        if name := r.read_string() is invalid
+            fail: invalid
+
+        if kind := r.read_variant() is invalid
+            fail: invalid
+
+        if name != "uris" or kind != "as" {
+            if r.skip(kind) is invalid
+                fail: invalid
+
+            continue
+        }
+
+        if _ := r.begin_array("s") is invalid
+            fail: invalid
+
+        if first := r.read_string() is invalid
+            fail: invalid
+
+        return first
+    }
+
+    fail: invalid
+}
+
+// A file's URI as its path, in the current arena: file:///home/ann/a%20b.png is
+// /home/ann/a b.png.
+path_of_uri :: (uri: string -> string) {
+    rest := uri.trim_start("file://")
+    *out: [rest.count] u8 in #arena
+    *count := 0
+    *i := 0
+    while i < rest.count {
+        *byte := rest[i]
+        i += 1
+        if byte == "%" and i + 2 <= rest.count {
+            if n := rest[i:i + 2].to_i64(base: 16) is not invalid or too_big {
+                byte = u8'n
+                i += 2
+            }
+        }
+
+        out[count] = byte
+        count += 1
+    }
+
+    return string'out[:count]
+}
+
+uris_are_paths :: () #test {
+    with scratch.rewind()
+
+    assert(`scratch path_of_uri("file:///home/ann/a%20b%C3%A9.png") == "/home/ann/a bé.png")
+    assert(`scratch path_of_uri("file:///100%") == "/100%")
+}
+
+// What's asked of the portal, read back; and answers of each kind.
+the_portal_is_asked_and_answers :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *bus: DBus.Connection in scratch
+        bus.socket = -1
+        *out := DBus.begin_signal(^bus, "/a", "a.b", "Ask", "ssa{sv}")
+        filters := [] File_Filter⟦⟨"Images", "*.png; *.qoi"⟩, ⟨"All", "*.*"⟩⟧
+        put_choice(out, ⟨save: true, file_name: "a.png", folder: "/tmp", filters: filters⟩, "x11:1f", "rain1")
+        *r := DBus.Reader⟨bus.output[out.body_start:], 0, false⟩
+        if r.skip("s") is invalid then assert(false, "the parent")
+        if title := r.read_string() is invalid then assert(false, "the title") else { assert(title == "Save As", title) }
+        *seen: String.Builder
+        if end := r.begin_array("{sv}") is invalid {
+            assert(false, "the options")
+        }
+        else {
+            while r.at < end {
+                if r.begin_struct() is invalid then assert(false, "an option")
+                if name := r.read_string() is invalid then assert(false, "its name") else { seen.add(name, " ") }
+                if kind := r.read_variant() is invalid {
+                    assert(false, "its value")
+                }
+                else {
+                    if kind == "a(sa(us))" {
+                        *patterns := 0
+                        if filters_end := r.begin_array("(sa(us))") is not invalid {
+                            while r.at < filters_end {
+                                if r.begin_struct() is invalid then assert(false, "a filter")
+                                if r.skip("s") is invalid then assert(false, "its name")
+                                if patterns_end := r.begin_array("(us)") is not invalid {
+                                    while r.at < patterns_end {
+                                        if r.skip("(us)") is invalid then assert(false, "a pattern")
+                                        patterns += 1
+                                    }
+                                }
+                            }
+                        }
+
+                        assert(patterns == 5, "each in capitals too, but *: «patterns»")
+                    }
+                    else if r.skip(kind) is invalid {
+                        assert(false, "a «kind»")
+                    }
+                }
+            }
+        }
+
+        options := seen.build_and_reset()
+        assert(options == "handle_token modal current_name current_folder filters ", options)
+
+        *chose := DBus.begin_signal(^bus, "/a", "a.b", "Response", "ua{sv}")
+        chose.put_u32(0)
+        results := chose.begin_array("{sv}")
+        chose.begin_struct()
+        chose.put_string("writable")
+        chose.begin_variant("b")
+        chose.put_bool(true)
+        chose.begin_struct()
+        chose.put_string("uris")
+        chose.begin_variant("as")
+        uris := chose.begin_array("s")
+        chose.put_string("file:///tmp/a.png")
+        chose.end_array(uris)
+        chose.end_array(results)
+        if uri := read_choice(⟨body: bus.output[chose.body_start:]⟩) is { case cancelled, invalid: assert(false, "a choice") }
+        else { assert(uri == "file:///tmp/a.png", uri) }
+
+        *declined := DBus.begin_signal(^bus, "/a", "a.b", "Response", "ua{sv}")
+        declined.put_u32(1)
+        nothing := declined.begin_array("{sv}")
+        declined.end_array(nothing)
+        if _ := read_choice(⟨body: bus.output[declined.body_start:]⟩) is { case cancelled: _; case invalid: assert(false, "cancelled") }
+        else { assert(false, "cancelled") }
+    }
+}

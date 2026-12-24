@@ -1,0 +1,276 @@
+// The pool of physical pages (a Page_Cache of the atlas's slots), the
+// virtual page tables that point at them, and what makes a page's layers
+// dirty and clean.
+
+////////////////////////////////
+// Page tables
+
+virtual_table_index :: (map_id: u32, vx: i32, vy: i32 -> i32) #pure {
+    return (i32'map_id * VIRTUAL_PAGE_TABLE_DIM + wrap_page_coord(vy)) * VIRTUAL_PAGE_TABLE_DIM + wrap_page_coord(vx)
+}
+
+// A page coordinate, wrapped or not, as the page of the window from
+// `offset` (VIRTUAL_PAGE_TABLE_DIM pages) it wraps to.
+unwrapped :: (p: i32, offset: i32 -> i32) #pure {
+    return offset + wrap_page_coord(p - offset)
+}
+
+////////////////////////////////
+// The pool
+
+create_page_pool :: (map_count: u32, atlas_pages_x: u32, atlas_pages_y: u32 -> Page_Pool) {
+    assert(map_count > 0 and map_count <= MAX_VIRTUAL_MAPS, "a pool of «map_count» maps: it holds 1 to «MAX_VIRTUAL_MAPS»")
+    assert(atlas_pages_x > 0 and atlas_pages_y > 0, "an atlas of «atlas_pages_x» by «atlas_pages_y» pages: it needs one at least")
+    capacity := atlas_pages_x * atlas_pages_y
+    assert(capacity < UNMAPPED_PAGE, "an atlas of «capacity» pages is past a page table entry's 16 bits")
+
+    *pages: [capacity] Physical_Page in #arena
+    *tables: [i64'map_count * VIRTUAL_PAGE_TABLE_DIM * VIRTUAL_PAGE_TABLE_DIM] u32 in #arena
+    for *w: tables { w = UNMAPPED_PAGE }
+
+    return ⟨
+        atlas_pages_x: atlas_pages_x,
+        atlas_pages_y: atlas_pages_y,
+        map_count: map_count,
+        cache: ⟨capacity: i32'capacity⟩,
+        pages: pages,
+        virtual_tables: tables,
+    ⟩
+}
+
+begin_frame :: (pool: *Page_Pool) {
+    Page_Cache.begin_frame(pool.cache)
+    pool.stats = ⟨⟩
+}
+
+begin_frame :: (pool: *Page_Pool, clips: [] Clipmap_Level) {
+    begin_frame(pool)
+    for clip: clips { follow_level(pool, clip) }
+}
+
+// Takes a map's level for this frame: puts out the pages a moved window
+// left (or every page, where the projection changed), and makes those
+// kept dirty where the depth range moved.
+follow_level :: (pool: *Page_Pool, clip: Clipmap_Level) {
+    with scratch.rewind()
+
+    map := clip.virtual_map_id
+    if map >= pool.map_count then return
+
+    was := pool.levels[map]
+    followed := pool.followed[map]
+    pool.levels[map] = clip
+    pool.followed[map] = true
+    if !followed then return
+
+    // The projection is its first three columns (the translation aside),
+    // the same for the same light, width and depth range.
+    now := clip.shadow_from_world.columns
+    old := was.shadow_from_world.columns
+    turned := clip.world_radius != was.world_radius or now[0] != old[0] or now[1] != old[1] or now[2] != old[2]
+    moved := clip.page_offset_x != was.page_offset_x or clip.page_offset_y != was.page_offset_y
+    deepened := clip.depth_slice != was.depth_slice
+    if !turned and !moved and !deepened
+        return
+
+    *gone: [..] i32
+    for slot, key: pool.cache.pages() {
+        page := pool.pages[slot]
+        if page.map_id != map then continue slot
+
+        from := Math.Vector2(i32)⟨clip.page_offset_x, clip.page_offset_y⟩
+        inside := page.x >= from.x and page.x < from.x + VIRTUAL_PAGE_TABLE_DIM and page.y >= from.y and page.y < from.y + VIRTUAL_PAGE_TABLE_DIM
+        if turned or !inside {
+            `scratch gone.add(key)
+            continue slot
+        }
+
+        if deepened {
+            *entry := unpack_page_entry(pool.virtual_tables[key])
+            entry.dirty_static = true
+            entry.dirty_dynamic = true
+            pool.virtual_tables[key] = pack_page_entry(entry)
+            pool.stats.depth_invalidations += 1
+        }
+    }
+
+    for key: gone {
+        pool.virtual_tables[key] = UNMAPPED_PAGE
+        if Page_Cache.release(pool.cache, key) is absent then unreachable "a page the cache gave is in it"
+        pool.stats.released += 1
+    }
+}
+
+map_page :: (pool: *Page_Pool, map_id: u32, vx: i32, vy: i32, pin := false -> physical_index: u32, newly_allocated: bool) [full] {
+    assert(map_id < pool.map_count, "map «map_id» is outside a pool of «pool.map_count»")
+    key := virtual_table_index(map_id, vx, vy)
+    if slot, outcome, evicted := Page_Cache.request(pool.cache, key, pin) is full {
+        pool.stats.coarse_fallbacks += 1
+        fail: full
+    }
+
+    physical_index = u32'slot
+    newly_allocated = outcome != .HIT
+    if outcome is {
+        case .HIT: return
+        case .FILLED: _
+        case .EVICTED: pool.virtual_tables[evicted] = UNMAPPED_PAGE
+    }
+
+    window := pool.levels[map_id]
+    pool.pages[slot] = ⟨
+        map_id: map_id,
+        x: unwrapped(vx, window.page_offset_x),
+        y: unwrapped(vy, window.page_offset_y),
+    ⟩
+    pool.virtual_tables[key] = pack_page_entry(⟨
+        physical_index: physical_index,
+        mapped: true,
+        dirty_static: true,
+        dirty_dynamic: true,
+    ⟩)
+}
+
+process_page_requests :: (pool: *Page_Pool, request_words: [] u32 -> allocated_count: u32) {
+    allocated_count = 0
+    per_map := i64'VIRTUAL_PAGE_TABLE_DIM * VIRTUAL_PAGE_TABLE_DIM
+    for m: 0 < i64'pool.map_count {
+        // The coarsest map (level) first: its pages are each pixel's
+        // fallback, so they're had before the finer fill the slots.
+        map := i64'pool.map_count - 1 - m
+        start := map * per_map
+        end := Math.min(start + per_map, request_words.count)
+        for i: start < end {
+            if request_words[i] == 0 then continue i
+
+            at := i - start
+            if _, newly := map_page(pool, u32'map, i32'(at % VIRTUAL_PAGE_TABLE_DIM), i32'(at / VIRTUAL_PAGE_TABLE_DIM)) is {
+                case full: _
+            }
+            else {
+                if newly then allocated_count += 1
+            }
+        }
+    }
+}
+
+////////////////////////////////
+// Dirty and clean
+
+// Makes the pages under `bounds` in a level dirty: its static layer (a
+// static instance's), or its dynamic one.
+invalidate_bounds_in_clipmap :: (pool: *Page_Pool, clip: Clipmap_Level, bounds: LWC.Local_Bounds, is_static: bool) {
+    if clip.virtual_map_id >= pool.map_count then return
+
+    // The box across the level (its projection is affine: an orthographic
+    // view's).
+    across := LWC.transform_bounds(bounds, clip.shadow_from_world)
+    low := across.min.xy * 0.5 + 0.5
+    high := across.max.xy * 0.5 + 0.5
+
+    if high.x < 0 or low.x >= 1 or high.y < 0 or low.y >= 1
+        return
+
+    first := Math.floor(Math.clamp(low, 0, 0.999999) * VIRTUAL_PAGE_TABLE_DIM)
+    last := Math.floor(Math.clamp(high, 0, 0.999999) * VIRTUAL_PAGE_TABLE_DIM)
+    for py: i32'first.y <= i32'last.y {
+        for px: i32'first.x <= i32'last.x {
+            key := virtual_table_index(clip.virtual_map_id, px + clip.page_offset_x, py + clip.page_offset_y)
+            *entry := unpack_page_entry(pool.virtual_tables[key])
+            if !entry.mapped then continue px
+
+            if is_static {
+                if !entry.dirty_static then pool.stats.static_invalidations += 1
+                entry.dirty_static = true
+            }
+            else {
+                if !entry.dirty_dynamic then pool.stats.dynamic_invalidations += 1
+                entry.dirty_dynamic = true
+            }
+
+            pool.virtual_tables[key] = pack_page_entry(entry)
+        }
+    }
+}
+
+invalidate_instance :: (
+    pool: *Page_Pool,
+    clips: [] Clipmap_Level,
+    inst: Scene_GPU.Gpu_Instance,
+    previous: LWC.Local_Bounds,
+) {
+    is_static := (inst.flags & u32'Scene_GPU.Instance_Flags.STATIC) != 0
+    current := LWC.Local_Bounds⟨min: inst.bounds_min_pad.xyz, max: inst.bounds_max_pad.xyz⟩
+    for clip: clips {
+        invalidate_bounds_in_clipmap(pool, clip, previous, is_static)
+        invalidate_bounds_in_clipmap(pool, clip, current, is_static)
+    }
+}
+
+mark_page_rendered :: (pool: *Page_Pool, map_id: u32, vx: i32, vy: i32, static_layer: bool, dynamic_layer: bool) {
+    key := virtual_table_index(map_id, vx, vy)
+    *entry := unpack_page_entry(pool.virtual_tables[key])
+    if !entry.mapped then return
+
+    if static_layer {
+        entry.dirty_static = false
+        pool.stats.pages_rendered_static += 1
+    }
+
+    if dynamic_layer {
+        entry.dirty_dynamic = false
+        pool.stats.pages_rendered_dynamic += 1
+    }
+
+    pool.virtual_tables[key] = pack_page_entry(entry)
+}
+
+////////////////////////////////
+// Pages to render
+
+// A page's layers that need rendering (STATIC_LAYER, DYNAMIC_LAYER), as its
+// entry says: 0 for none.
+dirty_layers :: (entry: Page_Entry -> u32) #pure {
+    return (if entry.dirty_static then STATIC_LAYER else 0) | (if entry.dirty_dynamic then DYNAMIC_LAYER else 0)
+}
+
+dirty_pages :: (pool: *Page_Pool -> [] Dirty_Page) {
+    *count: i64 = 0
+    for _, key: pool.cache.pages() {
+        if dirty_layers(unpack_page_entry(pool.virtual_tables[key])) != 0 then count += 1
+    }
+
+    *dirty: [count] Dirty_Page in #arena
+    *at: i64 = 0
+    for slot, key: pool.cache.pages() {
+        layers := dirty_layers(unpack_page_entry(pool.virtual_tables[key]))
+        if layers == 0 then continue slot
+
+        page := pool.pages[slot]
+        window := pool.levels[page.map_id]
+        dirty[at] = ⟨
+            map_id: page.map_id,
+            slot: u32'slot,
+            layers: layers,
+            local_x: page.x - window.page_offset_x,
+            local_y: page.y - window.page_offset_y,
+        ⟩
+        at += 1
+    }
+
+    return dirty
+}
+
+mark_pages_rendered :: (pool: *Page_Pool, pages: [] Dirty_Page) {
+    for page: pages {
+        window := pool.levels[page.map_id]
+        mark_page_rendered(
+            pool,
+            page.map_id,
+            page.local_x + window.page_offset_x,
+            page.local_y + window.page_offset_y,
+            static_layer: (page.layers & STATIC_LAYER) != 0,
+            dynamic_layer: (page.layers & DYNAMIC_LAYER) != 0,
+        )
+    }
+}

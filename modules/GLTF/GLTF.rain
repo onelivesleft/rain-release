@@ -1,0 +1,1707 @@
+// GLTF: reading 3D models in glTF 2.0's binary container (.glb): what a file
+// holds, every reference and span in it checked, and its numbers decoded.
+//
+//     if doc := GLTF.read_glb(bytes) {
+//         if placed := GLTF.instances(doc, doc.scene) {
+//             for i: placed {
+//                 for p: doc.meshes[i.mesh].primitives { ... }
+//             }
+//         }
+//         else if absent { ... } // the file has no such scene
+//     }
+//     else if bad_file or unsupported or limit { ... }
+//
+// The bytes needn't be trusted: a file that lies about its lengths, names a
+// part that isn't there, or has a node inside itself fails with bad_file,
+// which says which part and why, as does one that's valid but needs what this
+// doesn't read (unsupported), or is past what the caller allows (limit).
+//
+// What it reads is an embedded, static model. Sparse accessors, buffers and
+// images in other files (or in data: URIs), skins, morph targets and
+// animations are each said in the document's findings, never left out
+// silently, as is what breaks glTF's rules but can still be read. So is
+// geometry that's compressed (Draco's or meshoptimizer's), which isn't read:
+// such a file still gives its nodes, materials and images, and each accessor
+// whose numbers it can't give says why. Nothing is made up: a primitive with
+// no normals has none. No file but the bytes given is ever opened.
+//
+// glTF's space is right-handed, y up, z forward, in metres, a triangle's front
+// anticlockwise. Its matrices are columns, as Math's are; they're composed
+// in f64.
+//
+// The declarations in its module block are the interface.
+
+
+GLTF :: module {
+    #import Json
+    #import Math
+
+    // How much a file may hold before `read_glb` refuses it.
+    Limits :: struct {
+        json_bytes: i64 = 64 * 1024 * 1024
+        items: i64 = 1_000_000 // in each of its lists (nodes, meshes, accessors, a mesh's primitives)
+        elements: i64 = 16 * 1024 * 1024 // in one accessor
+        depth: i64 = 256 // of nodes inside nodes
+        findings: i64 = 10_000 // kept (`findings_left_out` counts the rest)
+    }
+
+    // What's wrong with a file: the part it's in as its JSON names it
+    // ("meshes[3].primitives[0].indices"), or for its container, `at`, the
+    // byte (else -1); and why.
+    Problem :: struct {
+        at: i64 = -1
+        path: string
+        why: string
+    }
+
+    // "meshes[3].primitives[0].indices: there's no accessor 9 (there are 4)".
+    describe :: (problem: Problem -> string)
+
+    // What reading a file, or auditing its numbers, found that didn't stop it.
+    Finding :: struct {
+        kind: Finding_Kind
+        path: string
+        why: string
+    }
+
+    Finding_Kind :: enum u8 {
+        UNSUPPORTED // valid glTF this doesn't read
+        BROKEN // against glTF's rules, and read all the same
+        MISSING // what drawing it would want, and the file hasn't
+    }
+
+    ////////////////////////////////
+    // What a file holds
+
+    // Its strings and lists are in the arena that was current as it was read;
+    // `binary` and its images' bytes are views of the file's, which must
+    // last as long. A part is named by its index in its list, as in the file,
+    // -1 where it has none.
+    Document :: struct {
+        generator: string
+        copyright: string
+        version: string
+        scene: i64 = -1 // the one to show, if the file says
+        scenes: [] Scene
+        nodes: [] Node
+        meshes: [] Mesh
+        accessors: [] Accessor
+        buffer_views: [] Buffer_View
+        materials: [] Material
+        textures: [] Texture
+        images: [] Image
+        samplers: [] Sampler
+        skins: i64 // how many: none is read
+        animations: i64
+        cameras: i64
+        extensions_used: [] string
+        extensions_required: [] string
+        binary: [] u8
+        findings: [] Finding
+        findings_left_out: i64
+        limits: Limits
+    }
+
+    Scene :: struct {
+        name: string
+        nodes: [] i64 // its roots
+    }
+
+    Node :: struct {
+        name: string
+        parent: i64 = -1
+        children: [] i64
+        mesh: i64 = -1
+        skin: i64 = -1
+        local: Math.Matrix4(f64) // its place in its parent
+    }
+
+    Mesh :: struct {
+        name: string
+        primitives: [] Primitive
+    }
+
+    // Each of its attributes has as many elements as the others.
+    Primitive :: struct {
+        attributes: [] Attribute
+        vertices: i64 // how many
+        indices: i64 = -1 // an accessor; -1 for vertices in turn
+        material: i64 = -1
+        mode: Mode = .TRIANGLES
+        morph_targets: i64 // how many: none is read
+        extensions: Json.Json_Value // as they're written (KHR_draco_mesh_compression), or none
+    }
+
+    // A channel by glTF's name for it: "POSITION", "NORMAL", "TANGENT",
+    // "TEXCOORD_0", "COLOR_0", or a program's own, "_NAME".
+    Attribute :: struct {
+        name: string
+        accessor: i64
+    }
+
+    Mode :: enum u8 {
+        POINTS
+        LINES
+        LINE_LOOP
+        LINE_STRIP
+        TRIANGLES
+        TRIANGLE_STRIP
+        TRIANGLE_FAN
+    }
+
+    // `count` elements in a buffer view, or all zeros with none (but for one
+    // whose numbers are compressed elsewhere, which is `unsupported`).
+    Accessor :: struct {
+        name: string
+        buffer_view: i64 = -1
+        byte_offset: i64
+        component: Component
+        shape: Shape
+        normalized: bool // integers that stand for 0 to 1, or -1 to 1
+        count: i64
+        low: [] f64 // each lane's least as the file says, if it does
+        high: [] f64
+        unsupported: string // why `accessor_view` can't give it, or ""
+    }
+
+    Component :: enum u8 {
+        I8
+        U8
+        I16
+        U16
+        U32
+        F32
+    }
+
+    Shape :: enum u8 {
+        SCALAR
+        VEC2
+        VEC3
+        VEC4
+        MAT2
+        MAT3
+        MAT4
+    }
+
+    Buffer_View :: struct {
+        buffer: i64
+        byte_offset: i64
+        byte_length: i64
+        byte_stride: i64 // 0 where its elements are packed
+    }
+
+    // glTF's defaults where the file says nothing. Factors are linear, as are
+    // all its textures' numbers but the base colour's and the emissive's RGB,
+    // which are sRGB.
+    Material :: struct {
+        name: string
+        base_color: Math.Vector4(f32) = ⟨1, 1, 1, 1⟩
+        metallic: f32 = 1
+        roughness: f32 = 1
+        emissive: Math.Vector3(f32)
+        normal_scale: f32 = 1
+        occlusion_strength: f32 = 1
+        textures: [Texture_Role] Texture_Ref
+        alpha_mode: Alpha_Mode
+        alpha_cutoff: f32 = 0.5
+        double_sided: bool
+        extensions: Json.Json_Value // as they're written (KHR_materials_clearcoat and the like), or none
+    }
+
+    // What a material's texture is for, and the channels that hold it.
+    Texture_Role :: enum u8 {
+        BASE_COLOR // rgb, and a its coverage
+        METALLIC_ROUGHNESS // b metallic, g roughness
+        NORMAL // rgb, in the tangent space of its UVs
+        OCCLUSION // r
+        EMISSIVE // rgb
+    }
+
+    // `uv_set` n is the attribute TEXCOORD_n. A UV is scaled, turned by
+    // `rotation` radians anticlockwise, then moved (KHR_texture_transform's).
+    Texture_Ref :: struct {
+        texture: i64 = -1
+        uv_set: i64
+        offset: Math.Vector2(f32)
+        scale: Math.Vector2(f32) = ⟨1, 1⟩
+        rotation: f32
+    }
+
+    Alpha_Mode :: enum u8 { OPAQUE; MASK; BLEND }
+
+    Texture :: struct {
+        name: string
+        image: i64 = -1
+        sampler: i64 = -1
+    }
+
+    // An image's file as it is (Image_Files or WIC decodes one), or none and
+    // the `uri` of one that isn't in the file.
+    Image :: struct {
+        name: string
+        mime_type: string
+        bytes: [] u8
+        uri: string
+    }
+
+    // GL's numbers for how a texture is sampled; 0 where the file doesn't say.
+    Sampler :: struct {
+        mag_filter: i64
+        min_filter: i64
+        wrap_s: i64 = 10497 // REPEAT
+        wrap_t: i64 = 10497
+    }
+
+    ////////////////////////////////
+    // Reading
+
+    // The file read and checked: its container, its JSON, every reference from
+    // one part to another, every span of bytes, and that its nodes are trees.
+    // The numbers in its accessors aren't looked at (`audit` does).
+    read_glb :: (bytes: [] u8, limits: Limits = ⟨⟩ -> doc: Document) [bad_file: Problem, unsupported: Problem, limit: Problem]
+
+    // A primitive's accessor by its attribute's name, attribute(p, "NORMAL").
+    attribute :: (primitive: Primitive, name: string -> accessor: i64) [absent]
+
+    // An accessor's elements where they lie in the file, `stride` bytes from
+    // one to the next (0 for one of zeros).
+    View :: struct {
+        bytes: [] u8
+        count: i64
+        stride: i64
+        component: Component
+        shape: Shape
+        normalized: bool
+    }
+
+    accessor_view :: (doc: Document, accessor: i64 -> view: View) [absent, unsupported: Problem]
+
+    // How many numbers an element of the shape is: 3 for a VEC3, 9 a MAT3.
+    lanes_of :: (shape: Shape -> i64) #pure
+
+    // One number of one element, a normalized integer as the fraction it
+    // stands for; a matrix's lanes go down its columns in turn. An element or
+    // a lane it hasn't is asserted against.
+    number_at :: (view: View, element: i64, lane: i64 -> f64) #pure
+
+    // Every element's lanes, one after another; or the elements as an f32 or a
+    // vector of them, decode(view, Math.Vector3(f32)), which is a mismatch
+    // where the shape hasn't as many lanes.
+    floats :: (view: View -> [] f32)
+    decode :: (view: View, $T: Type -> [] T) [mismatch: string]
+
+    // A primitive's indices, each checked to be one of its vertices': `absent`
+    // where it has none (its vertices are taken in turn).
+    read_indices :: (doc: Document, primitive: Primitive -> [] u32) [absent, bad_file: Problem, unsupported: Problem]
+
+    // Its triangles' corners as vertices, three a triangle, wound as glTF winds
+    // them, whether it's a list, a strip or a fan, indexed or not; `mismatch`
+    // for points and lines. A list's or a strip's last vertices that make no
+    // triangle are left out.
+    triangle_corners :: (doc: Document, primitive: Primitive -> [] u32) [mismatch, bad_file: Problem, unsupported: Problem]
+
+    ////////////////////////////////
+    // Scenes
+
+    // A mesh as a scene places it. Two instances of one mesh share it. One
+    // whose `determinant` is below 0 is mirrored: its triangles' winding is
+    // turned round; at 0 it's flat, and its normals can't be transformed.
+    Instance :: struct {
+        node: i64
+        mesh: i64
+        world: Math.Matrix4(f64)
+        determinant: f64 // of `world`'s top left 3 x 3
+        skinned: bool // its skin isn't read: `world` isn't where it's drawn
+    }
+
+    // Every mesh a scene places, its nodes in the file's order, each before
+    // its children. A file with no scenes to show has a library of parts:
+    // `all_instances` places each root node.
+    instances :: (doc: Document, scene: i64 -> [] Instance) [absent]
+    all_instances :: (doc: Document -> [] Instance)
+
+    // A node's names from its root down, "Car/Body/Wheel" (its number, "#3",
+    // for one with no name).
+    node_path :: (doc: Document, node: i64 -> string)
+
+    // The box around the vertices of what's placed, each transformed; `empty`
+    // where none has a position that can be read.
+    bounds :: (doc: Document, placed: [] Instance -> low: Math.Vector3(f64), high: Math.Vector3(f64)) [empty]
+
+    ////////////////////////////////
+    // Checking
+
+    // What's wrong or missing in the numbers, and what each primitive lacks:
+    // indices past its vertices, numbers that aren't finite, a normal that
+    // isn't of length 1, bounds that aren't the file's own, no normals or UVs
+    // where its material wants them, an image that isn't what it says. A
+    // finding for each kind in each primitive, with how many.
+    audit :: (doc: Document -> [] Finding)
+}
+
+
+#import Array
+#import Bytes
+#import String
+#import Table
+
+Matrix :: #alias Math.Matrix4(f64)
+Vector3d :: #alias Math.Vector3(f64)
+
+MAGIC : u32 : 0x46546C67 // "glTF"
+JSON_CHUNK : u32 : 0x4E4F534A
+BINARY_CHUNK : u32 : 0x004E4942
+
+// An index the file doesn't give (one it gives as -1 is wrong, not absent).
+NONE :: -0x7FFF_FFFF
+
+// Extensions whose data is read, and so may be required.
+READ_EXTENSIONS :: [3] string⟦"KHR_mesh_quantization", "KHR_texture_transform", "EXT_texture_webp"⟧
+
+// Those that compress geometry, by what's compressed: a primitive's numbers
+// or a buffer view's bytes. All else in a file that needs one is read.
+DRACO :: "KHR_draco_mesh_compression"
+MESHOPT :: [2] string⟦"EXT_meshopt_compression", "KHR_meshopt_compression"⟧
+
+////////////////////////////////
+// The JSON, as glTF writes it
+
+Raw_Asset :: struct {
+    version: string
+    min_version: string ⌈json: "minVersion"⌋
+    generator: string
+    copyright: string
+}
+
+Raw_Scene :: struct {
+    name: string
+    nodes: [] i64
+}
+
+Raw_Node :: struct {
+    name: string
+    mesh: i64 = NONE
+    skin: i64 = NONE
+    children: [] i64
+    matrix: [] f64
+    translation: [] f64
+    rotation: [] f64
+    scale: [] f64
+}
+
+Raw_Primitive :: struct {
+    attributes: Table(string, i64)
+    indices: i64 = NONE
+    material: i64 = NONE
+    mode: i64 = 4
+    targets: [] Json.Json_Value
+    extensions: Json.Json_Value
+}
+
+Raw_Mesh :: struct {
+    name: string
+    primitives: [] Raw_Primitive
+}
+
+Raw_Accessor :: struct {
+    name: string
+    buffer_view: i64 = NONE ⌈json: "bufferView"⌋
+    byte_offset: i64 ⌈json: "byteOffset"⌋
+    component_type: i64 = NONE ⌈json: "componentType"⌋
+    normalized: bool
+    count: i64 = NONE
+    type: string
+    min: [] f64
+    max: [] f64
+    sparse: Json.Json_Value
+}
+
+Raw_View :: struct {
+    buffer: i64 = NONE
+    byte_offset: i64 ⌈json: "byteOffset"⌋
+    byte_length: i64 = NONE ⌈json: "byteLength"⌋
+    byte_stride: i64 = NONE ⌈json: "byteStride"⌋
+    extensions: Json.Json_Value
+}
+
+Raw_Buffer :: struct {
+    uri: string
+    byte_length: i64 = NONE ⌈json: "byteLength"⌋
+}
+
+Raw_Transform :: struct {
+    offset: [2] f32
+    rotation: f32
+    scale: [2] f32 = ⟦1, 1⟧
+    tex_coord: i64 = NONE ⌈json: "texCoord"⌋
+}
+
+Raw_Texture_Extensions :: struct {
+    transform: Raw_Transform ⌈json: "KHR_texture_transform"⌋
+}
+
+Raw_Texture_Ref :: struct {
+    index: i64 = NONE
+    tex_coord: i64 ⌈json: "texCoord"⌋
+    scale: f32 = 1
+    strength: f32 = 1
+    extensions: Raw_Texture_Extensions
+}
+
+Raw_Pbr :: struct {
+    base_color_factor: [4] f32 = ⟦1, 1, 1, 1⟧ ⌈json: "baseColorFactor"⌋
+    base_color_texture: Raw_Texture_Ref ⌈json: "baseColorTexture"⌋
+    metallic_factor: f32 = 1 ⌈json: "metallicFactor"⌋
+    roughness_factor: f32 = 1 ⌈json: "roughnessFactor"⌋
+    metallic_roughness_texture: Raw_Texture_Ref ⌈json: "metallicRoughnessTexture"⌋
+}
+
+Raw_Material :: struct {
+    name: string
+    pbr: Raw_Pbr ⌈json: "pbrMetallicRoughness"⌋
+    normal_texture: Raw_Texture_Ref ⌈json: "normalTexture"⌋
+    occlusion_texture: Raw_Texture_Ref ⌈json: "occlusionTexture"⌋
+    emissive_texture: Raw_Texture_Ref ⌈json: "emissiveTexture"⌋
+    emissive_factor: [3] f32 ⌈json: "emissiveFactor"⌋
+    alpha_mode: string = "OPAQUE" ⌈json: "alphaMode"⌋
+    alpha_cutoff: f32 = 0.5 ⌈json: "alphaCutoff"⌋
+    double_sided: bool ⌈json: "doubleSided"⌋
+    extensions: Json.Json_Value
+}
+
+Raw_Webp :: struct {
+    source: i64 = NONE
+}
+
+Raw_Image_Extensions :: struct {
+    webp: Raw_Webp ⌈json: "EXT_texture_webp"⌋
+}
+
+Raw_Texture :: struct {
+    name: string
+    source: i64 = NONE
+    sampler: i64 = NONE
+    extensions: Raw_Image_Extensions
+}
+
+Raw_Image :: struct {
+    name: string
+    mime_type: string ⌈json: "mimeType"⌋
+    uri: string
+    buffer_view: i64 = NONE ⌈json: "bufferView"⌋
+}
+
+Raw_Sampler :: struct {
+    mag_filter: i64 ⌈json: "magFilter"⌋
+    min_filter: i64 ⌈json: "minFilter"⌋
+    wrap_s: i64 = 10497 ⌈json: "wrapS"⌋
+    wrap_t: i64 = 10497 ⌈json: "wrapT"⌋
+}
+
+Raw_Document :: struct {
+    asset: Raw_Asset
+    scene: i64 = NONE
+    scenes: [] Raw_Scene
+    nodes: [] Raw_Node
+    meshes: [] Raw_Mesh
+    accessors: [] Raw_Accessor
+    buffer_views: [] Raw_View ⌈json: "bufferViews"⌋
+    buffers: [] Raw_Buffer
+    materials: [] Raw_Material
+    textures: [] Raw_Texture
+    images: [] Raw_Image
+    samplers: [] Raw_Sampler
+    skins: [] Json.Json_Value
+    animations: [] Json.Json_Value
+    cameras: [] Json.Json_Value
+    extensions_used: [] string ⌈json: "extensionsUsed"⌋
+    extensions_required: [] string ⌈json: "extensionsRequired"⌋
+}
+
+////////////////////////////////
+// Findings and problems
+
+// What's found, no more kept than `most`.
+Finds :: struct {
+    list: [..] Finding
+    most: i64
+    left_out: i64
+}
+
+finds_of :: (most: i64 -> Finds) {
+    return ⟨list: ⟨max_count: Math.max(most, 1)⟩, most: most⟩
+}
+
+note :: (finds: *Finds, kind: Finding_Kind, path: string, why: string) {
+    if finds.list.count < finds.most { finds.list.add(⟨kind, path, why⟩) }
+    else { finds.left_out += 1 }
+}
+
+describe :: (problem: Problem -> string) {
+    if problem.at >= 0 then return "byte «problem.at»: «problem.why»"
+
+    return "«problem.path»: «problem.why»"
+}
+
+// An index the file gives, checked to be one of `count` in a list: -1 where
+// the file gives none.
+reference :: (index: i64, count: i64, path: string, what: string -> i64) [bad_file: Problem] {
+    if index == NONE then return -1
+
+    if index < 0 or index >= count
+        fail: bad_file = ⟨path: path, why: "there's no «what» «index» (there are «count»)"⟩
+
+    return index
+}
+
+////////////////////////////////
+// The container
+
+// A container's JSON and its binary chunk (none if it has none), views of
+// `bytes`, and where the JSON starts.
+chunks_of :: (bytes: [] u8, finds: *Finds -> json: string, json_at: i64, binary: [] u8) [bad_file: Problem, unsupported: Problem] {
+    json = ""
+    json_at = 0
+    binary = ⟨⟩
+    if bytes.count < 12 then fail: bad_file = ⟨at: 0, why: "it's «bytes.count» bytes, shorter than a GLB's header"⟩
+
+    if Bytes.load_u32_le(bytes, 0) != MAGIC
+        fail: bad_file = ⟨at: 0, why: "it doesn't start with glTF: it isn't a GLB"⟩
+
+    version := Bytes.load_u32_le(bytes, 4)
+    if version != 2 then fail: unsupported = ⟨at: 4, why: "its container is version «version», not 2"⟩
+
+    length := i64'Bytes.load_u32_le(bytes, 8)
+    if length > bytes.count then fail: bad_file = ⟨at: 8, why: "it says it's «length» bytes, and it's «bytes.count»"⟩
+    if length < 20 then fail: bad_file = ⟨at: 8, why: "it says it's «length» bytes, too few for its JSON"⟩
+
+    if length < bytes.count then note(finds, .BROKEN, "container", "«bytes.count - length» bytes follow the length it says")
+
+    *at := 12
+    *index := 0
+    while at < length {
+        if length - at < 8
+            fail: bad_file = ⟨at: at, why: "a chunk's header is cut short"⟩
+
+        size := i64'Bytes.load_u32_le(bytes, at)
+        kind := Bytes.load_u32_le(bytes, at + 4)
+        if size > length - at - 8
+            fail: bad_file = ⟨at: at, why: "a chunk says it's «size» bytes, and «length - at - 8» are left"⟩
+
+        if size % 4 != 0
+            fail: bad_file = ⟨at: at, why: "a chunk's length, «size», isn't a multiple of 4"⟩
+
+        held := bytes[at + 8:at + 8 + size]
+        if index == 0 {
+            if kind != JSON_CHUNK then fail: bad_file = ⟨at: at + 4, why: "its first chunk isn't JSON"⟩
+
+            json = string'held
+            json_at = at + 8
+        }
+        else if kind == JSON_CHUNK {
+            fail: bad_file = ⟨at: at + 4, why: "it has a second JSON chunk"⟩
+        }
+        else if kind == BINARY_CHUNK {
+            if index != 1 then fail: bad_file = ⟨at: at + 4, why: "its binary chunk isn't its second"⟩
+
+            binary = held
+        }
+
+        // (glTF says to pass over a chunk of any other kind.)
+        at += 8 + size
+        index += 1
+    }
+}
+
+////////////////////////////////
+// Reading
+
+read_glb :: (bytes: [] u8, limits: Limits = ⟨⟩ -> doc: Document) [bad_file: Problem, unsupported: Problem, limit: Problem] {
+    doc = ⟨⟩
+    *finds := finds_of(limits.findings)
+    if json, json_at, binary := chunks_of(bytes, finds) is bad_file {
+        fail: bad_file
+    }
+    else if unsupported {
+        fail: unsupported
+    }
+
+    if json.count > limits.json_bytes then fail: limit = ⟨at: json_at, why: "its JSON is «json.count» bytes, and the limit is «limits.json_bytes»"⟩
+
+    if raw := json.parse_json(Raw_Document) is bad_json {
+        fail: bad_file = ⟨at: json_at + bad_json.at, why: "its JSON: «bad_json.why»"⟩
+    }
+    else if mismatch {
+        fail: bad_file = ⟨path: "JSON", why: String.copy(mismatch)⟩
+    }
+
+    if check_version(raw, finds) is bad_file {
+        fail: bad_file
+    }
+    else if unsupported {
+        fail: unsupported
+    }
+
+    if check_limits(raw, limits) is limit
+        fail: limit
+
+    doc.limits = limits
+    doc.version = raw.asset.version
+    doc.generator = raw.asset.generator
+    doc.copyright = raw.asset.copyright
+    doc.extensions_used = raw.extensions_used
+    doc.extensions_required = raw.extensions_required
+    doc.skins = raw.skins.count
+    doc.animations = raw.animations.count
+    doc.cameras = raw.cameras.count
+    if doc.animations > 0 then note(finds, .UNSUPPORTED, "animations", "«doc.animations» animations aren't read: it's posed as its nodes stand")
+    if doc.skins > 0 then note(finds, .UNSUPPORTED, "skins", "«doc.skins» skins aren't read: skinned meshes aren't posed")
+    if doc.cameras > 0 then note(finds, .UNSUPPORTED, "cameras", "«doc.cameras» cameras aren't read")
+
+    if read_buffers(raw, binary, doc, finds) is bad_file
+        fail: bad_file
+
+    if read_accessors(raw, doc, finds) is bad_file
+        fail: bad_file
+
+    if read_images(raw, doc, finds) is bad_file
+        fail: bad_file
+
+    if read_materials(raw, doc, finds) is bad_file
+        fail: bad_file
+
+    if read_meshes(raw, doc, finds) is bad_file
+        fail: bad_file
+
+    if read_nodes(raw, limits.depth, doc, finds) is bad_file {
+        fail: bad_file
+    }
+    else if limit {
+        fail: limit
+    }
+
+    doc.findings = finds.list
+    doc.findings_left_out = finds.left_out
+}
+
+// Its version of glTF is one this reads, and so is every extension it can't
+// be read without.
+check_version :: (raw: Raw_Document, finds: *Finds) [bad_file: Problem, unsupported: Problem] {
+    if raw.asset.version == "" then fail: bad_file = ⟨path: "asset.version", why: "it doesn't say its version of glTF"⟩
+
+    if !raw.asset.version.starts_with("2.") then fail: unsupported = ⟨path: "asset.version", why: "it's glTF «raw.asset.version», not 2"⟩
+
+    if raw.asset.min_version != "" and raw.asset.min_version != "2.0"
+        fail: unsupported = ⟨path: "asset.minVersion", why: "it needs a reader of glTF «raw.asset.min_version», and this reads 2.0"⟩
+
+    for name, i: raw.extensions_required {
+        // (A material's extension changes how it looks, not what can be read,
+        // and what a compressed file's accessors can't give, each says.)
+        if !READ_EXTENSIONS[:].contains(name) and !name.starts_with("KHR_materials_") and name != DRACO and !MESHOPT[:].contains(name)
+            fail: unsupported = ⟨path: "extensionsRequired[«i»]", why: "it can't be read without «name», which this doesn't read"⟩
+    }
+
+    for name, i: raw.extensions_used {
+        if READ_EXTENSIONS[:].contains(name)
+            continue
+
+        why := if name.starts_with("KHR_materials_") then "«name» is kept in its materials' extensions as it's written" else "«name» isn't read"
+        note(finds, .UNSUPPORTED, "extensionsUsed[«i»]", why)
+    }
+}
+
+check_limits :: (raw: Raw_Document, limits: Limits) [limit: Problem] {
+    if over(raw.scenes.count, limits, "scenes") is limit
+        fail: limit
+
+    if over(raw.nodes.count, limits, "nodes") is limit
+        fail: limit
+
+    if over(raw.meshes.count, limits, "meshes") is limit
+        fail: limit
+
+    if over(raw.accessors.count, limits, "accessors") is limit
+        fail: limit
+
+    if over(raw.buffer_views.count, limits, "bufferViews") is limit
+        fail: limit
+
+    if over(raw.materials.count, limits, "materials") is limit
+        fail: limit
+
+    if over(raw.textures.count, limits, "textures") is limit
+        fail: limit
+
+    if over(raw.images.count, limits, "images") is limit
+        fail: limit
+
+    if over(raw.samplers.count, limits, "samplers") is limit
+        fail: limit
+
+    for mesh, i: raw.meshes {
+        if mesh.primitives.count > limits.items then fail: limit = ⟨path: "meshes[«i»].primitives", why: "there are «mesh.primitives.count», and the limit is «limits.items»"⟩
+    }
+
+    for accessor, i: raw.accessors {
+        if accessor.count > limits.elements then fail: limit = ⟨path: "accessors[«i»].count", why: "it's «accessor.count», and the limit is «limits.elements»"⟩
+    }
+}
+
+over :: (count: i64, limits: Limits, path: string) [limit: Problem] {
+    if count > limits.items then fail: limit = ⟨path: path, why: "there are «count», and the limit is «limits.items»"⟩
+}
+
+// The buffer views, each inside its buffer, and the binary chunk as long as
+// its buffer says.
+read_buffers :: (raw: Raw_Document, binary: [] u8, doc: *Document, finds: *Finds) [bad_file: Problem] {
+    for buffer, i: raw.buffers {
+        if buffer.byte_length < 1 then fail: bad_file = ⟨path: "buffers[«i»].byteLength", why: "a buffer needs a length of 1 or more"⟩
+
+        if is_embedded(raw, i) {
+            if buffer.byte_length > binary.count then fail: bad_file = ⟨path: "buffers[«i»].byteLength", why: "it's «buffer.byte_length», and the binary chunk is «binary.count» bytes"⟩
+
+            if binary.count - buffer.byte_length > 3 then note(finds, .BROKEN, "buffers[«i»].byteLength", "the binary chunk is «binary.count - buffer.byte_length» bytes longer than it says")
+
+            doc.binary = binary[:buffer.byte_length]
+        }
+        else {
+            note(finds, .UNSUPPORTED, "buffers[«i»]", if buffer.uri == "" then "its bytes aren't in the file" else "its bytes are at a URI, which isn't read")
+        }
+    }
+
+    *views: [raw.buffer_views.count] Buffer_View in #arena
+    for view, i: raw.buffer_views {
+        path := "bufferViews[«i»]"
+        if view.buffer == NONE then fail: bad_file = ⟨path: "«path».buffer", why: "a buffer view needs a buffer"⟩
+
+        if buffer := reference(view.buffer, raw.buffers.count, "«path».buffer", "buffer") is bad_file
+            fail: bad_file
+
+        size := raw.buffers[buffer].byte_length
+        if view.byte_length < 1 then fail: bad_file = ⟨path: "«path».byteLength", why: "a buffer view needs a length of 1 or more"⟩
+
+        if view.byte_offset < 0 or view.byte_offset > size or view.byte_length > size - view.byte_offset
+            fail: bad_file = ⟨path: path, why: "«view.byte_length» bytes from «view.byte_offset» go past its buffer's «size»"⟩
+
+        if view.byte_stride != NONE and (view.byte_stride < 4 or view.byte_stride > 252 or view.byte_stride % 4 != 0)
+            fail: bad_file = ⟨path: "«path».byteStride", why: "it's «view.byte_stride», and a stride is a multiple of 4 from 4 to 252"⟩
+
+        views[i] = ⟨buffer, view.byte_offset, view.byte_length, if view.byte_stride == NONE then 0 else view.byte_stride⟩
+    }
+
+    doc.buffer_views = views
+}
+
+// Is the buffer the file's binary chunk? (Its first, with no URI.)
+is_embedded :: (raw: Raw_Document, buffer: i64 -> bool) {
+    return buffer == 0 and raw.buffers[0].uri == ""
+}
+
+// The bytes of a buffer view in the binary chunk (none for another buffer's).
+view_bytes :: (doc: Document, view: i64 -> [] u8) [absent] {
+    v := doc.buffer_views[view]
+    if v.buffer != 0 or v.byte_offset + v.byte_length > doc.binary.count
+        fail: absent
+
+    return doc.binary[v.byte_offset:v.byte_offset + v.byte_length]
+}
+
+////////////////////////////////
+// Accessors
+
+component_of :: (number: i64 -> Component) [absent] #pure {
+    if number is {
+        case 5120: return .I8
+        case 5121: return .U8
+        case 5122: return .I16
+        case 5123: return .U16
+        case 5125: return .U32
+        case 5126: return .F32
+        case: fail: absent
+    }
+}
+
+shape_of :: (name: string -> Shape) [absent] #pure {
+    if name is {
+        case "SCALAR": return .SCALAR
+        case "VEC2": return .VEC2
+        case "VEC3": return .VEC3
+        case "VEC4": return .VEC4
+        case "MAT2": return .MAT2
+        case "MAT3": return .MAT3
+        case "MAT4": return .MAT4
+        case: fail: absent
+    }
+}
+
+component_size :: (component: Component -> i64) #pure {
+    return if component is {
+        case .I8, .U8: 1
+        case .I16, .U16: 2
+        case .U32, .F32: 4
+    }
+}
+
+lanes_of :: (shape: Shape -> i64) #pure {
+    return if shape is {
+        case .SCALAR: 1
+        case .VEC2: 2
+        case .VEC3: 3
+        case .VEC4, .MAT2: 4
+        case .MAT3: 9
+        case .MAT4: 16
+    }
+}
+
+// How many lanes are in each of a matrix's columns, or 0 for what isn't one.
+matrix_rows :: (shape: Shape -> i64) #pure {
+    return if shape is {
+        case .MAT2: 2
+        case .MAT3: 3
+        case .MAT4: 4
+        case .SCALAR, .VEC2, .VEC3, .VEC4: 0
+    }
+}
+
+// Where in an element a lane is: a matrix's columns each start a multiple of
+// 4 bytes in, so small ones have gaps between them.
+lane_offset :: (component: Component, shape: Shape, lane: i64 -> i64) #pure {
+    size := component_size(component)
+    rows := matrix_rows(shape)
+    if rows == 0
+        return lane * size
+
+    return lane / rows * padded(rows * size) + lane % rows * size
+}
+
+padded :: (size: i64 -> i64) #pure { return (size + 3) / 4 * 4 }
+
+// How far apart packed elements are, and how much of the last is read.
+packed_size :: (component: Component, shape: Shape -> i64) #pure {
+    rows := matrix_rows(shape)
+    if rows == 0
+        return lanes_of(shape) * component_size(component)
+
+    return rows * padded(rows * component_size(component))
+}
+
+read_size :: (component: Component, shape: Shape -> i64) #pure {
+    return lane_offset(component, shape, lanes_of(shape) - 1) + component_size(component)
+}
+
+// Whether an object of extensions has one of that name.
+has_extension :: (extensions: Json.Json_Value, name: string -> bool) {
+    if _ := extensions.member(name) is absent
+        return false
+
+    return true
+}
+
+// The accessors whose numbers are only in a primitive's Draco data (those of
+// one that has some, with no buffer view to fall back on) say so.
+mark_draco :: (raw: Raw_Document, accessors: [] *Accessor, finds: *Finds) {
+    for mesh: raw.meshes {
+        for p: mesh.primitives {
+            if !has_extension(p.extensions, DRACO) then continue p
+
+            mark_compressed(accessors, p.indices, finds)
+            for e: p.attributes.entries { mark_compressed(accessors, e.value, finds) }
+        }
+    }
+}
+
+// (An index that's wrong is found as its primitive's read.)
+mark_compressed :: (accessors: [] *Accessor, index: i64, finds: *Finds) {
+    if index < 0 or index >= accessors.count or accessors[index].buffer_view >= 0 or accessors[index].unsupported != ""
+        return
+
+    accessors[index].unsupported = "its numbers are compressed (KHR_draco_mesh_compression), which isn't read"
+    note(finds, .UNSUPPORTED, "accessors[«index»]", accessors[index].unsupported)
+}
+
+read_accessors :: (raw: Raw_Document, doc: *Document, finds: *Finds) [bad_file: Problem] {
+    *accessors: [raw.accessors.count] Accessor in #arena
+
+    // (One that isn't required has its bytes uncompressed too.)
+    is_packed := raw.extensions_required.contains(MESHOPT[0]) or raw.extensions_required.contains(MESHOPT[1])
+    for a, i: raw.accessors {
+        path := "accessors[«i»]"
+        if component := component_of(a.component_type) is absent
+            fail: bad_file = ⟨path: "«path».componentType", why: if a.component_type == NONE then "an accessor needs one" else "«a.component_type» isn't one"⟩
+
+        if shape := shape_of(a.type) is absent
+            fail: bad_file = ⟨path: "«path».type", why: if a.type == "" then "an accessor needs one" else #""«a.type»" isn't one"#⟩
+
+        if a.count < 1 then fail: bad_file = ⟨path: "«path».count", why: "an accessor needs a count of 1 or more"⟩
+
+        if a.byte_offset < 0 then fail: bad_file = ⟨path: "«path».byteOffset", why: "it's «a.byte_offset», below 0"⟩
+
+        if a.normalized and (component == .U32 or component == .F32) then note(finds, .BROKEN, "«path».normalized", "a «component» can't be normalized: it's read as it is")
+
+        lanes := lanes_of(shape)
+        if (a.min.count != 0 and a.min.count != lanes) or (a.max.count != 0 and a.max.count != lanes)
+            fail: bad_file = ⟨path: path, why: "its min and max have «a.min.count» and «a.max.count» numbers, and a «shape» has «lanes»"⟩
+
+        if buffer_view := reference(a.buffer_view, raw.buffer_views.count, "«path».bufferView", "buffer view") is bad_file
+            fail: bad_file
+
+        *why_not := if a.sparse is none then "" else "it's sparse, which isn't read"
+        if buffer_view >= 0 {
+            view := doc.buffer_views[buffer_view]
+            size := component_size(component)
+            stride := if view.byte_stride != 0 then view.byte_stride else packed_size(component, shape)
+            needed := read_size(component, shape)
+            if stride < needed then fail: bad_file = ⟨path: path, why: "its elements are «needed» bytes, more than their stride of «stride»"⟩
+
+            // (By subtraction and division, so no number of the file's can
+            // overflow.)
+            if a.byte_offset > view.byte_length or needed > view.byte_length - a.byte_offset or a.count - 1 > (view.byte_length - a.byte_offset - needed) / stride
+                fail: bad_file = ⟨path: path, why: "«a.count» elements of «stride» bytes from «a.byte_offset» go past its buffer view's «view.byte_length»"⟩
+
+            if (view.byte_offset + a.byte_offset) % size != 0 or a.byte_offset % size != 0 then note(finds, .BROKEN, path, "it starts at byte «view.byte_offset + a.byte_offset», which isn't a multiple of its component's «size»")
+
+            packed := raw.buffer_views[buffer_view].extensions
+            if is_packed and (has_extension(packed, MESHOPT[0]) or has_extension(packed, MESHOPT[1])) then why_not = "its bytes are compressed (meshoptimizer's), which isn't read"
+            if why_not == "" and !is_embedded(raw, view.buffer) then why_not = "its buffer isn't in the file"
+        }
+
+        if why_not != "" then note(finds, .UNSUPPORTED, path, why_not)
+
+        accessors[i] = ⟨
+            name: a.name,
+            buffer_view: buffer_view,
+            byte_offset: a.byte_offset,
+            component: component,
+            shape: shape,
+            normalized: a.normalized and component != .U32 and component != .F32,
+            count: a.count,
+            low: a.min,
+            high: a.max,
+            unsupported: why_not,
+        ⟩
+    }
+
+    mark_draco(raw, accessors, finds)
+    doc.accessors = accessors
+}
+
+// What an accessor with no buffer view reads: as many as its largest element.
+ZEROS :: [64] u8⟨⟩
+
+accessor_view :: (doc: Document, accessor: i64 -> view: View) [absent, unsupported: Problem] {
+    view = ⟨⟩
+    if accessor < 0 or accessor >= doc.accessors.count
+        fail: absent
+
+    a := doc.accessors[accessor]
+    if a.unsupported != "" then fail: unsupported = ⟨path: "accessors[«accessor»]", why: a.unsupported⟩
+
+    view = ⟨ZEROS[:], a.count, 0, a.component, a.shape, a.normalized⟩
+    if a.buffer_view < 0 then return
+
+    if bytes := view_bytes(doc, a.buffer_view) is absent
+        fail: unsupported = ⟨path: "accessors[«accessor»]", why: "its buffer isn't in the file"⟩
+
+    given := doc.buffer_views[a.buffer_view].byte_stride
+    view.stride = if given != 0 then given else packed_size(a.component, a.shape)
+    view.bytes = bytes[a.byte_offset:a.byte_offset + (a.count - 1) * view.stride + read_size(a.component, a.shape)]
+}
+
+// (A float's bits, read as an integer.)
+Bits :: struct {
+    whole: u32
+    float: f32 #overlay(whole)
+}
+
+number_at :: (view: View, element: i64, lane: i64 -> f64) #pure {
+    assert(element >= 0 and element < view.count and lane >= 0 and lane < lanes_of(view.shape))
+
+    at := element * view.stride + lane_offset(view.component, view.shape, lane)
+
+    return if view.component is {
+        case .I8: fraction(f64'i8''view.bytes[at], 127, view.normalized)
+        case .U8: fraction(f64'view.bytes[at], 255, view.normalized)
+        case .I16: fraction(f64'i16''Bytes.load_u16_le(view.bytes, at), 32767, view.normalized)
+        case .U16: fraction(f64'Bytes.load_u16_le(view.bytes, at), 65535, view.normalized)
+        case .U32: f64'Bytes.load_u32_le(view.bytes, at)
+        case .F32: f64'Bits⟨whole: Bytes.load_u32_le(view.bytes, at)⟩.float
+    }
+}
+
+// (A signed integer's least is one past -most, and stands for -1 too.)
+fraction :: (x: f64, most: f64, normalized: bool -> f64) #pure {
+    return if normalized then Math.max(x / most, -1.0) else x
+}
+
+floats :: (view: View -> [] f32) {
+    lanes := lanes_of(view.shape)
+    *all: [view.count * lanes] f32 in #arena
+    for i: 0 < view.count {
+        for k: 0 < lanes { all[i * lanes + k] = f32'number_at(view, i, k) }
+    }
+
+    return all
+}
+
+decode :: (view: View, $T: Type -> [] T) [mismatch: string] {
+    #assert(#element_of(T) == f32, "decode gives f32s, or vectors or arrays of them")
+    lanes := #size_of(T) / 4
+    if lanes != lanes_of(view.shape)
+        fail: mismatch = "a «view.shape» has «lanes_of(view.shape)» numbers, not «lanes»"
+
+    return [] T''floats(view)
+}
+
+////////////////////////////////
+// Images and materials
+
+read_images :: (raw: Raw_Document, doc: *Document, finds: *Finds) [bad_file: Problem] {
+    *images: [raw.images.count] Image in #arena
+    for image, i: raw.images {
+        path := "images[«i»]"
+        if view := reference(image.buffer_view, raw.buffer_views.count, "«path».bufferView", "buffer view") is bad_file
+            fail: bad_file
+
+        images[i] = ⟨name: image.name, mime_type: image.mime_type, uri: image.uri⟩
+        if view < 0 {
+            if image.uri == "" then fail: bad_file = ⟨path: path, why: "it has neither a buffer view nor a URI"⟩
+
+            note(finds, .UNSUPPORTED, path, "it's at a URI, which isn't read")
+            continue
+        }
+
+        if bytes := view_bytes(doc, view) is absent {
+            note(finds, .UNSUPPORTED, path, "its buffer isn't in the file")
+        }
+        else {
+            images[i].bytes = bytes
+        }
+    }
+
+    doc.images = images
+    *samplers: [raw.samplers.count] Sampler in #arena
+    for s, i: raw.samplers { samplers[i] = ⟨s.mag_filter, s.min_filter, s.wrap_s, s.wrap_t⟩ }
+
+    doc.samplers = samplers
+    *textures: [raw.textures.count] Texture in #arena
+    for texture, i: raw.textures {
+        path := "textures[«i»]"
+        if sampler := reference(texture.sampler, raw.samplers.count, "«path».sampler", "sampler") is bad_file
+            fail: bad_file
+
+        // (The WebP is what the file means to be drawn: the source beside it is
+        // for a reader that has none.)
+        webp := texture.extensions.webp.source
+        if image := reference(if webp != NONE then webp else texture.source, raw.images.count, "«path».source", "image") is bad_file
+            fail: bad_file
+
+        if image < 0 then note(finds, .UNSUPPORTED, path, "it has no image this reads (its image may be an extension's)")
+        textures[i] = ⟨texture.name, image, sampler⟩
+    }
+
+    doc.textures = textures
+}
+
+texture_ref :: (from: Raw_Texture_Ref, textures: i64, path: string -> ref: Texture_Ref) [bad_file: Problem] {
+    ref = ⟨⟩
+    if index := reference(from.index, textures, "«path».index", "texture") is bad_file
+        fail: bad_file
+
+    transform := from.extensions.transform
+    uv_set := if transform.tex_coord != NONE then transform.tex_coord else from.tex_coord
+    if uv_set < 0 then fail: bad_file = ⟨path: "«path».texCoord", why: "it's «uv_set», below 0"⟩
+
+    ref = ⟨index, uv_set, ⟨transform.offset[0], transform.offset[1]⟩, ⟨transform.scale[0], transform.scale[1]⟩, transform.rotation⟩
+}
+
+read_materials :: (raw: Raw_Document, doc: *Document, finds: *Finds) [bad_file: Problem] {
+    *materials: [raw.materials.count] Material in #arena
+    for m, i: raw.materials {
+        path := "materials[«i»]"
+        *made: Material = ⟨
+            name: m.name,
+            base_color: ⟨m.pbr.base_color_factor[0], m.pbr.base_color_factor[1], m.pbr.base_color_factor[2], m.pbr.base_color_factor[3]⟩,
+            metallic: m.pbr.metallic_factor,
+            roughness: m.pbr.roughness_factor,
+            emissive: ⟨m.emissive_factor[0], m.emissive_factor[1], m.emissive_factor[2]⟩,
+            normal_scale: m.normal_texture.scale,
+            occlusion_strength: m.occlusion_texture.strength,
+            alpha_cutoff: m.alpha_cutoff,
+            double_sided: m.double_sided,
+            extensions: m.extensions,
+        ⟩
+        if m.alpha_mode is {
+            case "OPAQUE": made.alpha_mode = .OPAQUE
+            case "MASK": made.alpha_mode = .MASK
+            case "BLEND": made.alpha_mode = .BLEND
+            case: fail: bad_file = ⟨path: "«path».alphaMode", why: #""«m.alpha_mode»" isn't one"#⟩
+        }
+
+        #unroll for role: #values_of(Texture_Role) {
+            from := if role is {
+                case .BASE_COLOR: m.pbr.base_color_texture
+                case .METALLIC_ROUGHNESS: m.pbr.metallic_roughness_texture
+                case .NORMAL: m.normal_texture
+                case .OCCLUSION: m.occlusion_texture
+                case .EMISSIVE: m.emissive_texture
+            }
+
+            if ref := texture_ref(from, raw.textures.count, "«path».«role»") is bad_file
+                fail: bad_file
+
+            made.textures[role] = ref
+        }
+
+        factors := [6] f32⟦made.base_color.x, made.base_color.y, made.base_color.z, made.base_color.w, made.metallic, made.roughness⟧
+        if factors[:].any((f) { f < 0 or f > 1 }) then note(finds, .BROKEN, path, "a base colour, metallic or roughness factor isn't from 0 to 1")
+        materials[i] = made
+    }
+
+    doc.materials = materials
+}
+
+////////////////////////////////
+// Meshes
+
+mode_of :: (number: i64 -> Mode) [absent] #pure {
+    if number < 0 or number > 6
+        fail: absent
+
+    return Mode'u8'number
+}
+
+read_meshes :: (raw: Raw_Document, doc: *Document, finds: *Finds) [bad_file: Problem] {
+    *meshes: [raw.meshes.count] Mesh in #arena
+    for mesh, i: raw.meshes {
+        if mesh.primitives.count == 0 then fail: bad_file = ⟨path: "meshes[«i»].primitives", why: "a mesh needs one or more"⟩
+
+        *primitives: [mesh.primitives.count] Primitive in #arena
+        for p, k: mesh.primitives {
+            if made := read_primitive(p, "meshes[«i»].primitives[«k»]", doc, finds) is bad_file
+                fail: bad_file
+
+            primitives[k] = made
+        }
+
+        meshes[i] = ⟨mesh.name, primitives⟩
+    }
+
+    doc.meshes = meshes
+}
+
+read_primitive :: (raw: Raw_Primitive, path: string, doc: Document, finds: *Finds -> made: Primitive) [bad_file: Problem] {
+    made = ⟨⟩
+    if mode := mode_of(raw.mode) is absent
+        fail: bad_file = ⟨path: "«path».mode", why: "«raw.mode» isn't one"⟩
+
+    made.mode = mode
+    if material := reference(raw.material, doc.materials.count, "«path».material", "material") is bad_file
+        fail: bad_file
+
+    made.material = material
+    if raw.attributes.count == 0 then fail: bad_file = ⟨path: "«path».attributes", why: "a primitive needs one or more"⟩
+
+    *attributes: [raw.attributes.count] Attribute in #arena
+    *n := 0
+    for entry: raw.attributes.entries {
+        given := entry.value
+        name := entry.key
+        where := "«path».attributes.«name»"
+        if given == NONE then fail: bad_file = ⟨path: where, why: "«given» isn't an accessor"⟩
+
+        if accessor := reference(given, doc.accessors.count, where, "accessor") is bad_file
+            fail: bad_file
+
+        count := doc.accessors[accessor].count
+        if n > 0 and count != made.vertices
+            fail: bad_file = ⟨path: where, why: "it has «count» elements, and «attributes[0].name» «made.vertices»"⟩
+
+        if form_problem(name, doc.accessors[accessor], doc.extensions_used) is mismatch {
+            if name == "POSITION" then fail: bad_file = ⟨path: where, why: mismatch⟩
+
+            note(finds, .BROKEN, where, mismatch)
+        }
+
+        made.vertices = count
+        attributes[n] = ⟨name, accessor⟩
+        n += 1
+    }
+
+    made.attributes = attributes
+    if _ := attribute(made, "POSITION") is absent then note(finds, .MISSING, path, "it has no positions")
+
+    if indices := reference(raw.indices, doc.accessors.count, "«path».indices", "accessor") is bad_file
+        fail: bad_file
+
+    made.indices = indices
+    if indices >= 0 {
+        a := doc.accessors[indices]
+        if a.shape != .SCALAR or a.normalized or (a.component != .U8 and a.component != .U16 and a.component != .U32)
+            fail: bad_file = ⟨path: "«path».indices", why: "indices are unsigned integers, and these are «a.shape» «a.component»"⟩
+    }
+
+    made.extensions = raw.extensions
+    made.morph_targets = raw.targets.count
+    if made.morph_targets > 0 then note(finds, .UNSUPPORTED, "«path».targets", "«made.morph_targets» morph targets aren't read")
+}
+
+// Is an attribute's accessor of a kind glTF has for its name? (A program's
+// own, _NAME, is of any.)
+form_problem :: (name: string, a: Accessor, extensions: [] string) [mismatch: string] {
+    if name.starts_with("_") then return
+
+    small := a.component != .F32 and a.component != .U32
+    unsigned := a.normalized and (a.component == .U8 or a.component == .U16)
+    quantized := small and extensions.contains("KHR_mesh_quantization")
+    kind := if at := name.first_index("_") is absent then name else name[:at]
+    fits := if kind is {
+        case "POSITION": a.shape == .VEC3 and (a.component == .F32 or quantized)
+        case "NORMAL": a.shape == .VEC3 and (a.component == .F32 or quantized)
+        case "TANGENT": a.shape == .VEC4 and (a.component == .F32 or quantized)
+        case "TEXCOORD": a.shape == .VEC2 and (a.component == .F32 or unsigned or quantized)
+        case "COLOR": (a.shape == .VEC3 or a.shape == .VEC4) and (a.component == .F32 or unsigned)
+        case "JOINTS": a.shape == .VEC4 and (a.component == .U8 or a.component == .U16)
+        case "WEIGHTS": a.shape == .VEC4 and (a.component == .F32 or unsigned)
+        case: fail: mismatch = "glTF has no attribute of that name"
+    }
+
+    if !fits then fail: mismatch = "glTF doesn't have it as «a.shape» «a.component»«if a.normalized then " normalized" else ""»"
+}
+
+attribute :: (primitive: Primitive, name: string -> accessor: i64) [absent] {
+    for a: primitive.attributes {
+        if a.name == name
+            return a.accessor
+    }
+
+    fail: absent
+}
+
+read_indices :: (doc: Document, primitive: Primitive -> [] u32) [absent, bad_file: Problem, unsupported: Problem] {
+    if view := accessor_view(doc, primitive.indices) is absent {
+        fail: absent
+    }
+    else if unsupported {
+        fail: unsupported
+    }
+
+    *indices: [view.count] u32 in #arena
+    for i: 0 < view.count {
+        index := u32'number_at(view, i, 0)
+        if i64'index >= primitive.vertices
+            fail: bad_file = ⟨path: "accessors[«primitive.indices»][«i»]", why: "it's vertex «index», and there are «primitive.vertices»"⟩
+
+        indices[i] = index
+    }
+
+    return indices
+}
+
+triangle_corners :: (doc: Document, primitive: Primitive -> [] u32) [mismatch, bad_file: Problem, unsupported: Problem] {
+    if primitive.mode != .TRIANGLES and primitive.mode != .TRIANGLE_STRIP and primitive.mode != .TRIANGLE_FAN
+        fail: mismatch
+
+    *indexed := true
+    if indices := `scratch read_indices(doc, primitive) is absent {
+        indexed = false
+        indices = ⟨⟩
+    }
+    else if bad_file {
+        fail: bad_file
+    }
+    else if unsupported {
+        fail: unsupported
+    }
+
+    count := if indexed then indices.count else primitive.vertices
+    triangles := if primitive.mode == .TRIANGLES then count / 3 else Math.max(count - 2, 0)
+    *corners: [triangles * 3] u32 in #arena
+    for t: 0 < triangles {
+        // (A strip's every other triangle has its last two corners swapped,
+        // so all wind one way.)
+        a, b, c := corners_of(primitive.mode, t)
+        corners[t * 3] = if indexed then indices[a] else u32'a
+        corners[t * 3 + 1] = if indexed then indices[b] else u32'b
+        corners[t * 3 + 2] = if indexed then indices[c] else u32'c
+    }
+
+    return corners
+}
+
+// Which of a primitive's vertices, in turn, triangle `t`'s corners are.
+corners_of :: (mode: Mode, t: i64 -> a: i64, b: i64, c: i64) #pure {
+    a = t * 3
+    b = t * 3 + 1
+    c = t * 3 + 2
+    if mode == .TRIANGLE_STRIP {
+        a = t
+        b = t + 1 + t % 2
+        c = t + 2 - t % 2
+    }
+    else if mode == .TRIANGLE_FAN {
+        a = t + 1
+        b = t + 2
+        c = 0
+    }
+}
+
+////////////////////////////////
+// Nodes and scenes
+
+read_nodes :: (raw: Raw_Document, most_deep: i64, doc: *Document, finds: *Finds) [bad_file: Problem, limit: Problem] {
+    *nodes: [raw.nodes.count] Node in #arena
+    for *node: nodes { node = ⟨⟩ }
+
+    for from, i: raw.nodes {
+        path := "nodes[«i»]"
+        if mesh := reference(from.mesh, raw.meshes.count, "«path».mesh", "mesh") is bad_file
+            fail: bad_file
+
+        if skin := reference(from.skin, raw.skins.count, "«path».skin", "skin") is bad_file
+            fail: bad_file
+
+        if local := local_matrix(from, path, finds) is bad_file
+            fail: bad_file
+
+        nodes[i].name = from.name
+        nodes[i].children = from.children
+        nodes[i].mesh = mesh
+        nodes[i].skin = skin
+        nodes[i].local = local
+        for child, k: from.children {
+            where := "«path».children[«k»]"
+            if child < 0 or child >= nodes.count
+                fail: bad_file = ⟨path: where, why: "there's no node «child» (there are «nodes.count»)"⟩
+
+            if nodes[child].parent >= 0 then fail: bad_file = ⟨path: where, why: "node «child» is already node «nodes[child].parent»'s child"⟩
+
+            nodes[child].parent = i
+        }
+    }
+
+    if check_trees(nodes, most_deep) is bad_file {
+        fail: bad_file
+    }
+    else if limit {
+        fail: limit
+    }
+
+    doc.nodes = nodes
+    *scenes: [raw.scenes.count] Scene in #arena
+    *listed: [nodes.count] i64 in scratch // (the last scene each is in)
+    for *l: listed { l = -1 }
+
+    for scene, i: raw.scenes {
+        for root, k: scene.nodes {
+            where := "scenes[«i»].nodes[«k»]"
+            if root < 0 or root >= nodes.count
+                fail: bad_file = ⟨path: where, why: "there's no node «root» (there are «nodes.count»)"⟩
+
+            if nodes[root].parent >= 0 then fail: bad_file = ⟨path: where, why: "node «root» isn't a root: it's node «nodes[root].parent»'s child"⟩
+            if listed[root] == i then fail: bad_file = ⟨path: where, why: "node «root» is in the scene twice"⟩
+
+            listed[root] = i
+        }
+
+        scenes[i] = ⟨scene.name, scene.nodes⟩
+    }
+
+    doc.scenes = scenes
+    if scene := reference(raw.scene, raw.scenes.count, "scene", "scene") is bad_file
+        fail: bad_file
+
+    doc.scene = scene
+}
+
+// Each node has at most one parent by now, so nodes that aren't in a tree are
+// in a ring: a walk up from one never comes to a root.
+check_trees :: (nodes: [] Node, most_deep: i64) [bad_file: Problem, limit: Problem] {
+    // (How deep each is, 0 until it's known, so each is walked up from once.)
+    *depths: [nodes.count] i64 in scratch
+    for *d: depths { d = 0 }
+
+    for i: 0 < nodes.count {
+        *up := i
+        *steps := 0
+        while up >= 0 and depths[up] == 0 {
+            steps += 1
+            if steps > nodes.count then fail: bad_file = ⟨path: "nodes[«i»]", why: "it's inside itself"⟩
+
+            up = nodes[up].parent
+        }
+
+        above := if up >= 0 then depths[up] else 0
+        if above + steps > most_deep
+            fail: limit = ⟨path: "nodes[«i»]", why: "it's «above + steps» deep, and the limit is «most_deep»"⟩
+
+        *at := i
+        for k: 0 < steps {
+            depths[at] = above + steps - k
+            at = nodes[at].parent
+        }
+    }
+}
+
+local_matrix :: (node: Raw_Node, path: string, finds: *Finds -> m: Matrix) [bad_file: Problem] {
+    m = Math.identity(Matrix)
+    if (node.matrix.count != 0 and node.matrix.count != 16) or (node.translation.count != 0 and node.translation.count != 3) or (node.rotation.count != 0 and node.rotation.count != 4) or (node.scale.count != 0 and node.scale.count != 3)
+        fail: bad_file = ⟨path: path, why: "its matrix is 16 numbers, its translation and scale 3, and its rotation 4"⟩
+
+    if node.matrix.count == 16 {
+        if node.translation.count + node.rotation.count + node.scale.count > 0 then note(finds, .BROKEN, path, "it has a matrix and a translation, rotation or scale: the matrix is used")
+
+        for *column, c: m.columns { column = ⟨node.matrix[c * 4], node.matrix[c * 4 + 1], node.matrix[c * 4 + 2], node.matrix[c * 4 + 3]⟩ }
+
+        if node.matrix[3] != 0 or node.matrix[7] != 0 or node.matrix[11] != 0 or node.matrix[15] != 1
+            fail: bad_file = ⟨path: "«path».matrix", why: "its last row isn't 0, 0, 0, 1"⟩
+
+        return
+    }
+
+    if node.scale.count == 3 then m = Math.scaling(Vector3d⟨node.scale[0], node.scale[1], node.scale[2]⟩)
+    if node.rotation.count == 4 {
+        turn := Math.Quaternion(f64)⟨node.rotation[0], node.rotation[1], node.rotation[2], node.rotation[3]⟩
+        length := Math.sqrt(Math.dot(turn, turn))
+        if !(length > 1e-6) or !Math.is_finite(length)
+            fail: bad_file = ⟨path: "«path».rotation", why: "its length is «length», so it's no turn"⟩
+
+        if Math.abs(length - 1) > 1e-3 then note(finds, .BROKEN, "«path».rotation", "its length is «length», not 1: it's made 1")
+        m = Math.rotation(Math.normalize(turn)) * m
+    }
+
+    if node.translation.count == 3 then m = Math.translation(Vector3d⟨node.translation[0], node.translation[1], node.translation[2]⟩) * m
+}
+
+instances :: (doc: Document, scene: i64 -> [] Instance) [absent] {
+    if scene < 0 or scene >= doc.scenes.count
+        fail: absent
+
+    return placed_from(doc, doc.scenes[scene].nodes)
+}
+
+all_instances :: (doc: Document -> [] Instance) {
+    *roots: [doc.nodes.count] i64 in scratch
+    *n := 0
+    for node, i: doc.nodes {
+        if node.parent < 0 {
+            roots[n] = i
+            n += 1
+        }
+    }
+
+    return placed_from(doc, roots[:n])
+}
+
+// A node to go to, and where its parent is.
+Step :: struct {
+    node: i64
+    above: Matrix
+}
+
+placed_from :: (doc: Document, roots: [] i64 -> [] Instance) {
+    // (Each node is in one tree, once, so neither can hold more than all.)
+    *placed: [doc.nodes.count] Instance in #arena
+    *steps: [doc.nodes.count] Step in scratch
+    *n := 0
+    for root: roots {
+        *waiting := 1
+        steps[0] = ⟨root, Math.identity(Matrix)⟩
+        while waiting > 0 {
+            waiting -= 1
+            step := steps[waiting]
+            node := doc.nodes[step.node]
+            world := step.above * node.local
+            if node.mesh >= 0 {
+                placed[n] = ⟨step.node, node.mesh, world, Math.determinant(Math.top_left(world)), node.skin >= 0⟩
+                n += 1
+            }
+
+            // (The last pushed is the next taken, so they're pushed from the
+            // last child to the first.)
+            for k: node.children.count > 0 {
+                steps[waiting] = ⟨node.children[k - 1], world⟩
+                waiting += 1
+            }
+        }
+    }
+
+    return placed[:n]
+}
+
+node_path :: (doc: Document, node: i64 -> string) {
+    *names: [..] string
+    *up := node
+    while up >= 0 and names.count <= doc.nodes.count {
+        name := doc.nodes[up].name
+        `scratch names.add(if name != "" then name else "#«up»")
+        up = doc.nodes[up].parent
+    }
+
+    *out: String.Builder
+    for k: names.count > 0 {
+        out.add(names[k - 1])
+        if k > 1 then out.add("/")
+    }
+
+    return out.build_and_reset()
+}
+
+bounds :: (doc: Document, placed: [] Instance -> low: Vector3d, high: Vector3d) [empty] {
+    low = ⟨1e300, 1e300, 1e300⟩
+    high = ⟨-1e300, -1e300, -1e300⟩
+    *any := false
+    for i: placed {
+        for p: doc.meshes[i.mesh].primitives {
+            if at := attribute(p, "POSITION") is absent
+                continue p
+
+            if view := accessor_view(doc, at) is absent or unsupported
+                continue p
+
+            for v: 0 < view.count {
+                point := (i.world * Math.Vector4(f64)⟨number_at(view, v, 0), number_at(view, v, 1), number_at(view, v, 2), 1⟩).xyz
+                if !Math.is_finite(point) then continue v
+
+                low = Math.min(low, point)
+                high = Math.max(high, point)
+                any = true
+            }
+        }
+    }
+
+    if !any then fail: empty
+}
+
+////////////////////////////////
+// Checking the numbers
+
+audit :: (doc: Document -> [] Finding) {
+    *finds := finds_of(doc.limits.findings)
+    for mesh, i: doc.meshes {
+        for p, k: mesh.primitives { audit_primitive(doc, p, "meshes[«i»].primitives[«k»]", finds) }
+    }
+
+    for a, i: doc.accessors { audit_bounds(doc, a, i, finds) }
+
+    for image, i: doc.images {
+        if image.bytes.count == 0 then continue
+
+        held := image_kind(image.bytes)
+        if held == "" { note(finds, .BROKEN, "images[«i»]", "it isn't a PNG, JPEG or WebP") }
+        else if held != image.mime_type { note(finds, .BROKEN, "images[«i»]", #"it says it's "«image.mime_type»", and it's «held»"#) }
+    }
+
+    for placed: `scratch all_instances(doc) {
+        path := "nodes[«placed.node»]"
+        if !Math.is_finite(placed.determinant) { note(finds, .BROKEN, path, "its place isn't finite") }
+        else if placed.determinant == 0 { note(finds, .BROKEN, path, "its mesh is scaled flat: its normals can't be transformed") }
+    }
+
+    return finds.list
+}
+
+audit_primitive :: (doc: Document, p: Primitive, path: string, finds: *Finds) {
+    if indices := accessor_view(doc, p.indices) is not absent or unsupported {
+        *bad := 0
+        *worst: f64 = 0
+        for i: 0 < indices.count {
+            index := number_at(indices, i, 0)
+            worst = Math.max(worst, index)
+            if index >= f64'p.vertices then bad += 1
+        }
+
+        if bad > 0 then note(finds, .BROKEN, "«path».indices", "«bad» of «indices.count» are past its «p.vertices» vertices (the greatest is «i64'worst»)")
+    }
+
+    for a: p.attributes {
+        if view := accessor_view(doc, a.accessor) is absent or unsupported
+            continue a
+
+        lanes := lanes_of(view.shape)
+        *unfinished := 0
+        *off := 0
+
+        // (A tangent's w is a sign, not part of its direction.)
+        is_direction := (a.name == "NORMAL" or a.name == "TANGENT") and lanes >= 3
+        for v: 0 < view.count {
+            *finite := true
+            *squares: f64 = 0
+            for k: 0 < lanes {
+                x := number_at(view, v, k)
+                if !Math.is_finite(x) then finite = false
+                if k < 3 then squares += x * x
+            }
+
+            if !finite { unfinished += 1 }
+            else if is_direction and Math.abs(squares - 1) > 0.02 { off += 1 }
+        }
+
+        if unfinished > 0 then note(finds, .BROKEN, "«path».attributes.«a.name»", "«unfinished» of «view.count» aren't finite")
+        if off > 0 then note(finds, .BROKEN, "«path».attributes.«a.name»", "«off» of «view.count» aren't of length 1")
+    }
+
+    if p.mode != .TRIANGLES and p.mode != .TRIANGLE_STRIP and p.mode != .TRIANGLE_FAN
+        return
+
+    if _ := attribute(p, "NORMAL") is absent then note(finds, .MISSING, path, "it has no normals")
+    if p.material < 0 {
+        note(finds, .MISSING, path, "it has no material")
+        return
+    }
+
+    m := doc.materials[p.material]
+    for ref, role: m.textures {
+        if ref.texture < 0 then continue
+
+        uv := `scratch "TEXCOORD_«ref.uv_set»"
+        if _ := attribute(p, uv) is absent then note(finds, .MISSING, path, "it has no «uv», which its material's «role» texture is placed by")
+        if role == .NORMAL {
+            if _ := attribute(p, "TANGENT") is absent then note(finds, .MISSING, path, "it has a normal map and no tangents")
+        }
+    }
+}
+
+// The file's own least and greatest of an accessor against its numbers.
+audit_bounds :: (doc: Document, a: Accessor, index: i64, finds: *Finds) {
+    if a.low.count == 0 and a.high.count == 0
+        return
+
+    if view := accessor_view(doc, index) is absent or unsupported
+        return
+
+    // (Its bounds are of its integers as they're held, whatever they stand
+    // for.)
+    *plain := view
+    plain.normalized = false
+    for k: 0 < lanes_of(a.shape) {
+        *low := number_at(plain, 0, k)
+        *high := low
+        for i: 1 < plain.count {
+            x := number_at(plain, i, k)
+            low = Math.min(low, x)
+            high = Math.max(high, x)
+        }
+
+        // (Written as decimals, often of few digits.)
+        near := 1e-4 * Math.max(Math.max(Math.abs(low), Math.abs(high)), 1e-3)
+        if (a.low.count > 0 and Math.abs(a.low[k] - low) > near) or (a.high.count > 0 and Math.abs(a.high[k] - high) > near) {
+            note(finds, .BROKEN, "accessors[«index»]", "its lane «k» is from «low» to «high», which isn't what its min and max say")
+
+            return
+        }
+    }
+}
+
+// What an image's first bytes say it is, or "".
+image_kind :: (bytes: [] u8 -> string) #pure {
+    text := string'bytes
+    if text.starts_with("\x89PNG\r\n\x1A\n") then return "image/png"
+
+    if bytes.count >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF
+        return "image/jpeg"
+
+    if bytes.count >= 12 and text.starts_with("RIFF") and text[8:12] == "WEBP"
+        return "image/webp"
+
+    return ""
+}

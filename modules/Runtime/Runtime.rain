@@ -1,0 +1,5182 @@
+// Runtime: what every program has without importing it. The compiler
+// imports it into every module.
+//
+// Its interface is #program's fields' types, the fault types and
+// handlers (see DESIGN.md's Faults section), the arenas, the dynamic
+// arrays' procedures (its Memory section), and the options for formatting
+// values in strings. A program's declaration gives a handler to hear about
+// a kind of fault (TODO 65), which the generated entry sets:
+//
+//     My_Game :: program { faults: ⟨overflow: log_overflow⟩ }
+//
+// After its module block come the procedures the compiler calls
+// (`report_fault`, `make_args`, `exit_on_faults`, release), and the Windows
+// calls they use, declared here so the runtime doesn't depend on OS_Windows.
+// Nothing after the block is visible to a program.
+
+// What #program's fields are (an #if can test them): the operating system being
+// compiled for, #program.os, and its processor, #program.architecture; the kind
+// of build, #program.mode (its preset's mode: .RELEASE leaves out asserts); its
+// optimization and subsystem; and a fault kind's level,
+// #program.faults.overflow.
+Runtime :: #global module {
+    Operating_System :: enum u32 {
+        WINDOWS
+        LINUX
+        MACOS
+        ANDROID // arm64, through LLVM and the NDK (TODO 94)
+        WEB // a browser's, wasm32, through LLVM (TODO 135)
+    }
+
+    // Groups of systems, each named here once: code that's POSIX's (paths,
+    // signals, file modes alike on each) tests `#if POSIX`, code that's
+    // Linux's kernel's (its system calls, as Android's are) `#if
+    // LINUX_KERNEL`, and code that's one system's own names it, `#if
+    // #program.os == .MACOS`. Never "every system but Windows": a system
+    // added later joins a group here, or doesn't, and code that has no
+    // branch for it is an error, not another system's code. -check:all
+    // checks a branch on one with each system, as it does one on
+    // #program.os.
+    POSIX :: #program.os == .LINUX or #program.os == .MACOS or #program.os == .ANDROID
+    LINUX_KERNEL :: #program.os == .LINUX or #program.os == .ANDROID
+
+    // The processor a program's for, #program.architecture: what differs by
+    // it (a system call's number, a struct's layout) tests it, not the
+    // system. The system decides it so far: Android's and macOS's arm64, the
+    // web's wasm32 (its pointers 4 bytes), x64 elsewhere.
+    Architecture :: enum u32 {
+        X64
+        ARM64
+        WASM32
+    }
+
+    Mode :: enum u32 {
+        DEBUG
+        RELEASE
+    }
+
+    Optimization :: enum u32 {
+        NONE // rain's own backend
+        SPEED // LLVM's
+    }
+
+    Subsystem :: enum u32 {
+        CONSOLE
+        WINDOWS // a program with no console of its own
+    }
+
+    Fault_Level :: enum u32 {
+        CHECKED
+        DEFINED
+        RAW
+    }
+
+    // A detail for one of main's fail states: when main fails with it, the
+    // `message` (if there is one) goes to standard error and the program exits
+    // with the `code`. (A string detail is a message, exiting with the state's
+    // position; an integer one is the `code`.)
+    Exit_Reason :: struct {
+        code: u32
+        message: string
+    }
+
+    // The processor's features beyond rain's baseline, which every program
+    // may use: x64 from 2013 on (SSE4.1 and before, AVX, FMA3, POPCNT, LZCNT
+    // and BMI1). A program requires some with its declaration's cpu:
+    // (cpu: .AVX2 | .BMI2), checked as it starts (Wide numbers and the
+    // processor's features).
+    Cpu_Feature :: enum flags u64 {
+        SSE4_2
+        F16C
+        AES
+        PCLMUL
+        AVX2
+        BMI2
+        RDRAND
+        RDSEED
+        SHA
+        AVX512F
+        AVX512BW
+        AVX512DQ
+        AVX512VL
+        AVX512VNNI
+        GFNI
+        VAES
+        VPCLMULQDQ
+        AVX_VNNI
+    }
+
+    Fault_Kind :: enum u32 {
+        OVERFLOW
+        INTEGER_DIVIDE_BY_ZERO
+        FLOAT_DIVIDE_BY_ZERO // the result is IEEE's: an infinity, or NaN for 0 / 0
+        SHIFT
+        FLOAT_TO_INT
+        NARROWING
+        ENUM_VALUE
+        BOUNDS
+        // Fatal: after the handler, the program exits.
+        OUT_OF_MEMORY
+        STACK_OVERFLOW
+        ASSERT
+        UNREACHABLE // an unreachable statement was reached: its claim was wrong
+    }
+
+    Fault_Op :: enum u32 {
+        ADD
+        SUB
+        MUL
+        DIV
+        REM
+        NEG
+        SHL
+        SHR
+        CAST
+        INDEX
+    }
+
+    // The operands' type, so a handler can read a and b.
+    Basic_Type :: enum u32 {
+        I8
+        I16
+        I32
+        I64
+        U8
+        U16
+        U32
+        U64
+        F32
+        F64
+        BOOL
+        I128
+        U128
+    }
+
+    Source_Location :: struct {
+        file: string
+        line: u32
+        column: u32
+        procedure: string
+        line_hash: u32 // FNV-1a's 32 bits of its line's text, without the spaces and tabs at its ends: a debug run's usage record finds the line by it once the code's been edited (0: none)
+    }
+
+    // A notice another's work asks a program that uses it to carry: a
+    // licence, a credit. Given after a declaration, #notice ⟨name:
+    // "FreeType", text: string'#data "FTL.TXT"⟩, it's the program's when
+    // the program uses that declaration; #program.notices has them all,
+    // each once. Publishing writes them together in THIRD_PARTY_NOTICES.txt
+    // by default, or one file each if given a folder.
+    Notice :: struct {
+        name: string #constant // what it's about (FreeType), and its file's name
+        text: string #constant
+    }
+
+    Fault :: struct {
+        kind: Fault_Kind
+        op: Fault_Op
+        type: Basic_Type // the operands' type
+        to_type: Basic_Type // for casts: the target type
+        a: u64 // operand bits (sign- or zero-extended; an i128's or u128's low 64)
+        b: u64 // the second operand, or the index for bounds
+        result: u64 // the defined result that will be used
+        location: Source_Location
+        lane: i32 = -1 // a wide operation's lane (Wide numbers), or -1
+        message: string // ASSERT: the assert's message (or empty)
+        expression: string // ASSERT: its condition, as written
+        values: string // ASSERT: its operands' values, "n is 4, name is \"Ann\"" (or empty)
+    }
+
+    // A handler may keep the Fault it's given (its strings last for the whole
+    // run).
+    Fault_Handler :: #signature (fault: Fault #kept)
+
+    // One handler per Fault_Kind, in the same order (the compiler checks).
+    Fault_Handlers :: struct {
+        overflow: Fault_Handler
+        integer_divide_by_zero: Fault_Handler
+        float_divide_by_zero: Fault_Handler
+        shift: Fault_Handler
+        float_to_int: Fault_Handler
+        narrowing: Fault_Handler
+        enum_value: Fault_Handler
+        bounds: Fault_Handler
+        out_of_memory: Fault_Handler
+        stack_overflow: Fault_Handler
+        assert: Fault_Handler
+        unreachable: Fault_Handler
+    }
+
+    // The handlers in use: the program's declaration's (faults: ⟨bounds:
+    // log_bounds⟩), over these defaults, for the whole run and every thread;
+    // only the Runtime sets them (TODO 65). A handler that's null uses the
+    // defined result quietly (and a fatal fault says what happened on
+    // stderr, then exits). A program starts with `exit_on_fault` for each kind
+    // but float division by zero (whose infinities are often what's wanted)
+    // and the fatal ones (out of memory, stack overflow, asserts,
+    // unreachable), which say what happened and exit already: in a release
+    // build too, where overflow and narrowing aren't checked, so theirs are
+    // never called. One that would rather go on gives a kind a handler that
+    // returns (`report_fault_once`), or .DEFINED for no check. A test build
+    // (rain -test) has `exit_on_fault` for each but float division by zero,
+    // so any fault fails the test.
+    fault_handlers: Fault_Handlers #thread_local
+
+    // Hooks a module adds, each told of something as it happens, on the
+    // thread that added it (a module adds its own on the thread it keeps
+    // its state on), in the order they were added. A hook added again is
+    // ignored, so a module's start can run twice; past HOOKS_MOST a thread's
+    // add is an assert.
+    //
+    // `on_fault`: a fault the Runtime reports (one its kind's handler is
+    // called for, or a fatal one, an assert's, with none), given before the
+    // handler, so before a fatal one ends the program: what a module marks
+    // it by (Record's timeline, TODO 128). Never a stack overflow's.
+    //
+    // `on_dump_written`: a dump written (dumps.rain's), with its path: what
+    // a module keeps beside it (Record's last seconds of play).
+    Fault_Seen :: #signature (fault: Fault) #any_thread
+    Dump_Written :: #signature (path: string) #any_thread
+    HOOKS_MOST :: 8
+    on_fault :: (hook: Fault_Seen #kept)
+    on_dump_written :: (hook: Dump_Written #kept)
+
+    // A dump of the program as it is here, written where a fatal fault's
+    // would be, and it goes on: for what a program finds wrong itself and no
+    // fault says (a device lost, a file that makes no sense), before it
+    // stops or carries on without. The message is written to stderr, and is
+    // what `rain -dump` prints first; the call's own place is where the dump
+    // opens. False where none is written: a build whose faults write none (a
+    // release build's, unless its `dumps:` says), a test, a debugger attached,
+    // RAIN_DUMPS=none, or a system without them yet (dumps.rain).
+    //     if !dump_program("the GPU's gone: «os_error»") { ... }
+    dump_program :: (message: string -> written: bool)
+
+    // The Runtime's handlers: `exit_on_fault` says what happened on stderr (as
+    // `write_fault` does) and exits with code 4 (3 for a failed assert);
+    // `report_fault_once` says it the first time a place faults, and
+    // `report_fault_always` each time, and the defined result is used:
+    //     fault: OVERFLOW (2147483647 + 1 on I32) at game.rain:12:9 in update: it uses the defined result, -2147483648
+    exit_on_fault :: (fault: Fault)
+    report_fault_once :: (fault: Fault)
+    report_fault_always :: (fault: Fault)
+
+    // What happened, on stderr, as the handlers above say it (without the
+    // line's end), for a handler of a program's own:
+    //     fault: BOUNDS (index 5 of 3) at game.rain:20:9 in main
+    write_fault :: (fault: Fault)
+
+    // Whether this is a test build (rain -test), where memory given up is
+    // poisoned so that using it afterwards shows: an arena's, and a
+    // Alternating_Buffer's. For reading; the test build sets it.
+    testing: bool
+
+    // The performance counter (QueryPerformanceCounter) as the program started,
+    // for Time's since_launch. For reading; it's set before main runs.
+    program_start_counter: i64
+
+    ////////////////////////////////
+    // Arenas
+
+    // Memory that is handed out in order and freed all at once. Each arena
+    // reserves a large range of address space when it's first used (its
+    // `size`, arena(size:); or 16 GB, a preset's arena_reserve:, and
+    // global_reserve: and scratch_reserve: for the global arena's and each
+    // thread's scratch's own), the most it holds, and
+    // commits pages as it grows, so nothing in it ever moves (on the web,
+    // whose memory is 4 GB in all, 4 MB, then chunks of their own for what
+    // doesn't fit: `ARENA_CHUNKS`). Its `reserve_size`
+    // is how much address space each [..] array that first grows in it
+    // reserves (unless the array has a max_count), and so the most that array
+    // holds: 0, `LARGE_RESERVE` (2 GB; 256 MB on Android, 32 MB on the web), as the global arena's and a thread's are;
+    // the scratch arena's is `SMALL_RESERVE` (64 MB; 4 MB on the web), for
+    // what's thrown away; an arena of your own says, arena(reserve_size:
+    // bytes). It's set where the arena is made, and only the Runtime changes an
+    // arena's members.
+    Arena :: struct #sealed {
+        base: ^u8 // its address space (null until it's first used)
+        used: u64 // bytes handed out
+        committed: u64 // bytes of it backed by memory
+        reserved: u64 // bytes of it reserved
+        ranges: ^Reserved_Range // its [..] arrays' address space, released with it
+        resets: u64 // how many times it's been reset, so a rewind after one does nothing
+        touched: u64 // bytes from its start handed out since they were committed: past them, what's committed is zeros still
+        chunk: ^Reserved_Range // on the web, the newest of the further chunks it's grown into, where what's made goes (null: its first reservation): `ARENA_CHUNKS`
+        reserve_size: u64 #init // what each [..] array growing in it reserves (0: `LARGE_RESERVE`)
+        size: u64 #init // its own address space, and so the most it holds (0: `ARENA_RESERVE`; the global arena's and scratch's, global_reserve: and scratch_reserve:)
+        made_at: ^Source_Location // the arena() that made it, or its first place: a debug run's usage record names it so
+        // Why it's never rewound, if it isn't (empty: it can be): #with
+        // a.rewind() of it is a fatal fault with this message (an error
+        // while compiling, where the arena's literal is seen). The global
+        // arena and each thread's say so.
+        message_if_rewind_prohibited: string #init #constant
+    }
+
+    GLOBAL_ARENA_REWIND :: "the global arena lasts the whole run: modules keep what they need in it, so it's never rewound (rewind an arena of your own, *level := arena())"
+    THREAD_ARENA_REWIND :: "a thread's arena lasts as long as the thread: modules keep what they need for the thread in it, so it's never rewound (rewind an arena of your own, *level := arena())"
+
+    // Where an arena was, for rewind to go back to.
+    Arena_Position :: struct {
+        used: u64
+        ranges: ^Reserved_Range
+        resets: u64
+        arena: ^Arena
+        chunk: ^Reserved_Range // (its newest chunk then, and what of it was used)
+        chunk_used: u64
+        drops_published: bool // scratch's, this thread holding no Published's version then: what it reads since goes with it
+    }
+
+    // The address space of a [..] array, in the list of its arena's (or, on
+    // the web, a further chunk of the arena's own).
+    Reserved_Range :: struct {
+        next: ^Reserved_Range
+        base: ^void
+        size: u64
+        used: u64 // a chunk's bytes handed out (its record, at its start, among them)
+        shared: bool // on Linux, a piece of a larger mapping, given back to it (not unmapped)
+        chunk: bool // an arena's chunk, not a [..] array's
+    }
+
+    global: Arena = ⟨message_if_rewind_prohibited: GLOBAL_ARENA_REWIND⟩ // the whole program's; at the start, the current arena
+    scratch: Arena = ⟨reserve_size: SMALL_RESERVE⟩ #thread_local // each thread's, for what's thrown away, emptied with scratch.reset()
+
+    // Empties an arena: what was in it is gone, and its memory is used again.
+    reset :: (a: *Arena)
+
+    // A new arena, for a lifetime of its own, its [..] arrays each reserving
+    // `reserve_size` bytes (0: `LARGE_RESERVE`), and it `size` bytes of
+    // address space, the most it holds (0: `ARENA_RESERVE`, 16 GB; a page's
+    // multiple), past which is the out_of_memory fault: a release can bound it
+    // by what its debug runs used (rain -usage:). As a local variable, it's
+    // released when its block ends.
+    arena :: (reserve_size: u64 = 0, size: u64 = 0, location: ^Source_Location = #caller_location -> Arena)
+
+    // From here to the end of the block, what's allocated in the arena is
+    // temporary: as the block ends (however it's left), the arena goes back to
+    // where it was here, and what was allocated in it since is gone, its [..]
+    // arrays' memory included. with scratch.rewind() makes the scratch arena
+    // a scratch space for a block: it costs no more than allocating in it. An
+    // inner block's rewind comes first, so they stack.
+    rewind :: #with (a: *Arena, location: ^Source_Location = #caller_location)
+
+    // The arena that lasts as long as this thread does: the global arena on
+    // the main thread, its thread arena on another. What a module keeps for a
+    // thread (Console's text) goes in it.
+    outer_arena :: (-> ^Arena)
+
+    // Where what's put in the scratch arena next goes (null before it's
+    // first used), and how many times it's been reset: for code that grows
+    // what it put there last while nothing's come after it (String.Builder).
+    // Pure, as allocating is: where memory is never changes what's in it.
+    scratch_top :: (-> top: ^u8, resets: u64)
+
+    // A turn of the program's main loop: rain -watch counts them, a debug
+    // build's watchdog (a preset's hang_seconds:) writes a dump when they
+    // stop, and a debug build warns of a loop that never empties its scratch
+    // arena, naming the loop (`location`: Window's update_windows gives its
+    // caller's). Window's update_windows calls it, so a windowed program
+    // needn't; a loop with no window calls it once a turn.
+    heartbeat :: (location: ^Source_Location = #caller_location)
+
+    // While its block runs, the main loop isn't turning and isn't hung: it's
+    // waiting for its user (a menu, a dialog, an idle wait for input), so the
+    // watchdog lets it be. Window's waits are in one already.
+    heartbeat_paused :: #with ()
+
+    // The bytes of address space the program's arenas and [..] arrays hold
+    // now (what the reuse cache keeps included), as rain -watch counts
+    // them, and the most they've held: on the web, where what's reserved is
+    // spent from wasm32's 4 GB, the memory the program's using. 0 while
+    // compiling.
+    memory_held :: (-> now: i64, peak: i64)
+
+    ////////////////////////////////
+    // Dynamic arrays
+
+    // A [..] T grows in place. When it first grows it reserves address space
+    // for its max_count, if it's declared with one (*names: [..] string =
+    // ⟨max_count: 100_000_000⟩), or else its arena's reserve_size (the arena
+    // current then: 64 MB in the scratch arena, 2 GB in the global arena), and its
+    // max_count becomes as many as that holds. It commits more as it needs it,
+    // so its elements never move. Adding past its max_count is the
+    // out_of_memory fault. Its memory belongs to that arena, and is released
+    // when the arena is reset. Its members are count and data (as a [] T's),
+    // allocated (how many elements fit before it commits more), arena and
+    // max_count. Only the Runtime changes a [..]'s members.
+
+    // Puts `item` at the end.
+    add :: (list: *[..] $T, item: T, location: ^Source_Location = #caller_location) #pure
+
+    // Puts each of `items` at the end, in order.
+    append :: (list: *[..] $T, items: [] T, location: ^Source_Location = #caller_location) #pure
+
+    // The same, failing with full, and the list left as it was, when it
+    // already holds as many as it can: its max_count (as many as its arena's
+    // reserve_size holds, unless it's declared with one). For input-driven
+    // code that should say an input is over its limit and go on, where add's
+    // out_of_memory fault would end the program. `try_append` adds none of
+    // items unless all fit. The system refusing memory is still the fault.
+    try_add :: (list: *[..] $T, item: T, location: ^Source_Location = #caller_location) [full] #pure
+    try_append :: (list: *[..] $T, items: [] T, location: ^Source_Location = #caller_location) [full] #pure
+
+    // How many a [..] array can hold: its max_count, or (before it first grows,
+    // with none declared) as many as the current arena's reserve_size holds,
+    // where it would grow. (Pure to its callers, as the Runtime's allocation
+    // is, though it reads which arena is current.)
+    capacity :: (list: [..] $T -> most: i64)
+
+    // Writes `items` over the `view`'s elements from `at` on (view[at], view[at
+    // + 1], ...), and gives where the next would go: `at` + `items.count`. The
+    // `view` can be a * [N] array's, a [..] array's or a slice of either;
+    // nothing grows. An `at` outside 0 to `view.count` is the bounds fault,
+    // with nothing written; so is an item past the end, as writing view[i] is:
+    // what fits is written, and the rest are left out. Given a #for procedure's
+    // call, each value it yields is written as it comes, with no array made in
+    // between.
+    overwrite :: (view: [] *$T, at: i64, items: [] T, location: ^Source_Location = #caller_location -> end: i64) #pure
+
+    // The same, failing with full when the `items` don't all fit (what fits is
+    // written first; a #for procedure's loop stops there). An `at` outside 0 to
+    // `view.count` is still the bounds fault.
+    try_overwrite :: (view: [] *$T, at: i64, items: [] T, location: ^Source_Location = #caller_location -> end: i64) [full] #pure
+
+    // Removes the last element and gives it. On an empty array, it's the bounds
+    // fault, and the result is T's default.
+    pop :: (list: *[..] $T, location: ^Source_Location = #caller_location -> T) #pure
+
+    // Removes every element. The memory stays, for adding to again.
+    clear :: (list: *[..] $T) #pure
+
+    ////////////////////////////////
+    // Pools
+
+    // A pool holds objects of one type whose lifetimes overlap however they
+    // like (world chunks, connections, open documents), each found again by
+    // its handle:
+    //
+    //     *chunks: Pool(Chunk)                    // = ⟨max_count: n⟩ for room for n
+    //     h := chunks.add(chunk)                  // a Handle(Chunk)
+    //     if *c: in chunks[h] is not stale { c.lod = 2 }
+    //     for *c, h: chunks { if too_far(c) then remove c }
+    //     chunks.remove(h)
+    //
+    // Its slots are a [..] array's elements, so they never move, and a slot
+    // only ever holds a T: a removed one's handles are stale (it counts its
+    // generation), never another object. Its memory belongs to the arena that
+    // was current when it first grew. A pool's members are the Runtime's to
+    // change; `count` is how many objects it holds.
+    Pool :: struct (T: Type) #sealed {
+        slots: [..] Pool_Slot(T)
+        count: i64 // how many objects it holds
+        free: i64 // the first free slot's place + 1 (0: none)
+        max_count: i64 #init // the most it can hold, set where it's declared (0: as many as its arena's reserve_size holds; otherwise its slots reserve only that)
+    }
+
+    Pool_Slot :: struct (T: Type) {
+        generation: u32 // from 1; one more each time its object is removed
+        live: bool
+        next_free: i64 // a free one's: the next free slot's place + 1
+        value: T
+    }
+
+    // An object in a pool: its slot, and which object in it. Plain data, 8
+    // bytes, kept anywhere. ⟨⟩ is never an object's.
+    Handle :: struct (T: Type) {
+        index: u32
+        generation: u32
+    }
+
+    // Puts `item` in a free slot (or a new one), and gives its handle. Adding
+    // past the pool's max_count is the out_of_memory fault.
+    add :: (pool: *Pool($T), item: T, location: ^Source_Location = #caller_location -> Handle(T)) #pure
+
+    // Takes the object out; a stale handle does nothing. Its slot can hold
+    // another later, with a new generation.
+    remove :: (pool: *Pool($T), h: Handle(T)) #pure
+
+    // The compiler's, for if *c: in pool[h]: the object's place, or null for a
+    // stale handle.
+    pool_slot :: (pool: ^Pool($T), h: Handle(T) -> ^T) #pure
+
+    // `h`'s object, a copy, from a pool that's only read (a parameter without
+    // *, which `in pool[h]` can't take, as it gives the object's place):
+    // stale where it's gone, or never was.
+    look_up :: (pool: Pool($T), h: Handle(T) -> T) [stale] #pure
+
+    // Whether `h`'s object is in the pool (stale, removed or never was, it
+    // isn't), from a pool that's only read too: no copy of the object.
+    contains :: (pool: Pool($T), h: Handle(T) -> bool) #pure
+
+    // The compiler's, for if one := Narrow'value { } else if excluded { }
+    // (TODO 115): the value as the narrowed enum (or union) T, or excluded,
+    // the value, where it isn't one of T's.
+    narrowing_cast :: (value: $E, $T: Type -> narrowed: T) [excluded: E] #pure
+
+    // Each object (itself: for *c changes it) and its handle, in slot order:
+    // for *c, h: chunks { ... }. remove c takes it out.
+    each :: #for (pool: *Pool($T), reverse: bool = false -> item: ^T, handle: Handle(T))
+
+    // Makes `to` hold what `from` does, slot for slot: its objects, their
+    // generations and its free slots, so each handle means in one what it
+    // means in the other. `to`'s slots are its own (in the arena its memory
+    // is in, or the current one as it first grows), its max_count kept: a
+    // snapshot of a pool to go back to (a game's rewind), by copying it back.
+    // The copy is shallow, each object's bytes, so T is one that points at
+    // nothing that goes (#can_be_kept_anywhere: no views, strings or [..]s
+    // but constant ones), which the two pools would share.
+    copy_pool :: (to: *Pool($T), from: Pool(T), location: ^Source_Location = #caller_location) #pure
+
+    ////////////////////////////////
+    // Channels
+
+    // A channel hands arenas from thread to thread, each with a value in it
+    // (its root, what was built there), first in, first out:
+    //
+    //     meshes: Channel(Mesh) = ⟨max_count: 16⟩     // a global; without it, room for 64
+    //
+    //     *job := arena()                            // a thread that sends
+    //     mesh := `job build_mesh()
+    //     if meshes.send(job, mesh) is full { ... }
+    //
+    //     if job, mesh := meshes.receive() is not empty {   // one that receives
+    //         upload(mesh)
+    //     }                                          // job is released here
+    //
+    // A send moves the arena to the channel: after it, what's in it can't be
+    // used (it's another thread's now), and the arena is empty, for building
+    // the next. The value must be in the arena's region, or point at nothing
+    // (plain data, a handle, a string literal). The receiver's arena is named
+    // by the if that received it, and released as the block that if is in
+    // ends, as a declared arena is.
+    //
+    // A thread that keeps taking items waits for each, rather than polling,
+    // and a channel that can be closed ends the stream:
+    //
+    //     jobs: Channel(Job, closes: true) = ⟨max_count: 256⟩
+    //
+    //     loop {                                     // each worker
+    //         if _, job := jobs.wait() { run(job) } else if closed { break }
+    //     }
+    //
+    //     jobs.close()                               // when there are no more
+    //
+    // wait sleeps only when there's nothing to take, and `send_waiting` only
+    // when there's no room; a send or receive wakes one only when one sleeps,
+    // so a busy channel makes no system calls. A channel declared with
+    // closes: true can be closed by any thread: after that, its sends fail
+    // with closed, and its receives and waits take what's left, then fail
+    // with closed, and each one waiting wakes. One declared without it can't
+    // be closed, so it has no closed to name. Any thread can use a global
+    // channel, or an array of them: it's a lock-free queue, safe by
+    // construction. Its members are the Runtime's to change.
+    // A group of threads that end with the block that starts them (TODO
+    // 72's 1225): *workers: Thread_Group, then with `thread_group`(workers),
+    // and workers.start(entry(args)) starts a thread in it, as
+    // thread(entry(args)) does; every one is joined as the #with's block
+    // ends. So, unlike thread's, what a group's threads are given may be
+    // this procedure's memory (its locals, what its parameters reach):
+    // views, strings, pointers to it. Not a local arena's or scratch's, which
+    // can be rewound before the block ends. An entry a group starts gives
+    // nothing and can't fail. Each start records the views it gives (their
+    // bytes, and whether the thread writes them); a view one writes that
+    // overlaps one another is given, or one it reads that another writes,
+    // is a fault: so threads given slices of one view, by index, each write
+    // their own. (What the starting thread does meanwhile with what it gave
+    // isn't checked yet: leave it be until the block ends.)
+    Thread_Group :: struct #sealed {
+        blocks: [MAX_GROUP_THREADS] ^void // the threads, each its block, joined at the end
+        count: i64
+        given: [MAX_GIVEN] Given
+        given_count: i64
+    }
+
+    MAX_GROUP_THREADS :: 256
+    MAX_GIVEN :: 1024
+    Given :: struct { from: u64; to: u64; writes: bool }
+
+    thread_group :: #with (workers: *Thread_Group)
+
+    Channel :: struct (T: Type, closes := false) #sealed {
+        max_count: i64 #init // the most it holds at once, set where it's declared (0: 64)
+        slots: ^void // its ring, made when it's first used
+        head: i64 // how many have been received
+        tail: i64 // how many have been sent (with `CHANNEL_CLOSED` once it's closed)
+        items: i64 // what a wait sleeps on: changed before one's woken
+        room: i64 // what a `send_waiting` sleeps on
+        waiting_for_items: i64
+        waiting_for_room: i64
+    }
+
+    // Puts the arena and value at the end, and empties the arena (what was in
+    // it is the channel's now). When the channel holds max_count, it fails
+    // with full, changing nothing.
+    send :: (channel: *Channel($T, false), memory: *Arena, value: T) [full]
+
+    // Sends a value that points at nothing (plain data, a handle, a string
+    // literal), with no arena.
+    send :: (channel: *Channel($T, false), value: T) [full]
+
+    // Takes out the first arena and value sent. When there's none, it fails
+    // with empty.
+    receive :: (channel: *Channel($T, false) -> memory: Arena, value: T) [empty]
+
+    // As receive, but when there's none, it waits for one.
+    wait :: (channel: *Channel($T, false) -> memory: Arena, value: T)
+
+    // ...for up to `timeout` milliseconds: then it fails with timed_out.
+    wait :: (channel: *Channel($T, false), timeout: i64 -> memory: Arena, value: T) [timed_out]
+
+    // As send, but when the channel is full, it waits for room.
+    send_waiting :: (channel: *Channel($T, false), memory: *Arena, value: T)
+    send_waiting :: (channel: *Channel($T, false), value: T)
+
+    // ...for up to `timeout` milliseconds: then it fails with timed_out,
+    // changing nothing.
+    send_waiting :: (channel: *Channel($T, false), memory: *Arena, value: T, timeout: i64) [timed_out]
+    send_waiting :: (channel: *Channel($T, false), value: T, timeout: i64) [timed_out]
+
+    // The same for a channel that can be closed, each failing with closed
+    // once it is (a receive and a wait once nothing's left).
+    send :: (channel: *Channel($T, true), memory: *Arena, value: T) [full, closed]
+    send :: (channel: *Channel($T, true), value: T) [full, closed]
+    receive :: (channel: *Channel($T, true) -> memory: Arena, value: T) [empty, closed]
+    wait :: (channel: *Channel($T, true) -> memory: Arena, value: T) [closed]
+    wait :: (channel: *Channel($T, true), timeout: i64 -> memory: Arena, value: T) [closed, timed_out]
+    send_waiting :: (channel: *Channel($T, true), memory: *Arena, value: T) [closed]
+    send_waiting :: (channel: *Channel($T, true), value: T) [closed]
+    send_waiting :: (channel: *Channel($T, true), memory: *Arena, value: T, timeout: i64) [closed, timed_out]
+    send_waiting :: (channel: *Channel($T, true), value: T, timeout: i64) [closed, timed_out]
+
+    // Closes it (once closed, it stays so), and wakes each one waiting.
+    close :: (channel: *Channel($T, true))
+
+    ////////////////////////////////
+    // Published data
+
+    // A Published(T) holds the current version of some data, built in an
+    // arena of its own, which any thread reads without waiting:
+    //
+    //     world: Published(World_State)             // a global
+    //
+    //     *next := arena()                           // a thread that publishes
+    //     state := `next build_state()
+    //     world.publish(next, state)                 // next's memory is world's now
+    //
+    //     if state := world.read() is not empty {    // any thread
+    //         draw(state)
+    //     }
+    //
+    // A publish swaps the version atomically, so a reader gets the old one or
+    // the new one, whole. What read gives is in the reader's scratch arena: it
+    // lasts until that thread's next scratch.reset(), or the end of the block
+    // it was read in that rewinds scratch. A version replaced is freed (by a
+    // later publish) once every thread that has read since it was replaced has
+    // reset its scratch arena, or rewound it to before it read, so a thread
+    // that reads must do either regularly (a main loop does, each turn); one
+    // that never reads holds nothing back.
+    // Every reader shares what's published, so T holds nothing that writes: no
+    // [..] arrays or [] *T views (build with them, and publish [] T views of
+    // what's built). The arena and value given to publish are as a send's: a
+    // local arena, the value in it (or pointing at nothing), and after it, what
+    // was in the arena is the published data's, and the arena is empty. Its
+    // members are the Runtime's.
+    Published :: struct (T: Type) #sealed {
+        current: ^void // the version readers get (null: none yet)
+        retired: ^void // versions replaced, not yet freed
+        lock: i64 // publishers take turns
+    }
+
+    // Makes `value`, in `memory`, the version readers get, and empties
+    // `memory`.
+    publish :: (published: *Published($T), memory: *Arena, value: T)
+
+    // Publishes a value that points at nothing (plain data, a handle, a
+    // string literal), with no arena.
+    publish :: (published: *Published($T), value: T)
+
+    // The current version. When nothing is published yet, it fails with empty.
+    read :: (published: *Published($T) -> value: T) [empty]
+
+    ////////////////////////////////
+    // Waiting on a word of memory
+
+    // What Channel's waits are made of, for things like them built on
+    // Atomics (a workgroup's barrier, Software_Pipeline's): sleeps while
+    // value^ is `expected`, until another thread's `wake_address` on it or
+    // `milliseconds` pass (-1: until it's woken). It may wake for no reason,
+    // so the caller looks again; the system compares the low 32 bits alone,
+    // so the word is a counter changed before each wake. Windows'
+    // WaitOnAddress, Linux's and Android's futex, macOS's ulock, a web
+    // page's Atomics.wait.
+    wait_on_address :: (value: ^i64, expected: i64, milliseconds: i64)
+
+    // Wakes one thread sleeping on `value` (or each, `all`).
+    wake_address :: (value: ^i64, all: bool)
+
+    ////////////////////////////////
+    // The calls above
+
+    // The return addresses above the procedure that calls this, its own
+    // caller's first (0s past the last), for rain to name the lines of
+    // (Frame_Capture's): none on the web.
+    call_stack :: (callers: *[10] u64)
+
+    ////////////////////////////////
+    // Views of memory from elsewhere
+
+    // A view (or string) of `count` elements from `data` on: memory the program
+    // was given as a pointer (by the OS, or a C library). Nothing checks that
+    // they're there, so say only what is. A view's and a string's count and
+    // data can't be assigned (a slice makes a shorter one), so this is how one
+    // is made from a pointer.
+    view_from :: (data: ^$T, count: i64 -> [] *T) #pure
+    string_from :: (data: ^u8, count: i64 -> string) #pure
+
+    // `n` bytes copied from `from` to `to`, which don't overlap: eight at a
+    // time (four of those a turn), then the rest. For memory a pointer gives
+    // (a mapped buffer's, a renderer's rows); where both are views, copy by
+    // element, which the bounds checks cover.
+    copy_bytes :: (to: ^u8, from: ^u8, n: u64)
+
+    // The bytes of `from` written over the first of `to`'s (which has room
+    // for them: it's the bounds fault where it hasn't), as C's memmove: right
+    // where the two overlap, as if `from` were copied out first. Eight at a
+    // time, then the rest. (overwrite's, for plain data.)
+    move_bytes :: (to: [] *u8, from: [] u8) #pure
+
+    ////////////////////////////////
+    // C's ... (a bare .. on a #foreign or #c procedure)
+
+    // C's va_list, as C passes one: what a #c procedure's ... is, named (..
+    // args), or one C gives (raylib's TraceLogCallback's), passed on to C as it
+    // is (vsnprintf's). Its arguments are read in order by `next_argument`. On
+    // Windows it points at the next one's slot; on Linux at System V's va_list
+    // (AAPCS64's, Android's), its registers' and the stack's.
+    C_Varargs :: ^void
+
+    // The next of them, as C's va_arg(args, T), for `T` a 4- or 8-byte
+    // integer, an f64 or a pointer: what C passes (a narrower integer as an
+    // int, an f32 as an f64). Nothing says which come, or how many: as C's,
+    // the arguments must be what the caller gave.
+    next_argument :: (args: *C_Varargs, $T: Type -> T)
+
+    ////////////////////////////////
+    // Formatting
+
+    // "...«x»..." formats x into the string, which is built in the scratch
+    // arena (or, inside a backtick, that arena). Integers are in decimal;
+    // floats in the fewest digits that read back as the same float (0.1, 2.0,
+    // 1.5e22), or with ⟨precision: n⟩, n digits after the point; bools are true
+    // or false, pointers are 0x and 16 hex digits, enums are their value's name
+    // (flags joined with |), and structs and arrays are written as their
+    // literals, ⟨name: value, ...⟩ and ⟦1, 2⟧, with strings in quotes (and a
+    // value of a type with an operator«» inside one written by it). Options go
+    // after a comma, as a Format: «n, ⟨base: 16, width: 4, pad: "0"⟩».
+    Format :: struct {
+        base: i64 = 10 // integers, 2 to 36
+        width: i64 = 0 // the least number of characters (code points), padded as `align` says; a negative one is .LEFT's
+        pad: u8 = " " // fills up to the `width` (zeros go after a `sign` or `prefix`: -0042)
+        precision: i64 = -1 // floats: digits after the point (the first digit's, in .EXPONENT form), rounded to nearest (up to 40); -1 means as needed
+        sign: bool // a + before positive numbers
+        depth: i64 = -1 // structs and unions: how many levels of them to show, those past it as … (-1: all)
+        upper: bool // integers: digits past 9 in capitals (FF)
+        prefix: bool // integers: 0x, 0b or 0o before the digits of `base` 16, 2 or 8
+        group: u8 // integers and floats' whole parts: this between groups of digits, of three (four in bases 2 and 16), ⟨group: ","⟩ for 1,000,000 (0: none)
+        float: Format_Float // floats: .SHORTEST, .FIXED (never an exponent) or .EXPONENT (always one)
+        align: Format_Align // where the text goes in its `width`: .RIGHT (padded on the left), .LEFT or .CENTRE
+        quoted: bool // a string as its literal: in quotes, with escapes ("a\"b"), as it is inside a struct
+        lines: bool // structs, unions and arrays of them laid out over lines, indented by four spaces a level
+    }
+
+    // How a float is written: the fewest digits that read back as the same
+    // float, switching to an exponent below 1e-5 and from 1e21 (or with
+    // ⟨precision: n⟩, n digits after the point); never with an exponent
+    // (1000000000000000000000000.0); or always with one (1.5e3, and with
+    // ⟨precision: 2⟩, 1.50e3).
+    Format_Float :: enum u8 {
+        SHORTEST
+        FIXED
+        EXPONENT
+    }
+
+    // Where a value's text goes in the width it's given (⟨width: 8⟩): to its
+    // right edge, its left, or the middle (one more space after it than
+    // before when the spaces are odd).
+    Format_Align :: enum u8 {
+        RIGHT
+        LEFT
+        CENTRE
+    }
+
+    ////////////////////////////////
+    // Types as values
+
+    // A type, as a value: t: Type = i64, #type_of(x), field.type. Its value is
+    // the address of the type's description, so ^Type_Info't reads it, and two
+    // are == when they're the same type. One known while compiling can be a
+    // type (y: #type_of(x)); a Type variable can't, since a type decides the
+    // code made for it. «t» is its name.
+    Type :: ^Type_Info
+
+    // What a description is of: its kind says which Type_Info_... it extends
+    // Type_Info into, so ^Type_Info_Struct't reads a struct's.
+    Type_Info_Kind :: enum u32 {
+        VOID
+        INTEGER // Type_Info_Integer
+        FLOAT
+        BOOL
+        STRING
+        POINTER // Type_Info_Pointer
+        PROCEDURE // Type_Info_Procedure
+        STRUCT // Type_Info_Struct
+        UNION // Type_Info_Union
+        ENUM // Type_Info_Enum
+        ARRAY // Type_Info_Array: [N] T
+        VIEW // Type_Info_Array: [] T (count 0)
+        DYNAMIC // Type_Info_Array: [..] T (count 0)
+    }
+
+    // A type's description: static data, which lasts the whole run. Only the
+    // types a program uses as values (and what they reach) are described.
+    Type_Info :: struct {
+        kind: Type_Info_Kind
+        size: i64
+        align: i64
+        name: string
+        module: string // a declared type's module, by its own name (Draw's; a copy's, not its #import's), or "" (the program's own, a procedure's own, or one that isn't declared)
+    }
+
+    Type_Info_Integer :: struct Type_Info {
+        signed: bool
+    }
+
+    Type_Info_Pointer :: struct Type_Info {
+        element: Type // what it points at (void's for ^void)
+    }
+
+    Type_Info_Array :: struct Type_Info {
+        element: Type
+        count: i64 // an [N] T's N; 0 for a view or [..] array
+        writable: bool // a view: [] *T
+        index: Type // an array indexed by an enum, [Foo] T: Foo (a Type_Info_Enum), whose value k is element k's; null for any other
+    }
+
+    Type_Info_Struct :: struct Type_Info {
+        fields: [] Type_Info_Field
+    }
+
+    Type_Info_Field :: struct {
+        name: string
+        type: Type
+        offset: i64
+        default: ^void // what it starts as: its default (= value), or its type's
+        notes: [] Type_Info_Note
+    }
+
+    // A field's note, ⌈name: value⌋: the value's type, and its address (a bare
+    // note's is a bool, true).
+    Type_Info_Note :: struct {
+        name: string
+        type: Type
+        value: ^void
+    }
+
+    Type_Info_Enum :: struct Type_Info {
+        backing: Type
+        flags: bool
+        open: bool // it has values it doesn't name (OTHER :: #undeclared)
+        names: [] string
+        values: [] i64 // each name's value, in order (a flag's bit, from 0, when words isn't 0)
+        words: i64 // enum flags [N] u64: N, the u64s its flags are kept in; 0 for an integer's
+    }
+
+    Type_Info_Union :: struct Type_Info {
+        variants: [] Type_Info_Variant
+    }
+
+    Type_Info_Variant :: struct {
+        name: string
+        type: Type // the value it carries, or null for none
+        tag: i64
+    }
+
+    Type_Info_Procedure :: struct Type_Info {
+        parameters: [] Type
+        results: [] Type
+        fail_states: [] string
+    }
+
+    operator«» :: (t: Type, options: Format -> text: string)
+
+    // An enum's value through its description, for code over any enum (as
+    // Json's and Arguments' are), at the value's address: whether it's its
+    // i-th value (a flags enum's: has its flags), and making it so (a flags
+    // enum's: adding them). A flags enum of [N] u64s has no integer to cast
+    // to, so code over every enum goes through these.
+    enum_holds :: (info: ^Type_Info_Enum, at: ^void, i: i64 -> bool)
+    enum_put :: (info: ^Type_Info_Enum, at: ^void, i: i64)
+
+    // An enum of an integer's value as its number (none for one of [N] u64s:
+    // 0).
+    enum_number :: (info: ^Type_Info_Enum, at: ^void -> i64)
+
+    // The most copies an #unroll for may make (a typo'd bound would make a huge
+    // program): -set:Runtime.UNROLL_LIMIT=n for more.
+    UNROLL_LIMIT :: 1024
+}
+
+operator«» :: (t: Type, options: Format -> text: string) {
+    if t == null then return "null"
+
+    return t.name
+}
+
+////////////////////////////////
+// Faults
+
+// The hooks each thread's modules added (on_fault, on_dump_written).
+fault_hooks: [HOOKS_MOST] Fault_Seen #thread_local
+fault_hook_count: i64 #thread_local
+dump_hooks: [HOOKS_MOST] Dump_Written #thread_local
+dump_hook_count: i64 #thread_local
+
+on_fault :: (hook: Fault_Seen #kept) {
+    for h: fault_hooks[:fault_hook_count] {
+        if h == hook then return
+    }
+
+    assert(fault_hook_count < HOOKS_MOST, "a thread has as many on_fault hooks as it can (Runtime.HOOKS_MOST)")
+    fault_hooks[fault_hook_count] = hook
+    fault_hook_count += 1
+}
+
+on_dump_written :: (hook: Dump_Written #kept) {
+    for h: dump_hooks[:dump_hook_count] {
+        if h == hook then return
+    }
+
+    assert(dump_hook_count < HOOKS_MOST, "a thread has as many on_dump_written hooks as it can (Runtime.HOOKS_MOST)")
+    dump_hooks[dump_hook_count] = hook
+    dump_hook_count += 1
+}
+
+// A fault given to this thread's hooks, in the order they were added.
+tell_fault_hooks :: (fault: Fault) {
+    for h: fault_hooks[:fault_hook_count] { h(fault) }
+}
+
+// How many dumps this thread has written.
+dumps_written: i64 #thread_local
+
+// A dump written: its path given to this thread's hooks.
+tell_dump_hooks :: (path: string) {
+    dumps_written += 1
+    for h: dump_hooks[:dump_hook_count] { h(path) }
+}
+
+// Generated code calls this when a checked operation faults. It calls the
+// `kind`'s handler, if there is one, unless this thread is in a handler for
+// the same kind already (then the defined result is used quietly). The
+// runtime's own checks never report, so this can't call itself.
+report_fault :: (kind: Fault_Kind, op: Fault_Op, type: Basic_Type, to_type: Basic_Type, a: u64, b: u64, result: u64, location: ^Source_Location, lane: i32 = -1) {
+    if in_handler[kind] then return
+
+    handler := ([Fault_Kind] Fault_Handler'fault_handlers) [kind] // Fault_Handlers is one per kind, in order
+    if handler == null then return
+
+    own := report_fault
+    fault_entered((^^void'^own)^)
+    defer fault_left()
+    fault := Fault⟨kind, op, type, to_type, a, b, result, location^, lane⟩
+    in_handler[kind] = true
+    tell_fault_hooks(fault)
+    handler(fault)
+    in_handler[kind] = false
+}
+
+// A check whose kind's handler never returns (TODO 65) calls this, with
+// nothing after it: the handler, then, should it come back (a fault of the
+// same kind inside it, which `report_fault` doesn't report again), the end.
+stop_fault :: (kind: Fault_Kind, op: Fault_Op, type: Basic_Type, to_type: Basic_Type, a: u64, b: u64, result: u64, location: ^Source_Location, lane: i32) {
+    own := stop_fault
+    fault_entered((^^void'^own)^)
+    report_fault(kind, op, type, to_type, a, b, result, location, lane)
+    dump_on_fault()
+    ExitProcess(4)
+}
+
+exit_on_fault :: (fault: Fault) {
+    write_fault(fault)
+    write_error("\n")
+    dump_on_fault()
+    if fault.kind == .ASSERT or fault.kind == .UNREACHABLE then ExitProcess(3)
+    ExitProcess(4)
+}
+
+report_fault_always :: (fault: Fault) {
+    write_fault(fault)
+    write_uses(fault)
+}
+
+// The places `report_fault_once` has said, so each is said once (by its
+// file's text, which is one constant a file, and line and column). Past the
+// last, it says no more.
+said_places: [64] Source_Location #thread_local
+said_count: i64 #thread_local
+
+report_fault_once :: (fault: Fault) {
+    at := fault.location
+    for place: said_places[:said_count] {
+        if place.file.data == at.file.data and place.line == at.line and place.column == at.column
+            return
+    }
+
+    if said_count == said_places.count then return
+
+    said_places[said_count] = at
+    said_count += 1
+    write_fault(fault)
+    write_uses(fault)
+}
+
+// What a fault that goes on gives: ": it uses the defined result, -128".
+write_uses :: (fault: Fault) {
+    if fault.kind == .BOUNDS and fault.op == .CAST {
+        write_error(": it uses the whole elements there are\n")
+        return
+    }
+
+    if fault.kind == .BOUNDS {
+        write_error(": a read gives 0 and a write does nothing\n")
+        return
+    }
+
+    result_type := if fault.op == .CAST then fault.to_type else fault.type
+    write_error(": it uses the defined result")
+    if result_type != .F32 and result_type != .F64 and result_type != .I128 and result_type != .U128 {
+        write_error(", ")
+        write_value(fault.result, result_type)
+    }
+
+    write_error("\n")
+}
+
+// (Written a piece at a time, allocating nothing, so it's written when the
+// fault is running out of memory too.)
+write_fault :: (fault: Fault) {
+    if fault.kind is {
+        case .UNREACHABLE:
+            write_error("fault: UNREACHABLE (an unreachable was reached")
+            if fault.message.count > 0 {
+                write_error(": ")
+                write_error(fault.message)
+            }
+
+            write_error(")")
+        case .ASSERT:
+            if fault.expression.count == 0 {
+                write_error(fault.message) // the Runtime's own, with no condition
+            }
+            else {
+                write_error("assert failed (")
+                write_error(fault.expression)
+                write_error(")")
+                if fault.message.count > 0 {
+                    write_error(": ")
+                    write_error(fault.message)
+                }
+
+                if fault.values.count > 0 {
+                    if fault.message.count > 0 then write_error(" (") else write_error(": ")
+                    write_error(fault.values)
+                    if fault.message.count > 0 then write_error(")")
+                }
+            }
+        case .OVERFLOW, .INTEGER_DIVIDE_BY_ZERO, .FLOAT_DIVIDE_BY_ZERO, .SHIFT, .FLOAT_TO_INT, .NARROWING, .ENUM_VALUE, .BOUNDS, .OUT_OF_MEMORY, .STACK_OVERFLOW:
+            write_error("fault: ")
+            write_error(FAULT_KIND_NAMES[fault.kind])
+            if fault.kind != .OUT_OF_MEMORY and fault.kind != .STACK_OVERFLOW {
+                write_error(" (")
+                write_operation(fault)
+                if fault.lane >= 0 {
+                    *digits: [64] u8
+                    write_error(" in lane ")
+                    write_error(digits_of(u64'fault.lane, 10, digits))
+                }
+
+                write_error(")")
+            }
+    }
+
+    if fault.location.file.count > 0 {
+        write_error(" at ")
+        write_error(fault.location.file)
+        write_error(":")
+        write_number(fault.location.line)
+        write_error(":")
+        write_number(fault.location.column)
+        write_error(" in ")
+        write_error(fault.location.procedure)
+    }
+}
+
+// The operation that faulted, with its operands: "2147483647 + 1 on I32".
+write_operation :: (fault: Fault) {
+    integer := fault.type != .F32 and fault.type != .F64 and fault.type != .BOOL and fault.type != .I128 and fault.type != .U128
+    if fault.kind == .BOUNDS and fault.op == .CAST {
+        // (a view's bytes as elements of another size, [] u32''bytes: a
+        // the bytes, b an element's size, TODO 139)
+        write_value(fault.a, .I64)
+        write_error(" bytes as elements of ")
+        write_value(fault.b, .I64)
+        write_error(" bytes, which they aren't a whole number of")
+    }
+    else if fault.op == .INDEX {
+        write_error("index ")
+        write_value(fault.b, .I64)
+        write_error(" of ")
+        write_value(fault.a, .I64)
+    }
+    else if fault.kind == .ENUM_VALUE and fault.b == 1 {
+        // (a cast to a narrowed union, TODO 115: a its tag)
+        write_error("the variant of tag ")
+        write_value(fault.a, fault.type)
+        write_error(", which isn't one of the narrowed union's")
+    }
+    else if fault.kind == .ENUM_VALUE {
+        write_value(fault.a, fault.type)
+        write_error(", which isn't one of the enum's values")
+    }
+    else if fault.op == .CAST and (fault.type == .F32 or fault.type == .F64) {
+        write_error(BASIC_TYPE_NAMES[fault.type])
+        write_error(" to ")
+        write_error(BASIC_TYPE_NAMES[fault.to_type])
+        write_error(", which can't hold it")
+    }
+    else if !integer {
+        write_error(FAULT_OP_NAMES[fault.op])
+        write_error(" on ")
+        write_error(BASIC_TYPE_NAMES[fault.type])
+    }
+    else if fault.op == .NEG {
+        negative := fault.type != .U8 and fault.type != .U16 and fault.type != .U32 and fault.type != .U64 and fault.b >> 63 != 0
+        if negative then write_error("-(") else write_error("-")
+        write_value(fault.b, fault.type) // (it's 0 - b)
+        if negative then write_error(")")
+        write_error(" on ")
+        write_error(BASIC_TYPE_NAMES[fault.type])
+    }
+    else if fault.op == .CAST {
+        write_value(fault.a, fault.type)
+        write_error(" from ")
+        write_error(BASIC_TYPE_NAMES[fault.type])
+        if fault.kind == .NARROWING and fault.b != 0 {
+            // (into a bit-field: b its width)
+            write_error(" to a ")
+            write_value(fault.b, .U64)
+            write_error("-bit field")
+        }
+        else {
+            write_error(" to ")
+            write_error(BASIC_TYPE_NAMES[fault.to_type])
+        }
+    }
+    else {
+        write_value(fault.a, fault.type)
+        write_error(FAULT_OP_SIGNS[fault.op])
+        write_value(fault.b, fault.type)
+        write_error(" on ")
+        write_error(BASIC_TYPE_NAMES[fault.type])
+    }
+}
+
+// An operand's bits as its type gives them (sign-extended for the signed).
+write_value :: (bits: u64, type: Basic_Type) {
+    *digits: [64] u8
+    if type == .BOOL and bits != 0 {
+        write_error("true")
+    }
+    else if type == .BOOL {
+        write_error("false")
+    }
+    else if (type == .I8 or type == .I16 or type == .I32 or type == .I64) and bits >> 63 != 0 {
+        write_error("-")
+        write_error(digits_of(~bits + 1, 10, digits))
+    }
+    else {
+        write_error(digits_of(bits, 10, digits))
+    }
+}
+
+FAULT_OP_SIGNS :: [Fault_Op] string⟦ADD: " + ", SUB: " - ", MUL: " * ", DIV: " / ", REM: " % ", NEG: "-", SHL: " << ", SHR: " >> ", CAST: "", INDEX: ""⟧
+
+// Fault_Handlers is a handler for each kind, in Fault_Kind's order, so it's
+// one as an array of them, indexed by the kind.
+#assert(#size_of(Fault_Handlers) == #size_of([Fault_Kind] Fault_Handler), "Fault_Handlers isn't a handler for each Fault_Kind, in its order")
+
+in_handler: [Fault_Kind] bool #thread_local
+
+// The program's declaration's handler for a kind (TODO 65): the generated
+// entry calls this for each it names, after the Runtime's defaults (and a
+// test build's), for the whole run.
+set_fault_handler :: (kind: Fault_Kind, handler: Fault_Handler #kept) {
+    *handlers := [Fault_Kind] Fault_Handler'fault_handlers
+    handlers[kind] = handler
+    fault_handlers = Fault_Handlers'handlers
+}
+
+// For the hidden -fault_exit option (for tests): every fault exits the
+// program with 200 plus its kind, except float division by zero, whose
+// handler stays null (its infinities are often what a program wants).
+exit_on_faults :: () {
+    fault_handlers = ⟨exit_with_fault, exit_with_fault, null, exit_with_fault, exit_with_fault, exit_with_fault, exit_with_fault, exit_with_fault, exit_with_fault, exit_with_fault, exit_with_fault, exit_with_fault⟩
+}
+
+exit_with_fault :: (fault: Fault) {
+    ExitProcess(200 + u32'fault.kind)
+}
+
+// A fatal fault: its handler, if there is one, then the program exits with
+// code 3 (as abort() does on Windows). With no handler, it says what
+// happened on stderr first.
+fatal :: (kind: Fault_Kind, location: ^Source_Location, message: string = "", expression: string = "", values: string = "") {
+    own := fatal
+    fault_entered((^^void'^own)^) // (its own address, read through its value's place)
+    defer fault_left()
+    handler := ([Fault_Kind] Fault_Handler'fault_handlers) [kind]
+    if handler != null {
+        if !in_handler[kind] {
+            // A handler may keep the Fault (Fault_Handler's is #kept), so its
+            // texts, which an assert may build in the scratch arena, are copied
+            // to memory that lasts first. (Stack overflow's are empty, and out
+            // of memory's are when the system has none to give.)
+            *fault: Fault
+            fault.kind = kind
+            fault.message = lasting(message)
+            fault.expression = lasting(expression)
+            fault.values = lasting(values)
+            if location then fault.location = location^
+            in_handler[kind] = true
+
+            // (not a stack overflow's: there's no room to run more)
+            if kind != .STACK_OVERFLOW then tell_fault_hooks(fault)
+            handler(fault)
+        }
+    }
+    else {
+        if fault_hook_count > 0 and kind != .STACK_OVERFLOW and !in_handler[kind] {
+            *seen: Fault
+            seen.kind = kind
+            seen.message = message
+            seen.expression = expression
+            seen.values = values
+            if location then seen.location = location^
+            in_handler[kind] = true
+            tell_fault_hooks(seen)
+            in_handler[kind] = false
+        }
+
+        write_error("fatal: ")
+        if kind is {
+            case .OUT_OF_MEMORY:
+                write_error("out of memory")
+                if message.count > 0 {
+                    write_error(": ") // fatal: out of memory: a [..] array can't hold more than its max_count (...)
+                    write_error(message)
+                }
+            case .STACK_OVERFLOW:
+                write_error("stack overflow")
+            case .UNREACHABLE:
+                // fatal: an unreachable was reached: the caller checked it's there
+                write_error("an unreachable was reached")
+                if message.count > 0 {
+                    write_error(": ")
+                    write_error(message)
+                }
+            case .ASSERT:
+                if expression.count == 0 {
+                    write_error(message) // the Runtime's own, with no condition
+                }
+                else {
+                    // fatal: assert failed (count > 0): the list is empty
+                    write_error("assert failed (")
+                    write_error(expression)
+                    write_error(")")
+                    if message.count > 0 {
+                        write_error(": ")
+                        write_error(message)
+                    }
+
+                    if values.count > 0 {
+                        if message.count > 0 then write_error(" (") else write_error(": ")
+                        write_error(values)
+                        if message.count > 0 then write_error(")")
+                    }
+                }
+            case .OVERFLOW, .INTEGER_DIVIDE_BY_ZERO, .FLOAT_DIVIDE_BY_ZERO, .SHIFT, .FLOAT_TO_INT, .NARROWING, .ENUM_VALUE, .BOUNDS: _
+        }
+
+        if location {
+            write_error(" at ")
+            write_error(location.file)
+            write_error(":")
+            write_number(location.line)
+            write_error(":")
+            write_number(location.column)
+            write_error(" in ")
+            write_error(location.procedure)
+        }
+
+        write_error("\n")
+    }
+
+    dump_on_fault()
+    ExitProcess(3)
+}
+
+////////////////////////////////
+// Starting
+
+// The entry point calls this first. It keeps stack in reserve for when the
+// stack runs out (SetThreadStackGuarantee), and hears about that, as
+// `STATUS_STACK_OVERFLOW`, in a vectored exception handler: then it's the
+// fatal STACK_OVERFLOW fault.
+start_runtime :: () {
+    QueryPerformanceCounter(^program_start_counter)
+
+    // Debug and release builds alike: a fault stops the program, saying
+    // where, rather than going on with a defined result nobody asked for.
+    // (A release build doesn't check overflow and narrowing, so theirs are
+    // never called there; float division by zero's infinities are often
+    // what's wanted; the fatal ones say what happened, then exit, already.)
+    fault_handlers = ⟨exit_on_fault, exit_on_fault, null, exit_on_fault, exit_on_fault, exit_on_fault, exit_on_fault, exit_on_fault, null, null, null, null⟩
+    *guarantee: u32 = STACK_GUARANTEE
+    SetThreadStackGuarantee(^guarantee)
+    AddVectoredExceptionHandler(1, on_exception)
+    reuse_on = true
+    start_watch()
+    if MEMORY_SITES then start_sites()
+    if USAGE then start_usage()
+    cpu_features = read_cpu_features()
+    if CPU_REQUIRED != 0 then check_cpu_required()
+    if PROFILE then start_profile()
+    if dump_kind() != .NONE then catch_crashes() // (each system's: a crash the Runtime doesn't check is dumped too)
+}
+
+// What this processor has, beyond the baseline: read once as the program
+// starts (if #cpu(...) tests it, as each Runtime's own code may).
+cpu_features: Cpu_Feature
+
+// The features the program's declaration requires (cpu:, as a mask): set
+// by the compiler, as the reserves are.
+CPU_REQUIRED : u64 : 0
+
+cpuid :: (leaf: u32, subleaf: u32, register: u32 -> u32) #intrinsic
+xgetbv :: (register: u32 -> u64) #intrinsic
+
+// CPUID's answers, as Cpu_Features: a feature that needs the system to keep
+// its registers (AVX's ymm, AVX-512's zmm) counts only if it does (XCR0).
+read_cpu_features :: (-> features: Cpu_Feature) {
+    features = ⟨⟩
+    top := cpuid(0, 0, 0)
+    c1 := cpuid(1, 0, 2)
+    *ymm := false
+    *zmm := false
+    if c1 & (1 << 27) != 0 { // OSXSAVE: XCR0 says which state the system saves
+        xcr0 := xgetbv(0)
+        ymm = xcr0 & 0x6 == 0x6
+        zmm = xcr0 & 0xE6 == 0xE6
+    }
+
+    if c1 & (1 << 19) != 0 then features |= .SSE4_2
+    if c1 & (1 << 25) != 0 then features |= .AES
+    if c1 & (1 << 1) != 0 then features |= .PCLMUL
+    if c1 & (1 << 30) != 0 then features |= .RDRAND
+    if ymm and c1 & (1 << 29) != 0 then features |= .F16C
+    if top < 7 then return
+
+    b7 := cpuid(7, 0, 1)
+    c7 := cpuid(7, 0, 2)
+    a71 := cpuid(7, 1, 0)
+    if b7 & (1 << 8) != 0 then features |= .BMI2
+    if b7 & (1 << 18) != 0 then features |= .RDSEED
+    if b7 & (1 << 29) != 0 then features |= .SHA
+    if ymm {
+        if b7 & (1 << 5) != 0 then features |= .AVX2
+        if c7 & (1 << 8) != 0 then features |= .GFNI
+        if c7 & (1 << 9) != 0 then features |= .VAES
+        if c7 & (1 << 10) != 0 then features |= .VPCLMULQDQ
+        if a71 & (1 << 4) != 0 then features |= .AVX_VNNI
+    }
+
+    if zmm {
+        if b7 & (1 << 16) != 0 then features |= .AVX512F
+        if b7 & (1 << 17) != 0 then features |= .AVX512DQ
+        if b7 & (1 << 30) != 0 then features |= .AVX512BW
+        if b7 & (1 << 31) != 0 then features |= .AVX512VL
+        if c7 & (1 << 11) != 0 then features |= .AVX512VNNI
+    }
+}
+
+// The program's requirement, against what this processor has: what's
+// missing ends it, saying what, with code 3.
+check_cpu_required :: () {
+    missing := CPU_REQUIRED & ~u64'cpu_features
+    if missing == 0 then return
+
+    write_error("fatal: this program needs ")
+    *said := 0
+    *count := 0
+    for k: 0 < CPU_FEATURE_NAMES.count { if missing & (u64'1 << u64'k) != 0 then count += 1 }
+    for k: 0 < CPU_FEATURE_NAMES.count {
+        if missing & (u64'1 << u64'k) == 0
+            continue
+
+        if said > 0 and said == count - 1 then write_error(" and ") else if said > 0 then write_error(", ")
+        write_error(CPU_FEATURE_NAMES[k])
+        said += 1
+    }
+
+    write_error(", which this processor doesn't have\n")
+    ExitProcess(3)
+}
+
+CPU_FEATURE_NAMES :: [18] string⟦"SSE4.2", "F16C", "AES", "PCLMUL", "AVX2", "BMI2", "RDRAND", "RDSEED", "SHA", "AVX-512F", "AVX-512BW", "AVX-512DQ", "AVX-512VL", "AVX-512 VNNI", "GFNI", "VAES", "VPCLMULQDQ", "AVX-VNNI"⟧
+
+// rain -profile (TODO 23) builds a program with `PROFILE`, and runs it with
+// RAIN_PROFILE naming where its recording goes: `start_runtime` starts a
+// thread that samples every thread's stack each millisecond, and the
+// program's exit writes what it sampled (windows.rain's).
+PROFILE :: false
+
+STACK_GUARANTEE :: 64 * 1024
+STATUS_STACK_OVERFLOW : u32 : 0xC000_00FD
+STATUS_ACCESS_VIOLATION : u32 : 0xC000_0005
+EXCEPTION_CONTINUE_SEARCH :: 0
+
+Exception_Record :: struct #c {
+    code: u32 // the exception, such as `STATUS_STACK_OVERFLOW`
+    flags: u32
+    record: ^Exception_Record
+    address: ^void
+}
+
+Exception_Pointers :: struct #c {
+    record: ^Exception_Record
+    context: ^void
+}
+
+Exception_Handler :: #signature (info: ^Exception_Pointers -> i32) #c
+
+on_exception :: (info: ^Exception_Pointers -> i32) #c {
+    if info.record.code == STATUS_STACK_OVERFLOW then fatal(.STACK_OVERFLOW, null)
+    if testing and info.record.code == STATUS_ACCESS_VIOLATION {
+        write_error("fault: an access violation: it used memory it doesn't have (memory its arena gave up, by a rewind or reset, or a bad pointer)\n")
+        ExitProcess(4)
+    }
+
+    return EXCEPTION_CONTINUE_SEARCH // anything else: as Windows would
+}
+
+// In a test build (rain -test), any fault fails the test: it's reported,
+// and the program exits with 4 (3 for a failed assert). (Float division by
+// zero's handler stays null, as for -fault_exit: its infinities are often
+// what's wanted.) And memory is checked (testing).
+fail_on_faults :: () {
+    fault_handlers = ⟨exit_on_fault, exit_on_fault, null, exit_on_fault, exit_on_fault, exit_on_fault, exit_on_fault, exit_on_fault, exit_on_fault, exit_on_fault, exit_on_fault, exit_on_fault⟩
+    testing = true
+    testing_pages = true
+    forget_watch_name() // (a test isn't watched: one ended by its timeout would leave Linux's file)
+}
+
+// A test build: memory an arena gives up, by a rewind or a reset, is
+// poisoned, so using it afterwards shows: it's filled with 0xDD, or, in a
+// test program (`testing_pages`), the rest of its page is, and the whole
+// pages after are decommitted (using them is an access violation, which
+// the test reports). A test run while compiling sets only testing.
+testing_pages: bool
+
+forget_memory :: (a: *Arena, from: u64, to: u64) {
+    if !testing or a.base == null or to <= from
+        return
+
+    page := (from + COMMIT_PAGE - 1) & ~(COMMIT_PAGE - 1)
+    end := if testing_pages and to > page then page else to
+    for i: i64'from < i64'end { (a.base ++ i)^ = 0xDD }
+    if testing_pages and page < a.committed {
+        VirtualFree(a.base + page, a.committed - page, MEM_DECOMMIT)
+        if counters != null then count_up(^counters.arena_committed, -i64'(a.committed - page))
+        a.committed = page
+
+        // (committed again, they're zeros)
+        if a.touched > page then a.touched = page
+    }
+}
+
+COMMIT_PAGE : u64 : #if #program.os == .MACOS { 16384 } #else { 4096 } // (Apple's arm64's pages are 16 KB)
+
+// The enums' names, as «fault.kind» and the rest give them (the test
+// `fault_names` checks).
+FAULT_KIND_NAMES :: [Fault_Kind] string⟦
+    OVERFLOW: "OVERFLOW",
+    INTEGER_DIVIDE_BY_ZERO: "INTEGER_DIVIDE_BY_ZERO",
+    FLOAT_DIVIDE_BY_ZERO: "FLOAT_DIVIDE_BY_ZERO",
+    SHIFT: "SHIFT",
+    FLOAT_TO_INT: "FLOAT_TO_INT",
+    NARROWING: "NARROWING",
+    ENUM_VALUE: "ENUM_VALUE",
+    BOUNDS: "BOUNDS",
+    OUT_OF_MEMORY: "OUT_OF_MEMORY",
+    STACK_OVERFLOW: "STACK_OVERFLOW",
+    ASSERT: "ASSERT",
+    UNREACHABLE: "UNREACHABLE",
+⟧
+
+FAULT_OP_NAMES :: [Fault_Op] string⟦
+    ADD: "ADD",
+    SUB: "SUB",
+    MUL: "MUL",
+    DIV: "DIV",
+    REM: "REM",
+    NEG: "NEG",
+    SHL: "SHL",
+    SHR: "SHR",
+    CAST: "CAST",
+    INDEX: "INDEX",
+⟧
+
+BASIC_TYPE_NAMES :: [Basic_Type] string⟦
+    I8: "I8",
+    I16: "I16",
+    I32: "I32",
+    I64: "I64",
+    I128: "I128",
+    U8: "U8",
+    U16: "U16",
+    U32: "U32",
+    U64: "U64",
+    U128: "U128",
+    F32: "F32",
+    F64: "F64",
+    BOOL: "BOOL",
+⟧
+
+// In a test build, a #test(.KIND) expects that fault: it passes when one
+// happens (its handler ends the test with 0), and fails if it returns.
+expect_fault :: (kind: Fault_Kind) {
+    *handlers := [Fault_Kind] Fault_Handler'fault_handlers
+    handlers[kind] = expected_fault_happened
+    fault_handlers = Fault_Handlers'handlers
+}
+
+expected_fault_happened :: (fault: Fault) {
+    ExitProcess(0)
+}
+
+expected_fault_missing :: (kind: Fault_Kind) {
+    write_error("it ended without the «kind» fault it expects\n")
+    ExitProcess(5)
+}
+
+// -coverage: a byte a statement of the program's, set when it runs. In
+// the file the runner names (the test's second argument), mapped, so it
+// keeps what ran however the test ends; or, with none, memory.
+coverage: ^u8
+
+start_coverage :: (count: i64) {
+    args := make_args()
+    if args.count >= 3 and args[2].count > 0 {
+        file := map_coverage_file(args[2], u64'count + 1) // windows.rain's, or linux.rain's
+        if file != null {
+            coverage = file
+            return
+        }
+    }
+
+    coverage = ^u8'VirtualAlloc(null, u64'count + 1, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+}
+
+// In a test build (rain -test), which test to run: the number that's the
+// program's first argument, or -1.
+test_index :: (-> i64) {
+    args := make_args()
+    if args.count < 2 then return -1
+
+    text := args[1]
+    if text.count == 0 then return -1
+
+    *n: i64 = 0
+    for digit: text {
+        if digit < "0" or digit > "9"
+            return -1
+
+        n = n * 10 + i64'(digit - "0")
+    }
+
+    return n
+}
+
+// The compiler calls this when an assert's condition is false.
+assert_failed :: (message: string, expression: string, values: string, location: ^Source_Location) {
+    own := assert_failed
+    fault_entered((^^void'^own)^)
+    defer fault_left()
+    fatal(.ASSERT, location, message: message, expression: expression, values: values)
+}
+
+// An unreachable statement was reached (TODO 65): the claim that no way
+// through gets there was wrong, a bug. In every build, as a release build
+// doesn't leave unreachable out (going on past it would give no value).
+unreachable_reached :: (message: string, location: ^Source_Location) {
+    own := unreachable_reached
+    fault_entered((^^void'^own)^)
+    defer fault_left()
+    fatal(.UNREACHABLE, location, message: message)
+}
+
+// main failed with a message: it goes to standard error, then the program
+// exits with the code.
+exit_with :: (code: u32, message: string) {
+    if message.count > 0 {
+        write_error(message)
+        write_error("\n")
+    }
+
+    ExitProcess(code)
+}
+
+write_error :: (text: string) {
+    if collecting_dump_text then keep_dump_text(text) // (a fault's, for its dump: dumps.rain)
+    *written: u32
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), text.data, u32'text.count, ^written, null)
+}
+
+write_number :: (n: u32) {
+    *digits: [64] u8
+    write_error(digits_of(u64'n, 10, digits))
+}
+
+// `n`'s digits in `base` (2 to 36), written at the end of `digits`: the text is
+// the last of them.
+digits_of :: (n: u64, base: u64, digits: *[64] u8 -> text: string) {
+    text = digits_in(n, base, DIGITS, digits)
+}
+
+// The same, with the digits from `table` (`DIGITS`, or `DIGITS_UPPER`'s
+// capitals).
+digits_in :: (n: u64, base: u64, table: string, digits: *[64] u8 -> text: string) {
+    *at := 64
+    *rest := n
+    loop {
+        at -= 1
+        digits[at] = table[rest % base]
+        rest /= base
+        if rest == 0 then break
+    }
+
+    text = string'digits[at:]
+}
+
+////////////////////////////////
+// Arenas
+
+// An arena's address space: 16 GB, but 1 GB on Android, where a phone's
+// processes have 39 bits of it (512 GB, against 128 TB on Windows, Linux and
+// macOS), the scratch arena of each thread and many textures' arrays among
+// it; and 4 MB on the web, whose wasm32 has 4 GB in all, and no reserve
+// apart from commit (what's reserved is spent from the 4 GB, TODO 135), so
+// an arena there reserves little and grows by chunks (`ARENA_CHUNKS`).
+ARENA_RESERVE : u64 : #if #program.os == .ANDROID { 1024 * 1024 * 1024 } #elseif #program.os == .WEB { 4 * 1024 * 1024 } #else { 16 * 1024 * 1024 * 1024 }
+COMMIT_STEP : u64 : 1024 * 1024 // commit 1 MB at a time
+
+// The global arena's own address space, and each thread's scratch arena's
+// (a preset's global_reserve: and scratch_reserve:), so the most each holds:
+// `ARENA_RESERVE` unless the program says. On the web it's what an arena
+// first reserves, past which it grows by chunks.
+GLOBAL_RESERVE : u64 : ARENA_RESERVE
+SCRATCH_RESERVE : u64 : ARENA_RESERVE
+
+// An arena's own address space: its size's, or the global arena's and
+// scratch's their settings', every other's `ARENA_RESERVE`.
+own_reserve :: (a: ^Arena -> u64) {
+    if a.size != 0
+        return a.size
+
+    if a == ^global
+        return GLOBAL_RESERVE
+
+    if a == ^scratch
+        return SCRATCH_RESERVE
+
+    return ARENA_RESERVE
+}
+
+// What the out_of_memory fault says of an arena that's full: which it is and
+// the setting that bounds it. (Constants: the arena that's full may be the
+// one a text would be made in.)
+arena_full_text :: (a: ^Arena -> string) {
+    if a == ^global
+        return "the global arena is full, all the address space it reserves used: give it more with global_reserve: in the program's declaration (bytes), or keep less in it"
+
+    if a == ^scratch
+        return "this thread's scratch arena is full, all the address space it reserves used: give it more with scratch_reserve: in the program's declaration (bytes), or empty it more often"
+
+    if a.size != 0 then return "an arena is full, all the address space it reserves used: give it more where it's made, arena(size: bytes), or keep less in it"
+
+    return "an arena is full, all the address space it reserves used: give it more where it's made, arena(size: bytes), or every arena with arena_reserve: in the program's declaration (bytes), or keep less in it"
+}
+
+// On the web, what doesn't fit in what an arena first reserved goes in a
+// further chunk of address space, listed with its [..] arrays' ranges, so a
+// rewind, a reset or its release gives it back as it gives theirs: the
+// newest chunk while it has room (then nothing's made in the first
+// reservation again till a rewind gives the chunks back), else a new one,
+// twice the last's size up to `ARENA_CHUNK_MOST`, or the place's own size
+// where that's more, its record at its start. Places still never move, and
+// the arena reserves only what it's grown to.
+ARENA_CHUNKS :: #program.os == .WEB
+ARENA_CHUNK_MOST : u64 : 64 * 1024 * 1024
+
+allocate_in_chunk :: (a: *Arena, size: u64, align: u64, location: ^Source_Location -> ^void) {
+    *c := a.chunk
+    if c != null {
+        start := aligned_past(^u8'c.base, c.used, align)
+        if size <= c.size and start <= c.size - size {
+            c.used = start + size
+            return ^u8'c.base + start
+        }
+    }
+
+    header := (u64'#size_of(Reserved_Range) + 15) & ~u64'15
+    *want := if c != null then c.size * 2 else a.reserved * 2
+    if want > ARENA_CHUNK_MOST then want = ARENA_CHUNK_MOST
+    least := header + size + align
+    if want < least then want = least
+    want = commit_steps(want)
+    base := ^u8'VirtualAlloc(null, want, MEM_RESERVE | MEM_COMMIT | MEM_UNZEROED, PAGE_READWRITE)
+    if base == null then fatal(.OUT_OF_MEMORY, location)
+    note_reserved(want)
+    c = ^Reserved_Range'base
+    c.next = a.ranges
+    c.base = base
+    c.size = want
+    c.shared = false
+    c.chunk = true
+    a.ranges = c
+    a.chunk = c
+    start := aligned_past(base, header, align)
+    c.used = start + size
+
+    return base + start
+}
+
+// How far from `base` the first address aligned to `align` is, past its first
+// `used` bytes: by the address itself where a system's reservation isn't
+// aligned so far (Linux's and the web's start past a page or less of their
+// own).
+aligned_past :: (base: ^u8, used: u64, align: u64 -> u64) {
+    if align <= 4096
+        return (used + align - 1) & ~(align - 1)
+
+    return ((u64'base + used + align - 1) & ~(align - 1)) - u64'base
+}
+
+// On Android and the web, a reservation the system refuses (its address
+// space used up) is tried again at half the size, down to `SMALL_RESERVE`,
+// rather than ending the program: an arena or [..] array that would rarely
+// fill its reservation has the room it gets. (Elsewhere there's room to
+// spare, and a refusal is the fault.) An array with a max_count declared
+// isn't made smaller.
+RESERVE_BACK_OFF :: #program.os == .ANDROID or #program.os == .WEB
+
+// A size the out_of_memory fault gives: in GB or MB when it's whole ones.
+reserve_text :: (bytes: u64 -> string) {
+    GB :: 1024 * 1024 * 1024
+    MB :: 1024 * 1024
+    if bytes >= GB and bytes % GB == 0
+        return "«bytes / GB» GB"
+
+    if bytes >= MB and bytes % MB == 0
+        return "«bytes / MB» MB"
+
+    return "«bytes» bytes"
+}
+
+current_arena: ^Arena #thread_local // null: the global arena
+
+// `size` bytes from the current arena (the one a backtick names, or global),
+// aligned to `align`, for places and [..] arrays. Running out is the fatal
+// OUT_OF_MEMORY fault. (A program makes a place, name: T in arena, rather
+// than calling this.)
+allocate :: (size: u64, align: u64 = 8, location: ^Source_Location = #caller_location -> ^void) {
+    a := if current_arena == null then ^global else current_arena
+    if a.base == null {
+        // (One an arena gave up, if one's kept of its size: arenas but global
+        // and scratch all reserve the same, but for one Android's back-off made
+        // smaller, which only a [..] array takes.)
+        own := own_reserve(a)
+        kept, _, kept_bytes, _ := take_reserved(own, own, false)
+        a.base = kept
+        a.committed = kept_bytes
+
+        // (what another arena used: its committed bytes may hold anything)
+        a.touched = kept_bytes
+        *reserve := own
+        while a.base == null {
+            a.base = ^u8'VirtualAlloc(null, reserve, MEM_RESERVE, PAGE_READWRITE)
+            if a.base != null then note_reserved(reserve)
+            else if RESERVE_BACK_OFF and reserve / 2 >= SMALL_RESERVE then reserve /= 2
+            else fatal(.OUT_OF_MEMORY, location)
+        }
+
+        a.reserved = reserve
+        if counters != null {
+            count_up(^counters.arenas_live, 1)
+            count_up(^counters.arenas_made, 1)
+            count_up(^counters.arena_committed, i64'a.committed)
+        }
+
+        if MEMORY_SITES and memory_sites != null then site_reserved(.ARENA, a, a.base, a.reserved, a.committed, location)
+        if USAGE and a.made_at == null then a.made_at = location
+    }
+
+    start := aligned_past(a.base, a.used, align)
+    if ARENA_CHUNKS and (a.chunk != null or size > a.reserved or start > a.reserved - size)
+        return allocate_in_chunk(a^, size, align, location)
+
+    if size > a.reserved or start > a.reserved - size then fatal(.OUT_OF_MEMORY, location, message: arena_full_text(a))
+    end := start + size
+    if end > a.committed {
+        *want := (end + COMMIT_STEP - 1) & ~(COMMIT_STEP - 1)
+        if want > a.reserved then want = a.reserved
+        if VirtualAlloc(a.base + a.committed, want - a.committed, MEM_COMMIT, PAGE_READWRITE) == null then fatal(.OUT_OF_MEMORY, location)
+        if counters != null then count_up(^counters.arena_committed, i64'(want - a.committed))
+        if MEMORY_SITES and memory_sites != null then site_committed(a.base, want - a.committed)
+        a.committed = want
+        if USAGE then usage_noted(.ARENA, usage_arena_site(a), i64'end, want, 0, a.reserved)
+    }
+
+    a.used = end
+    if end > a.touched then a.touched = end
+    if MEMORY_SITES and memory_sites != null and size > 0 and a != ^scratch and !sites_quiet then site_place(a, size, location)
+
+    return a.base + start
+}
+
+reset :: (a: *Arena) {
+    release_ranges(a)
+    forget_memory(a, 0, a.used)
+    a.used = 0
+    a.resets += 1
+    if ^a == ^scratch then drop_published()
+}
+
+scratch_top :: (-> top: ^u8, resets: u64) {
+    top = if scratch.base == null then null else scratch.base + scratch.used
+    if ARENA_CHUNKS and scratch.chunk != null then top = ^u8'scratch.chunk.base + scratch.chunk.used
+    resets = scratch.resets
+}
+
+// Where the arena is, kept to go back to as the #with's block ends (to the
+// region and leak checks, a rewind of the arena: `mark_arena`, then a
+// defer's `rewind_arena`).
+rewind :: #with (a: *Arena, location: ^Source_Location = #caller_location) {
+    // (one that's never rewound says why: fatal, so a release build stops too)
+    if a.message_if_rewind_prohibited then fatal(.ASSERT, location, message: a.message_if_rewind_prohibited)
+    *position: Arena_Position
+    mark_arena(a, position)
+    defer rewind_arena(position)
+}
+
+// The compiler's, for name: [n] T in arena: n elements of size bytes in the
+// current arena, each the template's bytes (or zero, with no template).
+// Zeroing only zeroes what the arena has handed out before (its touched
+// bytes): what's past them is committed as zeros, so a big array in fresh
+// memory (a file read into it, say) costs nothing to clear. A template is
+// copied into the first element, then what's filled is copied after
+// itself, doubling.
+allocate_array :: (count: i64, size: u64, align: u64, template: ^void, location: ^Source_Location -> ^void) {
+    if count < 0 or (size > 0 and u64'count > 0x7FFF_FFFF_FFFF_FFFF / size) then fatal(.OUT_OF_MEMORY, location)
+    bytes := u64'count * size
+    a := if current_arena == null then ^global else current_arena
+    if a.base == null then _ := allocate(0, align: 1, location: location) // (its address space, and what it's touched of it, first)
+    touched := a.touched
+    p := ^u8'allocate(bytes, align: align, location: location)
+    if template == null {
+        if u64'p < u64'a.base or u64'p >= u64'a.base + a.reserved {
+            // (in a chunk: what a rewind gave back may be in it)
+            zero_bytes(p, bytes)
+        }
+        else {
+            start := u64'p - u64'a.base
+            if touched > start {
+                old := if touched - start < bytes then touched - start else bytes
+                zero_bytes(p, old)
+            }
+        }
+    }
+    else if bytes > 0 {
+        copy_bytes(p, ^u8'template, size)
+        *done := size
+        while done < bytes {
+            n := if done < bytes - done then done else bytes - done
+            copy_bytes(p + done, p, n)
+            done += n
+        }
+    }
+
+    return p
+}
+
+// `n` bytes from `p` made zero: eight at a time, four of those a turn.
+zero_bytes :: (p: ^u8, n: u64) {
+    *i: u64 = 0
+    while i < n and (u64'p + i) & 7 != 0 {
+        (p + i)^ = 0
+        i += 1
+    }
+
+    while i + 32 <= n {
+        w := ^u64'(p + i)
+        w^ = 0
+        (w ++ 1)^ = 0
+        (w ++ 2)^ = 0
+        (w ++ 3)^ = 0
+        i += 32
+    }
+
+    while i + 8 <= n {
+        (^u64'(p + i))^ = 0
+        i += 8
+    }
+
+    while i < n {
+        (p + i)^ = 0
+        i += 1
+    }
+}
+
+// `n` bytes copied from `from` to `to`, which don't overlap: eight at a time,
+// four of those a turn.
+copy_bytes :: (to: ^u8, from: ^u8, n: u64) {
+    *i: u64 = 0
+    while i + 32 <= n {
+        t := ^u64'(to + i)
+        f := ^u64'(from + i)
+        t^ = f^
+        (t ++ 1)^ = (f ++ 1)^
+        (t ++ 2)^ = (f ++ 2)^
+        (t ++ 3)^ = (f ++ 3)^
+        i += 32
+    }
+
+    while i + 8 <= n {
+        (^u64'(to + i))^ = (^u64'(from + i))^
+        i += 8
+    }
+
+    while i < n {
+        (to + i)^ = (from + i)^
+        i += 1
+    }
+}
+
+move_bytes :: (to: [] *u8, from: [] u8) {
+    n := from.count
+    words := n / 8
+    tail := words * 8
+    to_words := [] *u64''to[:tail]
+    from_words := [] u64''from[:tail]
+    start := u64'to.data
+    source := u64'from.data
+
+    // Forwards where `to` starts first (each word read before what's
+    // written reaches it) or they don't overlap, else from the end back.
+    if start <= source or start >= source + u64'n {
+        for i: 0 < words { to_words[i] = from_words[i] }
+        for i: tail < n { to[i] = from[i] }
+
+        return
+    }
+
+    *b := n
+    while b > tail {
+        b -= 1
+        to[b] = from[b]
+    }
+
+    *w := words
+    while w > 0 {
+        w -= 1
+        to_words[w] = from_words[w]
+    }
+}
+
+// The compiler's, for x in arena: whether the address is in the arena's
+// memory, or a [..] array's that belongs to it.
+holds :: (a: *Arena, address: ^void -> bool) {
+    at := u64'address
+    base := u64'a.base
+    if a.base != null and at >= base and at < base + a.used
+        return true
+
+    *r := a.ranges
+    while r != null {
+        start := u64'r.base
+        if at >= start and at < start + r.size
+            return true
+
+        r = r.next
+    }
+
+    return false
+}
+
+mark_arena :: (a: *Arena, position: *Arena_Position) {
+    position.used = a.used
+    position.ranges = a.ranges
+    position.resets = a.resets
+    position.arena = ^a
+    position.chunk = a.chunk
+    position.chunk_used = if a.chunk != null then a.chunk.used else 0
+    position.drops_published = ^a == ^scratch and (published_reader == null or load(^published_reader.holding) == 0)
+}
+
+// Which of two strings comes first, by their bytes (so by code point, for
+// UTF-8): -1, 0 or 1. The compiler calls it for <, <=, > and >= on strings.
+compare_text :: (a: string, b: string -> i64) {
+    n := if b.count < a.count then b.count else a.count
+    for i: 0 < n {
+        if a[i] != b[i] {
+            if a[i] < b[i] then return -1
+
+            return 1
+        }
+    }
+
+    if a.count < b.count then return -1
+    if a.count > b.count then return 1
+
+    return 0
+}
+
+rewind_arena :: (position: *Arena_Position) {
+    a := position.arena
+    if position.drops_published then drop_published()
+
+    // A reset since has emptied it already.
+    if a.resets != position.resets then return
+
+    // The [..] arrays' pieces reserved since are at the front of its list
+    // (and the chunks it's grown into since, each its own record).
+    *r := a.ranges
+    while r != null and r != position.ranges {
+        next := r.next
+        release_piece(r)
+        r = next
+    }
+
+    a.ranges = position.ranges
+    a.chunk = position.chunk
+    if a.chunk != null then a.chunk.used = position.chunk_used
+    if a.used > position.used {
+        forget_memory(a^, position.used, a.used)
+        a.used = position.used
+    }
+}
+
+arena :: (reserve_size: u64 = 0, size: u64 = 0, location: ^Source_Location = #caller_location -> Arena) {
+    *a: Arena = ⟨reserve_size: reserve_size, size: (size + 4095) & ~u64'4095⟩
+    a.made_at = location
+
+    return a
+}
+
+// The compiler calls this when a local Arena's block ends.
+release :: (a: *Arena) {
+    if USAGE and a.base != null then usage_noted(.ARENA, usage_arena_site(^a), i64'a.used, a.committed, 0, a.reserved)
+    release_ranges(a)
+    if MEMORY_SITES and memory_sites != null and a.base != null then site_released(a.base)
+    if counters != null and a.base != null {
+        count_up(^counters.arenas_live, -1)
+        count_up(^counters.arena_committed, -i64'a.committed)
+    }
+
+    if a.base != null then give_back(a.base, a.reserved, a.committed, false)
+    made := made_of(^a)
+    a = ⟨⟩
+    start_again(a, made)
+}
+
+// What an arena keeps as its memory's released, or given to another (a
+// channel's, a publish's): how it was made, and its resets.
+Arena_Made :: struct {
+    resets: u64
+    reserve_size: u64
+    size: u64
+    made_at: ^Source_Location
+}
+
+made_of :: (a: ^Arena -> Arena_Made) {
+    return ⟨resets: a.resets, reserve_size: a.reserve_size, size: a.size, made_at: a.made_at⟩
+}
+
+// An arena whose memory was released, or is another's now: the sizes it and
+// its arrays reserve are as they were said, and its resets go on, so that a
+// rewind from before does nothing.
+start_again :: (a: *Arena, made: Arena_Made) {
+    a.resets = made.resets + 1
+    a.reserve_size = made.reserve_size
+    a.size = made.size
+    a.made_at = made.made_at
+}
+
+// Frees the address space of the [..] arrays that belong to an arena.
+release_ranges :: (a: *Arena) {
+    *r := a.ranges
+    while r != null {
+        next := r.next
+        release_piece(r)
+        r = next
+    }
+
+    a.ranges = null
+    a.chunk = null
+}
+
+////////////////////////////////
+// Dynamic arrays
+
+// A [..] array's address space in the scratch arena: 64 MB (4 MB on the web)
+SMALL_RESERVE : u64 : #if #program.os == .WEB { 4 * 1024 * 1024 } #else { 64 * 1024 * 1024 }
+// and in any other arena unless it or the array says: 2 GB (256 MB on
+// Android, 32 MB on the web, whose address space is small: `ARENA_RESERVE`
+// says why)
+LARGE_RESERVE : u64 : #if #program.os == .ANDROID { 256 * 1024 * 1024 } #elseif #program.os == .WEB { 32 * 1024 * 1024 } #else { 2 * 1024 * 1024 * 1024 }
+DYNAMIC_COMMIT : u64 : 64 * 1024 // commit at least 64 KB at a time
+
+// A [..] T's layout, whatever T is (the compiler's DYNAMIC_HEADER_SIZE matches
+// it): each field 8 bytes from the last, in this order, a pointer in the
+// first 4 of its 8 where pointers are 4 bytes (the web's wasm32), so `#c`.
+Dynamic :: struct #c {
+    count: i64
+    data: ^u8
+    allocated: i64 // how many elements fit before it commits more
+    arena: ^Arena // the arena it first grew in (null until then)
+    max_count: i64 // the most it holds: declared, or (0) as many as its arena's reserve_size holds, set as it first grows
+}
+
+// A [..] array's pieces. One of `SMALL_RESERVE`'s size or less (the scratch
+// arena's, and any small arena's) is one of `SHARED_PIECES` in a larger
+// reservation, rather than a reservation of its own. On Linux, a process
+// has a limited number of mappings (vm.max_map_count, 65,530 by default),
+// so a mapping for each array would stop a program at some 32,000 of them;
+// on Windows, a reservation of its own costs about twice as much to give
+// back as decommitting a piece of a larger one. A piece given back is
+// emptied (each system's `empty_piece`) and free for the next array. (One kept
+// for reuse first goes to the reuse cache, still committed.)
+// 64 GB of 64 MB pieces to a reservation (4 GB on Android, and on the web
+// 256 MB of 4 MB ones: `ARENA_RESERVE` says why), a multiple of 64 (a word
+// of bits)
+SHARED_PIECES :: #if #program.os == .ANDROID or #program.os == .WEB { 64 } #else { 1024 }
+SHARED_MAPPINGS :: 2048 // at most: 128 TB (8 TB on Android, more than it has)
+
+Shared_Mapping :: struct {
+    base: ^u8
+    taken: [SHARED_PIECES / 64] u64 // a bit a piece
+}
+
+shared_table: ^Shared_Mapping // `SHARED_MAPPINGS` of them, made when first needed
+shared_count: i64
+shared_lock: i64 // 1 while a thread takes or gives back a piece
+shared_first: i64 // no mapping before this one has a free piece
+
+// Holds the shared table's lock until the #with's block ends.
+lock_shared :: #with () {
+    while compare_exchange(^shared_lock, 0, 1) != 0 { _ := SwitchToThread() }
+    defer unlock_shared()
+}
+
+unlock_shared :: () {
+    _ := exchange(^shared_lock, 0)
+}
+
+// size bytes of address space for a [..] array: a shared piece (shared is
+// set), or a reservation of its own.
+reserve_dynamic :: (size: u64, shared: ^bool -> ^void) {
+    shared^ = false
+    note_reserved(size) // (a piece it can't have is noted released by its caller's fault; it ends the program)
+    if size > SMALL_RESERVE
+        return reserve_space(size)
+
+    // (On the web, where what's reserved is spent, one asking less than a
+    // piece has only what it asks: an arena(reserve_size:)'s.)
+    if #program.os == .WEB and size < SMALL_RESERVE
+        return reserve_space(size)
+
+    with lock_shared() {
+        if shared_table == null {
+            made := VirtualAlloc(null, u64'SHARED_MAPPINGS * #size_of(Shared_Mapping), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            if made == null then return null
+
+            shared_table = ^Shared_Mapping'made
+        }
+
+        for m: shared_first < shared_count {
+            mapping := shared_table ++ m
+            for w: 0 < mapping.taken.count {
+                word := mapping.taken[w]
+                if word == 0xFFFF_FFFF_FFFF_FFFF then continue w
+
+                *bit: u64 = 0
+                while word & (u64'1 << bit) != 0 { bit += 1 }
+                mapping.taken[w] = word | (u64'1 << bit)
+                shared^ = true
+
+                return mapping.base + (u64'w * 64 + bit) * SMALL_RESERVE
+            }
+
+            shared_first = m + 1
+        }
+
+        if shared_count == SHARED_MAPPINGS then return null
+
+        base := reserve_space(u64'SHARED_PIECES * SMALL_RESERVE)
+        if base == null then return null
+
+        mapping := shared_table ++ shared_count
+        mapping.base = ^u8'base
+        for w: 0 < mapping.taken.count { mapping.taken[w] = 0 }
+        mapping.taken[0] = 1
+        shared_count += 1
+        shared^ = true
+
+        return base
+    }
+}
+
+commit_dynamic :: (at: ^u8, size: u64 -> bool) {
+    return VirtualAlloc(at, size, MEM_COMMIT, PAGE_READWRITE) != null
+}
+
+// The address space arenas and [..] arrays hold, reserved and not yet
+// released (what the reuse cache keeps included), and the most they held at
+// once: the watch's counters (watch.rain), which -profile's memory reads too.
+note_reserved :: (bytes: u64) {
+    c := counters
+    if c == null then return
+
+    *now: i64 = 0
+    loop {
+        was := load(^c.reserved_now)
+        now = was + i64'bytes
+        if compare_exchange(^c.reserved_now, was, now) == was
+            break
+    }
+
+    loop {
+        peak := load(^c.reserved_peak)
+        if now <= peak or compare_exchange(^c.reserved_peak, peak, now) == peak
+            break
+    }
+}
+
+note_released :: (bytes: u64) {
+    c := counters
+    if c == null then return
+
+    loop {
+        was := load(^c.reserved_now)
+        next := if was >= i64'bytes then was - i64'bytes else 0
+        if compare_exchange(^c.reserved_now, was, next) == was
+            break
+    }
+}
+
+// What -profile's recording says of them.
+reserved_peak_now :: (-> u64) { return if counters == null then 0 else u64'load(^counters.reserved_peak) }
+reserved_end_now :: (-> u64) { return if counters == null then 0 else u64'load(^counters.reserved_now) }
+
+// A [..] array's address space given back: a reservation of its own
+// released, or a shared piece emptied and free again.
+release_dynamic :: (base: ^void, size: u64, shared: bool) {
+    note_released(size)
+    if !shared {
+        VirtualFree(base, 0, MEM_RELEASE)
+        return
+    }
+
+    empty_piece(base, size)
+    with lock_shared() {
+        at := u64'base
+        for m: 0 < shared_count {
+            mapping := shared_table ++ m
+            start := u64'mapping.base
+            if at >= start and at < start + u64'SHARED_PIECES * SMALL_RESERVE {
+                piece := (at - start) / SMALL_RESERVE
+                mapping.taken[piece / 64] &= ~(u64'1 << (piece % 64))
+                if m < shared_first then shared_first = m
+
+                return
+            }
+        }
+    }
+}
+
+// Bytes rounded up to `DYNAMIC_COMMIT`'s.
+commit_steps :: (bytes: u64 -> u64) {
+    return (bytes + DYNAMIC_COMMIT - 1) & ~(DYNAMIC_COMMIT - 1)
+}
+
+// The address space a [..] array of `unit`-byte elements reserves: room for
+// its max_count, or (0) its arena's reserve_size (0: `LARGE_RESERVE`), at
+// least one element's, in commit steps; 0 when that's more than there is.
+reserve_for :: (d: ^Dynamic, a: ^Arena, unit: u64 -> u64) {
+    *bytes := a.reserve_size
+    if bytes == 0 then bytes = LARGE_RESERVE
+    if d.max_count < 0 then return 0
+
+    if d.max_count > 0 {
+        if u64'd.max_count > 0x7FFF_FFFF_FFFF / unit
+            return 0
+
+        bytes = u64'd.max_count * unit
+    }
+
+    if bytes < unit then bytes = unit
+    if bytes > 0x7FFF_FFFF_FFFF then return 0
+
+    return commit_steps(bytes)
+}
+
+// Makes room in a [..] array for `needed` elements of `size` bytes: room
+// for its max_count the first time (or as many as its arena's reserve_size
+// holds), in the current arena's list; then at least double what it has
+// committed. Past its max_count is the out_of_memory fault.
+grow :: (d: ^Dynamic, needed: i64, size: u64, location: ^Source_Location) {
+    unit := if size == 0 then 1 else size
+    if d.data == null {
+        a := if current_arena == null then ^global else current_arena
+        *reserve := reserve_for(d, a, unit)
+        if reserve == 0 then fatal(.OUT_OF_MEMORY, location)
+        *shared := false
+
+        // One given up, if one's kept that fits: up to twice the size (its
+        // max_count is still what this one reserves). What it has committed
+        // already is committed again below, which costs little.
+        kept, kept_size, _, kept_shared := take_reserved(reserve, reserve * 2, true)
+        *base := ^void'kept
+        *reserved_size := kept_size
+        shared = kept_shared
+        while base == null {
+            base = reserve_dynamic(reserve, ^shared)
+            reserved_size = reserve
+            if base != null then break
+
+            half := commit_steps(reserve / 2)
+            if !RESERVE_BACK_OFF or d.max_count != 0 or half < SMALL_RESERVE or half < unit then fatal(.OUT_OF_MEMORY, location)
+            note_released(reserve) // (reserve_dynamic noted it)
+            reserve = half
+        }
+
+        if MEMORY_SITES then sites_quiet = true // (the range is the Runtime's: the array's site counts the array)
+        range := ^Reserved_Range'allocate(#size_of(Reserved_Range), align: 8, location: location)
+        if MEMORY_SITES then sites_quiet = false
+
+        // (every field: what allocate gives back may hold what was there,
+        // and a stale chunk would have the piece released, its whole
+        // mapping with it)
+        range.next = a.ranges
+        range.base = base
+        range.size = reserved_size
+        range.used = 0
+        range.shared = shared
+        range.chunk = false
+        a.ranges = range
+        d.data = ^u8'base
+        d.arena = a
+        if d.max_count == 0 then d.max_count = i64'(reserve / unit)
+        if counters != null {
+            count_up(^counters.arrays_live, 1)
+            count_up(^counters.arrays_made, 1)
+        }
+
+        if MEMORY_SITES and memory_sites != null then site_reserved(.ARRAY, a, base, reserved_size, 0, location)
+    }
+
+    most := d.max_count
+    reserved := commit_steps(u64'most * unit) // (what it reserved)
+    if needed < 0 or needed > most {
+        // The numbers, so the fix can be sized: a count of elements, apart
+        // from the bytes reserved for them.
+        asked := if needed < 0 then "more than an i64 counts" else "«needed»"
+        fatal(.OUT_OF_MEMORY, location, message: "a [..] array of «unit»-byte elements can't hold «asked»: its max_count is «most» («reserved» bytes reserved; without one declared, as many as its arena's reserve_size holds: «reserve_text(SMALL_RESERVE)» in the scratch arena, «reserve_text(LARGE_RESERVE)» elsewhere): declare it with more, = ⟨max_count: n⟩ (a count), or grow it in an arena made with more, arena(reserve_size: bytes)")
+    }
+
+    committed := u64'd.allocated * unit
+    *want := committed * 2
+    if want < u64'needed * unit then want = u64'needed * unit
+    want = commit_steps(want)
+    if want > reserved then want = reserved
+    if want > committed and !commit_dynamic(d.data + committed, want - committed) then fatal(.OUT_OF_MEMORY, location)
+    if MEMORY_SITES and memory_sites != null and want > committed then site_committed(d.data, want - committed)
+    if USAGE then usage_noted(.ARRAY, location, needed, if want > committed then want else committed, unit, reserved)
+    d.allocated = i64'(want / unit)
+    if d.allocated > most then d.allocated = most // so adding past it comes back here
+}
+
+// A [..] array's address space given back, as its arena is reset or
+// released, or rewound to before it grew.
+release_piece :: (r: ^Reserved_Range) {
+    // (an arena's chunk: released, for the next reservation that fits)
+    if r.chunk {
+        let_go(^u8'r.base, r.size, false)
+        return
+    }
+
+    if MEMORY_SITES and memory_sites != null then site_released(r.base)
+    if counters != null then count_up(^counters.arrays_live, -1)
+
+    // (Asking what's committed costs a system call: not when none's kept,
+    // or every slot's full, as when many arrays go at once.)
+    if keeping() {
+        committed, known := piece_committed(^u8'r.base, r.size)
+        if known {
+            give_back(^u8'r.base, r.size, committed, r.shared)
+            return
+        }
+    }
+
+    release_dynamic(r.base, r.size, r.shared)
+}
+
+////////////////////////////////
+// Reusing address space
+//
+// Releasing a reservation costs more the larger it is (an arena's 16 GB,
+// some 30 µs on Windows) and more again for each page committed in it, and
+// a program that makes an arena for each job, or many [..] arrays, does it
+// often. So a reservation given up is kept for the next arena or [..] array
+// to use, `REUSE_SLOTS` of them at most, with up to `REUSE_LIMIT` bytes of
+// committed memory in all: one that would take it past that has the rest of
+// its pages decommitted first. A request takes the smallest kept that fits
+// (an arena one of its own size, a [..] array one up to twice its own),
+// and its limit stays what it asked for. What it holds is what was there
+// before, as after a reset: every place is given its value as it's made.
+// A test build keeps none, so memory given up is poisoned as before, and so
+// does code run while compiling (`reuse_on` is set as a program starts).
+// A preset's reuse_limit: 0 (or -set:Runtime.REUSE_LIMIT=0) keeps none.
+
+REUSE_LIMIT : u64 : 64 * 1024 * 1024
+REUSE_SLOTS :: 64
+
+Kept_Reservation :: struct {
+    base: ^u8 // null: a free slot
+    size: u64 // its bytes of address space (0 while it's being kept: no one takes it yet)
+    committed: u64 // how many from its start are committed
+    shared: bool // a shared piece (a [..] array's), given back to its mapping when it isn't kept
+}
+
+kept_reservations: [REUSE_SLOTS] Kept_Reservation
+kept_count: i64 // how many slots are in use (read without the lock, as a hint)
+kept_committed: u64 // their committed bytes, in all
+reuse_lock: i64 // 1 while a thread keeps or takes one
+reuse_on: bool
+
+// Holds the reuse cache's lock until the #with's block ends.
+lock_reuse :: #with () {
+    while compare_exchange(^reuse_lock, 0, 1) != 0 { _ := SwitchToThread() }
+    defer unlock_reuse()
+}
+
+unlock_reuse :: () {
+    _ := exchange(^reuse_lock, 0)
+}
+
+// The smallest reservation kept of at least `want` bytes and at most `most`
+// (a shared piece only if `allow_shared`: an arena is released whole): its
+// `base` (null if none fits), `size`, `committed` bytes and whether it's
+// `shared`, taken.
+take_reserved :: (want: u64, most: u64, allow_shared: bool -> base: ^u8, size: u64, committed: u64, shared: bool) {
+    base = null
+    size = 0
+    committed = 0
+    shared = false
+    if !reuse_on or load(^kept_count) == 0
+        return
+
+    with lock_reuse() {
+        *best: i64 = -1
+        for i: 0 < REUSE_SLOTS {
+            k := ^kept_reservations[i]
+            if k.base == null or k.size < want or k.size > most or (k.shared and !allow_shared)
+                continue
+
+            if best >= 0 {
+                b := ^kept_reservations[best]
+                if k.size > b.size or (k.size == b.size and k.committed <= b.committed)
+                    continue
+            }
+
+            best = i
+        }
+
+        if best >= 0 {
+            k := ^kept_reservations[best]
+            base = k.base
+            size = k.size
+            committed = k.committed
+            shared = k.shared
+            kept_committed -= committed
+            k.base = null
+            k.size = 0
+            k.committed = 0
+            k.shared = false
+            store(^kept_count, kept_count - 1)
+            count_kept()
+        }
+    }
+}
+
+// Whether a reservation given up now could be kept (read without the
+// lock: `give_back` looks again).
+keeping :: (-> bool) {
+    return reuse_on and !testing and REUSE_LIMIT > 0 and load(^kept_count) < REUSE_SLOTS
+}
+
+// A reservation given up, its first committed bytes committed: kept for
+// the next to use, or released when there's no room (a shared piece given
+// back to its mapping).
+give_back :: (base: ^u8, size: u64, committed: u64, shared: bool) {
+    if !keeping() {
+        let_go(base, size, shared)
+        return
+    }
+
+    *slot: i64 = -1
+    *keep := committed
+    with lock_reuse() {
+        for i: 0 < REUSE_SLOTS {
+            if kept_reservations[i].base == null {
+                slot = i
+                break
+            }
+        }
+
+        if slot >= 0 {
+            // (on the web no page can be given back to the browser, so none's
+            // decommitted, which would only zero it)
+            room := if kept_committed < REUSE_LIMIT then REUSE_LIMIT - kept_committed else u64'0
+            if #program.os != .WEB and keep > room then keep = room & ~(DYNAMIC_COMMIT - 1)
+            k := ^kept_reservations[slot]
+            k.base = base
+            k.size = 0 // (no one takes it while it's decommitted)
+            k.committed = keep
+            k.shared = shared
+            kept_committed += keep
+            store(^kept_count, kept_count + 1)
+            count_kept()
+        }
+    }
+
+    if slot < 0 {
+        let_go(base, size, shared)
+        return
+    }
+
+    if keep < committed then VirtualFree(base + keep, committed - keep, MEM_DECOMMIT)
+    with lock_reuse() {
+        kept_reservations[slot].size = size
+    }
+}
+
+// A reservation not kept: released, or, a shared piece, emptied and free
+// in its mapping again.
+let_go :: (base: ^u8, size: u64, shared: bool) {
+    if shared { release_dynamic(base, size, true) } else { note_released(size); VirtualFree(base, 0, MEM_RELEASE) }
+}
+
+add :: (list: *[..] $T, item: T, location: ^Source_Location = #caller_location) {
+    if list.count == list.allocated then grow(^Dynamic'^list, list.count + 1, #size_of(T), location)
+    (list.data ++ list.count)^ = item
+    list.count += 1
+}
+
+append :: (list: *[..] $T, items: [] T, location: ^Source_Location = #caller_location) {
+    if list.count + items.count > list.allocated then grow(^Dynamic'^list, list.count + items.count, #size_of(T), location)
+    for i: 0 < items.count {
+        (list.data ++ list.count)^ = items[i]
+        list.count += 1
+    }
+}
+
+try_add :: (list: *[..] $T, item: T, location: ^Source_Location = #caller_location) [full] {
+    if list.count >= capacity(list)
+        fail: full
+
+    add(list, item, location)
+}
+
+try_append :: (list: *[..] $T, items: [] T, location: ^Source_Location = #caller_location) [full] {
+    if items.count > capacity(list) - list.count
+        fail: full // (no sum that overflows)
+
+    append(list, items, location)
+}
+
+capacity :: (list: [..] $T -> most: i64) {
+    *own := list // (its header: read only)
+    d := ^Dynamic'^own
+    if d.data != null or d.max_count != 0 {
+        most = d.max_count
+        return
+    }
+
+    a := if current_arena == null then ^global else current_arena
+    unit: u64 = if #size_of(T) == 0 then 1 else #size_of(T)
+    most = i64'(reserve_for(d, a, unit) / unit)
+}
+
+overwrite :: (view: [] *$T, at: i64, items: [] T, location: ^Source_Location = #caller_location -> end: i64) {
+    end = at
+    if at < 0 or at > view.count {
+        report_fault(.BOUNDS, .INDEX, .I64, .I64, u64''view.count, u64''at, 0, location)
+        return
+    }
+
+    // (plain data as bytes, in one move, then the fault for what didn't fit)
+    #if #is_plain_data(T) {
+        fits := if items.count < view.count - at then items.count else view.count - at
+        move_bytes([] *u8''view[at:at + fits], [] u8''items[:fits])
+        end = at + fits
+        if fits < items.count then report_fault(.BOUNDS, .INDEX, .I64, .I64, u64''view.count, u64''end, 0, location)
+    }
+    #else {
+        for item: items {
+            if end == view.count {
+                report_fault(.BOUNDS, .INDEX, .I64, .I64, u64''view.count, u64''end, 0, location)
+                return
+            }
+
+            view[end] = item
+            end += 1
+        }
+    }
+}
+
+try_overwrite :: (view: [] *$T, at: i64, items: [] T, location: ^Source_Location = #caller_location -> end: i64) [full] {
+    end = at
+    if at < 0 or at > view.count {
+        report_fault(.BOUNDS, .INDEX, .I64, .I64, u64''view.count, u64''at, 0, location) // (a mistake, not a lack of room)
+        return
+    }
+
+    // (plain data as bytes, in one move, failing after it where not all fit)
+    #if #is_plain_data(T) {
+        fits := if items.count < view.count - at then items.count else view.count - at
+        move_bytes([] *u8''view[at:at + fits], [] u8''items[:fits])
+        end = at + fits
+        if fits < items.count then fail: full
+    }
+    #else {
+        for item: items {
+            if end == view.count then fail: full
+
+            view[end] = item
+            end += 1
+        }
+    }
+}
+
+pop :: (list: *[..] $T, location: ^Source_Location = #caller_location -> T) {
+    if list.count == 0 {
+        report_fault(.BOUNDS, .INDEX, .I64, .I64, 0, 0xFFFF_FFFF_FFFF_FFFF, 0, location) // index -1 of 0
+        empty: T = ⟨⟩
+
+        return empty
+    }
+
+    last := list[# - 1]
+    list.count -= 1
+
+    return last
+}
+
+clear :: (list: *[..] $T) {
+    list.count = 0
+}
+
+add :: (pool: *Pool($T), item: T, location: ^Source_Location = #caller_location -> Handle(T)) {
+    if pool.free > 0 {
+        i := pool.free - 1
+        pool.free = pool.slots[i].next_free
+        pool.slots[i].next_free = 0
+        pool.slots[i].live = true
+        pool.slots[i].value = item
+        pool.count += 1
+
+        return ⟨u32'i, pool.slots[i].generation⟩
+    }
+
+    if pool.max_count != 0 and pool.slots.count >= pool.max_count then fatal(.OUT_OF_MEMORY, location, message: "a pool can't hold more than its max_count, «pool.max_count»: remove an object first, or declare it with room for more, = ⟨max_count: n⟩")
+    if pool.max_count > 0 and pool.slots.data == null then pool.slots.max_count = pool.max_count // reserving only what it can hold
+    if pool.slots.count >= 0xFFFF_FFFF then fatal(.OUT_OF_MEMORY, location) // (an index is a u32)
+    slot: Pool_Slot(T) = ⟨1, true, 0, item⟩
+    add(pool.slots, slot, location)
+    pool.count += 1
+    if USAGE then usage_noted(.POOL, location, pool.slots.count, u64'pool.slots.allocated * #size_of(Pool_Slot(T)), #size_of(Pool_Slot(T)), 0)
+
+    return ⟨u32'(pool.slots.count - 1), 1⟩
+}
+
+remove :: (pool: *Pool($T), h: Handle(T)) {
+    i := i64'h.index
+    if i >= pool.slots.count then return
+
+    if !pool.slots[i].live or pool.slots[i].generation != h.generation
+        return
+
+    release_slot(pool, i)
+}
+
+// Slot i's object is gone: its slot is free, with a new generation (or,
+// when that would wrap, retired, so an old handle can never match).
+release_slot :: (pool: *Pool($T), i: i64) {
+    pool.slots[i].live = false
+    pool.slots[i].value = ⟨⟩
+    pool.count -= 1
+    pool.slots[i].generation += 1
+    if pool.slots[i].generation == 0xFFFF_FFFF then return
+
+    pool.slots[i].next_free = pool.free
+    pool.free = i + 1
+}
+
+pool_slot :: (pool: ^Pool($T), h: Handle(T) -> ^T) {
+    i := i64'h.index
+    if i >= pool.slots.count then return null
+
+    s := ^pool.slots[i]
+    if !s.live or s.generation != h.generation
+        return null
+
+    return ^s.value
+}
+
+look_up :: (pool: Pool($T), h: Handle(T) -> T) [stale] {
+    i := i64'h.index
+    if i >= pool.slots.count then fail: stale
+
+    if !pool.slots[i].live or pool.slots[i].generation != h.generation
+        fail: stale
+
+    return pool.slots[i].value
+}
+
+contains :: (pool: Pool($T), h: Handle(T) -> bool) {
+    i := i64'h.index
+
+    return i < pool.slots.count and pool.slots[i].live and pool.slots[i].generation == h.generation
+}
+
+narrowing_cast :: (value: $E, $T: Type -> narrowed: T) [excluded: E] {
+    narrowed = ⟨⟩
+    if !#narrows(T, value)
+        fail: excluded = value
+
+    narrowed = T''value // (unchecked: #narrows tested it)
+}
+
+each :: #for (pool: *Pool($T), reverse: bool = false -> item: ^T, handle: Handle(T)) {
+    if reverse {
+        for < *s, i: pool.slots {
+            if s.live then yield ^s.value, Handle(T)⟨u32'i, s.generation⟩ #remove { release_slot(pool, i) }
+        }
+    }
+    else {
+        for *s, i: pool.slots {
+            if s.live then yield ^s.value, Handle(T)⟨u32'i, s.generation⟩ #remove { release_slot(pool, i) }
+        }
+    }
+}
+
+copy_pool :: (to: *Pool($T), from: Pool(T), location: ^Source_Location = #caller_location) {
+    #assert(#can_be_kept_anywhere(T), "copy_pool copies each object's bytes, so a T that points at memory (a view, a string or a [..] that isn't a constant) would be shared by the two pools: keep such a T's memory apart, or copy it by hand")
+    if to.max_count != 0 and from.slots.count > to.max_count then fatal(.OUT_OF_MEMORY, location, message: "a pool can't hold more than its max_count, «to.max_count», so copy_pool can't give it the «from.slots.count» slots of the one copied: declare it with room for them, = ⟨max_count: n⟩")
+    if to.max_count > 0 and to.slots.data == null then to.slots.max_count = to.max_count // reserving only what it can hold
+    to.slots.count = 0
+    append(to.slots, from.slots, location)
+    to.count = from.count
+    to.free = from.free
+}
+
+// A channel's ring is a bounded queue whose slots each count where the
+// queue is: a slot at place i is free for the send numbered i when its
+// sequence is i, and holds that send for the receive numbered i when it's
+// i + 1; a receive sets it to i + count, for the send a lap later. A send
+// or receive takes its number by `compare_exchange` on tail or head, so
+// none waits on another. A slot holds the arena sent with its value, but
+// for a T that points at nothing, whose arena holds nothing it needs (it's
+// released as it's sent, and the receiver's is empty).
+Channel_Slot :: struct (T: Type) {
+    sequence: i64
+    memory: [1 - i64'#can_be_kept_anywhere(T)] Arena
+    value: T
+}
+
+// In a channel's tail once it's closed: no send takes a number after it.
+CHANNEL_CLOSED :: 0x4000_0000_0000_0000
+
+// What taking a number gives when it doesn't: a number is 0 or more.
+CHANNEL_FULL :: -1
+CHANNEL_EMPTY :: -2
+CHANNEL_SHUT :: -3
+CHANNEL_TIMED_OUT :: -4
+
+// Its ring, made by whichever thread first uses it (one more made at the
+// same time is given back). A ring of one slot can't tell a slot holding
+// send i (sequence i + 1) from one free for send i + 1, so a channel that
+// holds one has two, and its send counts what's in it.
+channel_ring :: (channel: *Channel($T, $C) -> [] *Channel_Slot(T)) {
+    n := if channel.max_count <= 0 then 64 else if channel.max_count == 1 then 2 else channel.max_count
+    *p := load(^channel.slots)
+    if p == null {
+        made := VirtualAlloc(null, u64'n * #size_of(Channel_Slot(T)), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        if made == null then fatal(.OUT_OF_MEMORY, null)
+        ring := view_from(^Channel_Slot(T)'made, n)
+        for *s, i: ring { s.sequence = i }
+        p = compare_exchange(^channel.slots, null, made)
+        if p == null { p = made } else { VirtualFree(made, 0, MEM_RELEASE) }
+    }
+
+    return view_from(^Channel_Slot(T)'p, n)
+}
+
+// The next send's number, taken: `CHANNEL_FULL` when there's no room, or
+// `CHANNEL_SHUT` once it's closed.
+channel_try_send :: (channel: *Channel($T, $C), ring: [] *Channel_Slot(T) -> i64) {
+    *at := load(^channel.tail)
+    loop {
+        if at & CHANNEL_CLOSED != 0
+            return CHANNEL_SHUT
+
+        if channel.max_count == 1 and at - load(^channel.head) >= 1
+            return CHANNEL_FULL // (one's in it: its ring has two)
+
+        sequence := load(^ring[at % ring.count].sequence)
+        if sequence == at {
+            previous := compare_exchange(^channel.tail, at, at + 1)
+            if previous == at then return at
+
+            at = previous
+        }
+        else if sequence < at {
+            return CHANNEL_FULL
+        }
+        else {
+            at = load(^channel.tail)
+        }
+    }
+}
+
+// The next receive's number, taken: `CHANNEL_EMPTY` when there's nothing to
+// take (none sent, or one still being put in), or `CHANNEL_SHUT` when it's
+// closed and nothing's left (no send took a number after this).
+channel_try_receive :: (channel: *Channel($T, $C), ring: [] *Channel_Slot(T) -> i64) {
+    *at := load(^channel.head)
+    loop {
+        sequence := load(^ring[at % ring.count].sequence)
+        if sequence == at + 1 {
+            previous := compare_exchange(^channel.head, at, at + 1)
+            if previous == at then return at
+
+            at = previous
+        }
+        else if sequence < at + 1 {
+            tail := load(^channel.tail)
+            if tail & CHANNEL_CLOSED != 0 and tail & ~CHANNEL_CLOSED == at
+                return CHANNEL_SHUT
+
+            return CHANNEL_EMPTY
+        }
+        else {
+            at = load(^channel.head)
+        }
+    }
+}
+
+// A send's number, waiting up to `milliseconds` for room (0: not at all, -1:
+// for as long as it takes): `CHANNEL_FULL` if it didn't wait,
+// `CHANNEL_TIMED_OUT` if it did and there was none, `CHANNEL_SHUT` once it's
+// closed. A thread notes that it's waiting, then looks again before it sleeps:
+// a receive after that look sees it waiting, and changes room before waking it,
+// so a wake before it sleeps isn't missed (it sleeps only while room is what it
+// saw).
+channel_send_number :: (channel: *Channel($T, $C), milliseconds: i64 -> i64) {
+    at := channel_wait_to_send(channel, milliseconds)
+
+    // (A receive wakes one for the slot it frees, but the one it wakes can
+    // have found the slot before that not freed yet, and slept again: so each
+    // that sends wakes another, where the slot after its own is free. A
+    // channel of one has room once its one is taken, whose receive wakes.)
+    if at >= 0 and channel.max_count != 1 and load(^channel.waiting_for_room) > 0 {
+        ring := channel_ring(channel)
+        if load(^ring[(at + 1) % ring.count].sequence) == at + 1 then channel_wake(^channel.room, false)
+    }
+
+    return at
+}
+
+// Threads asleep on `place` (a channel's items or room) woken: one, or all.
+channel_wake :: (place: ^i64, all: bool) {
+    atomic_add(place, 1)
+    wake_address(place, all)
+}
+
+channel_wait_to_send :: (channel: *Channel($T, $C), milliseconds: i64 -> i64) {
+    ring := channel_ring(channel)
+    deadline := if milliseconds > 0 then clock_milliseconds() + milliseconds else 0
+    loop {
+        at := channel_try_send(channel, ring)
+        if at != CHANNEL_FULL or milliseconds == 0
+            return at
+
+        atomic_add(^channel.waiting_for_room, 1)
+        seen := load(^channel.room)
+        again := channel_try_send(channel, ring)
+        if again != CHANNEL_FULL {
+            atomic_add(^channel.waiting_for_room, -1)
+            return again
+        }
+
+        left: i64 = if milliseconds > 0 then deadline - clock_milliseconds() else -1
+        if milliseconds > 0 and left <= 0 {
+            atomic_add(^channel.waiting_for_room, -1)
+            return CHANNEL_TIMED_OUT
+        }
+
+        wait_on_address(^channel.room, seen, left)
+        atomic_add(^channel.waiting_for_room, -1)
+    }
+}
+
+// A receive's number, as a send's: `CHANNEL_EMPTY` if it didn't wait,
+// `CHANNEL_TIMED_OUT`, or `CHANNEL_SHUT` once it's closed and nothing's left.
+channel_receive_number :: (channel: *Channel($T, $C), milliseconds: i64 -> i64) {
+    at := channel_wait_to_receive(channel, milliseconds)
+
+    // (A send wakes one for its item, but the one it wakes can have found the
+    // item before that still being put in, and slept again: so each that
+    // receives wakes another, where the item after its own is in; and all of
+    // them, where its own was the last of a channel that's closed.)
+    if at >= 0 and load(^channel.waiting_for_items) > 0 {
+        ring := channel_ring(channel)
+        if load(^ring[(at + 1) % ring.count].sequence) == at + 2 then channel_wake(^channel.items, false)
+        else if load(^channel.tail) == (at + 1) | CHANNEL_CLOSED then channel_wake(^channel.items, true)
+    }
+
+    return at
+}
+
+channel_wait_to_receive :: (channel: *Channel($T, $C), milliseconds: i64 -> i64) {
+    ring := channel_ring(channel)
+    deadline := if milliseconds > 0 then clock_milliseconds() + milliseconds else 0
+    loop {
+        at := channel_try_receive(channel, ring)
+        if at != CHANNEL_EMPTY or milliseconds == 0
+            return at
+
+        atomic_add(^channel.waiting_for_items, 1)
+        seen := load(^channel.items)
+        again := channel_try_receive(channel, ring)
+        if again != CHANNEL_EMPTY {
+            atomic_add(^channel.waiting_for_items, -1)
+            return again
+        }
+
+        left: i64 = if milliseconds > 0 then deadline - clock_milliseconds() else -1
+        if milliseconds > 0 and left <= 0 {
+            atomic_add(^channel.waiting_for_items, -1)
+            return CHANNEL_TIMED_OUT
+        }
+
+        wait_on_address(^channel.items, seen, left)
+        atomic_add(^channel.waiting_for_items, -1)
+    }
+}
+
+// The send numbered at: its arena and value put in its slot, the arena
+// emptied (what was in it is the channel's now), and one waiting for an
+// item woken.
+channel_put :: (channel: *Channel($T, $C), at: i64, memory: *Arena, value: T) {
+    ring := channel_ring(channel)
+    i := at % ring.count
+    #if #can_be_kept_anywhere(T) {
+        release(memory) // (nothing value needs is in it)
+    }
+    #else {
+        made := made_of(^memory)
+        ring[i].memory[0] = memory
+        memory = ⟨⟩
+        start_again(memory, made)
+    }
+
+    ring[i].value = value
+    store(^ring[i].sequence, at + 1)
+    if load(^channel.waiting_for_items) > 0 then channel_wake(^channel.items, false)
+}
+
+// The receive numbered at: its arena (into memory) and value taken from its
+// slot, the slot freed for the send a lap later, and one waiting for room
+// woken.
+channel_take :: (channel: *Channel($T, $C), at: i64, memory: *Arena -> value: T) {
+    ring := channel_ring(channel)
+    i := at % ring.count
+    memory = ⟨⟩
+    #if !#can_be_kept_anywhere(T) {
+        memory = ring[i].memory[0]
+        ring[i].memory[0] = ⟨⟩
+    }
+
+    value = ring[i].value
+    ring[i].value = ⟨⟩
+    store(^ring[i].sequence, at + ring.count)
+    if load(^channel.waiting_for_room) > 0 then channel_wake(^channel.room, false)
+}
+
+// A timeout as the numbers take it: none less than 0.
+channel_timeout :: (timeout: i64 -> i64) {
+    return if timeout < 0 then 0 else timeout
+}
+
+send :: (channel: *Channel($T, false), memory: *Arena, value: T) [full] {
+    at := channel_send_number(channel, 0)
+    if at < 0 then fail: full
+
+    channel_put(channel, at, memory, value)
+}
+
+send :: (channel: *Channel($T, false), value: T) [full] {
+    at := channel_send_number(channel, 0)
+    if at < 0 then fail: full
+
+    *none: Arena
+    channel_put(channel, at, none, value)
+}
+
+receive :: (channel: *Channel($T, false) -> memory: Arena, value: T) [empty] {
+    at := channel_receive_number(channel, 0)
+    if at < 0 then fail: empty
+
+    value = channel_take(channel, at, memory)
+}
+
+wait :: (channel: *Channel($T, false) -> memory: Arena, value: T) {
+    at := channel_receive_number(channel, -1)
+    value = channel_take(channel, at, memory)
+}
+
+wait :: (channel: *Channel($T, false), timeout: i64 -> memory: Arena, value: T) [timed_out] {
+    at := channel_receive_number(channel, channel_timeout(timeout))
+    if at < 0 then fail: timed_out
+
+    value = channel_take(channel, at, memory)
+}
+
+send_waiting :: (channel: *Channel($T, false), memory: *Arena, value: T) {
+    at := channel_send_number(channel, -1)
+    channel_put(channel, at, memory, value)
+}
+
+send_waiting :: (channel: *Channel($T, false), value: T) {
+    at := channel_send_number(channel, -1)
+    *none: Arena
+    channel_put(channel, at, none, value)
+}
+
+send_waiting :: (channel: *Channel($T, false), memory: *Arena, value: T, timeout: i64) [timed_out] {
+    at := channel_send_number(channel, channel_timeout(timeout))
+    if at < 0 then fail: timed_out
+
+    channel_put(channel, at, memory, value)
+}
+
+send_waiting :: (channel: *Channel($T, false), value: T, timeout: i64) [timed_out] {
+    at := channel_send_number(channel, channel_timeout(timeout))
+    if at < 0 then fail: timed_out
+
+    *none: Arena
+    channel_put(channel, at, none, value)
+}
+
+send :: (channel: *Channel($T, true), memory: *Arena, value: T) [full, closed] {
+    at := channel_send_number(channel, 0)
+    if at == CHANNEL_SHUT then fail: closed
+    if at < 0 then fail: full
+
+    channel_put(channel, at, memory, value)
+}
+
+send :: (channel: *Channel($T, true), value: T) [full, closed] {
+    at := channel_send_number(channel, 0)
+    if at == CHANNEL_SHUT then fail: closed
+    if at < 0 then fail: full
+
+    *none: Arena
+    channel_put(channel, at, none, value)
+}
+
+receive :: (channel: *Channel($T, true) -> memory: Arena, value: T) [empty, closed] {
+    at := channel_receive_number(channel, 0)
+    if at == CHANNEL_SHUT then fail: closed
+    if at < 0 then fail: empty
+
+    value = channel_take(channel, at, memory)
+}
+
+wait :: (channel: *Channel($T, true) -> memory: Arena, value: T) [closed] {
+    at := channel_receive_number(channel, -1)
+    if at < 0 then fail: closed
+
+    value = channel_take(channel, at, memory)
+}
+
+wait :: (channel: *Channel($T, true), timeout: i64 -> memory: Arena, value: T) [closed, timed_out] {
+    at := channel_receive_number(channel, channel_timeout(timeout))
+    if at == CHANNEL_SHUT then fail: closed
+    if at < 0 then fail: timed_out
+
+    value = channel_take(channel, at, memory)
+}
+
+send_waiting :: (channel: *Channel($T, true), memory: *Arena, value: T) [closed] {
+    at := channel_send_number(channel, -1)
+    if at < 0 then fail: closed
+
+    channel_put(channel, at, memory, value)
+}
+
+send_waiting :: (channel: *Channel($T, true), value: T) [closed] {
+    at := channel_send_number(channel, -1)
+    if at < 0 then fail: closed
+
+    *none: Arena
+    channel_put(channel, at, none, value)
+}
+
+send_waiting :: (channel: *Channel($T, true), memory: *Arena, value: T, timeout: i64) [closed, timed_out] {
+    at := channel_send_number(channel, channel_timeout(timeout))
+    if at == CHANNEL_SHUT then fail: closed
+    if at < 0 then fail: timed_out
+
+    channel_put(channel, at, memory, value)
+}
+
+send_waiting :: (channel: *Channel($T, true), value: T, timeout: i64) [closed, timed_out] {
+    at := channel_send_number(channel, channel_timeout(timeout))
+    if at == CHANNEL_SHUT then fail: closed
+    if at < 0 then fail: timed_out
+
+    *none: Arena
+    channel_put(channel, at, none, value)
+}
+
+close :: (channel: *Channel($T, true)) {
+    *tail := load(^channel.tail)
+    loop {
+        if tail & CHANNEL_CLOSED != 0
+            return
+
+        seen := compare_exchange(^channel.tail, tail, tail | CHANNEL_CLOSED)
+        if seen == tail then break
+
+        tail = seen
+    }
+
+    channel_wake(^channel.items, true)
+    channel_wake(^channel.room, true)
+}
+
+// Adds to what `p` points at, as one step for every thread: what it was.
+atomic_add :: (p: ^i64, amount: i64 -> i64) {
+    *was := load(p)
+    loop {
+        seen := compare_exchange(p, was, was + amount)
+        if seen == was then return was
+
+        was = seen
+    }
+}
+
+// Milliseconds on the monotonic clock, from some point.
+clock_milliseconds :: (-> i64) {
+    *count: i64 = 0
+    *frequency: i64 = 0
+    _ := QueryPerformanceCounter(^count)
+    _ := QueryPerformanceFrequency(^frequency)
+    if frequency < 1000 then return count
+
+    return count / (frequency / 1000)
+}
+
+// A published version: its arena's record (the version is in the arena
+// itself, the first thing in it) and its value; once replaced, the epoch
+// it was replaced in, and the next replaced one.
+Published_Version :: struct (T: Type) {
+    memory: Arena
+    value: T
+    retired_at: i64
+    next: ^void
+}
+
+// The epochs (from 1), one more at each publish, of any Published. A thread
+// that reads holds the epoch it first read in since its scratch arena was last
+// reset (or rewound to where it held nothing), in its record (0: it holds
+// nothing); a version replaced in epoch e can be freed once no thread holds e
+// or before.
+published_epoch: i64 = 1
+
+// Each thread that has read has a record in this list, made once and kept
+// for the next thread when it ends.
+Published_Reader :: struct {
+    next: ^void
+    holding: i64
+    taken: i64
+}
+
+published_readers: ^void
+published_reader: ^Published_Reader #thread_local
+
+publish :: (published: *Published($T), memory: *Arena, value: T) {
+    while exchange(^published.lock, 1) != 0 { SwitchToThread() }
+    p := `memory allocate(#size_of(Published_Version(T)), align: 16, location: null)
+    version := ^Published_Version(T)'p
+    made := made_of(^memory)
+    version.memory = memory // (with the version itself in it)
+    version.value = value
+    memory = ⟨⟩
+    start_again(memory, made)
+    old := ^Published_Version(T)'exchange(^published.current, p)
+    if old != null {
+        // Replaced in this epoch, and the epoch moves on.
+        *epoch := load(^published_epoch)
+        old.retired_at = epoch
+        loop {
+            seen := compare_exchange(^published_epoch, epoch, epoch + 1)
+            if seen == epoch then break
+
+            epoch = seen
+        }
+
+        old.next = published.retired
+        published.retired = ^void'old
+    }
+
+    // Frees what no reader can hold: replaced before the oldest epoch held.
+    *oldest: i64 = 0
+    *r := ^Published_Reader'load(^published_readers)
+    while r != null {
+        held := load(^r.holding)
+        if held != 0 and (oldest == 0 or held < oldest) then oldest = held
+        r = ^Published_Reader'r.next
+    }
+
+    *link := ^published.retired
+    while link^ != null {
+        v := ^Published_Version(T)'link^
+        if oldest == 0 or oldest > v.retired_at {
+            link^ = v.next
+            *gone := v.memory
+            release(gone)
+        }
+        else {
+            link = ^v.next
+        }
+    }
+
+    store(^published.lock, 0)
+}
+
+publish :: (published: *Published($T), value: T) {
+    *own: Arena // (the version's own record goes in it)
+    publish(published, own, value)
+}
+
+read :: (published: *Published($T) -> value: T) [empty] {
+    *r := published_reader
+    if r == null {
+        r = take_reader()
+        published_reader = r
+    }
+
+    if load(^r.holding) == 0 then store(^r.holding, load(^published_epoch))
+    p := load(^published.current)
+    if p == null then fail: empty
+
+    value = (^Published_Version(T)'p).value
+}
+
+// This thread's record: a free one, or a new one.
+take_reader :: (-> ^Published_Reader) {
+    *r := ^Published_Reader'load(^published_readers)
+    while r != null {
+        if compare_exchange(^r.taken, 0, 1) == 0
+            return r
+
+        r = ^Published_Reader'r.next
+    }
+
+    made := ^Published_Reader'VirtualAlloc(null, #size_of(Published_Reader), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if made == null then fatal(.OUT_OF_MEMORY, null)
+    made.taken = 1
+    loop {
+        head := load(^published_readers)
+        made.next = head
+        if compare_exchange(^published_readers, head, ^void'made) == head
+            return made
+    }
+}
+
+// A thread that reads holds nothing once it resets its scratch arena or rewinds
+// it to before it read, or it ends.
+drop_published :: () {
+    if published_reader != null then store(^published_reader.holding, 0)
+}
+
+// The Runtime's own atomics (it imports nothing, so not Atomics'), for
+// Channel and Published.
+load :: (p: ^i64 -> i64) #intrinsic
+load :: (p: ^^void -> ^void) #intrinsic
+store :: (p: ^i64, value: i64) #intrinsic
+exchange :: (p: ^i64, value: i64 -> previous: i64) #intrinsic
+exchange :: (p: ^^void, value: ^void -> previous: ^void) #intrinsic
+compare_exchange :: (p: ^i64, expected: i64, desired: i64 -> previous: i64) #intrinsic
+compare_exchange :: (p: ^^void, expected: ^void, desired: ^void -> previous: ^void) #intrinsic
+
+call_stack :: (callers: *[10] u64) { capture_callers(callers) }
+
+view_from :: (data: ^$T, count: i64 -> [] *T) {
+    *view: [] *T
+    view.data = data
+    view.count = count
+
+    return view
+}
+
+// System V's va_list: where the next integer and float are in the registers
+// saved as the procedure started (`gp_offset` to 48, the six integers'; then
+// `fp_offset` to 176, eight xmms of 16 bytes each), and where the stack's go
+// on.
+C_Varargs_Tag :: struct #c {
+    gp_offset: u32
+    fp_offset: u32
+    overflow_arg_area: ^u8
+    reg_save_area: ^u8
+}
+
+// AAPCS64's (Android's): where the stack's go on, and the ends of where the
+// integer and the float registers were saved, each with how far before its end
+// the next is (0 or more once they're all read; the floats' in 16 bytes each).
+C_Varargs_Tag_Arm64 :: struct #c {
+    stack: ^u8
+    gr_top: ^u8
+    vr_top: ^u8
+    gr_offs: i32
+    vr_offs: i32
+}
+
+next_argument :: (args: *C_Varargs, $T: Type -> T) {
+    #assert(#size_of(T) == 4 or #size_of(T) == 8, "C passes what's in ... as 4 or 8 bytes: a narrower integer as an i32, so next_argument(i32)")
+    #assert(#type_kind(T) != .FLOAT or #size_of(T) == 8, "C passes an f32 in ... as an f64: next_argument(f64)")
+    #if #program.os == .WINDOWS or #program.os == .MACOS {
+        // Each in a slot of 8 bytes, in order (Apple's arm64 passes all of
+        // ... on the stack so, as Windows' x64 does).
+        at := ^T'args
+        args = C_Varargs'(^u8'args ++ 8)
+
+        return at^
+    }
+    #elseif LINUX_KERNEL and #program.architecture == .ARM64 {
+        tag := ^C_Varargs_Tag_Arm64'args
+        #if #type_kind(T) == .FLOAT {
+            if tag.vr_offs < 0 {
+                at := ^T'(tag.vr_top ++ i64'tag.vr_offs)
+                tag.vr_offs += 16
+
+                return at^
+            }
+        }
+        #else {
+            if tag.gr_offs < 0 {
+                at := ^T'(tag.gr_top ++ i64'tag.gr_offs)
+                tag.gr_offs += 8
+
+                return at^
+            }
+        }
+
+        at := ^T'tag.stack
+        tag.stack = tag.stack ++ 8
+
+        return at^
+    }
+    #elseif LINUX_KERNEL {
+        tag := ^C_Varargs_Tag'args
+        #if #type_kind(T) == .FLOAT {
+            if tag.fp_offset < 176 {
+                at := ^T'(tag.reg_save_area ++ i64'tag.fp_offset)
+                tag.fp_offset += 16
+
+                return at^
+            }
+        }
+        #else {
+            if tag.gp_offset < 48 {
+                at := ^T'(tag.reg_save_area ++ i64'tag.gp_offset)
+                tag.gp_offset += 8
+
+                return at^
+            }
+        }
+
+        at := ^T'tag.overflow_arg_area
+        tag.overflow_arg_area = tag.overflow_arg_area ++ 8
+
+        return at^
+    }
+    #elseif #program.os == .WEB {
+        // wasm32's: each in a buffer, in order, aligned to its own size (an
+        // i32 4 bytes, an i64 or f64 8), the va_list a pointer into it.
+        size: u64 = #size_of(T)
+        start := (u64'args + size - 1) & ~(size - 1)
+        at := ^T'start
+        args = C_Varargs'(start + size)
+
+        return at^
+    }
+}
+
+// A copy of text in memory of its own from the system, which lasts for the
+// whole run: a fatal fault's texts, for its handler (on any thread: the
+// global arena is the main thread's), as the program ends after.
+lasting :: (text: string -> string) {
+    if text.count == 0 then return ""
+
+    p := ^u8'VirtualAlloc(null, u64'text.count, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if p == null then return ""
+
+    for i: 0 < text.count { (p ++ i)^ = text[i] }
+
+    return string_from(p, text.count)
+}
+
+string_from :: (data: ^u8, count: i64 -> string) {
+    *text: string
+    text.data = data
+    text.count = count
+
+    return text
+}
+
+////////////////////////////////
+// Formatting
+
+// The compiler builds an interpolated string with these, a piece at a time
+// in the current arena: each piece is allocated straight after the one
+// before, so the pieces are one string. For a #into parameter, it's built
+// into that [..] u8 instead: each piece is added to its end.
+Text_Builder :: struct {
+    text: string // what's built (first, so the builder's address is the string's)
+    into: ^[..] u8 // or where it goes instead (#into)
+    made: Arena_Position // where the arena was before an operator«» made a value inside's text (build_start)
+}
+
+// Room for n more bytes at the end of the text: straight after it, or, when
+// something else was made in the arena since its last piece, after that,
+// with the text so far moved there, so it stays one string.
+build_room :: (s: *Text_Builder, n: i64 -> ^u8) {
+    p := ^u8'allocate(u64'n, align: 1)
+    if s.text.data == null {
+        s.text.data = p
+    }
+    else if p != s.text.data ++ s.text.count {
+        moved := ^u8'allocate(u64'(s.text.count + n), align: 1)
+        for i: 0 < s.text.count { (moved ++ i)^ = s.text[i] }
+        s.text.data = moved
+    }
+
+    at := s.text.data ++ s.text.count
+    s.text.count += n
+
+    return at
+}
+
+build_text :: (s: *Text_Builder, text: string) {
+    if s.into != null {
+        s.into^.append([] u8'text)
+        return
+    }
+
+    p := build_room(s, text.count)
+    for i: 0 < text.count { (p ++ i)^ = text[i] }
+}
+
+build_fill :: (s: *Text_Builder, pad: u8, n: i64) {
+    if n <= 0 then return
+
+    if s.into != null {
+        for 1 <= n { s.into^.add(pad) }
+        return
+    }
+
+    p := build_room(s, n)
+    for i: 0 < n { (p ++ i)^ = pad }
+}
+
+// Before an operator«» makes the text of a value inside the one being
+// written (a field's, an element's), with the arena the text is built in
+// current: where that arena is.
+build_start :: (s: *Text_Builder) {
+    a := if current_arena == null then ^global else current_arena
+    mark_arena(a^, s.made)
+}
+
+// The text the operator«» gave, padded to the format's width: moved to where
+// the arena was (the end of the text so far), and the arena cut back to just
+// past it, so the text stays one string and what the operator made for
+// itself goes. (Built into a [..], it's added there, and what the operator
+// made stays.)
+build_made :: (s: *Text_Builder, text: string, format: Format) {
+    a := s.made.arena
+    end := a.base ++ i64's.made.used
+    if s.into != null or a.resets != s.made.resets or (s.text.data != null and s.text.data ++ s.text.count != end) {
+        build_padded(s, text, format)
+        return
+    }
+
+    shown := characters(text)
+    width := if format.width < 0 then -format.width else format.width
+    spare := if width > shown then width - shown else 0
+    before: i64 = if format.width < 0 or format.align == .LEFT then 0 else if format.align == .CENTRE then spare / 2 else spare
+    after := spare - before
+    n := before + text.count + after
+    need := s.made.used + u64'n
+
+    // (on the web, where what's made may be in a chunk past it, it's added)
+    if ARENA_CHUNKS and (a.chunk != null or need > a.reserved) {
+        build_padded(s, text, format)
+        return
+    }
+
+    if a.used < need then allocate(need - a.used, align: 1)
+
+    // The text where it goes, from the end if that's past where it is
+    // (it may be in the bytes it moves into), then the padding round it.
+    to := end ++ before
+    if u64'to > u64'text.data {
+        *i := text.count
+        while i > 0 {
+            i -= 1
+            (to ++ i)^ = text[i]
+        }
+    }
+    else {
+        for i: 0 < text.count { (to ++ i)^ = text[i] }
+    }
+
+    for i: 0 < before { (end ++ i)^ = format.pad }
+    for i: 0 < after { (to ++ (text.count + i))^ = format.pad }
+    s.made.used = need
+    rewind_arena(s.made)
+    if s.text.data == null then s.text.data = end
+    s.text.count += n
+}
+
+// Between a struct's fields or an array's elements (`between`), or before
+// the first or after the last: on one line (indent -1), ", " between them;
+// laid out over lines, a "," between them, then a new line, indented.
+build_break :: (s: *Text_Builder, indent: i64, between: bool) {
+    if between then build_text(s, ",")
+    if indent < 0 {
+        if between then build_text(s, " ")
+        return
+    }
+
+    build_text(s, "\n")
+    build_fill(s, " ", indent * 4)
+}
+
+// How many characters (code points) UTF-8 text has: its bytes, but those
+// that carry one on (10xxxxxx).
+characters :: (text: string -> n: i64) {
+    n = 0
+    for b: [] u8'text {
+        if b & 0xC0 != 0x80 then n += 1
+    }
+}
+
+// The padding before text that's shown characters wide, and after it, for
+// the format's width and align.
+build_before :: (s: *Text_Builder, shown: i64, format: Format) {
+    if format.width < 0 or format.align == .LEFT
+        return
+
+    spare := format.width - shown
+    if format.align == .CENTRE then build_fill(s, format.pad, spare / 2)
+    else build_fill(s, format.pad, spare)
+}
+
+build_after :: (s: *Text_Builder, shown: i64, format: Format) {
+    if format.width < 0 {
+        build_fill(s, format.pad, -format.width - shown)
+    }
+    else if format.align == .LEFT {
+        build_fill(s, format.pad, format.width - shown)
+    }
+    else if format.align == .CENTRE {
+        spare := format.width - shown
+        if spare > 0 then build_fill(s, format.pad, spare - spare / 2)
+    }
+}
+
+// text, padded to the format's width.
+build_padded :: (s: *Text_Builder, text: string, format: Format) {
+    shown := characters(text)
+    build_before(s, shown, format)
+    build_text(s, text)
+    build_after(s, shown, format)
+}
+
+DIGITS :: "0123456789abcdefghijklmnopqrstuvwxyz"
+DIGITS_UPPER :: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+HEX :: "0123456789ABCDEF"
+
+// The base a format gives (10 for one out of range), the digits it writes
+// in, what goes before them (⟨prefix: true⟩'s 0x, 0b or 0o), and how many
+// digits a group has (0 for none).
+format_base :: (format: Format -> u64) {
+    return if format.base < 2 or format.base > 36 then 10 else u64'format.base
+}
+
+format_digits :: (format: Format -> string) {
+    return if format.upper then DIGITS_UPPER else DIGITS
+}
+
+format_lead :: (base: u64, format: Format -> string) {
+    if !format.prefix then return ""
+
+    if base is {
+        case 16: return "0x"
+        case 2: return "0b"
+        case 8: return "0o"
+        case: _
+    }
+
+    return ""
+}
+
+format_group :: (base: u64, format: Format -> i64) {
+    if format.group == 0 then return 0
+
+    return if base == 2 or base == 16 then 4 else 3
+}
+
+build_number :: (s: *Text_Builder, magnitude: u64, negative: bool, format: Format) {
+    base := format_base(format)
+    *digits: [64] u8
+    text := digits_in(magnitude, base, format_digits(format), digits)
+    build_digits(s, text, "", negative, format_lead(base, format), format_group(base, format), format)
+}
+
+// How many characters n digits take, grouped every so many.
+grouped :: (n: i64, every: i64 -> i64) {
+    if every == 0 or n == 0
+        return n
+
+    return n + (n - 1) / every
+}
+
+// A number's text: its sign (- or, with ⟨sign: true⟩, +), its lead (0x),
+// its whole digits (in groups, with ⟨group: ","⟩), then the rest (a float's
+// .5e3), padded to the width. The sign and lead go with the digits, inside
+// the padding (  -42), and a pad of zeros after them, as more digits
+// (-0042, 0x00ff, 0,001,234).
+build_digits :: (s: *Text_Builder, whole: string, rest: string, negative: bool, lead: string, every: i64, format: Format) {
+    sign := if negative then "-" else if format.sign then "+" else ""
+    fixed := sign.count + lead.count + characters(rest)
+    zero_pad := format.pad == "0" and format.width > 0 and format.align == .RIGHT
+    *zeros := 0
+    if zero_pad {
+        while fixed + grouped(whole.count + zeros, every) < format.width { zeros += 1 }
+    }
+
+    n := whole.count + zeros
+    shown := fixed + grouped(n, every)
+    if !zero_pad then build_before(s, shown, format)
+    build_text(s, sign)
+    build_text(s, lead)
+
+    // A run of digits at a time, between the separators: the first run is
+    // what's over a whole number of groups.
+    *separator: [1] u8
+    separator[0] = format.group
+    *from := 0
+    while from < n {
+        *to := n
+        if every > 0 {
+            first := n % every
+            to = if from == 0 and first != 0 then first else from + every
+            if from > 0 then build_text(s, string'separator[:])
+        }
+
+        if from < zeros {
+            upto := if to < zeros then to else zeros
+            build_fill(s, "0", upto - from)
+        }
+
+        if to > zeros {
+            start := if from > zeros then from else zeros
+            build_text(s, whole[start - zeros:to - zeros])
+        }
+
+        from = to
+    }
+
+    build_text(s, rest)
+    build_after(s, shown, format)
+}
+
+////////////////////////////////
+// Formatting floats
+//
+// A float's digits are worked out exactly, with big integers (as Burger and
+// Dybvig's free-format algorithm does), so the shortest digits always read
+// back as the same float, and ⟨precision: n⟩ always rounds correctly.
+
+// A big unsigned integer: up to 1280 bits, enough for any f64 times the
+// powers of ten its digits need.
+Big :: struct {
+    count: i64 // how many limbs are in use (none for zero)
+    limbs: [40] u32 // least significant first
+}
+
+big_set :: (b: *Big, v: u64) {
+    b.count = 0
+    *rest := v
+    while rest != 0 {
+        b.limbs[b.count] = u32''rest
+        b.count += 1
+        rest >>= 32
+    }
+}
+
+big_mul_small :: (b: *Big, m: u32) {
+    *carry: u64 = 0
+    for i: 0 < b.count {
+        x := u64'b.limbs[i] * u64'm + carry
+        b.limbs[i] = u32''x
+        carry = x >> 32
+    }
+
+    if carry != 0 {
+        b.limbs[b.count] = u32''carry
+        b.count += 1
+    }
+}
+
+big_add :: (a: *Big, b: Big) {
+    *carry: u64 = 0
+    n := if b.count > a.count then b.count else a.count
+    for i: 0 < n {
+        *x := carry
+        if i < a.count then x += u64'a.limbs[i]
+        if i < b.count then x += u64'b.limbs[i]
+        a.limbs[i] = u32''x
+        carry = x >> 32
+    }
+
+    a.count = n
+    if carry != 0 {
+        a.limbs[n] = u32''carry
+        a.count += 1
+    }
+}
+
+// a -= b, for a >= b.
+big_sub :: (a: *Big, b: Big) {
+    *borrow: u64 = 0
+    for i: 0 < a.count {
+        *y := borrow
+        if i < b.count then y += u64'b.limbs[i]
+        x := u64'a.limbs[i]
+        if x >= y {
+            a.limbs[i] = u32''(x - y)
+            borrow = 0
+        }
+        else {
+            a.limbs[i] = u32''(x + 0x1_0000_0000 - y)
+            borrow = 1
+        }
+    }
+
+    big_trim(a)
+}
+
+// Leaves out the zero limbs at the top, so count is the limbs in use.
+big_trim :: (b: *Big) {
+    while b.count > 0 and b.limbs[b.count - 1] == 0 { b.count -= 1 }
+}
+
+// -1, 0 or 1 as `a` is less than, equal to or more than `b`.
+big_compare :: (a: Big, b: Big -> i64) {
+    if a.count < b.count then return -1
+    if a.count > b.count then return 1
+
+    for < limb, i: a.limbs[:a.count] {
+        if limb < b.limbs[i] then return -1
+        if limb > b.limbs[i] then return 1
+    }
+
+    return 0
+}
+
+// `a` + `b` compared with `c`.
+big_compare_sum :: (a: Big, b: Big, c: Big -> i64) {
+    *sum := a
+    big_add(sum, b)
+
+    return big_compare(sum, c)
+}
+
+// b *= 2^bits.
+big_shift_left :: (b: *Big, bits: i64) {
+    if b.count == 0 then return
+
+    words := bits / 32
+    shift := u32'(bits % 32)
+    for < limb, i: b.limbs[:b.count] { b.limbs[i + words] = limb } // from the top, so none is written before it's read
+    for j: 0 < words { b.limbs[j] = 0 }
+    b.count += words
+    if shift != 0 {
+        *carry: u32 = 0
+        for k: words < b.count {
+            x := b.limbs[k]
+            b.limbs[k] = (x << shift) | carry
+            carry = x >> (32 - shift)
+        }
+
+        if carry != 0 {
+            b.limbs[b.count] = carry
+            b.count += 1
+        }
+    }
+}
+
+// Is bit `i` of `b` set?
+big_bit :: (b: Big, i: i64 -> bool) {
+    if i < 0 then return false
+
+    w := i / 32
+    if w >= b.count then return false
+
+    return (b.limbs[w] >> u32'(i % 32)) & 1 != 0
+}
+
+// Is any bit of `b` below bit `i` set?
+big_any_below :: (b: Big, i: i64 -> bool) {
+    if i <= 0 then return false
+
+    w := i / 32
+    for k: 0 < w {
+        if k < b.count and b.limbs[k] != 0
+            return true
+    }
+
+    if w >= b.count then return false
+
+    bits := u32'(i % 32)
+    if bits == 0 then return false
+
+    return b.limbs[w] & ((u32'1 << bits) - 1) != 0
+}
+
+// b /= 2^bits, rounding to nearest (ties to even).
+big_shift_right_rounded :: (b: *Big, bits: i64) {
+    big_shift_right_rounded_past(b, bits, false)
+}
+
+// The same, for b plus a fraction of 1 that's more than 0 when beyond.
+big_shift_right_rounded_past :: (b: *Big, bits: i64, beyond: bool) {
+    half := big_bit(b, bits - 1)
+    sticky := beyond or big_any_below(b, bits - 1)
+    words := bits / 32
+    shift := u32'(bits % 32)
+    if words >= b.count {
+        b.count = 0
+    }
+    else {
+        for i: 0 < b.count - words {
+            *x := b.limbs[i + words] >> shift
+            if shift != 0 and i + words + 1 < b.count then x |= b.limbs[i + words + 1] << (32 - shift)
+            b.limbs[i] = x
+        }
+
+        b.count -= words
+        big_trim(b)
+    }
+
+    if half and (sticky or big_bit(b, 0)) {
+        *one: Big
+        big_set(one, 1)
+        big_add(b, one)
+    }
+}
+
+// b /= d, giving the remainder.
+big_div_small :: (b: *Big, d: u32 -> u32) {
+    *rest: u64 = 0
+    for < *limb: b.limbs[:b.count] {
+        x := (rest << 32) | u64'limb
+        limb = u32''(x / u64'd)
+        rest = x % u64'd
+    }
+
+    big_trim(b)
+
+    return u32''rest
+}
+
+// The shortest digits for f * 2^e that read back as the same float, given
+// its mantissa's bits and least exponent. The value is 0.digits * 10^point.
+// The processor's count of leading zero bits (the Runtime imports nothing,
+// so it declares the intrinsic it uses).
+leading_zeros :: (x: u64 -> u64) #intrinsic
+
+shortest_digits :: (f: u64, e: i64, mantissa_bits: i64, least_e: i64, digits: *[20] u8 -> count: i64, point: i64) {
+    *r: Big
+    *s: Big
+    *plus: Big // half the gap to the next float up, as r is scaled
+    *minus: Big // and down
+    lower_closer := f == (1 << u64'(mantissa_bits - 1)) and e > least_e // the float below is nearer
+    even := (f & 1) == 0 // an even mantissa: a value halfway between rounds to it
+    big_set(r, f)
+    big_set(s, 1)
+    big_set(plus, 1)
+    big_set(minus, 1)
+    if e >= 0 {
+        if lower_closer {
+            big_shift_left(r, e + 2)
+            big_set(s, 4)
+            big_shift_left(plus, e + 1)
+            big_shift_left(minus, e)
+        }
+        else {
+            big_shift_left(r, e + 1)
+            big_set(s, 2)
+            big_shift_left(plus, e)
+            big_shift_left(minus, e)
+        }
+    }
+    else {
+        if lower_closer {
+            big_shift_left(r, 2)
+            big_shift_left(s, 2 - e)
+            big_set(plus, 2)
+        }
+        else {
+            big_shift_left(r, 1)
+            big_shift_left(s, 1 - e)
+        }
+    }
+
+    // An estimate of the decimal exponent, never too big; then up to the right
+    // one.
+    high_bit := e + 63 - i64'leading_zeros(f | 1) // e + floor(log2 f), and e for 0
+    *k := ((high_bit * 1233) >> 12) - 1
+    if k >= 0 {
+        for 1 <= k { big_mul_small(s, 10) }
+    }
+    else {
+        for 1 <= -k {
+            big_mul_small(r, 10)
+            big_mul_small(plus, 10)
+            big_mul_small(minus, 10)
+        }
+    }
+
+    loop {
+        c := big_compare_sum(r, plus, s)
+        if c > 0 or (c == 0 and even) {
+            big_mul_small(s, 10)
+            k += 1
+        }
+        else {
+            break
+        }
+    }
+
+    // The digits, until the rest would read back as the same float.
+    count = 0
+    loop {
+        big_mul_small(r, 10)
+        big_mul_small(plus, 10)
+        big_mul_small(minus, 10)
+        *d: u8 = 0
+        while big_compare(r, s) >= 0 {
+            big_sub(r, s)
+            d += 1
+        }
+
+        low_c := big_compare(r, minus)
+        low := low_c < 0 or (low_c == 0 and even)
+        high_c := big_compare_sum(r, plus, s)
+        high := high_c > 0 or (high_c == 0 and even)
+        if !low and !high {
+            digits[count] = d + "0"
+            count += 1
+            continue
+        }
+
+        if low and high {
+            // Either reads back: the nearer.
+            *twice := r
+            big_mul_small(twice, 2)
+            c := big_compare(twice, s)
+            if c > 0 or (c == 0 and d % 2 == 1) then d += 1
+        }
+        else if high {
+            d += 1
+        }
+
+        digits[count] = d + "0"
+        count += 1
+        break
+    }
+
+    point = k
+}
+
+// n zeros into text at at, giving where they end.
+put_zeros :: (text: [] *u8, at: i64, n: i64 -> i64) {
+    for i: 0 < n { text[at + i] = "0" }
+    return at + n
+}
+
+// d.ddde±x into text at at: shown's first digit, the point and the rest if
+// there are more, then the exponent x; giving where it ends.
+put_exponent :: (text: [] *u8, at: i64, shown: [] u8, x: i64 -> i64) {
+    *to := overwrite(text, at, shown[:1])
+    if shown.count > 1 {
+        to = overwrite(text, to, [] u8'".")
+        to = overwrite(text, to, shown[1:])
+    }
+
+    *magnitude := x
+    if x < 0 {
+        to = overwrite(text, to, [] u8'"e-")
+        magnitude = -x
+    }
+    else {
+        to = overwrite(text, to, [] u8'"e")
+    }
+
+    *exponent: [64] u8
+
+    return overwrite(text, to, [] u8'digits_of(u64'magnitude, 10, exponent))
+}
+
+// f * 2^e * 10^p, rounded to nearest (ties to even), exactly: worked out
+// with a bit more than it keeps, and for a p below 0, divided by 5^-p (any
+// remainder noted), then by 2^-p with that bit.
+scaled_rounded :: (b: *Big, f: u64, e: i64, p: i64) {
+    big_set(b, f)
+    big_shift_left(b, 1)
+    *shift: i64 = 1
+    if e >= 0 then big_shift_left(b, e)
+    else shift -= e
+    *beyond := false
+    if p >= 0 {
+        for 1 <= p { big_mul_small(b, 10) }
+    }
+    else {
+        for 1 <= -p {
+            if big_div_small(b, 5) != 0 then beyond = true
+        }
+
+        shift -= p
+    }
+
+    big_shift_right_rounded_past(b, shift, beyond)
+}
+
+// f * 2^e as d.ddde±x with p digits after the point, rounded to nearest,
+// into text at at, giving where it ends. The exponent is the shortest
+// digits' to start with, then one more or less until the digits are p + 1.
+put_exponent_rounded :: (text: [] *u8, at: i64, f: u64, e: i64, mantissa_bits: i64, least_e: i64, p: i64 -> i64) {
+    *digits: [48] u8
+    if f == 0 {
+        for i: 0 < p + 1 { digits[i] = "0" }
+        return put_exponent(text, at, digits[:p + 1], 0)
+    }
+
+    *shortest: [20] u8
+    _, point := shortest_digits(f, e, mantissa_bits, least_e, shortest)
+    *x := point - 1
+    loop {
+        *n: Big
+        scaled_rounded(n, f, e, p - x)
+        *backwards: [48] u8
+        *count := 0
+        while n.count > 0 and count < 48 {
+            backwards[count] = u8'big_div_small(n, 10) + "0"
+            count += 1
+        }
+
+        if n.count > 0 or count > p + 1 {
+            x += 1
+        }
+        else if count < p + 1 {
+            x -= 1
+        }
+        else {
+            for i: 0 < count { digits[i] = backwards[count - 1 - i] }
+            return put_exponent(text, at, digits[:count], x)
+        }
+    }
+}
+
+// A float: value as an f64 (an f32's exact value, for single). NaN is nan,
+// the infinities inf and -inf; otherwise the shortest digits, with a point
+// (2.0), switching to an exponent below 1e-5 and from 1e21 (never with
+// .FIXED, always with .EXPONENT); or, with ⟨precision: n⟩, n digits after
+// the point (the first digit's, with .EXPONENT), rounded to nearest. The
+// whole part's digits are grouped with ⟨group: ","⟩.
+build_float :: (s: *Text_Builder, value: f64, single: bool, format: Format) {
+    *v := value
+    bits := (^u64'^v)^
+    negative := (bits >> 63) != 0
+    biased := i64'((bits >> 52) & 0x7FF)
+    fraction := bits & 0xF_FFFF_FFFF_FFFF
+    *text: [400] u8
+    *at := 0
+    if biased == 0x7FF {
+        // (padded with spaces where a number has zeros, which it isn't)
+        *spaced := format
+        if spaced.pad == "0" then spaced.pad = " "
+        if fraction != 0 {
+            build_padded(s, "nan", spaced)
+        }
+        else if negative {
+            build_padded(s, "-inf", spaced)
+        }
+        else {
+            build_digits(s, "", "inf", false, "", 0, spaced)
+        }
+
+        return
+    }
+
+    // value = f * 2^e
+    *f := fraction
+    *e: i64 = -1074
+    if biased != 0 {
+        f |= 1 << 52
+        e = biased - 1075
+    }
+
+    *mantissa_bits := 53
+    *least_e: i64 = -1074
+    if single and f != 0 {
+        // As the f32 it came from: 24 bits of mantissa.
+        f >>= 29
+        e += 29
+        if e < -149 {
+            f >>= u64'(-149 - e)
+            e = -149
+        }
+
+        mantissa_bits = 24
+        least_e = -149
+    }
+
+    precision := if format.precision > 40 then 40 else format.precision
+    if format.float == .EXPONENT and precision >= 0 {
+        at = put_exponent_rounded(text, at, f, e, mantissa_bits, least_e, precision)
+    }
+    else if format.float == .EXPONENT and f == 0 {
+        at = overwrite(text, at, [] u8'"0e0")
+    }
+    else if precision >= 0 {
+        // Exactly f * 2^e * 10^precision, rounded, then the point.
+        p := precision
+        *n: Big
+        big_set(n, f)
+        for 1 <= p { big_mul_small(n, 10) }
+        if e >= 0 then big_shift_left(n, e)
+        else big_shift_right_rounded(n, -e)
+
+        // Its digits, from the last, and at least p + 1 of them (0.05, not
+        // .05).
+        *digits: [400] u8
+        *first := 400
+        while first > 0 and (n.count > 0 or first > 400 - (p + 1)) {
+            first -= 1
+            digits[first] = u8'big_div_small(n, 10) + "0"
+        }
+
+        whole := digits[first:]
+        at = overwrite(text, at, whole[:# - p])
+        if p > 0 {
+            at = overwrite(text, at, [] u8'".")
+            at = overwrite(text, at, whole[# - p:])
+        }
+    }
+    else if f == 0 {
+        at = overwrite(text, at, [] u8'"0.0")
+    }
+    else {
+        *digits: [20] u8
+        count, point := shortest_digits(f, e, mantissa_bits, least_e, digits)
+        shown := digits[:count]
+        placed := format.float == .FIXED or (format.float == .SHORTEST and point > -5 and point <= 21)
+        if !placed {
+            // d.ddde±x
+            at = put_exponent(text, at, shown, point - 1)
+        }
+        else if point <= 0 {
+            // 0.000ddd
+            at = overwrite(text, at, [] u8'"0.")
+            at = put_zeros(text, at, -point)
+            at = overwrite(text, at, shown)
+        }
+        else if point >= count {
+            // ddd000.0
+            at = overwrite(text, at, shown)
+            at = put_zeros(text, at, point - count)
+            at = overwrite(text, at, [] u8'".0")
+        }
+        else {
+            // ddd.ddd
+            at = overwrite(text, at, shown[:point])
+            at = overwrite(text, at, [] u8'".")
+            at = overwrite(text, at, shown[point:])
+        }
+    }
+
+    // The whole part's digits, then the rest (.5, e22).
+    *whole := 0
+    while whole < at and text[whole] >= "0" and text[whole] <= "9" { whole += 1 }
+    build_digits(s, string'text[:whole], string'text[whole:at], negative, "", format_group(10, format), format)
+}
+
+build_signed :: (s: *Text_Builder, value: i64, format: Format) {
+    magnitude := if value < 0 then ~u64''value + 1 else u64''value
+    build_number(s, magnitude, value < 0, format)
+}
+
+build_unsigned :: (s: *Text_Builder, value: u64, format: Format) {
+    build_number(s, value, false, format)
+}
+
+// An i128 or u128 (as its bits, with signed saying which).
+build_128 :: (s: *Text_Builder, value: u128, signed: bool, format: Format) {
+    negative := signed and (value >> 127) != 0
+    magnitude := if negative then ~value + 1 else value
+    if (magnitude >> 64) == 0 {
+        build_number(s, u64''magnitude, negative, format)
+        return
+    }
+
+    small := format_base(format)
+    base := u128'small
+    table := format_digits(format)
+    *digits: [128] u8
+    *at := 128
+    *rest := magnitude
+    loop {
+        at -= 1
+        digits[at] = table[u64''(rest % base)]
+        rest /= base
+        if rest == 0 then break
+    }
+
+    build_digits(s, string'digits[at:], "", negative, format_lead(small, format), format_group(small, format), format)
+}
+
+////////////////////////////////
+// 128-bit integers
+//
+// What x64 has no instruction for, generated code calls here: division,
+// whether a product overflows, and conversions to and from floats. An i128
+// comes as its bits, as a u128, with signed saying which it is.
+
+// The processor's 64 x 64 -> 128-bit multiply (as Intrinsics declares it).
+multiply_wide :: (a: u64, b: u64 -> high: u64, low: u64) #intrinsic
+
+leading_zeros_128 :: (x: u128 -> u64) {
+    high := u64''(x >> 64)
+    if high != 0
+        return leading_zeros(high)
+
+    return 64 + leading_zeros(u64''x)
+}
+
+// a / b, or a % b with remainder, truncating toward zero. b isn't 0, and an
+// i128's minimum / -1 isn't asked (the generated code checks both first).
+divide_128 :: (a: u128, b: u128, signed: bool, remainder: bool -> result: u128) {
+    negative_a := signed and (a >> 127) != 0
+    negative_b := signed and (b >> 127) != 0
+    x := if negative_a then ~a + 1 else a
+    y := if negative_b then ~b + 1 else b
+    *q: u128 = 0
+    *r: u128 = 0
+    if (x >> 64) == 0 and (y >> 64) == 0 {
+        q = u128'(u64''x / u64''y)
+        r = u128'(u64''x % u64''y)
+    }
+    else if x < y {
+        r = x
+    }
+    else {
+        // A bit at a time, from x's highest.
+        *i := 127 - i64'leading_zeros_128(x)
+        while i >= 0 {
+            top := (r >> 127) != 0 // shifting loses it, and r is then surely more than y
+            r = (r << 1) | ((x >> u128'i) & 1)
+            if top {
+                r = r + ~y + 1 // r + 2^128 - y, which is less than y
+                q |= u128'1 << u128'i
+            }
+            else if r >= y {
+                r -= y
+                q |= u128'1 << u128'i
+            }
+
+            i -= 1
+        }
+    }
+
+    if remainder {
+        result = if negative_a and r != 0 then ~r + 1 else r
+    }
+    else {
+        result = if negative_a != negative_b and q != 0 then ~q + 1 else q
+    }
+}
+
+// Whether a * b overflows u128 (or i128, signed).
+multiply_128_overflows :: (a: u128, b: u128, signed: bool -> bool) {
+    a_negative := signed and (a >> 127) != 0
+    b_negative := signed and (b >> 127) != 0
+    x := if a_negative then ~a + 1 else a
+    y := if b_negative then ~b + 1 else b
+    negative := a_negative != b_negative
+    xh := u64''(x >> 64)
+    xl := u64''x
+    yh := u64''(y >> 64)
+    yl := u64''y
+    if xh != 0 and yh != 0
+        return true
+
+    ch, cl := multiply_wide(xh, yl)
+    dh, dl := multiply_wide(xl, yh)
+    if ch != 0 or dh != 0
+        return true
+
+    ph, pl := multiply_wide(xl, yl)
+    cross := cl + dl // one of them is 0
+    if cross > ~ph
+        return true // the high half carries out
+
+    if !signed then return false
+
+    product := (u128'(ph + cross) << 64) | u128'pl
+    if negative
+        return product > u128'1 << 127
+
+    return product > (u128'1 << 127) - 1
+}
+
+// 2^n as an f64, for n from 1 to 64.
+power_of_two :: (n: u64 -> f64) {
+    if n == 64 then return 18446744073709551616.0
+
+    return f64'(u64'1 << n)
+}
+
+// The float nearest x: its top 64 bits, with any below them kept as a
+// sticky low bit so it rounds once, scaled back.
+f64_from_128 :: (x: u128, signed: bool -> f64) {
+    negative := signed and (x >> 127) != 0
+    m := if negative then ~x + 1 else x
+    high := u64''(m >> 64)
+    f: f64 = if high == 0 {
+        f64'u64''m
+    }
+    else {
+        shift := 64 - leading_zeros(high)
+        *top := u64''(m >> u128'shift)
+        if (m & ((u128'1 << u128'shift) - 1)) != 0 then top |= 1
+        f64'top * power_of_two(shift)
+    }
+
+    return if negative then -f else f
+}
+
+f32_from_128 :: (x: u128, signed: bool -> f32) {
+    negative := signed and (x >> 127) != 0
+    m := if negative then ~x + 1 else x
+    high := u64''(m >> 64)
+    f: f32 = if high == 0 {
+        f32'u64''m
+    }
+    else {
+        shift := 64 - leading_zeros(high)
+        *top := u64''(m >> u128'shift)
+        if (m & ((u128'1 << u128'shift) - 1)) != 0 then top |= 1
+        f32'top * f32'power_of_two(shift)
+    }
+
+    return if negative then -f else f
+}
+
+// A float's whole part (it's in range: the generated code checks first), as
+// a u128's bits (or a negative i128's).
+int_128_from_f64 :: (value: f64 -> u128) {
+    negative := value < 0
+    *m := if negative then -value else value // (* for its address, below)
+    r: u128 = if m < 18446744073709551616.0 {
+        u128'u64'm
+    }
+    else {
+        bits := (^u64'^m)^
+        exponent := i64'((bits >> 52) & 0x7FF) - 1075 // m = mantissa 2^exponent, exponent from 12 to 75
+        mantissa := (bits & 0xF_FFFF_FFFF_FFFF) | (1 << 52)
+        u128'mantissa << u128'exponent
+    }
+
+    return if negative and r != 0 then ~r + 1 else r
+}
+
+// Intrinsics' fma, a b + c rounded once, where the processor has no
+// instruction for it: the web's wasm32, whose generated code calls these
+// (as LLVM would a C library's fma). Exact, by integers: the product's
+// significand (106 bits at most) and c's, each moved to the top of a u128,
+// added (or subtracted) with what the smaller loses past its end kept as a
+// sticky bit, then rounded to nearest, ties to even, once.
+
+// x (finite) as m 2^e, and its sign.
+Float_Parts :: struct {
+    negative: bool
+    m: u64
+    e: i64
+}
+
+parts_of_f64 :: (x: f64 -> Float_Parts) {
+    *v := x // (* for its address, below)
+    bits := (^u64'^v)^
+    field := i64'((bits >> 52) & 0x7FF)
+    fraction := bits & 0xF_FFFF_FFFF_FFFF
+    negative := (bits >> 63) != 0
+    if field == 0 then return ⟨negative, fraction, -1074⟩
+
+    return ⟨negative, fraction | (1 << 52), field - 1075⟩
+}
+
+parts_of_f32 :: (x: f32 -> Float_Parts) {
+    *v := x
+    bits := (^u32'^v)^
+    field := i64'((bits >> 23) & 0xFF)
+    fraction := u64'(bits & 0x7F_FFFF)
+    negative := (bits >> 31) != 0
+    if field == 0 then return ⟨negative, fraction, -149⟩
+
+    return ⟨negative, fraction | (1 << 23), field - 150⟩
+}
+
+// v shifted right by d, and whether a bit that was set was lost.
+shifted_sticky :: (v: u128, d: i64 -> shifted: u128, lost: bool) {
+    if d <= 0 {
+        shifted = v
+        lost = false
+    }
+    else if d >= 128 {
+        shifted = 0
+        lost = v != 0
+    }
+    else {
+        shifted = v >> u128'd
+        lost = (v << u128'(128 - d)) != 0
+    }
+}
+
+// A product (its significand `product`, nonzero, times 2^`pe`) plus c's
+// parts, rounded once to a float of `precision` bits whose least exponent
+// is `least` and whose exponent field's top is `top` (an f64's 53, -1074 and
+// 2047; an f32's 24, -149 and 255): its bits, but for its sign, and the sign.
+fused_bits :: (product_negative: bool, product: u128, pe: i64, c: Float_Parts, precision: i64, least: i64, top: i64 -> bits: u64, negative: bool) {
+    // Each moved so its top bit is bit 125, leaving room for a carry: the
+    // product keeps 19 zero bits below it, and c 72, so a shift that loses
+    // anything is of the smaller by more than that, past any cancelling.
+    lead_p := i64'leading_zeros_128(product) - 2
+    *p := product << u128'lead_p
+    *ep := pe - lead_p
+    *z: u128 = u128'c.m
+    *ez := ep
+    if c.m != 0 {
+        lead_z := i64'leading_zeros_128(z) - 2
+        z = z << u128'lead_z
+        ez = c.e - lead_z
+    }
+
+    // The smaller exponent's moved to the larger's.
+    *e := ep
+    *sticky := false
+    *sticky_on_p := false
+    if ez > ep {
+        p, sticky = shifted_sticky(p, ez - ep)
+        sticky_on_p = true
+        e = ez
+    }
+    else if ep > ez {
+        z, sticky = shifted_sticky(z, ep - ez)
+    }
+
+    *s: u128 = 0
+    negative = product_negative
+    if c.m == 0 or product_negative == c.negative {
+        s = p + z
+    }
+    else if p > z or (p == z and (sticky_on_p or !sticky)) {
+        // (what the subtracted lost is a borrow, the sticky bit kept; what
+        // the larger lost is only the sticky bit)
+        s = p - z
+        if sticky and !sticky_on_p then s -= 1
+    }
+    else {
+        s = z - p
+        if sticky and sticky_on_p then s -= 1
+        negative = c.negative
+    }
+
+    if s == 0 and !sticky {
+        // exactly 0: +0, as a sum of opposites rounds to nearest
+        bits = 0
+        negative = false
+
+        return
+    }
+
+    // The least bit kept: `precision` bits from the top, or the float's least.
+    k := 127 - i64'leading_zeros_128(s)
+    *lsb := k + e - (precision - 1)
+    if lsb < least then lsb = least
+    drop := lsb - e
+    *q: u128 = 0
+    if drop <= 0 {
+        q = s << u128'(-drop) // (exact: nothing's lost when the sum's this short)
+    }
+    else if drop < 128 {
+        q = s >> u128'drop
+        rest := s & ((u128'1 << u128'drop) - 1)
+        half := u128'1 << u128'(drop - 1)
+        if rest > half or (rest == half and (sticky or (q & 1) != 0)) then q += 1
+    }
+
+    // (q, a carry's 2^precision too, added onto the exponent's field)
+    field := lsb - least + i64'(q >> u128'(precision - 1))
+    if field >= top {
+        bits = u64'top << u64'(precision - 1) // infinity
+        return
+    }
+
+    bits = u64''((u128'(lsb - least) << u128'(precision - 1)) + q)
+}
+
+fma_f64 :: (a: f64, b: f64, c: f64 -> f64) {
+    // (an infinity or a NaN among them, or a product of 0, is a sum that's
+    // rounded once already)
+    if a - a != 0 or b - b != 0 or c - c != 0 or a == 0 or b == 0
+        return a * b + c
+
+    x := parts_of_f64(a)
+    y := parts_of_f64(b)
+    bits, negative := fused_bits(x.negative != y.negative, u128'x.m * u128'y.m, x.e + y.e, parts_of_f64(c), 53, -1074, 2047)
+    *v := if negative then bits | (1 << 63) else bits
+
+    return (^f64'^v)^
+}
+
+fma_f32 :: (a: f32, b: f32, c: f32 -> f32) {
+    if a - a != 0 or b - b != 0 or c - c != 0 or a == 0 or b == 0
+        return a * b + c
+
+    x := parts_of_f32(a)
+    y := parts_of_f32(b)
+    bits, negative := fused_bits(x.negative != y.negative, u128'x.m * u128'y.m, x.e + y.e, parts_of_f32(c), 24, -149, 255)
+    with_sign := if negative then bits | (1 << 31) else bits
+    *v := u32'with_sign
+
+    return (^f32'^v)^
+}
+
+build_bool :: (s: *Text_Builder, value: bool, format: Format) {
+    if value then build_padded(s, "true", format)
+    else build_padded(s, "false", format)
+}
+
+build_string :: (s: *Text_Builder, value: string, format: Format) {
+    if !format.quoted {
+        build_padded(s, value, format)
+        return
+    }
+
+    shown := put_quoted(s, value, false)
+    build_before(s, shown, format)
+    put_quoted(s, value, true)
+    build_after(s, shown, format)
+}
+
+// A string inside a struct (or with ⟨quoted: true⟩): as its literal.
+build_quoted :: (s: *Text_Builder, value: string) {
+    put_quoted(s, value, true)
+}
+
+// A string as its literal, so it reads back as the same string: in quotes, with
+// \" \\ \n \t \r and \0, \xHH for the other control bytes and those that aren't
+// UTF-8 (which a source file is), and «« for «; written when writing, and
+// either way, how many characters it is.
+put_quoted :: (s: *Text_Builder, value: string, writing: bool -> shown: i64) {
+    if writing then build_text(s, "\"")
+    shown = 2
+    *from := 0
+    *i := 0
+    while i < value.count {
+        b := value[i]
+        *escape := ""
+        *taken := 1
+        *hex: [4] u8
+        if b is {
+            case "\"": escape = #"\""#
+            case "\\": escape = #"\\"#
+            case "\n": escape = "\\n"
+            case "\t": escape = "\\t"
+            case "\r": escape = "\\r"
+            case 0: escape = "\\0"
+            case:
+                if b < 0x20 or b == 0x7F or (b >= 0x80 and utf8_length(value, i) == 0) {
+                    hex[0] = "\\"
+                    hex[1] = "x"
+                    hex[2] = HEX[b >> 4]
+                    hex[3] = HEX[b & 15]
+                    escape = string'hex[:]
+                }
+                else if b == 0xC2 and i + 1 < value.count and value[i + 1] == 0xAB {
+                    escape = "««««" // (two, each written ««)
+                    taken = 2
+                }
+        }
+
+        if escape.count == 0 {
+            if b & 0xC0 != 0x80 then shown += 1
+            i += 1
+            continue
+        }
+
+        if writing {
+            build_text(s, value[from:i])
+            build_text(s, escape)
+        }
+
+        shown += characters(escape)
+        i += taken
+        from = i
+    }
+
+    if writing {
+        build_text(s, value[from:])
+        build_text(s, "\"")
+    }
+}
+
+// How many bytes the character at `at` is, or 0 for a byte there that starts
+// none of UTF-8's (its continuation bytes too, where they're looked at alone).
+utf8_length :: (text: string, at: i64 -> i64) {
+    b := text[at]
+    if b < 0x80 then return 1
+
+    // (a continuation byte of one that's whole, the bytes before it say)
+    if b < 0xC0 {
+        for back: 1 <= 3 {
+            if at - back < 0
+                return 0
+
+            if text[at - back] >= 0xC0
+                return if utf8_length(text, at - back) > back then 1 else 0
+        }
+
+        return 0
+    }
+
+    length := if b < 0xC2 then 0 else if b < 0xE0 then 2 else if b < 0xF0 then 3 else if b < 0xF5 then 4 else 0
+    if length == 0 or at + length > text.count
+        return 0
+
+    // (the least and greatest the second may be: not an overlong, a
+    // surrogate, or past U+10FFFF)
+    least: u8 = if b == 0xE0 then 0xA0 else if b == 0xF0 then 0x90 else 0x80
+    greatest: u8 = if b == 0xED then 0x9F else if b == 0xF4 then 0x8F else 0xBF
+    if text[at + 1] < least or text[at + 1] > greatest
+        return 0
+
+    for k: 2 < length {
+        if text[at + k] & 0xC0 != 0x80
+            return 0
+    }
+
+    return length
+}
+
+build_pointer :: (s: *Text_Builder, value: ^void, format: Format) {
+    *digits: [18] u8
+    digits[0] = "0"
+    digits[1] = "x"
+    *rest := u64'value
+    *at := 18
+    while at > 2 {
+        at -= 1
+        digits[at] = HEX[rest & 15]
+        rest >>= 4
+    }
+
+    build_padded(s, string'digits[:], format)
+}
+
+// An enum's values and their names, as the compiler lays them out.
+Enum_Name :: struct {
+    value: u64
+    name: string
+}
+
+// An enum value: its name; for flags, the names of its flags joined with |
+// (or the name with exactly its value); a value with no name is Type(bits).
+build_enum :: (s: *Text_Builder, value: u64, names: [] Enum_Name, type_name: string, flags: bool, format: Format) {
+    for entry: names {
+        if entry.value == value {
+            build_padded(s, entry.name, format)
+            return
+        }
+    }
+
+    shown := put_enum(s, value, names, type_name, flags, false)
+    build_before(s, shown, format)
+    put_enum(s, value, names, type_name, flags, true)
+    build_after(s, shown, format)
+}
+
+// What `build_enum` gives a value that isn't one name's, written when
+// writing, and either way, how many characters it is.
+put_enum :: (s: *Text_Builder, value: u64, names: [] Enum_Name, type_name: string, flags: bool, writing: bool -> shown: i64) {
+    shown = 0
+    *rest := value
+    if flags and value != 0 {
+        for entry: names {
+            v := entry.value
+            if v != 0 and v & (v - 1) == 0 and rest & v != 0 { // a single flag that's set
+                if shown > 0 then shown += put_or_count(s, " | ", writing)
+                shown += put_or_count(s, entry.name, writing)
+                rest &= ~v
+            }
+        }
+
+        if rest == 0 then return
+
+        if shown > 0 then shown += put_or_count(s, " | ", writing)
+    }
+
+    *digits: [64] u8
+    shown += put_or_count(s, type_name, writing)
+    shown += put_or_count(s, "(", writing)
+    shown += put_or_count(s, digits_of(rest, 10, digits), writing)
+    shown += put_or_count(s, ")", writing)
+}
+
+// The text written when writing, and how many characters it is.
+put_or_count :: (s: *Text_Builder, text: string, writing: bool -> i64) {
+    if writing then build_text(s, text)
+    return characters(text)
+}
+
+// A flags enum of [N] u64s (enum flags [4] u64), as a flags enum is shown:
+// its set flags' names joined by |, or Name(0) with none. Each name's value
+// is its flag's bit, from 0.
+build_flag_words :: (s: *Text_Builder, words: [] u64, names: [] Enum_Name, type_name: string, format: Format) {
+    shown := put_flag_words(s, words, names, type_name, false)
+    build_before(s, shown, format)
+    put_flag_words(s, words, names, type_name, true)
+    build_after(s, shown, format)
+}
+
+put_flag_words :: (s: *Text_Builder, words: [] u64, names: [] Enum_Name, type_name: string, writing: bool -> shown: i64) {
+    shown = 0
+    for entry: names {
+        bit := entry.value
+        if words[i64'(bit / 64)] & (u64'1 << (bit % 64)) != 0 {
+            if shown > 0 then shown += put_or_count(s, " | ", writing)
+            shown += put_or_count(s, entry.name, writing)
+        }
+    }
+
+    if shown > 0 then return
+
+    shown += put_or_count(s, type_name, writing)
+    shown += put_or_count(s, "(0)", writing)
+}
+
+enum_number :: (info: ^Type_Info_Enum, at: ^void -> i64) {
+    if info.words != 0 then return 0
+
+    signed := (^Type_Info_Integer'info.backing).signed
+
+    return if info.size is {
+        case 1: if signed then i64'(^i8'at)^ else i64'(^u8'at)^
+        case 2: if signed then i64'(^i16'at)^ else i64'(^u16'at)^
+        case 4: if signed then i64'(^i32'at)^ else i64'(^u32'at)^
+        case: i64''(^u64'at)^ // (a u128's: its low 64 bits, as its values are)
+    }
+}
+
+enum_holds :: (info: ^Type_Info_Enum, at: ^void, i: i64 -> bool) {
+    v := info.values[i]
+    if info.words != 0 {
+        *word := ^u64'at
+        word ++= v / 64
+
+        return word^ & (u64'1 << u64'(v % 64)) != 0
+    }
+
+    bits := enum_number(info, at)
+    if info.flags
+        return v != 0 and bits & v == v
+
+    return bits == v
+}
+
+enum_put :: (info: ^Type_Info_Enum, at: ^void, i: i64) {
+    v := info.values[i]
+    if info.words != 0 {
+        *word := ^u64'at
+        word ++= v / 64
+        word^ |= u64'1 << u64'(v % 64)
+
+        return
+    }
+
+    bits := if info.flags then enum_number(info, at) | v else v
+    if info.size is {
+        case 1: (^u8'at)^ = u8''bits
+        case 2: (^u16'at)^ = u16''bits
+        case 4: (^u32'at)^ = u32''bits
+        case 8: (^i64'at)^ = bits
+        case:
+            (^i64'at)^ = bits
+            *high := ^i64'at
+            high ++= 1
+            high^ = if bits < 0 then -1 else 0
+    }
+}
+
+// - tests (rain -test:Runtime)
+
+big_divides_back :: (v: u64, m: u32) #test {
+    // Multiplied by m three times (past 64 bits), then divided by it three
+    // times, it's v again, with nothing left over.
+    d := m | 1
+    *b: Big
+    big_set(b, v)
+    for 1 <= 3 { big_mul_small(b, d) }
+    for 1 <= 3 { assert(big_div_small(b, d) == 0) }
+    *same: Big
+    big_set(same, v)
+    assert(big_compare(b, same) == 0)
+}
+
+big_shifts_back :: (v: u64, bits: u8) #test {
+    // Shifted left, then right (rounded) by as much, it's v again; and
+    // shifting left is multiplying by 2s.
+    n := i64'bits
+    *b: Big
+    big_set(b, v)
+    big_shift_left(b, n)
+    *doubled: Big
+    big_set(doubled, v)
+    for 1 <= n { big_mul_small(doubled, 2) }
+    assert(big_compare(b, doubled) == 0)
+    big_shift_right_rounded(b, n)
+    *same: Big
+    big_set(same, v)
+    assert(big_compare(b, same) == 0)
+}
+
+big_adds_back :: (a: u64, b: u64) #test {
+    // (a + b) - b is a, and a + b is at least a (equal only when b is 0).
+    *x: Big
+    big_set(x, a)
+    *y: Big
+    big_set(y, b)
+    *sum := x
+    big_add(sum, y)
+    c := big_compare(sum, x)
+    assert(c > 0 or (c == 0 and b == 0))
+    assert(big_compare_sum(x, y, sum) == 0)
+    big_sub(sum, y)
+    assert(big_compare(sum, x) == 0)
+}
+
+big_rounds_to_even :: () #test {
+    // 5 / 2 is 2.5, to 2; 7 / 2 is 3.5, to 4; 11 / 4 is 2.75, to 3.
+    *b: Big
+    big_set(b, 5)
+    big_shift_right_rounded(b, 1)
+    *two: Big
+    big_set(two, 2)
+    assert(big_compare(b, two) == 0)
+    big_set(b, 7)
+    big_shift_right_rounded(b, 1)
+    *four: Big
+    big_set(four, 4)
+    assert(big_compare(b, four) == 0)
+    big_set(b, 11)
+    big_shift_right_rounded(b, 2)
+    *three: Big
+    big_set(three, 3)
+    assert(big_compare(b, three) == 0)
+}
+
+digits_read_back :: (n: u64, base: u8) #test {
+    // n's digits in any base, read back, are n.
+    b := 2 + u64'base % 35
+    *digits: [64] u8
+    text := digits_of(n, b, digits)
+    assert(text.count > 0 and (text.count == 1 or text[0] != "0"))
+    *value: u64 = 0
+    for digit: text {
+        *d: u64 = 0
+        while DIGITS[d] != digit { d += 1 }
+        assert(d < b)
+        value = value * b + d
+    }
+
+    assert(value == n)
+}
+
+digits_examples :: () #test {
+    *digits: [64] u8
+    assert(digits_of(0, 10, digits) == "0" and digits_of(255, 16, digits) == "ff" and digits_of(5, 2, digits) == "101")
+    assert(digits_of(0xFFFF_FFFF_FFFF_FFFF, 10, digits) == "18446744073709551615")
+    assert(digits_of(35, 36, digits) == "z")
+}
+
+formats_numbers :: () #test {
+    n := -42
+    assert("«n»|«n, ⟨width: 6⟩»|«n, ⟨width: -6⟩»|«n, ⟨width: 6, pad: "0"⟩»" == "-42|   -42|-42   |-00042")
+    assert("«42, ⟨sign: true⟩»|«42, ⟨width: 5, pad: "0", sign: true⟩»|«255, ⟨base: 16, width: 4, pad: "0"⟩»" == "+42|+0042|00ff")
+    assert("«-0x7FFF_FFFF_FFFF_FFFF - 1»" == "-9223372036854775808")
+}
+
+formats_floats :: () #test {
+    assert("«f64'0.1» «f64'2.0» «f64'1.5e22» «f64'1e21» «f64'1e20» «f64'0.00001» «f64'1.25e-7» «f64'5e-324»" == "0.1 2.0 1.5e22 1e21 100000000000000000000.0 0.00001 1.25e-7 5e-324")
+    assert("«f64'-0.0» «f64'1.7976931348623157e308» «f32'0.1» «f32'16777216.0»" == "-0.0 1.7976931348623157e308 0.1 16777216.0")
+    assert("«f64'3.14159, ⟨precision: 2⟩» «f64'0.05, ⟨precision: 1⟩» «f64'2.5, ⟨precision: 0⟩» «f64'0.004, ⟨precision: 2⟩»" == "3.14 0.1 2 0.00")
+    assert("«f64'-2.5, ⟨width: 8, pad: "0"⟩»|«f64'1.5, ⟨width: -5⟩»" == "-00002.5|1.5  ")
+}
+
+fault_names :: () #test {
+    // The names write_fault writes are the enums' own.
+    for name, k: FAULT_KIND_NAMES { assert("«k»" == name) }
+    for name, k: FAULT_OP_NAMES { assert("«k»" == name) }
+    for name, k: BASIC_TYPE_NAMES { assert("«k»" == name) }
+}
+
+////////////////////////////////
+// The program's arguments
+
+// main's args: the command line, split the way Windows programs split it
+// (the rules of Microsoft's C runtime), as UTF-8. They're allocated once,
+// and live as long as the program.
+//
+// The first argument, the program, runs to the closing quote if it starts
+// with one, and otherwise to the first space or tab. The others are separated
+// by spaces and tabs, except inside quotes. A quote starts or ends quoting;
+// inside quotes, "" is a literal quote. Backslashes are literal, except
+// before a quote: 2n of them and a quote are n backslashes and the quote's
+// usual meaning; 2n + 1 of them and a quote are n backslashes and a literal
+// quote.
+make_args :: (-> args: [] string) {
+    if !program_args_split {
+        program_args = split_command_line()
+        program_args_split = true
+    }
+
+    args = program_args
+}
+
+// The arguments, split the first time make_args is called, in an arena of
+// their own (so no reset of the program's reaches them).
+program_args: [] string
+program_args_split: bool
+arguments: Arena
+
+////////////////////////////////
+// Threads: what thread(...) and join are made of (the compiler's)
+//
+// thread(entry(args), name: value) puts the arguments and the
+// #thread_local values in a block of memory of the thread's own (neither
+// arena can hold it: the creator's may be reset, and the new one's is
+// gone when it ends), starts a thread in a procedure the compiler makes,
+// which sets those values, calls entry with its results going into the
+// block, and ends. join waits for it, and gives what's in the block.
+
+Thread_Entry :: #signature (block: ^void -> u32) #c
+
+// Each thread's own outermost arena, current while it runs (as the global
+// arena is the main thread's), and released as it ends.
+thread_arena: Arena = ⟨message_if_rewind_prohibited: THREAD_ARENA_REWIND⟩ #thread_local
+
+// A thread's block: its handle first (16 bytes are kept for it), then the
+// compiler's layout.
+thread_block :: (size: u64 -> ^void) {
+    p := VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if p == null then fatal(.OUT_OF_MEMORY, null)
+
+    return p
+}
+
+thread_launch :: (entry: Thread_Entry, block: ^void) {
+    handle := CreateThread(null, 0, entry, block, 0, null)
+    if handle == null then fatal(.OUT_OF_MEMORY, null)
+    (^^void'block)^ = handle
+    if PROFILE then profile_thread_started() // (sampled from the next tick, not the next listing)
+}
+
+// The new thread's first act: its stack's guarantee, as start_runtime's,
+// and its thread arena current.
+thread_begin :: () {
+    *guarantee: u32 = STACK_GUARANTEE
+    SetThreadStackGuarantee(^guarantee)
+    current_arena = ^thread_arena
+    on_thread = true
+}
+
+on_thread: bool #thread_local // this isn't the main thread
+
+outer_arena :: (-> ^Arena) {
+    if on_thread
+        return ^thread_arena
+
+    return ^global
+}
+
+// Its last: its arenas released.
+thread_end :: () {
+    drop_published()
+    if published_reader != null then store(^published_reader.taken, 0)
+    current_arena = null
+    release(thread_arena)
+    release(scratch)
+}
+
+// join: the thread has ended; its handle is closed. (Its block is freed
+// once what's in it is copied out: thread_free.)
+thread_wait :: (block: ^void) {
+    if block == null then fatal(.ASSERT, null, message: "a thread is joined that isn't running: it was joined already, or never started (a Thread's ⟨⟩)")
+    handle := (^^void'block)^
+    WaitForSingleObject(handle, 0xFFFF_FFFF)
+    CloseHandle(handle)
+}
+
+thread_free :: (block: ^void) {
+    VirtualFree(block, 0, MEM_RELEASE)
+}
+
+thread_group :: #with (workers: *Thread_Group) {
+    workers = ⟨⟩
+    defer group_join(workers)
+}
+
+// Every thread the group started, joined (and its block freed).
+group_join :: (workers: *Thread_Group) {
+    for i: 0 < workers.count {
+        thread_wait(workers.blocks[i])
+        thread_free(workers.blocks[i])
+    }
+
+    workers.count = 0
+    workers.given_count = 0
+}
+
+// group.start's, before its thread starts: a view it's given, from..to
+// (bytes), recorded; one that overlaps another's, either writing, is a
+// fault.
+group_give :: (workers: *Thread_Group, data: ^void, bytes: u64, writes: bool) {
+    if bytes == 0 then return
+
+    from := u64'data
+    to := from + bytes
+    for i: 0 < workers.given_count {
+        other := workers.given[i]
+        if from < other.to and other.from < to and (writes or other.writes) {
+            fatal(.ASSERT, null, message: "a thread of a group is given memory another of the group's has (their bytes overlap, and one of them writes them): give each a slice of its own")
+        }
+    }
+
+    if workers.given_count == MAX_GIVEN then fatal(.ASSERT, null, message: "a thread group's threads are given more than 1024 views (MAX_GIVEN): give fewer, or start fewer threads")
+    workers.given[workers.given_count] = ⟨from, to, writes⟩
+    workers.given_count += 1
+}
+
+// group.start's, once its thread's started: the thread kept, to join.
+group_keep :: (workers: *Thread_Group, block: ^void) {
+    if workers.count == MAX_GROUP_THREADS then fatal(.ASSERT, null, message: "a thread group starts more than 256 threads (MAX_GROUP_THREADS): start fewer, each doing more")
+    workers.blocks[workers.count] = block
+    workers.count += 1
+}
+
+////////////////////////////////
+// The operating system's calls: Windows' (windows.rain), which the Runtime
+// is written with; on Linux, the same calls made of Linux's system calls
+// (linux.rain), so the rest of the Runtime is the same on both; Android's
+// too, the same kernel's (on arm64, whose numbers linux.rain has); on
+// macOS, libSystem's (macos.rain), as its system calls aren't; on the web,
+// the page's (web.rain), its loader's JavaScript. Each also splits the
+// program's command line its own way (split_command_line).
+
+#include "benchmark.rain"
+#include "dumps.rain"
+#include "sites.rain"
+#include "timing.rain"
+#include "usage.rain"
+#include "watch.rain"
+
+#if #program.os == .WINDOWS {
+    #include "windows.rain"
+}
+#elseif LINUX_KERNEL {
+    #include "linux.rain"
+}
+#elseif #program.os == .MACOS {
+    #include "macos.rain"
+}
+#elseif #program.os == .WEB {
+    #include "web.rain"
+}
+
+CP_UTF8 : u32 : 65001
+MEM_COMMIT : u32 : 0x0000_1000
+MEM_RESERVE : u32 : 0x0000_2000
+PAGE_READWRITE : u32 : 0x04
+MEM_RELEASE : u32 : 0x0000_8000
+MEM_DECOMMIT : u32 : 0x0000_4000
+MEM_RESET : u32 : 0x0008_0000 // the pages' contents aren't wanted (Linux: madvise's MADV_DONTNEED)
+MEM_UNZEROED : u32 : 0x0400_0000 // the web's alone: a reservation that needn't be zeros
+MEM_WRITABLE : u32 : 0x0800_0000 // Linux's alone: a reservation readable and writable from the start (Windows has no such flag; running while compiling leaves it out)
+STD_ERROR_HANDLE : u32 : 0xFFFF_FFF4 // (DWORD)-12

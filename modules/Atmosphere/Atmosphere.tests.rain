@@ -1,0 +1,528 @@
+// Tests and benchmarks for Atmosphere (rain -test:Atmosphere,
+// rain -test:Atmosphere -set:Render_Graph.BACKEND=.VULKAN,
+// rain -bench:Atmosphere -release).
+
+#import Atomics
+
+////////////////////////////////
+// Helpers
+
+// Whether `a` is within `fraction` of `b` in each lane, or within `floor`.
+close_to :: (a: V3, b: V3, fraction: f32, floor: f32 = 1e-6 -> bool) #pure {
+    gap := Math.abs(a - b)
+    allowed := Math.max(Math.abs(b) * fraction, floor)
+
+    return gap.x <= allowed.x and gap.y <= allowed.y and gap.z <= allowed.z
+}
+
+// A transmittance LUT made on the CPU, as the transmittance pass makes it.
+transmittance_texture :: (atm: Atmosphere_Desc, width: i32, height: i32 -> Shader.Texture_2D(f32)) {
+    *texels: [width * height] V4 in #arena
+    for y: 0 < height {
+        for x: 0 < width {
+            r, cos_theta := rmu_from_transmittance_uv(atm, texel_uv(i32'x, i32'y, ⟨width, height⟩))
+            texels[y * width + x] = ⟨integrate_transmittance(atm, r, cos_theta), 1⟩
+        }
+    }
+
+    return ⟨image: ⟨format: .RGBA32F, width: width, height: height, bytes: [] u8''texels⟩⟩
+}
+
+// A multi-scattering LUT made on the CPU from the reference, at the texels'
+// places the multi-scattering pass uses.
+multi_scatter_texture :: (atm: Atmosphere_Desc, size: i32 -> Shader.Texture_2D(f32)) {
+    *texels: [size * size] V4 in #arena
+    for y: 0 < size {
+        for x: 0 < size {
+            uv := texel_uv(i32'x, i32'y, ⟨size, size⟩)
+            r := Math.mix(atm.bottom_radius_km, atm.top_radius_km, uv.y)
+            texels[y * size + x] = ⟨evaluate_multi_scattering(atm, r, uv.x * 2 - 1), 1⟩
+        }
+    }
+
+    return ⟨image: ⟨format: .RGBA32F, width: size, height: size, bytes: [] u8''texels⟩⟩
+}
+
+////////////////////////////////
+// Phase functions and mappings
+
+phase_functions_integrate_to_one :: () #test {
+    // 2*pi * integral_{-1}^{1} p(mu) dmu == 1.0 over the unit sphere
+    N :: 512
+    dmu := f32'2.0 / f32'N
+    *r_sum: f32 = 0
+    *m_sum: f32 = 0
+    *h_sum: f32 = 0
+    *d_sum: f32 = 0
+    for i: 0 < N {
+        mu := -1.0 + (f32'i + 0.5) * dmu
+        r_sum += rayleigh_phase(mu) * dmu
+        m_sum += mie_phase(mu, 0.76) * dmu
+        h_sum += henyey_greenstein(mu, 0.6) * dmu
+        d_sum += dual_lobe_phase(mu, 0.78, -0.28, 0.72) * dmu
+    }
+
+    assert(Math.abs(r_sum * f32'Math.TAU - 1.0) < 0.005)
+    assert(Math.abs(m_sum * f32'Math.TAU - 1.0) < 0.02)
+    assert(Math.abs(h_sum * f32'Math.TAU - 1.0) < 0.02)
+    assert(Math.abs(d_sum * f32'Math.TAU - 1.0) < 0.02)
+
+    // Henyey-Greenstein's own peak, (1 + g) / (4π (1 - g)²), which
+    // Cornette-Shanks' isn't.
+    g := f32'0.6
+    peak := (1 + g) / (4 * f32'Math.PI * (1 - g) * (1 - g))
+    assert(Math.abs(henyey_greenstein(1, g) - peak) < peak * 0.001)
+    assert(Math.abs(mie_phase(1, g) - peak) > peak * 0.01)
+}
+
+lut_uv_parameterizations_round_trip :: () #test {
+    atm := EARTH
+    r_in := atm.bottom_radius_km + 12.5
+    mu_in := f32'0.35
+    uv := transmittance_uv_from_rmu(atm, r_in, mu_in)
+    r_out, mu_out := rmu_from_transmittance_uv(atm, uv)
+    assert(Math.abs(r_out - r_in) < 0.01)
+    assert(Math.abs(mu_out - mu_in) < 0.002)
+
+    dir_in := Math.normalize(V3⟨0.6, 0.15, -0.78⟩)
+    sky_uv := sky_view_uv_from_dir(dir_in)
+    dir_out := dir_from_sky_view_uv(sky_uv)
+    assert(Math.length(dir_out - dir_in) < 0.001)
+
+    // About another zenith too: its top row is that zenith.
+    up := Math.normalize(V3⟨0.3, -0.2, 0.9⟩)
+    assert(Math.length(dir_from_sky_view_uv(sky_view_uv_from_dir(dir_in, up), up) - dir_in) < 0.001)
+    assert(Math.length(dir_from_sky_view_uv(⟨0.3, 0⟩, up) - up) < 0.001)
+    assert(Math.length(dir_from_sky_view_uv(⟨0.3, 1⟩, up) + up) < 0.001)
+
+    // Non-linear latitude warp allocates more UV range near the horizon (lat
+    // 0..10 deg) than near zenith (lat 80..90 deg), which is row 0.
+    uv_0 := sky_view_uv_from_dir(V3⟨1, 0, 0⟩).y
+    uv_10 := sky_view_uv_from_dir(V3⟨f32'Math.cos(0.1745), f32'Math.sin(0.1745), 0⟩).y
+    uv_80 := sky_view_uv_from_dir(V3⟨f32'Math.cos(1.3963), f32'Math.sin(1.3963), 0⟩).y
+    uv_90 := sky_view_uv_from_dir(V3⟨0, 1, 0⟩).y
+    assert(uv_90 == 0 and Math.abs(uv_0 - 0.5) < 0.0001, "«uv_90» «uv_0»")
+    assert((uv_0 - uv_10) > (uv_80 - uv_90) * 3.0)
+}
+
+// From high up the horizon is below the horizontal: the mapping puts the
+// true horizon in the LUT's middle row, the limb above it in the rows that
+// crowd there, and the ground below it.
+sky_view_rows_follow_the_true_horizon :: () #test {
+    atm := EARTH
+    camera := V3⟨0, atm.bottom_radius_km + 400, 0⟩
+    dip := Math.acos(atm.bottom_radius_km / camera.y)
+    horizon := V3⟨Math.cos(dip), -Math.sin(dip), 0⟩
+    assert(Math.abs(sky_view_uv_from_dir(atm, horizon, camera).y - 0.5) < 0.0005, "«sky_view_uv_from_dir(atm, horizon, camera)»")
+
+    // The limb, the air between the horizon and 2 degrees above it, has
+    // more of the rows than the geometric mapping gave it.
+    limb_top := V3⟨Math.cos(dip - 0.035), -Math.sin(dip - 0.035), 0⟩
+    rows := sky_view_uv_from_dir(atm, horizon, camera).y - sky_view_uv_from_dir(atm, limb_top, camera).y
+    geometric := sky_view_uv_from_dir(horizon).y - sky_view_uv_from_dir(limb_top).y
+    assert(rows > geometric * 2, "«rows» «geometric»")
+
+    for dir: [] V3⟦⟨0.3, 0.9, 0.1⟩, horizon, ⟨0.6, -0.2, -0.5⟩, ⟨0.1, -0.95, 0.2⟩⟧ {
+        d := Math.normalize(dir)
+        assert(Math.length(dir_from_sky_view_uv(atm, sky_view_uv_from_dir(atm, d, camera), camera) - d) < 0.001, "«d»")
+    }
+
+    // On the ground it's the geometric mapping.
+    ground := V3⟨0, atm.bottom_radius_km, 0⟩
+    assert(Math.length(sky_view_uv_from_dir(atm, horizon, ground) - sky_view_uv_from_dir(horizon)) < 0.00001)
+}
+
+ray_sphere_misses_are_absent :: () #test {
+    if _, _ := ray_sphere_intersect(⟨0, 10, 0⟩, ⟨1, 0, 0⟩, 5) is not absent then assert(false)
+
+    if t_near, t_far := ray_sphere_intersect(⟨0, 0, 10⟩, ⟨0, 0, -1⟩, 5) {
+        assert(t_near == 5 and t_far == 15)
+    }
+    else if absent {
+        assert(false)
+    }
+
+    near, far := ray_sphere_span(⟨0, 10, 0⟩, ⟨1, 0, 0⟩, 5)
+    assert(near > far)
+}
+
+////////////////////////////////
+// Light worked out directly
+
+// At exactly zero altitude the near intersection is zero, not a miss.
+// An inward ray hits the surface immediately. A tangent escapes.
+ground_level_occlusion :: () #test {
+    atm := EARTH
+    p := V3⟨0, atm.bottom_radius_km, 0⟩
+    down := V3⟨0, -1, 0⟩
+    radiance, _ := evaluate_sky(atm, p, down, down)
+    assert(Math.length(radiance) == 0)
+    assert(Math.length(integrate_transmittance(atm, p.y, -0.001)) == 0)
+    assert(integrate_transmittance(atm, p.y, 0).x > 0)
+    assert(integrate_transmittance(atm, p.y, 1).x > 0.5)
+    assert(meets_ground(atm, p.y, -0.001) and !meets_ground(atm, p.y, 0))
+}
+
+// Below the ground every march takes the same ray to meet it: the direct
+// transmittance and the LUT's agree, and a view down from there has no air.
+one_test_of_the_ground :: () #test {
+    with scratch.rewind()
+
+    atm := EARTH
+    transmittance := `scratch transmittance_texture(atm, 64, 16)
+    below := atm.bottom_radius_km - 0.5
+    for cos_theta: [] f32⟦-0.9, -0.3, -0.01, 0.2, 0.9⟧ {
+        direct := integrate_transmittance(atm, below, cos_theta)
+        read := transmittance_from_lut(atm, transmittance, ⟨⟩, below, cos_theta)
+        assert((direct == ⟨0, 0, 0⟩) == (read == ⟨0, 0, 0⟩), "«cos_theta»: «direct», «read»")
+        assert((direct == ⟨0, 0, 0⟩) == meets_ground(atm, below, cos_theta))
+    }
+
+    origin := V3⟨0, below, 0⟩
+    _, length, hit := view_segment(atm, origin, Math.normalize(V3⟨0.5, -0.5, 0⟩))
+    assert(hit and length == 0, "«hit» «length»")
+    t_end, hit_ground := march_end(atm, origin, Math.normalize(V3⟨0.5, -0.5, 0⟩))
+    assert(hit_ground and t_end == 0)
+}
+
+physical_transmittance_and_rayleigh_spectrum :: () #test {
+    atm := EARTH
+    r_ground := atm.bottom_radius_km + 0.01
+    zenith := integrate_transmittance(atm, r_ground, 1.0)
+    horizon := integrate_transmittance(atm, r_ground, 0.02)
+    downward := integrate_transmittance(atm, r_ground, -0.5)
+    top := integrate_transmittance(atm, atm.top_radius_km - 0.01, 1.0)
+
+    // Blue scatters more strongly than red; zenith is clearer than horizon
+    assert(zenith.x > zenith.z)
+    assert(zenith.x > horizon.x and zenith.z > horizon.z)
+    assert(horizon.x > horizon.z * 2.0)
+
+    // Downward into Earth is occluded; top-of-atmosphere looking up is ~1
+    assert(downward.x == 0 and downward.y == 0 and downward.z == 0)
+    assert(top.x > 0.99 and top.z > 0.99)
+}
+
+noon_blue_sunset_warm_and_orbital_limb :: () #test {
+    atm := EARTH
+    ground_cam := V3⟨0, atm.bottom_radius_km + 0.1, 0⟩
+
+    // Noon: zenith sky is predominantly blue (B > R)
+    noon_sun := Math.normalize(V3⟨0.2, 0.98, 0⟩)
+    noon_zenith, _ := evaluate_sky(atm, ground_cam, ⟨0, 1, 0⟩, noon_sun, include_sun_disk: false)
+    assert(noon_zenith.z > noon_zenith.x * 1.5)
+
+    // Sunset: low sun horizon shifts warm (red/orange > blue)
+    sunset_sun := Math.normalize(V3⟨0.998, 0.04, 0⟩)
+    sunset_horizon, _ := evaluate_sky(atm, ground_cam, Math.normalize(V3⟨0.99, 0.05, 0⟩), sunset_sun, include_sun_disk: false)
+    assert(sunset_horizon.x > sunset_horizon.z)
+
+    // Orbital view (400 km altitude): deep space is black, limb tangent glows
+    orbit_cam := V3⟨0, atm.bottom_radius_km + 400.0, 0⟩
+    space_rad, space_t := evaluate_sky(atm, orbit_cam, ⟨0, 1, 0⟩, noon_sun, include_sun_disk: false)
+    assert(space_rad.x == 0 and space_t.x == 1.0)
+
+    // Tangent ray grazing ~10 km above the surface
+    sin_a := (atm.bottom_radius_km + 10.0) / (atm.bottom_radius_km + 400.0)
+    cos_a := Math.sqrt(1.0 - sin_a * sin_a)
+    limb_dir := V3⟨sin_a, -cos_a, 0⟩
+    limb_rad, _ := evaluate_sky(atm, orbit_cam, limb_dir, noon_sun, include_sun_disk: false)
+    assert(limb_rad.z > 0.01)
+}
+
+// Below the horizon there's the planet's ground, as bright as a surface of
+// its albedo in that sun is, not the dark of the little air before it.
+the_ground_is_lit_below_the_horizon :: () #test {
+    atm := EARTH
+    camera := V3⟨0, atm.bottom_radius_km + 0.002, 0⟩
+    sun := Math.normalize(V3⟨0.3, 0.9, 0⟩)
+    down := Math.normalize(V3⟨0.8, -0.5, 0⟩)
+    ground, _ := evaluate_sky(atm, camera, down, sun, include_sun_disk: false)
+    arriving := atm.sun_irradiance * integrate_transmittance(atm, atm.bottom_radius_km, sun.y) * sun.y
+    assert(close_to(ground, atm.ground_albedo * arriving / f32'Math.PI, 0.02), "«ground»")
+    night, _ := evaluate_sky(atm, camera, down, -sun, include_sun_disk: false)
+    assert(night.y < ground.y * 0.001, "«night»")
+}
+
+// The sun's disk is its irradiance spread over its solid angle: what a
+// camera sees of it, times that angle, is its irradiance through the air.
+the_sun_disk_is_its_irradiance_over_its_solid_angle :: () #test {
+    atm := EARTH
+    camera := V3⟨0, atm.bottom_radius_km + 0.1, 0⟩
+    sun := Math.normalize(V3⟨0.3, 0.9, 0⟩)
+    with_disk, through := evaluate_sky(atm, camera, sun, sun)
+    sky, _ := evaluate_sky(atm, camera, sun, sun, include_sun_disk: false)
+    solid_angle := f32'Math.TAU * (1 - Math.cos(f32'0.004675))
+    assert(close_to((with_disk - sky) * solid_angle, atm.sun_irradiance * through, 0.01), "«(with_disk - sky) * solid_angle» «atm.sun_irradiance * through»")
+}
+
+multi_scattering_factor_is_positive_and_monotonic :: () #test {
+    atm := EARTH
+    r := atm.bottom_radius_km + 2.0
+    ms_noon := evaluate_multi_scattering(atm, r, 0.9)
+    ms_dusk := evaluate_multi_scattering(atm, r, 0.05)
+    assert(ms_noon.z > 0 and ms_noon.x > 0)
+    assert(ms_noon.z > ms_dusk.z)
+}
+
+// Multiple scattering adds light, more so toward the horizon, and less than
+// the single scattering at noon's zenith (Hillaire 2020's figure 7).
+multi_scattering_brightens_the_sky :: () #test {
+    atm := EARTH
+    camera := V3⟨0, atm.bottom_radius_km + 0.2, 0⟩
+    sun := Math.normalize(V3⟨0.3, 0.9, 0⟩)
+    single, _ := evaluate_sky(atm, camera, ⟨0, 1, 0⟩, sun, include_sun_disk: false, steps: 16)
+    both, _ := evaluate_sky(atm, camera, ⟨0, 1, 0⟩, sun, include_sun_disk: false, steps: 16, multi_scattering: true)
+    added := both - single
+    assert(added.x > 0 and added.y > 0 and added.z > 0, "«added»")
+    assert(added.z < single.z, "«added» «single»")
+}
+
+////////////////////////////////
+// Light read from the LUTs
+
+the_luts_match_the_reference :: () #test {
+    with scratch.rewind()
+
+    atm := EARTH
+    transmittance := `scratch transmittance_texture(atm, TRANSMITTANCE_WIDTH, TRANSMITTANCE_HEIGHT)
+
+    // Above the horizon the LUT's linear filter keeps within 2% of the
+    // integral; below it, the ground's shadow, which the LUT doesn't hold.
+    for altitude: [] f32⟦0.1, 3, 20, 70⟧ {
+        r := atm.bottom_radius_km + altitude
+        for cos_theta: [] f32⟦0.15, 0.4, 0.7, 1⟧ {
+            read := transmittance_from_lut(atm, transmittance, ⟨⟩, r, cos_theta)
+            direct := integrate_transmittance(atm, r, cos_theta)
+            assert(close_to(read, direct, 0.02, floor: 0.002), "at «altitude» km, «cos_theta»: «read», «direct»")
+        }
+    }
+
+    assert(transmittance_from_lut(atm, transmittance, ⟨⟩, atm.bottom_radius_km + 1, -0.3) == ⟨0, 0, 0⟩)
+
+    // A march through both LUTs against the reference's single and multiple
+    // scattering.
+    multi := `scratch multi_scatter_texture(atm, 16)
+    camera := V3⟨0, atm.bottom_radius_km + 0.2, 0⟩
+    sun := Math.normalize(V3⟨0.4, 0.8, -0.2⟩)
+    for dir: [] V3⟦⟨0, 1, 0⟩, ⟨0.6, 0.8, 0⟩, ⟨-0.98, 0.2, 0⟩⟧ {
+        d := Math.normalize(dir)
+        start, length, _ := view_segment(atm, camera, d)
+        from_luts, through_luts := integrate_scattering_luts(atm, transmittance, ⟨⟩, multi, ⟨⟩, start, d, sun, length, 16)
+        reference, through := integrate_scattering(atm, start, d, sun, length, steps: 16, multi_scattering: true)
+        assert(close_to(from_luts, reference, 0.05), "«d»: «from_luts», «reference»")
+        assert(close_to(through_luts, through, 0.0001))
+    }
+
+    // The multi-scattering LUT's own march, by the transmittance LUT.
+    for sun_cos: [] f32⟦-0.1, 0.3, 0.9⟧ {
+        r := atm.bottom_radius_km + 5
+        by_lut := multi_scattering_lut(atm, transmittance, ⟨⟩, r, sun_cos)
+        direct := evaluate_multi_scattering(atm, r, sun_cos)
+        assert(close_to(by_lut, direct, 0.03, floor: 1e-5), "«sun_cos»: «by_lut», «direct»")
+    }
+}
+
+// The sky-view LUT is about the camera's own zenith, wherever on the planet
+// it is: a camera on the equator under an overhead sun sees what one at the
+// pole does.
+the_sky_view_follows_the_camera_s_zenith :: () #test {
+    with scratch.rewind()
+
+    atm := EARTH
+    transmittance := `scratch transmittance_texture(atm, 64, 16)
+    multi := `scratch multi_scatter_texture(atm, 8)
+    pole := make_lut_uniforms(atm, ⟨0, 1, 0⟩, altitude_km: 0.5)
+    *equator := pole
+    equator.camera_pos_km = ⟨atm.bottom_radius_km + 0.5, 0, 0⟩
+    equator.sun_dir = ⟨1, 0, 0⟩
+    for uv: [] V2⟦⟨0.5, 0.95⟩, ⟨0.2, 0.6⟩, ⟨0.8, 0.52⟩⟧ {
+        at_pole := sky_view_texel(pole, transmittance, ⟨⟩, multi, ⟨⟩, uv)
+        at_equator := sky_view_texel(equator, transmittance, ⟨⟩, multi, ⟨⟩, uv)
+        assert(close_to(at_equator.rgb, at_pole.rgb, 0.01), "«uv»: «at_equator» «at_pole»")
+    }
+}
+
+// The aerial perspective LUT's row 0 is the top of the view, as an image's.
+froxel_rows_count_from_the_top :: () #test {
+    u := make_lut_uniforms(EARTH, ⟨0, 1, 0⟩, forward: ⟨0, 0, -1⟩)
+    size := Math.Vector2(i32)⟨32, 32⟩
+    top_left := froxel_direction(u, ⟨0, 0⟩, size)
+    bottom_right := froxel_direction(u, ⟨31, 31⟩, size)
+    assert(top_left.y > 0 and top_left.x < 0 and top_left.z < 0, "«top_left»")
+    assert(bottom_right.y < 0 and bottom_right.x > 0, "«bottom_right»")
+}
+
+////////////////////////////////
+// Clouds
+
+volumetric_clouds_and_shadows :: () #test {
+    atm := EARTH
+    clouds := Cloud_Desc⟨coverage: 0.75⟩
+
+    // Zero outside [bottom_km, top_km]
+    assert(sample_cloud_density(clouds, ⟨0, 0.5, 0⟩) == 0)
+    assert(sample_cloud_density(clouds, ⟨0, 6.0, 0⟩) == 0)
+
+    // Sample several points inside the cloud layer and verify positive density
+    *max_d: f32 = 0
+    for i: 0 < 12 {
+        max_d = Math.max(max_d, sample_cloud_density(clouds, ⟨f32'i * 1.3, 2.7, f32'i * 0.7⟩))
+    }
+
+    assert(max_d > 0)
+
+    sun := Math.normalize(V3⟨0.4, 0.85, 0.3⟩)
+    rad, trans := raymarch_clouds(atm, clouds, ⟨0, 0.1, 0⟩, Math.normalize(V3⟨0.2, 0.6, -0.7⟩), sun, max_dist_km: 20.0, steps: 24, light_steps: 4)
+    assert(trans >= 0.0 and trans <= 1.0)
+    assert(rad.x >= 0 and rad.y >= 0 and rad.z >= 0)
+
+    shadow := cloud_shadow(clouds, ⟨0, 0, 0⟩, sun, steps: 8)
+    assert(shadow > 0.0 and shadow <= 1.0)
+}
+
+// A cloud is lit by the sun's irradiance through the air to it, no more,
+// and by the sky's light there, which is bluer than it's bright.
+clouds_are_lit_by_the_sun_and_the_sky :: () #test {
+    atm := EARTH
+    clouds := Cloud_Desc⟨⟩
+    sun := Math.normalize(V3⟨0.3, 0.8, 0.2⟩)
+    middle := atm.bottom_radius_km + (clouds.bottom_km + clouds.top_km) * 0.5
+    sun_light, sky_light := cloud_light(atm, clouds, sun)
+    assert(close_to(sun_light, atm.sun_irradiance * integrate_transmittance(atm, middle, sun.y, 12), 0.0001), "«sun_light»")
+    zenith, _ := evaluate_sky(atm, ⟨0, middle, 0⟩, ⟨0, 1, 0⟩, sun, include_sun_disk: false, steps: 8)
+    assert(close_to(sky_light, zenith, 0.0001) and sky_light.z > sky_light.x, "«sky_light»")
+
+    // A darker sun lights the cloud less, in proportion.
+    *dim := atm
+    dim.sun_irradiance = atm.sun_irradiance * 0.5
+    dim_sun, dim_sky := cloud_light(dim, clouds, sun)
+    assert(close_to(dim_sun, sun_light * 0.5, 0.0001) and close_to(dim_sky, sky_light * 0.5, 0.0001))
+}
+
+// The default layer covers part of the sky, in clouds of different
+// densities, and more of it with more coverage.
+clouds_cover_part_of_the_sky :: () #test {
+    *covered := 0
+    *thicker := 0
+    *least: f32 = 1e9
+    *most: f32 = 0
+    for z: 0 < 24 {
+        for x: 0 < 24 {
+            p := V3⟨f32'x * 2.1, 2.6, f32'z * 2.1⟩
+            density := sample_cloud_density(⟨⟩, p)
+            if density > 0 then covered += 1
+            if sample_cloud_density(⟨coverage: 0.8⟩, p) > 0 then thicker += 1
+
+            least = Math.min(least, density)
+            most = Math.max(most, density)
+        }
+    }
+
+    assert(covered > 24 * 24 / 10 and covered < 24 * 24 * 9 / 10, "«covered» of «24 * 24»")
+    assert(thicker > covered, "«thicker» «covered»")
+    assert(most > least * 2 + 1e-4, "«least» «most»")
+}
+
+////////////////////////////////
+// The LUT passes
+
+render_graph_generates_all_four_hillaire_luts :: () #test {
+    with scratch.rewind()
+
+    // Compact test dimensions, so CPU and GPU test runs finish quickly.
+    T_W :: 16
+    T_H :: 8
+    MS_S :: 8
+    SKY_W :: 16
+    SKY_H :: 8
+    AER_S :: 4
+
+    uniforms := make_lut_uniforms(EARTH, Math.normalize(V3⟨0.3, 0.9, -0.2⟩), altitude_km: 0.1)
+    with *device := Render_Graph.create_device() {
+        with pipes := create_lut_pipelines(device) {
+            with ext_t := Render_Graph.create_texture(device, ⟨name: "t", format: .RGBA32F, width: T_W, height: T_H⟩), ext_sky := Render_Graph.create_texture(device, ⟨name: "sky", format: .RGBA32F, width: SKY_W, height: SKY_H⟩), ext_aer := Render_Graph.create_texture(device, ⟨name: "aer", format: .RGBA32F, width: AER_S, height: AER_S, depth: AER_S, shape: .D3⟩) {
+                *g: Render_Graph.Graph
+                luts := `scratch add_lut_passes(g, pipes, uniforms, transmittance_width: T_W, transmittance_height: T_H, multi_scatter_size: MS_S, sky_width: SKY_W, sky_height: SKY_H, aerial_size: AER_S)
+                g.export_texture(luts.transmittance)
+                g.export_texture(luts.sky_view)
+                g.export_texture(luts.aerial)
+                if compiled := `scratch g.compile() is cycle {
+                    assert(false)
+                    return
+                }
+
+                // All 4 LUT passes stay live (the multi-scattering one feeds
+                // the sky view's and the aerial's).
+                assert(compiled.stats.live_passes == 4)
+                bindings := Render_Graph.Execution_Bindings⟨
+                    textures: ⟦
+                        ⟨luts.transmittance, ext_t⟩,
+                        ⟨luts.sky_view, ext_sky⟩,
+                        ⟨luts.aerial, ext_aer⟩,
+                    ⟧,
+                ⟩
+                if _ := Render_Graph.submit(device, compiled, bindings) is unbound or os_error {
+                    assert(false)
+                    return
+                }
+
+                *t_px: [T_W * T_H] V4 in scratch
+                if Render_Graph.read_texture(device, ext_t, [] *u8''t_px) is os_error then assert(false)
+
+                // Top-right texel (high altitude, looking up) has high
+                // transmittance
+                top_px := t_px[T_W * (T_H - 1) + (T_W - 1)]
+                bot_px := t_px[0]
+                assert(top_px.w == 1.0)
+                assert(bot_px.x > 0.0 and top_px.x > 0.0)
+
+                *sky_px: [SKY_W * SKY_H] V4 in scratch
+                if Render_Graph.read_texture(device, ext_sky, [] *u8''sky_px) is os_error then assert(false)
+
+                // The top row, the zenith's, is blue (B > R) and positive.
+                zen := sky_px[SKY_W / 2]
+                assert(zen.z > zen.x and zen.z > 0.01)
+
+                *aer_px: [AER_S * AER_S * AER_S] V4 in scratch
+                if Render_Graph.read_texture(device, ext_aer, [] *u8''aer_px) is os_error then assert(false)
+
+                // Far slice has more in-scattering and lower transmittance
+                // than near slice
+                near_v := aer_px[AER_S * (AER_S / 2) + AER_S / 2]
+                far_v := aer_px[(AER_S - 1) * AER_S * AER_S + AER_S * (AER_S / 2) + AER_S / 2]
+                assert(far_v.z > near_v.z)
+                assert(far_v.w < near_v.w)
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+        else if compile_error or os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+////////////////////////////////
+// Benchmarks
+
+bench_sink: u64 = 0
+
+bench_evaluate_sky_256_rays :: () #benchmark {
+    atm := EARTH
+    cam := V3⟨0, atm.bottom_radius_km + 0.1, 0⟩
+    sun := Math.normalize(V3⟨0.6, 0.5, 0.2⟩)
+    *sum: f32 = 0
+    for i: 0 < 256 {
+        u := (f32'i + 0.5) / 256.0
+        dir := dir_from_sky_view_uv(⟨u, 0.65⟩)
+        rad, _ := evaluate_sky(atm, cam, dir, sun, include_sun_disk: false, steps: 24)
+        sum += rad.z
+    }
+
+    Atomics.store(^bench_sink, u64''(f64'sum))
+}

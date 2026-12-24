@@ -1,0 +1,416 @@
+// Frame_Capture: what one frame of a program drew, kept for rain -capture to
+// say (TODO 156, 1781 to 1784). Draw tells it of each of its calls: which
+// canvas it drew into, what it was given, who called it, and, by the canvas
+// read back after it, how many pixels it changed, and where. rain -capture
+// builds the program with `DRAWS` set, runs it, reads the file written as the
+// frame's presented, and names the callers' lines; in any other build Draw's
+// calls of it aren't there.
+//
+// A program doesn't use this: rain -capture:game.rain -frame:60 does. What's
+// asked for comes in the environment: RAIN_CAPTURE, the file to write,
+// RAIN_CAPTURE_FRAME, which frame (from 1, each ended by a present),
+// RAIN_CAPTURE_PIXEL, a canvas's pixel to follow ("410,220"), and
+// RAIN_CAPTURE_DRAW and RAIN_CAPTURE_PICTURE, a canvas saved as a PNG after the
+// draw of that number (none: as the frame's presented).
+//
+// It's all the thread's own that draws: what another thread does isn't in it.
+
+
+Frame_Capture :: module(
+    DRAWS := false, // each of Draw's calls kept, with what it changed (rain -capture sets it)
+    API := false, // the frame drawn as it ever is, the graphics API's calls kept too (rain -capture -api)
+) {
+    #import Math
+    #import Wide
+
+    // Whether the frame being drawn is the one to capture.
+    recording :: (-> bool)
+
+    // What's known of a canvas, by where it is: its number, from 1 in the
+    // order they're first drawn into, and whether its pixels have been kept
+    // (`keep_pixels`), to tell what a call changes.
+    canvas_number :: (canvas: ^void, size: Wide.i32x2, label: string -> number: i64, kept: bool)
+    keep_pixels :: (number: i64, pixels: [] u32)
+
+    // ...and only its number: 0 if it hasn't been drawn into in the frame.
+    known_number :: (canvas: ^void -> i64)
+
+    // What a call changed of its canvas: how many pixels, and the rectangle
+    // they're in.
+    Change :: struct {
+        count: i64
+        at: Wide.i32x2
+        size: Wide.i32x2
+    }
+
+    // The pixels that differ (their colours, not their alphas).
+    changed :: (before: [] u32, after: [] u32, width: i32 -> change: Change) #pure
+
+    // A call that drew into a canvas, its pixels as they are after it: what
+    // it changed is kept, with who called it. And one that changes only how
+    // the calls after it draw (a clip).
+    add_draw :: (number: i64, name: string, said: string, pixels: [] u32)
+    add_call :: (number: i64, name: string, said: string)
+
+    // Where to save the canvas's picture after the call just added, if that's
+    // the one asked for.
+    picture_after_draw :: (-> path: string) [absent]
+    picture_at_present :: (-> path: string) [absent]
+
+    // A shader's draw, just added (rain -capture -shader): whether what it was
+    // given is wanted, as it changed the pixel followed; and that, kept in a
+    // file of its own: the shader's name, its rectangle, its canvas's size, its
+    // params' bytes, and its texture's pixels (0xAARRGGBB, premultiplied, rows
+    // from the top), if it samples one.
+    wants_shader :: (-> bool)
+    add_shader :: (name: string, at: Math.Vector2(f32), size: Math.Vector2(f32), canvas: Wide.i32x2, params: [] u8, texture: Wide.i32x2 = ⟨0, 0⟩, texels: [] u32 = ⟨⟩)
+
+    // A frame's end: the one captured is written.
+    frame_presented :: (number: i64)
+
+    ////////////////////////////////
+    // With `API`: the graphics API's calls
+
+    // A call of a graphics API's (GL's, Vulkan's and D3D11's wrappers each
+    // tell of theirs), with what it was given: a struct of its arguments. And
+    // one that takes nothing.
+    api_call :: (name: string, given: $A)
+    api_call_alone :: (name: string)
+
+    // The API presented a window: a frame's end, in a program that draws with
+    // no Draw (Draw says when its own frames end).
+    api_presented :: ()
+    draw_presents :: ()
+
+    // Draw_Batch's draws: the call of Draw's being made goes in this one of
+    // those waiting, begun for this reason; this one's being sent to the
+    // GPU (-1: none is); and this many have been.
+    batch_used :: (draw: i64, why: string)
+    batch_sending :: (draw: i64)
+    batch_sent :: (count: i64)
+}
+
+
+#import File
+#import String
+#import System
+
+// A canvas drawn into in the frame.
+Seen_Canvas :: struct {
+    canvas: ^void
+    size: Wide.i32x2
+    label: String.Array_String(80)
+    kept: bool
+    pixels: [..] u32 // as they were after the last call that drew into it
+}
+
+capture: struct {
+    started: bool // the environment's been read
+    memory: Arena // what's kept, each thread's its own
+    path: String.Array_String(600) // "": nothing's captured
+    wanted: i64 = 1
+    pixel: Wide.i32x2 = ⟨-1, -1⟩
+    draw: i64 // (0: none, so the picture's of the frame presented)
+    picture: String.Array_String(600)
+    shaders: String.Array_String(600) // where shaders' draws' files go, each with its draw's number after ("": none are kept)
+    changed_pixel: bool // the last call changed the pixel followed
+    frame: i64 = 1 // the one being drawn
+    count: i64 // the calls so far in the frame captured
+    canvases: [..] Seen_Canvas
+    out: [..] u8 // the file's text
+
+    // (with `API`)
+    api_calls: i64
+    by_draw: bool // Draw's presents are the frames' ends
+    batches: i64 // the batch's draws sent before those waiting
+    sending: i64 // the one being sent, from 1 (0: none)
+    used_first: i64 // those the call of Draw's being made has gone in (0: none)
+    used_last: i64
+    told: i64 // the last of them written
+} #thread_local
+
+// An environment variable's value, or "".
+set_to :: (name: string -> string) {
+    if value := System.environment(name) { return value }
+    else if absent or os_error { return "" }
+}
+
+number_in :: (text: string, otherwise: i64 -> i64) {
+    if n := String.to_i64(text.trim()) { return n }
+    else if invalid or too_big { return otherwise }
+}
+
+start :: () {
+    with scratch.rewind()
+
+    capture.started = true
+    capture.memory = arena()
+    capture.path.set(`scratch set_to("RAIN_CAPTURE"))
+    capture.wanted = number_in(`scratch set_to("RAIN_CAPTURE_FRAME"), 1)
+    capture.draw = number_in(`scratch set_to("RAIN_CAPTURE_DRAW"), 0)
+    capture.picture.set(`scratch set_to("RAIN_CAPTURE_PICTURE"))
+    capture.shaders.set(`scratch set_to("RAIN_CAPTURE_SHADERS"))
+    pixel := `scratch set_to("RAIN_CAPTURE_PIXEL")
+    if comma := pixel.first_index(",") is not absent {
+        capture.pixel = ⟨i32'number_in(pixel[:comma], -1), i32'number_in(pixel[comma + 1:], -1)⟩
+    }
+}
+
+recording :: (-> bool) {
+    if !capture.started then start()
+
+    return capture.path.as_string().count > 0 and capture.frame == capture.wanted
+}
+
+canvas_number :: (canvas: ^void, size: Wide.i32x2, label: string -> number: i64, kept: bool) {
+    for *c, i: capture.canvases {
+        if c.canvas != canvas then continue
+
+        // (one made again, another size: what it held is gone)
+        if c.size != size {
+            c.size = size
+            c.kept = false
+        }
+
+        return i + 1, c.kept
+    }
+
+    *seen: Seen_Canvas = ⟨canvas: canvas, size: size⟩
+    seen.label.set(label)
+    `capture.memory capture.canvases.add(seen)
+
+    return capture.canvases.count, false
+}
+
+known_number :: (canvas: ^void -> i64) {
+    for c, i: capture.canvases {
+        if c.canvas == canvas
+            return i + 1
+    }
+
+    return 0
+}
+
+keep_pixels :: (number: i64, pixels: [] u32) {
+    c := ^capture.canvases[number - 1]
+    `capture.memory {
+        c.pixels.clear()
+        c.pixels.append(pixels)
+    }
+
+    c.kept = true
+}
+
+changed :: (before: [] u32, after: [] u32, width: i32 -> change: Change) #pure {
+    change = ⟨⟩
+    w := i64'width
+    if w <= 0 or before.count != after.count
+        return
+
+    *low := Wide.i32x2⟨0x7FFF_FFFF, 0x7FFF_FFFF⟩
+    *high := Wide.i32x2⟨-1, -1⟩
+    for y: 0 < after.count / w {
+        for x: 0 < w {
+            if ((before[y * w + x] ~ after[y * w + x]) & 0xFF_FFFF) == 0
+                continue x
+
+            change.count += 1
+            at := Wide.i32x2⟨i32'x, i32'y⟩
+            low = Math.min(low, at)
+            high = Math.max(high, at)
+        }
+    }
+
+    if change.count > 0 {
+        change.at = low
+        change.size = high - low + ⟨1, 1⟩
+    }
+}
+
+write_text :: (text: string) { `capture.memory capture.out.append([] u8'text) }
+
+// A field of a line, with no tab or line break in it (they end one), and no
+// longer than is worth reading.
+write_field :: (text: string) {
+    for c, i: text {
+        if i == 300 then break
+
+        `capture.memory capture.out.add(if c < 32 then " " else c)
+    }
+
+    write_text("\t")
+}
+
+// The calls above this one, as their return addresses, to the line's end.
+write_callers :: () {
+    *callers: [10] u64
+    call_stack(callers)
+    for c: callers {
+        if c != 0 then write_text("«c» ")
+    }
+
+    write_text("\n")
+}
+
+pixel_of :: (size: Wide.i32x2, pixels: [] u32 -> colour: i64) {
+    p := capture.pixel
+    if p[0] < 0 or p[1] < 0 or p[0] >= size[0] or p[1] >= size[1]
+        return -1
+
+    return i64'(pixels[i64'p[1] * i64'size[0] + i64'p[0]] & 0xFF_FFFF)
+}
+
+add_draw :: (number: i64, name: string, said: string, pixels: [] u32) {
+    c := ^capture.canvases[number - 1]
+    change := changed(c.pixels, pixels, c.size[0])
+    was := pixel_of(c.size, c.pixels)
+    is_now := pixel_of(c.size, pixels)
+    capture.count += 1
+    capture.changed_pixel = was != is_now
+    write_text("draw\t«capture.count»\t«number»\t«change.count»\t«change.at[0]»\t«change.at[1]»\t«change.size[0]»\t«change.size[1]»\t«was»\t«is_now»\t")
+    write_field(name)
+    write_field(said)
+    write_callers()
+    if change.count > 0 then keep_pixels(number, pixels)
+}
+
+add_call :: (number: i64, name: string, said: string) {
+    capture.count += 1
+    write_text("call\t«capture.count»\t«number»\t0\t0\t0\t0\t0\t-1\t-1\t")
+    write_field(name)
+    write_field(said)
+    write_callers()
+    if capture.used_first > 0 then write_text("went\t«capture.used_first»\t«capture.used_last»\n")
+    capture.used_first = 0
+    capture.used_last = 0
+}
+
+wants_shader :: (-> bool) {
+    return capture.shaders.as_string().count > 0 and (capture.changed_pixel or capture.draw == capture.count)
+}
+
+add_shader :: (name: string, at: Math.Vector2(f32), size: Math.Vector2(f32), canvas: Wide.i32x2, params: [] u8, texture: Wide.i32x2 = ⟨0, 0⟩, texels: [] u32 = ⟨⟩) {
+    with scratch.rewind()
+
+    *out: String.Builder
+    out.add("rain shader 1\n", "name\t«name»\n", "at\t«at.x»\t«at.y»\t«size.x»\t«size.y»\n", "canvas\t«canvas[0]»\t«canvas[1]»\n", "params\t")
+    for b: params { out.add("«b, ⟨base: 16, width: 2, pad: "0"⟩»") }
+    out.add("\n")
+    path := `scratch "«capture.shaders».«capture.count»"
+    if texels.count > 0 {
+        out.add("texture\t«texture[0]»\t«texture[1]»\n")
+        if File.write_file(`scratch "«path».texture", string'[] u8''texels) is { case absent, os_error: _ }
+    }
+
+    if File.write_file(path, `scratch out.build_and_reset()) is { case absent, os_error: _ }
+}
+
+picture_after_draw :: (-> path: string) [absent] {
+    if capture.draw != capture.count or capture.draw == 0 or capture.picture.as_string().count == 0
+        fail: absent
+
+    path = capture.picture.as_string()
+}
+
+picture_at_present :: (-> path: string) [absent] {
+    if capture.draw != 0 or capture.picture.as_string().count == 0
+        fail: absent
+
+    path = capture.picture.as_string()
+}
+
+frame_presented :: (number: i64) {
+    if recording() {
+        with scratch.rewind()
+
+        // (where the program is in memory, by a procedure of its own, to find
+        // the callers' lines by)
+        own := recording
+        marker := u64'(^^void'^own)^
+        *out: String.Builder
+        out.add("rain capture 1\n", "marker\t«marker»\n", "frame\t«capture.frame»\n", "present\t«number»\n")
+        for c, i: capture.canvases { out.add("canvas\t«i + 1»\t«c.size[0]»\t«c.size[1]»\t«c.label»\n") }
+        out.add(string'capture.out[:], "end\n")
+
+        // (written whole, then named: whoever waits for it never reads a part)
+        path := capture.path.as_string()
+        text := `scratch out.build_and_reset()
+        part := `scratch "«path».part"
+        if File.write_file(part, text) is { case absent, os_error: _ }
+        if File.rename_file(part, path) is { case absent, os_error: _ }
+    }
+
+    capture.frame += 1
+    capture.batches = 0
+    capture.told = 0
+}
+
+api_call_alone :: (name: string) {
+    if !recording() then return
+
+    capture.api_calls += 1
+    write_text("api\t«capture.api_calls»\t«capture.sending»\t«name»\t\t")
+    write_callers()
+}
+
+// Whether a view's elements are worth saying whole.
+is_few :: (view: [] $T -> bool) { return view.count > 0 and view.count <= 2 and #size_of(T) <= 64 }
+
+api_call :: (name: string, given: $A) {
+    if !recording() then return
+
+    capture.api_calls += 1
+    write_text("api\t«capture.api_calls»\t«capture.sending»\t«name»\t")
+    with scratch.rewind() {
+        *out: String.Builder
+        #unroll for field: #fields_of(A) {
+            if out.count > 0 then out.add(", ")
+            out.add(field.name, " ")
+
+            // (a view's elements may be megabytes: how many, and what they are)
+            #if #type_kind(field.type) == .VIEW {
+                kept: Type = field.type
+                few := is_few(given.$field)
+
+                // (one the call writes has nothing in it yet)
+                if few and !kept.name.starts_with("[] *") { out.add("«given.$field»") } else { out.add("«given.$field.count» of «kept.name»") }
+            }
+            #elseif #type_kind(field.type) == .STRING {
+                out.add("«given.$field[:Math.min(given.$field.count, 60)], ⟨quoted: true⟩»")
+            }
+            #else {
+                out.add("«given.$field»")
+            }
+        }
+
+        write_field(`scratch out.build_and_reset())
+    }
+
+    write_callers()
+}
+
+draw_presents :: () { capture.by_draw = true }
+
+api_presented :: () {
+    if !capture.by_draw then frame_presented(0)
+}
+
+batch_used :: (draw: i64, why: string) {
+    if !recording() then return
+
+    number := capture.batches + draw + 1
+    if number > capture.told {
+        write_text("batch\t«number»\t«why»\n")
+        capture.told = number
+    }
+
+    if capture.used_first == 0 then capture.used_first = number
+    capture.used_last = number
+}
+
+batch_sending :: (draw: i64) { capture.sending = if draw < 0 then 0 else capture.batches + draw + 1 }
+
+batch_sent :: (count: i64) {
+    capture.sending = 0
+    capture.batches += count
+}

@@ -1,0 +1,409 @@
+// The glyph atlas the GPU renderers share (renderer.rain's comment says how):
+// each glyph's mask, kept in one texture (`ATLAS` pixels each way, the
+// renderer's), by its face's place and its index, rows of them, with the
+// tiles of `draw_cells` and styled text's outlines and shadows; and the text
+// drawn from it. Glyphs in colour (emoji) are in a texture of their own,
+// `pictures`, made the first time one's drawn.
+
+atlas: Gpu_Texture
+atlas_generation: i64 // how many times it (or `pictures`) has begun again (what was placed before is gone)
+tile_places: Table(u64, u32) // `draw_cells`' tiles, as `tile_for` gives them
+atlas_rows: Packing
+atlas_places: Table(u64, Wide.i32x2)
+
+pictures: Gpu_Texture
+picture_rows: Packing
+picture_places: Table(u64, Wide.i32x2)
+PICTURES :: 2048 // its width and height
+
+// Where the next thing goes in a texture filled in rows.
+Packing :: struct {
+    x: i32
+    y: i32
+    row: i32 // the row's tallest
+}
+
+// Room for something of a size, in a texture `most` pixels each way: where it
+// is, or `full`.
+room_in :: (p: *Packing, size: Wide.i32x2, most: i32 -> at: Wide.i32x2) [full] {
+    if p.x + size[0] + 1 > most {
+        p.x = 0
+        p.y += p.row + 1
+        p.row = 0
+    }
+
+    if p.y + size[1] + 1 > most
+        fail: full
+
+    at = ⟨p.x, p.y⟩
+    p.x += size[0] + 1
+    p.row = Math.max(p.row, size[1])
+}
+
+// Where a `mask` is in the atlas, by its `key` (a glyph's own, or a tile's, its
+// top bit set): put there the first time, and the atlas begun again once
+// it's full. Each is put in with a pixel of nothing round it, so turned
+// text, drawn from its upright glyphs sampled bilinearly, reads nothing
+// past a `mask`'s edge, not its neighbour's.
+atlas_place_key :: (key: u64, mask: Raster.Mask -> at: Wide.i32x2) {
+    if found := atlas_places.get(key) is not absent
+        return found
+
+    w := mask.size[0] + 2
+    h := mask.size[1] + 2
+    *place: Wide.i32x2
+    if room := room_in(atlas_rows, ⟨w, h⟩, ATLAS) {
+        place = room
+    }
+    else if full {
+        // (what's waiting drawn from what's there now, first)
+        flush()
+        atlas_places = ⟨⟩
+        tile_places = ⟨⟩
+        effect_places = ⟨⟩
+        atlas_generation += 1
+        atlas_rows = ⟨x: w + 1, row: h⟩
+    }
+
+    at = ⟨place[0] + 1, place[1] + 1⟩
+    with scratch.rewind() {
+        // (the border's nothing, the `mask`'s rows inside it)
+        *padded: [i64'w * i64'h] u8 in scratch
+        inner := i64'mask.size[0]
+        for row: 0 < i64'mask.size[1] {
+            to := (row + 1) * i64'w + 1
+            for b, k: mask.coverage[row * inner: (row + 1) * inner] { padded[to + k] = b }
+        }
+
+        write_atlas(place, ⟨w, h⟩, padded)
+    }
+
+    `global atlas_places.set(key, at)
+}
+
+// Where a glyph in colour (or a tile of one) is in `pictures`, by its `key`,
+// as `atlas_place_key` puts a mask in the atlas: `absent` if there's no
+// texture for them.
+picture_place_key :: (key: u64, size: Wide.i32x2, colors: [] u32 -> at: Wide.i32x2) [absent] {
+    if found := picture_places.get(key) {
+        at = found
+
+        return
+    }
+    else if absent {
+        at = ⟨0, 0⟩
+    }
+
+    if !pictures {
+        with scratch.rewind() {
+            *clear_pixels: [PICTURES * PICTURES] u32 in scratch
+            pictures = texture_of(⟨PICTURES, PICTURES⟩, .PIXELS, [] u8''clear_pixels)
+        }
+
+        if !pictures then fail: absent
+    }
+
+    w := size[0] + 2
+    h := size[1] + 2
+    *place: Wide.i32x2
+    if room := room_in(picture_rows, ⟨w, h⟩, PICTURES) {
+        place = room
+    }
+    else if full {
+        flush()
+        picture_places = ⟨⟩
+        tile_places = ⟨⟩
+        atlas_generation += 1
+        picture_rows = ⟨x: w + 1, row: h⟩
+    }
+
+    at = ⟨place[0] + 1, place[1] + 1⟩
+    with scratch.rewind() {
+        *padded: [i64'w * i64'h] u32 in scratch
+        inner := i64'size[0]
+        for row: 0 < i64'size[1] {
+            to := (row + 1) * i64'w + 1
+            for p, k: colors[row * inner: (row + 1) * inner] { padded[to + k] = p }
+        }
+
+        write_pictures(place, ⟨w, h⟩, padded)
+    }
+
+    `global picture_places.set(key, at)
+}
+
+fits_pictures :: (size: Wide.i32x2 -> bool) #pure { return size[0] + 3 <= PICTURES and size[1] + 3 <= PICTURES }
+
+// What a grid's shader reads its pictures from: `pictures`, or the atlas
+// (which it then reads none of) till there are any.
+pictures_or_atlas :: (-> Gpu_Texture) { return if pictures then pictures else atlas }
+
+// Whether a mask has room in the atlas, empty, with the pixel of nothing
+// round it and the one between it and the next.
+fits_atlas :: (size: Wide.i32x2 -> bool) #pure { return size[0] + 3 <= ATLAS and size[1] + 3 <= ATLAS }
+
+// Where a `character`'s tile (three cells wide, its pen at the middle cell's
+// left, its baseline `baseline` below the top) is in the atlas, made the
+// first time: `NO_TILE` if it has no ink (a space, a character no font has a
+// glyph for that shows nothing). One in colour is in `pictures`, its
+// `PICTURE_TILE` bit set.
+tile_for :: (face: Typefaces.Typeface, character: u32, cell: Wide.i32x2, baseline: i32 -> u32) {
+    if character == 0 or character == 32 or character == 9
+        return NO_TILE
+
+    key := (u64'1 << 63) | ((u64'face.cache & 0xFFF) << 51) | ((u64'cell[0] & 0x3FF) << 41) | ((u64'cell[1] & 0x3FF) << 31) | ((u64'baseline & 0x3FF) << 21) | (u64'character & 0x1F_FFFF)
+    if found := tile_places.get(key) is not absent
+        return found
+
+    *tile := NO_TILE
+    with scratch.rewind() {
+        mask, colors := `scratch make_tile(face, character, cell, baseline)
+        if colors.count > 0 {
+            if fits_pictures(mask.size) {
+                if at := picture_place_key(key, mask.size, colors) is not absent then tile = PICTURE_TILE | u32'at[0] | (u32'at[1] << 16)
+            }
+        }
+        else if mask.size[0] > 0 and fits_atlas(mask.size) {
+            at := atlas_place_key(key, mask)
+            tile = u32'at[0] | (u32'at[1] << 16)
+        }
+    }
+
+    `global tile_places.set(key, tile)
+
+    return tile
+}
+
+// A `character`'s glyphs (its font's, or a fallback's) drawn into a tile, as
+// `draw_text` draws them: its size 0 if nothing's drawn. An emoji's is its
+// `colors` (premultiplied; none for any other).
+make_tile :: (face: Typefaces.Typeface, character: u32, cell: Wide.i32x2, baseline: i32 -> mask: Raster.Mask, colors: [] u32) {
+    w := 3 * cell[0]
+    h := cell[1]
+    *coverage: [i64'w * i64'h] u8 in #arena
+    *painted: [i64'w * i64'h] u32 in #arena
+    *inked := false
+    *is_picture := false
+    *buffer: [4] u8
+    n := Unicode.encode_utf8(character, buffer)
+    `scratch {
+        placed, advance := face.shape(string'buffer[:n])
+
+        // (in the middle of its `cell`: the font's own by its `advance`, which
+        // a monospaced font's fill; a fallback's by its ink, which may hug one
+        // side of its `advance`, as ⟨ and ⟩ do, and would sit by the next
+        // character)
+        *centring := i32'Math.round((f32'cell[0] - advance) / 2)
+        *own := true
+        *ink_left: i32 = 0x7FFF_FFFF
+        *ink_right: i32 = -0x7FFF_FFFF
+        for p: placed {
+            if p.fallback != 0 then own = false
+            m := face.glyph(p.index, p.fallback).mask
+            if m.size[0] <= 0 then continue
+
+            ink_left = Math.min(ink_left, i32'Math.round(p.x) + m.at[0])
+            ink_right = Math.max(ink_right, i32'Math.round(p.x) + m.at[0] + m.size[0])
+        }
+
+        if !own and ink_right > ink_left then centring = (cell[0] - ink_left - ink_right) / 2
+        for p: placed {
+            glyph := face.glyph(p.index, p.fallback)
+            m := glyph.mask
+            left := cell[0] + i32'Math.round(p.x) + centring + m.at[0]
+            top := baseline + i32'Math.round(p.y) + m.at[1]
+            for y: 0 < m.size[1] {
+                ty := top + y
+                if ty < 0 or ty >= h
+                    continue y
+
+                for x: 0 < m.size[0] {
+                    tx := left + x
+                    if tx < 0 or tx >= w
+                        continue x
+
+                    v := m.coverage[i64'y * i64'm.size[0] + i64'x]
+                    k := i64'ty * i64'w + i64'tx
+                    if v > 0 and glyph.colors.count > 0 {
+                        painted[k] = glyph.colors[i64'y * i64'm.size[0] + i64'x]
+                        is_picture = true
+                    }
+
+                    if v > coverage[k] {
+                        coverage[k] = v
+                        inked = true
+                    }
+                }
+            }
+        }
+    }
+
+    size := if inked then Wide.i32x2⟨w, h⟩ else Wide.i32x2⟨0, 0⟩
+    mask = ⟨⟨0, 0⟩, size, coverage⟩
+    colors = if is_picture then painted else ⟨⟩
+}
+
+////////////////////////////////
+// Styled text's outlines and shadows: each glyph's grown by the outline's
+// width (and, a shadow's, softened: Raster's grown_mask), made once and kept
+// in the atlas by a key of its own, so a styled glyph is three quads (its
+// shadow, its outline, itself), not the hundreds of copies round rings Draw
+// draws without them
+
+Effect_Place :: struct {
+    at: Wide.i32x2 // in the atlas
+    size: Wide.i32x2
+    offset: Wide.i32x2 // from the pen, as a glyph's mask's at
+}
+
+effect_places: Table(u64, Effect_Place)
+
+// A glyph's outline or shadow made elsewhere (Draw's make_text), kept in the
+// atlas as `add_effect` keeps its own.
+keep_effect :: (glyph_key: u64, grow: f32, soft: f32, mask: Raster.Mask) {
+    if !started or mask.size[0] <= 0 or mask.size[1] <= 0 or !fits_atlas(mask.size)
+        return
+
+    key := effect_key(glyph_key, grow, soft)
+    if effect_places.contains(key) then return
+
+    place := Effect_Place⟨atlas_place_key(key, mask), mask.size, mask.at⟩
+    `global effect_places.set(key, place)
+}
+
+// A `glyph`'s outline (`soft` 0) or shadow drawn at a `pen` position, from the
+// atlas, made the first time; turned about the `pen` (`turn`: the cosine and
+// sine of its angle) as `add_turned` draws it.
+add_effect :: (canvas: *Canvas, glyph: Typefaces.Glyph, pen: V2, color: RGBA, grow: f32, soft: f32, turn := V2⟨1, 0⟩) {
+    mask := glyph.mask
+    if mask.size[0] <= 0 or mask.size[1] <= 0
+        return
+
+    if !canvas.native.texture then return
+
+    key := effect_key(glyph.key, grow, soft)
+    *place: Effect_Place
+    if found := effect_places.get(key) {
+        place = found
+    }
+    else if absent {
+        `scratch {
+            made := Raster.grown_mask(mask, grow, soft)
+            if !fits_atlas(made.size) then return // (too big to make again each time it's drawn)
+
+            place = ⟨atlas_place_key(key, made), made.size, made.at⟩
+        }
+
+        `global effect_places.set(key, place)
+    }
+
+    if turn.y != 0 or turn.x != 1 {
+        add_turned(canvas, place.at, place.size, place.offset, pen, turn, color)
+        return
+    }
+
+    canvas.use_batch(⟨texture: atlas⟩)
+    low := V2⟨pen.x + f32'place.offset[0], pen.y + f32'place.offset[1]⟩
+    high := low + V2⟨f32'place.size[0], f32'place.size[1]⟩
+    uv0 := V2⟨f32'place.at[0] / ATLAS, f32'place.at[1] / ATLAS⟩
+    uv1 := V2⟨f32'(place.at[0] + place.size[0]) / ATLAS, f32'(place.at[1] + place.size[1]) / ATLAS⟩
+    push_quad(low, high, uv0, uv1, Color.premultiplied(color), ⟨0, 0, 0, 0⟩, .COVERAGE, 0)
+}
+
+// A `glyph` drawn at a `pen` position (whole pixels), from the atlas, where
+// it's kept by its own key (a fallback's glyph has its own); turned about the
+// `pen` (`turn`: the cosine and sine of its angle) as `add_turned` draws it.
+add_glyph :: (canvas: *Canvas, glyph: Typefaces.Glyph, pen: V2, color: RGBA, turn := V2⟨1, 0⟩) {
+    mask := glyph.mask
+    if mask.size[0] <= 0 or mask.size[1] <= 0
+        return
+
+    if !canvas.native.texture then return
+
+    if glyph.colors.count > 0 {
+        canvas.add_picture(glyph, pen, Math.clamp(color.a, 0, 1), turn)
+        return
+    }
+
+    if !fits_atlas(mask.size) {
+        canvas.draw_mask_once(mask, color, pen: pen, turn: turn)
+        return
+    }
+
+    at := atlas_place_key(glyph.key, mask)
+    if turn.y != 0 or turn.x != 1 {
+        add_turned(canvas, at, mask.size, mask.at, pen, turn, color)
+        return
+    }
+
+    canvas.use_batch(⟨texture: atlas⟩)
+    low := V2⟨pen.x + f32'mask.at[0], pen.y + f32'mask.at[1]⟩
+    high := low + V2⟨f32'mask.size[0], f32'mask.size[1]⟩
+    uv0 := V2⟨f32'at[0] / ATLAS, f32'at[1] / ATLAS⟩
+    uv1 := V2⟨f32'(at[0] + mask.size[0]) / ATLAS, f32'(at[1] + mask.size[1]) / ATLAS⟩
+    push_quad(low, high, uv0, uv1, Color.premultiplied(color), ⟨0, 0, 0, 0⟩, .COVERAGE, 0)
+}
+
+// A glyph in colour drawn at a `pen` position as `add_glyph` draws one, as it
+// is but for its `opacity`, from `pictures` (one too big for it from a texture
+// of its own, made and freed at once).
+add_picture :: (canvas: *Canvas, glyph: Typefaces.Glyph, pen: V2, opacity: f32, turn: V2) {
+    size := glyph.mask.size
+    upright := turn.y == 0 and turn.x == 1
+    *source := Source⟨linear: !upright⟩
+    *at := Wide.i32x2⟨0, 0⟩
+    *across := f32'PICTURES
+    *down := f32'PICTURES
+    *rim := if upright then f32'0 else 1 // (turned, over the nothing round it, so its edges are smooth)
+    if fits_pictures(size) {
+        if place := picture_place_key(glyph.key, size, glyph.colors) is absent
+            return
+
+        at = place
+        source.texture = pictures
+    }
+    else {
+        source.texture = texture_of(size, .PIXELS, [] u8''glyph.colors)
+        if !source.texture then return
+
+        across = f32'size[0]
+        down = f32'size[1]
+        rim = 0
+    }
+
+    canvas.use_batch(source)
+    low := V2⟨f32'glyph.mask.at[0] - rim, f32'glyph.mask.at[1] - rim⟩
+    high := V2⟨f32'(glyph.mask.at[0] + size[0]) + rim, f32'(glyph.mask.at[1] + size[1]) + rim⟩
+    t0 := V2⟨(f32'at[0] - rim) / across, (f32'at[1] - rim) / down⟩
+    t1 := V2⟨(f32'(at[0] + size[0]) + rim) / across, (f32'(at[1] + size[1]) + rim) / down⟩
+    local := [4] V2⟦low, ⟨high.x, low.y⟩, high, ⟨low.x, high.y⟩⟧
+    uvs := [4] V2⟦t0, ⟨t1.x, t0.y⟩, t1, ⟨t0.x, t1.y⟩⟧
+    *corners: [4] V2
+    for l, i: local { corners[i] = pen + V2⟨l.x * turn.x - l.y * turn.y, l.x * turn.y + l.y * turn.x⟩ }
+    push_corners(corners, uvs, ⟨opacity, opacity, opacity, opacity⟩, .TEXTURE)
+    if source.texture != pictures {
+        flush()
+        free_texture(source.texture)
+    }
+}
+
+// A mask in the atlas (`at`, its `size` there; `offset` from the `pen`, as a
+// glyph's mask's at), drawn upright as it is but turned about the `pen`
+// (`turn`: the cosine and sine of the angle, clockwise as the canvas is seen):
+// a quad a pixel bigger all round, over the nothing `atlas_place_key` leaves
+// round each mask, sampled bilinearly, so its edges are smooth at any angle and
+// a quarter turn from a whole pixel is the mask's pixels exactly. Text turned
+// to any angle is so its upright glyphs, outlines and shadows, made once, not
+// made again for each angle.
+add_turned :: (canvas: *Canvas, at: Wide.i32x2, size: Wide.i32x2, offset: Wide.i32x2, pen: V2, turn: V2, color: RGBA) {
+    canvas.use_batch(⟨texture: atlas, linear: true⟩)
+    low := V2⟨f32'offset[0] - 1, f32'offset[1] - 1⟩
+    high := V2⟨f32'(offset[0] + size[0] + 1), f32'(offset[1] + size[1] + 1)⟩
+    t0 := V2⟨f32'(at[0] - 1) / ATLAS, f32'(at[1] - 1) / ATLAS⟩
+    t1 := V2⟨f32'(at[0] + size[0] + 1) / ATLAS, f32'(at[1] + size[1] + 1) / ATLAS⟩
+    local := [4] V2⟦low, ⟨high.x, low.y⟩, high, ⟨low.x, high.y⟩⟧
+    uvs := [4] V2⟦t0, ⟨t1.x, t0.y⟩, t1, ⟨t0.x, t1.y⟩⟧
+    *corners: [4] V2
+    for l, i: local { corners[i] = pen + V2⟨l.x * turn.x - l.y * turn.y, l.x * turn.y + l.y * turn.x⟩ }
+    push_corners(corners, uvs, Color.premultiplied(color), .COVERAGE)
+}

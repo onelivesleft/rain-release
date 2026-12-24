@@ -1,0 +1,306 @@
+// UI's pointers: the mouse and each finger, what each holds, a finger's
+// drag of a scroll area and its flick, and a finger held still for a
+// tooltip.
+
+// The mouse's id among the fingers'.
+MOUSE_POINTER :: u32'0xFFFF_FFFF
+
+// How long a finger's held still before the widget's tooltip shows, in
+// seconds.
+LONG_PRESS :: 0.5
+
+// How fast a flicked scroll area slows (its speed's fraction lost a
+// second, nearly), and the speed it stops below, pixels a second.
+FLING_SLOWING :: 3.0
+FLING_STOP :: 30.0
+
+// A pointer: the mouse (the first, always there) or a finger, from the
+// frame it went down until the frame after it's lifted.
+Pointer :: struct {
+    id: u32
+    touch: bool
+    seen: bool // in this frame's touches
+    at: Point
+    last: Point // where it was the frame before
+    start: Point // where it went down
+    since: f64 // when
+    down: bool
+    pressed: bool // this frame
+    released: bool // this frame
+    area: u64 // the innermost scroll area it went down in that has more than it shows, or 0
+    target: u64 // the widget it went down on, or 0
+    target_kind: Kind
+    deferred: bool // its press waits (a tap's, a scroll's or a slider's)
+    claim_now: bool // ...and it's moved along its slider: the slider's
+    active: u64 // the widget it holds (pressed), or 0
+    moved: bool // past the slop since it went down
+    long: bool // held still past LONG_PRESS: the tooltip's, and lifting presses nothing
+    scrolling: u64 // the scroll area it drags, or 0
+    velocity: f32 // that drag's speed, pixels a second, content moving up positive
+}
+
+// A scroll area as the last frame laid it out, for the next frame's
+// fingers.
+Scroller :: struct {
+    id: u64
+    clip: Rect
+    scrolls: bool // what's in it is taller than it
+    popup: bool // an open dropdown's list, over the areas under it
+}
+
+// The pointer with that id, made (up, nowhere) if there's none.
+pointer_of :: (ui: *Context, id: u32 -> ^Pointer) {
+    for *p: ui.pointers {
+        if p.id == id
+            return ^p
+    }
+
+    ui.pointers.add(⟨id: id, touch: true⟩)
+
+    return ^ui.pointers[# - 1]
+}
+
+// How far a finger moves before it's moving (a drag, not a tap): about 8
+// pixels in a 20-pixel font.
+slop :: (ui: Context -> f32) #pure {
+    return Math.max(f32'ui.theme.font.line_height * 0.4, 4)
+}
+
+// How far a scroll area's content can move up: what there is of it past what
+// shows.
+most_scroll :: (m: Memory -> f32) #pure {
+    return Math.max(m.content - m.view, 0)
+}
+
+// A scroll area's content moved up by so many pixels, as far as it goes.
+scroll_by :: (m: ^Memory, by: f32) {
+    m.scroll = Math.clamp(m.scroll + by, 0, most_scroll(m^))
+}
+
+// A pointer gone down where it is: holding nothing yet.
+start_press :: (p: ^Pointer, time: f64) {
+    p.start = p.at
+    p.last = p.at
+    p.since = time
+    p.area = 0
+    p.target = 0
+    p.deferred = false
+    p.claim_now = false
+    p.active = 0
+    p.moved = false
+    p.long = false
+    p.scrolling = 0
+    p.velocity = 0
+}
+
+// The frame's input made into the pointers: the mouse's (left out while
+// fingers are down, being one of them as a window makes it), each finger's,
+// and what each new press, move and long hold means.
+track_pointers :: (ui: *Context) {
+    step := f32'Math.clamp(ui.now.time - ui.last_time, 0.0, 0.1)
+    fingers := ui.now.touches.count > 0
+
+    // (a mouse a window made of a finger is left where the finger lifted:
+    // it hovers nothing till it moves with no finger down)
+    if fingers then ui.finger_mouse = true
+    else if ui.mouse_moved then ui.finger_mouse = false
+
+    // The mouse.
+    {
+        m := ^ui.pointers[0]
+        m.at = ui.now.mouse
+        m.pressed = ui.now.mouse_pressed and !fingers
+        if m.pressed {
+            m.down = true
+            m.start_press(ui.now.time)
+        }
+
+        // (let go and pressed again between two frames, it's down: what was
+        // let go is the press before)
+        again := m.pressed and ui.now.mouse_down
+        m.released = m.down and !again and (ui.now.mouse_released or !ui.now.mouse_down)
+        if m.released then m.down = false
+    }
+
+    // The fingers.
+    for *p: ui.pointers { if p.touch then p.seen = false }
+    for t: ui.now.touches {
+        p := ui.pointer_of(t.id)
+        fresh := !p.down and !p.released
+        p.seen = true
+
+        // (one first seen down, its press missed, is still a press)
+        p.pressed = t.pressed or (fresh and !t.released)
+        p.released = t.released
+        p.down = !t.released
+        p.at = t.at
+        if p.pressed then p.start_press(ui.now.time)
+    }
+
+    // (a finger gone from the touches is lifted)
+    for *p: ui.pointers {
+        if p.touch and !p.seen and p.down {
+            p.released = true
+            p.down = false
+        }
+    }
+
+    ui.long_id = 0
+    for k: 0 < ui.pointers.count {
+        p := ^ui.pointers[k]
+        if p.pressed {
+            // (the innermost scroll area under it that has more than it
+            // shows, but none that a dropdown's list is over)
+            for s: ui.scrollers {
+                if s.clip.contains(p.at) and (s.scrolls or s.popup) then p.area = if s.scrolls then s.id else 0
+            }
+        }
+
+        if p.touch and (p.down or p.released) and !p.pressed {
+            if !p.moved {
+                dx := p.at.x - p.start.x
+                dy := p.at.y - p.start.y
+                if dx * dx + dy * dy > slop(ui) * slop(ui) {
+                    p.moved = true
+
+                    // Moving: a scroll area's drag (up or down), a slider's
+                    // (along it), or a press that's no longer a tap.
+                    if p.active == 0 {
+                        if p.area != 0 and Math.abs(dy) >= Math.abs(dx) and !p.long {
+                            p.scrolling = p.area
+                            p.deferred = false
+                            p.target = 0
+                        }
+                        else if p.deferred and p.target_kind == .SLIDER and Math.abs(dx) > Math.abs(dy) {
+                            p.claim_now = true
+                        }
+                        else {
+                            p.deferred = false
+                            p.target = 0
+                        }
+                    }
+                }
+            }
+
+            if p.scrolling != 0 {
+                moved := p.at.y - p.last.y
+                if step > 0 then p.velocity = p.velocity * 0.4 + (-moved / step) * 0.6
+
+                // (of several fingers dragging one area, the first moves it)
+                if !ui.pointers[:k].any((q) { q.scrolling == p.scrolling }) {
+                    m := ui.state_of(p.scrolling)
+                    m.scroll_by(-moved)
+                    m.fling = if p.released then p.velocity else 0
+                }
+            }
+        }
+
+        if p.touch and p.down and !p.moved and ui.now.time - p.since >= LONG_PRESS {
+            p.long = true
+            ui.long_id = if p.active != 0 then p.active else p.target
+            ui.long_at = p.at
+        }
+
+        p.last = p.at
+    }
+
+    // (the mouse's own: held and moved, it's moved)
+    m := ^ui.pointers[0]
+    if m.down and !m.moved {
+        dx := m.at.x - m.start.x
+        dy := m.at.y - m.start.y
+        if dx * dx + dy * dy > slop(ui) * slop(ui) then m.moved = true
+    }
+}
+
+// Whether any pointer went down this frame.
+any_pressed :: (ui: *Context -> bool) {
+    for p: ui.pointers { if p.pressed then return true }
+    return false
+}
+
+// Whether a pointer went down in the rectangle this frame.
+pressed_in :: (ui: *Context, r: Rect -> bool) {
+    for p: ui.pointers {
+        if p.pressed and r.contains(p.at)
+            return true
+    }
+
+    return false
+}
+
+// Whether a pointer chose what's at the rectangle in a dropdown's list,
+// `owner`'s: pressing it, or where the list scrolls, a finger lifted from it
+// unmoved.
+chosen_in :: (ui: *Context, r: Rect, owner: u64 -> bool) {
+    for p: ui.pointers {
+        waits := p.touch and p.area == owner
+        acts := if waits then p.released and !p.moved else p.pressed
+        if acts and r.contains(p.at)
+            return true
+    }
+
+    return false
+}
+
+// Whether a pointer went down outside both rectangles this frame.
+pressed_outside :: (ui: *Context, a: Rect, b: Rect -> bool) {
+    for p: ui.pointers {
+        if p.pressed and !a.contains(p.at) and !b.contains(p.at)
+            return true
+    }
+
+    return false
+}
+
+// The frame's end for the pointers: each one let go lets go of what it
+// held (a lifted finger's gone), and each flicked scroll area moves on,
+// slowing; then the scroll areas are kept for the next frame.
+end_pointers :: (ui: *Context) {
+    for *p: ui.pointers {
+        if p.released or !p.down {
+            p.active = 0
+            p.target = 0
+            p.deferred = false
+            p.claim_now = false
+            p.scrolling = 0
+            p.pressed = false
+            p.released = false
+            p.down = false
+        }
+
+        // (a finger's own while it's down)
+        if p.touch and !p.down then remove p
+    }
+
+    step := f32'Math.clamp(ui.now.time - ui.last_time, 0.0, 0.1)
+    ui.animating = false
+    ui.scrollers.clear()
+    for i: 0 < ui.nodes.count {
+        n := ui.nodes[i]
+        if n.kind == .SCROLL then ui.keep_scroller(n.id, n.clip, false, step)
+    }
+
+    if ui.popup_owner != 0 then ui.keep_scroller(ui.popup_owner, ui.popup, true, step)
+    for p: ui.pointers { if p.scrolling != 0 then ui.animating = true }
+    ui.last_time = ui.now.time
+}
+
+// A scroll area (or a `popup`, a dropdown's list, by its owner's ID) kept for
+// the next frame's fingers, and moved on if it was flicked.
+keep_scroller :: (ui: *Context, id: u64, clip: Rect, popup: bool, step: f32) {
+    m := ui.state_of(id)
+    most := most_scroll(m^)
+    ui.scrollers.add(⟨id: id, clip: clip, scrolls: most > 0.5, popup: popup⟩)
+    if ui.pointers.any((p) { p.scrolling == id }) or m.fling == 0
+        return
+
+    m.scroll += m.fling * step
+    m.fling *= Math.exp(-FLING_SLOWING * step)
+    if m.scroll <= 0 or m.scroll >= most or Math.abs(m.fling) < FLING_STOP {
+        m.scroll = Math.clamp(m.scroll, 0, most)
+        m.fling = 0
+    }
+
+    if m.fling != 0 then ui.animating = true
+}

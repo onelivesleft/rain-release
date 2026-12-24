@@ -1,0 +1,298 @@
+// Tests and benchmarks for Volumes (rain -test:Volumes,
+// rain -test:Volumes -set:Render_Graph.BACKEND=.VULKAN,
+// rain -bench:Volumes -release).
+
+#import Atomics
+
+// The sun of the tests: from above, a little from +x and +z.
+SUN :: Scene_GPU.Gpu_Light⟨direction: ⟨-0.5, -0.8, -0.3⟩, kind: .DIRECTIONAL, color_intensity: ⟨1, 0.93, 0.83, 3⟩⟩
+
+////////////////////////////////
+// Sparse volumes
+
+sparse_brick_allocation_and_pruning :: () #test {
+    with scratch.rewind()
+
+    *vol := `scratch create_volume(⟨32, 32, 32⟩)
+    assert(vol.page_dims == ⟨4, 4, 4⟩)
+    assert(vol.page_table.count == 64)
+    assert(brick_count(vol) == 0)
+    assert(occupancy(vol) == 0.0)
+
+    // Writing zero leaves bricks unallocated
+    `scratch vol.set_voxel(⟨1, 1, 1⟩, 0.0)
+    assert(brick_count(vol) == 0)
+
+    // Writing in two distinct 8x8x8 bricks allocates exactly 2 bricks (2/64 =
+    // 3.125%)
+    `scratch vol.set_voxel(⟨2, 3, 4⟩, 2.5, ⟨1.0, 0.5, 0.0⟩)
+    `scratch vol.set_voxel(⟨20, 18, 25⟩, 1.25)
+    assert(brick_count(vol) == 2)
+    assert(Math.abs(occupancy(vol) - 2.0 / 64.0) < 1e-5)
+
+    v1 := get_voxel(vol, ⟨2, 3, 4⟩)
+    assert(Math.abs(v1.w - 2.5) < 1e-5 and Math.abs(v1.x - 1.0) < 1e-5)
+    v_empty := get_voxel(vol, ⟨10, 10, 10⟩)
+    assert(v_empty.w == 0 and v_empty.x == 0)
+
+    // Zeroing the first brick and pruning reclaims it and preserves the second
+    // brick
+    `scratch vol.set_voxel(⟨2, 3, 4⟩, 0.0, ⟨0, 0, 0⟩)
+    removed := prune_empty_bricks(vol)
+    assert(removed == 1)
+    assert(brick_count(vol) == 1)
+    v2 := get_voxel(vol, ⟨20, 18, 25⟩)
+    assert(Math.abs(v2.w - 1.25) < 1e-5)
+}
+
+trilinear_sampling_and_smoke_plume_sparsity :: () #test {
+    with scratch.rewind()
+
+    *vol := `scratch create_volume(⟨32, 32, 32⟩)
+    `scratch vol.fill_smoke_plume(density: 4.0, fire_intensity: 5.0)
+
+    // Smoke plume occupies only a fraction of the bounding cube
+    occ := occupancy(vol)
+    assert(occ > 0.05 and occ < 0.75)
+
+    // Base core has hot orange emission + extinction; corner is empty
+    core := sample_volume(vol, ⟨0.5, 0.1, 0.5⟩)
+    corner := sample_volume(vol, ⟨0.05, 0.05, 0.05⟩)
+    assert(core.w > 0.5 and core.x > core.z)
+    assert(corner.w == 0 and corner.x == 0)
+}
+
+////////////////////////////////
+// Raymarching on the CPU
+
+cpu_raymarch_attenuation_emission_and_self_shadow :: () #test {
+    with scratch.rewind()
+
+    *vol := `scratch create_volume(⟨24, 24, 24⟩)
+    `scratch vol.fill_smoke_plume(density: 5.0, fire_intensity: 6.0)
+
+    desc := Volume_Desc⟨bounds: ⟨min: ⟨-1, 0, -1⟩, max: ⟨1, 2, 1⟩⟩, step_size: 0.06⟩
+    light := [1] Scene_GPU.Gpu_Light⟦SUN⟧
+
+    // Ray through the plume centre attenuates transmittance and gathers
+    // glow/scatter
+    rad_hit, t_hit := raymarch_cpu(vol, desc, light, ⟨0, 0.6, 3.0⟩, ⟨0, 0, -1⟩)
+    assert(t_hit < 0.75)
+    assert(rad_hit.x > 0.05)
+
+    // Ray missing the AABB returns zero radiance and transmittance 1
+    rad_miss, t_miss := raymarch_cpu(vol, desc, light, ⟨5, 0.6, 3.0⟩, ⟨0, 0, -1⟩)
+    assert(t_miss == 1.0 and rad_miss.x == 0 and rad_miss.y == 0 and rad_miss.z == 0)
+
+    // Shadow transmittance inside/below dense plume is < 1
+    sh := shadow_transmittance(vol, desc, ⟨0, 0.2, 0⟩, ⟨0, 1, 0⟩, steps: 12)
+    assert(sh < 0.85 and sh > 0.0)
+}
+
+// A 64³ volume holding one brick of smoke: a march steps over the empty
+// bricks, taking a fraction of the samples, and gives the same light to the
+// bit as one that samples every step.
+empty_bricks_are_stepped_over :: () #test {
+    with scratch.rewind()
+
+    *vol := `scratch create_volume(⟨64, 64, 64⟩)
+    for z: 40 < 48 {
+        for y: 40 < 48 {
+            for x: 40 < 48 { `scratch vol.set_voxel(⟨i32'x, i32'y, i32'z⟩, 2, ⟨0.2, 0.1, 0⟩) }
+        }
+    }
+
+    assert(brick_count(vol) == 1)
+    desc := Volume_Desc⟨step_size: 0.01, max_steps: 256⟩
+    lights := [1] Scene_GPU.Gpu_Light⟦SUN⟧
+
+    // Through the brick (voxels 40 to 48 are 0.25 to 0.5 across, 1.25 to
+    // 1.5 up), past it, and slanting by it.
+    origins := [3] V3⟦⟨0.375, 1.375, 3⟩, ⟨-0.6, 0.4, 3⟩, ⟨0.9, 1.4, 3⟩⟧
+    directions := [3] V3⟦⟨0, 0, -1⟩, ⟨0, 0, -1⟩, ⟨-0.3, 0, -1⟩⟧
+    for origin, k: origins {
+        skipping, skipping_through, skipped := march_cpu(vol, desc, lights, origin, directions[k])
+        every, every_through, all := march_cpu(vol, desc, lights, origin, directions[k], skip: false)
+        assert(skipping == every and skipping_through == every_through, "ray «k»: «skipping», «skipping_through» stepping over empty bricks, «every», «every_through» sampling each step")
+        assert(skipped * 3 < all, "ray «k» took «skipped» samples of «all»")
+    }
+
+    hit, through := raymarch_cpu(vol, desc, lights, origins[0], directions[0])
+    assert(through < 0.9 and hit.x > 0, "«hit», «through»")
+
+    // A shadow ray across the empty bricks too.
+    _, shadow_all := shadow_depth(vol, desc, ⟨-0.9, 0.1, -0.9⟩, ⟨1, 1, 1⟩, 1e6, 64, skip: false)
+    _, shadow_skipped := shadow_depth(vol, desc, ⟨-0.9, 0.1, -0.9⟩, ⟨1, 1, 1⟩, 1e6, 64)
+    assert(shadow_skipped * 3 < shadow_all, "«shadow_skipped» of «shadow_all»")
+}
+
+// A point light lights smoke near it, by Scene_GPU.light_at, and none past
+// its radius; a spot's cone and a rectangle's front likewise.
+smoke_is_lit_by_every_kind_of_light :: () #test {
+    with scratch.rewind()
+
+    *vol := `scratch create_volume(⟨16, 16, 16⟩)
+    for z: 0 < 16 {
+        for y: 0 < 16 {
+            for x: 0 < 16 { `scratch vol.set_voxel(⟨i32'x, i32'y, i32'z⟩, 0.5) }
+        }
+    }
+
+    desc := Volume_Desc⟨ambient: ⟨0, 0, 0⟩, step_size: 0.05⟩
+    lamp := Scene_GPU.Gpu_Light⟨position_radius: ⟨0, 1, 0, 2⟩, direction: ⟨0, -1, 0⟩, kind: .POINT, color_intensity: ⟨1, 1, 1, 4⟩⟩
+    lit, _ := raymarch_cpu(vol, desc, ⟦lamp⟧, ⟨0, 1, 3⟩, ⟨0, 0, -1⟩)
+    assert(lit.x > 0.01, "«lit»")
+
+    *small := lamp
+    small.position_radius.w = 0.1
+    unlit, _ := raymarch_cpu(vol, desc, ⟦small⟧, ⟨0, 0.2, 3⟩, ⟨0, 0, -1⟩)
+    assert(unlit == ⟨0, 0, 0⟩, "«unlit»")
+
+    *spot := lamp
+    spot.kind = .SPOT
+    spot.spot_and_rect = ⟨0.95, 0.9, 0, 0⟩
+    below, _ := raymarch_cpu(vol, desc, ⟦spot⟧, ⟨0, 0.5, 3⟩, ⟨0, 0, -1⟩)
+    beside, _ := raymarch_cpu(vol, desc, ⟦spot⟧, ⟨0, 1.5, 3⟩, ⟨0, 0, -1⟩)
+    assert(below.x > beside.x * 2, "under the spot «below», above it «beside»")
+
+    *panel := lamp
+    panel.kind = .RECT
+    panel.spot_and_rect = ⟨0, 0, 0.2, 0.2⟩
+    panel.right_and_source = ⟨1, 0, 0, 0⟩
+    front, _ := raymarch_cpu(vol, desc, ⟦panel⟧, ⟨0, 0.5, 3⟩, ⟨0, 0, -1⟩)
+    back, _ := raymarch_cpu(vol, desc, ⟦panel⟧, ⟨0, 1.5, 3⟩, ⟨0, 0, -1⟩)
+    assert(front.x > 0 and back.x < front.x * 0.5, "before the panel «front», behind it «back»")
+}
+
+////////////////////////////////
+// Raymarching through Render_Graph
+
+// `vol` raymarched on the device into a `width` × `height` image seen by
+// `uniforms`, read back into `pixels`.
+raymarch_on_device :: (vol: Sparse_Volume, uniforms: Raymarch_Uniforms, pixels: [] *V4, width: i32, height: i32) {
+    with scratch.rewind()
+
+    pt_bytes := vol.page_table.count * 4
+    br_bytes := vol.bricks.count * 16
+    `scratch {
+        with *device := Render_Graph.create_device() {
+            with pipe := create_raymarch_pipeline(device) {
+                with gpu_pt := Render_Graph.create_buffer(device, pt_bytes), gpu_br := Render_Graph.create_buffer(device, br_bytes), gpu_out := Render_Graph.create_texture(device, ⟨name: "vol_out", format: .RGBA32F, width: width, height: height⟩) {
+                    if Render_Graph.write_values(device, gpu_pt, 0, vol.page_table) is os_error then assert(false)
+                    if Render_Graph.write_values(device, gpu_br, 0, vol.bricks[:]) is os_error then assert(false)
+
+                    *g: Render_Graph.Graph
+                    handles := add_raymarch_pass(g, pipe, uniforms, pt_bytes, br_bytes, width, height)
+                    g.export_texture(handles.output)
+                    if compiled := g.compile() is cycle {
+                        assert(false)
+                        return
+                    }
+
+                    bindings := Render_Graph.Execution_Bindings⟨
+                        buffers: ⟦⟨handles.page_table, gpu_pt⟩, ⟨handles.bricks, gpu_br⟩⟧,
+                        textures: ⟦⟨handles.output, gpu_out⟩⟧,
+                    ⟩
+                    if _ := Render_Graph.submit(device, compiled, bindings) is unbound or os_error then assert(false)
+                    if Render_Graph.read_texture(device, gpu_out, [] *u8''pixels) is os_error then assert(false)
+                }
+                else if os_error {
+                    assert(false)
+                }
+            }
+            else if compile_error or os_error {
+                assert(false)
+            }
+        }
+        else if unsupported or os_error {
+            assert(false)
+        }
+    }
+}
+
+render_graph_gpu_svt_raymarch :: () #test {
+    with scratch.rewind()
+
+    *vol := `scratch create_volume(⟨16, 16, 16⟩)
+    `scratch vol.fill_smoke_plume(density: 5.0, fire_intensity: 6.0)
+    assert(brick_count(vol) > 0)
+
+    desc := Volume_Desc⟨bounds: ⟨min: ⟨-1, 0, -1⟩, max: ⟨1, 2, 1⟩⟩, step_size: 0.1, shadow_steps: 6, max_steps: 32⟩
+
+    // The sun and a point light beside the plume, which the GPU lights by
+    // as the CPU does.
+    lamp := Scene_GPU.Gpu_Light⟨position_radius: ⟨0.6, 0.9, 0.6, 3⟩, direction: ⟨0, -1, 0⟩, kind: .POINT, color_intensity: ⟨1, 0.6, 0.3, 2⟩⟩
+    light := [2] Scene_GPU.Gpu_Light⟦SUN, lamp⟧
+    uniforms := make_raymarch_uniforms(vol, desc, light, camera_pos: ⟨0, 0.8, 3.0⟩, target: ⟨0, 0.8, 0⟩)
+    W :: 16
+    H :: 16
+    *px: [W * H] V4 in scratch
+    raymarch_on_device(vol, uniforms, px, W, H)
+
+    // A pixel by the centre (just below it) hits the smoke plume; the
+    // corner misses.
+    center := px[(H / 2) * W + (W / 2)]
+    corner := px[0]
+    assert(center.w < 0.95 and center.x > 0.02, "«center»")
+    assert(corner.w == 1.0 and corner.x == 0.0)
+
+    // The same pixel's ray on the CPU, through fractional voxels.
+    origin, d := Scene_GPU.pixel_ray(uniforms.view, Math.Vector2(i32)⟨W / 2, H / 2⟩, ⟨W, H⟩)
+    reference, trans := raymarch_cpu(vol, desc, light, origin, d)
+    assert(Math.abs(center.w - trans) < 0.001)
+    assert(Math.length(center.xyz - reference) < 0.002)
+}
+
+// The image's row 0 is its top: smoke filling only the volume's upper half
+// darkens only the image's upper rows.
+the_raymarched_image_is_upright :: () #test {
+    with scratch.rewind()
+
+    *vol := `scratch create_volume(⟨8, 8, 8⟩)
+    for z: 0 < 8 {
+        for y: 4 < 8 {
+            for x: 0 < 8 { `scratch vol.set_voxel(⟨i32'x, i32'y, i32'z⟩, 6) }
+        }
+    }
+
+    uniforms := make_raymarch_uniforms(vol, ⟨⟩, ⟦SUN⟧, camera_pos: ⟨0, 1, 3.5⟩, target: ⟨0, 1, 0⟩, aspect: 1)
+    W :: 8
+    H :: 16
+    *px: [W * H] V4 in scratch
+    raymarch_on_device(vol, uniforms, px, W, H)
+
+    *top: f32 = 0
+    *bottom: f32 = 0
+    for p, i: px {
+        if i < W * H / 2 {
+            top += p.w
+        }
+        else {
+            bottom += p.w
+        }
+    }
+
+    assert(top < bottom - 1, "the transmittance of the top half «top», of the bottom half «bottom»")
+}
+
+////////////////////////////////
+// Benchmark
+
+bench_sink: u64 = 0
+
+bench_cpu_svt_raymarch_64_rays :: () #benchmark {
+    with scratch.rewind()
+
+    *vol := `scratch create_volume(⟨24, 24, 24⟩)
+    `scratch vol.fill_smoke_plume()
+    desc := Volume_Desc⟨step_size: 0.1, shadow_steps: 4, max_steps: 32⟩
+    light := [1] Scene_GPU.Gpu_Light⟦SUN⟧
+    *sum: f32 = 0
+    for i: 0 < 64 {
+        x := (f32'i / 64.0) * 1.6 - 0.8
+        rad, _ := raymarch_cpu(vol, desc, light, ⟨x, 0.8, 3.0⟩, ⟨0, 0, -1⟩)
+        sum += rad.x
+    }
+
+    Atomics.store(^bench_sink, u64''(f64'sum))
+}

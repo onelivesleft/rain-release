@@ -1,0 +1,499 @@
+// Exhaustive invariants for Atlas: exact fits, error states, repeated sizes,
+// adversarial slivers, shuffle invariance, pairwise disjointness, multi-page
+// ordering, rotation, and red/green bleed-free mip isolation.
+
+#import Random
+
+rects_overlap :: (a: Rect, b: Rect -> bool) #pure {
+    return a.x < b.x + b.width and b.x < a.x + a.width and a.y < b.y + b.height and b.y < a.y + a.height
+}
+
+verify_layout_invariants :: (items: [] Item, layout: Layout) {
+    assert(layout.placements.count == items.count)
+    assert(layout.page_count == layout.pages.count)
+
+    // Placements sorted strictly by ID, in bounds, aligned, unique coverage,
+    // and pairwise disjoint on each page.
+    *sum_content := i64'0
+    *sum_padded := i64'0
+    for pl, i: layout.placements {
+        if i > 0 then assert(layout.placements[i - 1].id < pl.id)
+        assert(pl.page >= 0 and pl.page < layout.page_count)
+        assert(pl.outer.x >= 0 and pl.outer.y >= 0)
+        assert(pl.outer.x + pl.outer.width <= layout.page_size.width)
+        assert(pl.outer.y + pl.outer.height <= layout.page_size.height)
+        assert(pl.outer.x % layout.effective_alignment == 0)
+        assert(pl.outer.y % layout.effective_alignment == 0)
+        assert(pl.outer.width % layout.effective_alignment == 0)
+        assert(pl.outer.height % layout.effective_alignment == 0)
+        assert(pl.inner.x == pl.outer.x + layout.effective_padding)
+        assert(pl.inner.y == pl.outer.y + layout.effective_padding)
+        assert(pl.inner.x + pl.inner.width + layout.effective_padding <= pl.outer.x + pl.outer.width)
+        assert(pl.inner.y + pl.inner.height + layout.effective_padding <= pl.outer.y + pl.outer.height)
+        sum_content += pl.inner.width * pl.inner.height
+        sum_padded += pl.outer.width * pl.outer.height
+
+        for j: i + 1 < layout.placements.count {
+            other := layout.placements[j]
+            if pl.page == other.page {
+                assert(!rects_overlap(pl.outer, other.outer), "overlap between id «pl.id» and id «other.id» on page «pl.page»")
+            }
+        }
+    }
+
+    assert(sum_content == layout.content_area)
+    assert(sum_padded == layout.padded_area)
+
+    for item: items {
+        if pl := find(layout, item.id) is absent {
+            assert(false, "missing id «item.id»")
+        }
+        else {
+            if pl.rotated {
+                assert(pl.inner.width == item.height and pl.inner.height == item.width)
+            }
+            else {
+                assert(pl.inner.width == item.width and pl.inner.height == item.height)
+            }
+        }
+    }
+}
+
+exact_fit_and_empty :: () #test {
+    // Empty batch returns clean empty layout.
+    if empty := pack(⟦⟧, ⟨256, 256⟩, padding: 4, options: ⟨mip_levels: 3⟩) is too_large or full or bad_size {
+        assert(false)
+    }
+    else {
+        assert(empty.page_count == 0 and empty.placements.count == 0 and empty.promised_mip_levels == 3)
+        assert(empty.content_occupancy == 0.0 and empty.padded_occupancy == 0.0)
+    }
+
+    // Exact 4-quadrant fill (100% content and padded occupancy).
+    quads := [] Item⟦
+        ⟨10, 64, 64⟩,
+        ⟨20, 64, 64⟩,
+        ⟨30, 64, 64⟩,
+        ⟨40, 64, 64⟩,
+    ⟧
+    if lo := pack(quads, ⟨128, 128⟩, padding: 0) is too_large or full or bad_size {
+        assert(false)
+    }
+    else {
+        verify_layout_invariants(quads, lo)
+        assert(lo.page_count == 1 and lo.content_area == 16384 and lo.padded_area == 16384)
+        assert(Math.abs(lo.content_occupancy - 1.0) < 1e-12 and Math.abs(lo.padded_occupancy - 1.0) < 1e-12)
+        assert(lo.promised_mip_levels == 1)
+    }
+}
+
+too_large_full_and_bad_size :: () #test {
+    // Item fits ONLY when rotated (default allow_rotate = false rejects
+    // too_large!).
+    tall := [] Item⟦⟨1, 32, 96⟩⟧
+    if _ := pack(tall, ⟨128, 64⟩, padding: 0) is {
+        case too_large: _
+        case full, bad_size: assert(false)
+    }
+    else {
+        assert(false, "tall item must fail too_large without rotation")
+    }
+
+    if rot := pack(tall, ⟨128, 64⟩, padding: 0, options: ⟨allow_rotate: true⟩) is too_large or full or bad_size {
+        assert(false)
+    }
+    else {
+        verify_layout_invariants(tall, rot)
+        assert(rot.placements[0].rotated and rot.placements[0].inner.width == 96 and rot.placements[0].inner.height == 32)
+    }
+
+    // Per-item allow_rotate = false overrides Options.allow_rotate = true.
+    no_rot := [] Item⟦⟨1, 32, 96, false⟩⟧
+    if _ := pack(no_rot, ⟨128, 64⟩, padding: 0, options: ⟨allow_rotate: true⟩) is {
+        case too_large: _
+        case full, bad_size: assert(false)
+    }
+    else {
+        assert(false)
+    }
+
+    // Page limit overflow fails full.
+    three := [] Item⟦⟨1, 64, 64⟩, ⟨2, 64, 64⟩, ⟨3, 64, 64⟩⟧
+    if _ := pack(three, ⟨128, 64⟩, padding: 0, options: ⟨max_pages: 1⟩) is {
+        case full: _
+        case too_large, bad_size: assert(false)
+    }
+    else {
+        assert(false, "3rd item must fail full on 1-page limit")
+    }
+
+    // Bad sizes: non-positive dimensions, negative padding, duplicate IDs,
+    // unaligned page for requested mip levels.
+    expect_bad :: (items: [] Item, sz: Size, pad := i64'0, opts := Options⟨⟩) {
+        if _ := `scratch pack(items, sz, padding: pad, options: opts) is {
+            case bad_size: _
+            case too_large, full: assert(false)
+        }
+        else {
+            assert(false)
+        }
+    }
+
+    expect_bad(⟦⟨1, 16, 16⟩⟧, ⟨0, 64⟩)
+    expect_bad(⟦⟨1, 0, 16⟩⟧, ⟨64, 64⟩)
+    expect_bad(⟦⟨1, 16, 16⟩⟧, ⟨64, 64⟩, pad: -1)
+    expect_bad(⟦⟨1, 16, 16⟩⟧, ⟨64, 64⟩, opts: ⟨alignment: 0⟩)
+    expect_bad(⟦⟨1, 16, 16⟩⟧, ⟨64, 64⟩, opts: ⟨max_pages: 0⟩)
+    expect_bad(⟦⟨1, 16, 16⟩⟧, ⟨64, 64⟩, opts: ⟨mip_levels: 0⟩)
+    expect_bad(⟦⟨1, 16, 16⟩⟧, ⟨66, 66⟩, pad: 4, opts: ⟨mip_levels: 3⟩)
+    expect_bad(⟦⟨7, 16, 16⟩, ⟨7, 8, 8⟩⟧, ⟨64, 64⟩)
+
+    // Integer overflow boundaries must cleanly fail bad_size (never wrap).
+    expect_bad(⟦⟨1, 16, 16⟩⟧, ⟨I64_MAX, 2⟩)
+    expect_bad(⟦⟨1, I64_MAX, 2⟩⟧, ⟨64, 64⟩)
+    expect_bad(⟦⟨1, 16, 16⟩⟧, ⟨64, 64⟩, pad: I64_MAX / 2)
+    expect_bad(⟦⟨1, I64_MAX - 2, 1⟩, ⟨2, I64_MAX - 2, 1⟩⟧, ⟨I64_MAX, 1⟩, opts: ⟨max_pages: 2⟩)
+}
+
+repeated_sizes_slivers_and_shuffle :: () #test {
+    // Mix of repeated identical sizes, adversarial horizontal & vertical
+    // slivers, squares, and varied rects.
+    base := [] Item⟦
+        ⟨101, 240, 2⟩,
+        ⟨102, 2, 240⟩,
+        ⟨103, 127, 3⟩,
+        ⟨104, 3, 127⟩,
+        ⟨105, 32, 32⟩,
+        ⟨106, 32, 32⟩,
+        ⟨107, 32, 32⟩,
+        ⟨108, 32, 32⟩,
+        ⟨109, 64, 17⟩,
+        ⟨110, 17, 64⟩,
+        ⟨111, 19, 19⟩,
+        ⟨112, 19, 19⟩,
+        ⟨113, 1, 1⟩,
+        ⟨114, 1, 99⟩,
+        ⟨115, 99, 1⟩,
+        ⟨116, 48, 24⟩,
+    ⟧
+
+    if ref := pack(base, ⟨256, 256⟩, padding: 2, options: ⟨allow_rotate: true, alignment: 4, max_pages: 4⟩) is too_large or full or bad_size {
+        assert(false)
+    }
+    else {
+        verify_layout_invariants(base, ref)
+
+        // 8 deterministic shuffles must produce 100% identical placements!
+        *perm: [base.count] Item
+        for item, i: base { perm[i] = item }
+        *rng := Random.generator(seed: 0x1234_5678_9ABC_DEF1)
+        for 1 <= 8 {
+            with scratch.rewind()
+
+            rng.shuffle(perm[:])
+
+            if cur := `scratch pack(perm[:], ⟨256, 256⟩, padding: 2, options: ⟨allow_rotate: true, alignment: 4, max_pages: 4⟩) is too_large or full or bad_size {
+                assert(false)
+            }
+            else {
+                assert(cur.page_count == ref.page_count)
+                assert(cur.content_area == ref.content_area and cur.padded_area == ref.padded_area)
+                for pl, k: cur.placements {
+                    rpl := ref.placements[k]
+                    assert(pl.id == rpl.id and pl.page == rpl.page and pl.rotated == rpl.rotated)
+                    assert(pl.outer.x == rpl.outer.x and pl.outer.y == rpl.outer.y and pl.outer.width == rpl.outer.width and pl.outer.height == rpl.outer.height)
+                    assert(pl.inner.x == rpl.inner.x and pl.inner.y == rpl.inner.y and pl.inner.width == rpl.inner.width and pl.inner.height == rpl.inner.height)
+                }
+            }
+        }
+    }
+}
+
+red_green_mip_isolation :: () #test {
+    // Alternating pure RED and pure GREEN sprites packed tightly side by side
+    // with padding = 4, mip_levels = 3 (levels 0, 1, 2) and padding = 8,
+    // mip_levels = 4 (levels 0, 1, 2, 3). Every mip texel inside every sprite's
+    // outer AND inner footprint AND bilinear taps at the inner border must show
+    // ZERO cross-channel colour bleed!
+    for cfg: [2] [2] i64⟦⟦4, 3⟧, ⟦8, 4⟧⟧ {
+        with scratch.rewind()
+
+        pad := cfg[0]
+        req_mips := cfg[1]
+        *items: [12] Item
+        odd_w := [12] i64⟦1, 17, 24, 23, 32, 31, 40, 13, 24, 19, 32, 7⟧
+        odd_h := [12] i64⟦1, 13, 20, 19, 32, 7, 20, 29, 32, 11, 20, 25⟧
+        for i: 0 < 12 {
+            items[i] = ⟨i - 5, odd_w[i], odd_h[i]⟩
+        }
+
+        page_sz := Size⟨256, 256⟩
+        if lo := `scratch pack(items[:], page_sz, padding: pad, options: ⟨mip_levels: req_mips, max_pages: 2⟩) is too_large or full or bad_size {
+            assert(false)
+        }
+        else {
+            verify_layout_invariants(items[:], lo)
+            assert(lo.promised_mip_levels == req_mips)
+            assert(lo.page_count == 1)
+
+            *page_px: [256 * 256] u32 in scratch
+            for *px: page_px { px = 0xFF0000FF } // pure blue background outside sprites
+
+            for item: items {
+                if pl := find(lo, item.id) is absent {
+                    assert(false)
+                }
+                else {
+                    is_red := (item.id & 1) == 1
+                    col := if is_red then u32'0xFFFF0000 else u32'0xFF00FF00
+                    *src: [item.width * item.height] u32 in scratch
+                    for *sp: src { sp = col }
+                    if blit_and_pad(page_px, page_sz, pl, src, item.width, item.height) is bad_size {
+                        assert(false)
+                    }
+                }
+            }
+
+            if mips := `scratch build_mip_chain(page_px, page_sz, lo.promised_mip_levels) is bad_size {
+                assert(false)
+            }
+            else {
+                assert(mips.count == lo.promised_mip_levels)
+                for ml: mips {
+                    scale := i64'1 << ml.level
+                    for pl: lo.placements {
+                        is_red := (pl.id & 1) == 1
+                        ox0 := pl.outer.x / scale
+                        oy0 := pl.outer.y / scale
+                        ox1 := (pl.outer.x + pl.outer.width) / scale
+                        oy1 := (pl.outer.y + pl.outer.height) / scale
+                        assert(ox1 > ox0 and oy1 > oy0)
+
+                        // Every single mip texel in the outer footprint
+                        // (including the entire bilinear neighborhood of inner)
+                        // must stay 100% pure RED or pure GREEN with ZERO
+                        // bleed!
+                        for y: oy0 < oy1 {
+                            for x: ox0 < ox1 {
+                                px := ml.pixels[y * ml.width + x]
+                                r := (px >> 16) & 255
+                                g := (px >> 8) & 255
+                                b := px & 255
+                                if is_red {
+                                    assert(r == 255 and g == 0 and b == 0, "red sprite id «pl.id» bled at mip «ml.level» («x»,«y»): rgb=(«r»,«g»,«b»)")
+                                }
+                                else {
+                                    assert(r == 0 and g == 255 and b == 0, "green sprite id «pl.id» bled at mip «ml.level» («x»,«y»): rgb=(«r»,«g»,«b»)")
+                                }
+                            }
+                        }
+
+                        // Verify inner mip edges stay at least 1 mip texel
+                        // inside outer at every promised mip level > 0 so
+                        // hardware bilinear taps at the inner boundary never
+                        // read a neighbour, and directly run a bilinear tap at
+                        // every inner corner/edge at every mip level!
+                        if ml.level > 0 {
+                            ix0 := pl.inner.x / scale
+                            iy0 := pl.inner.y / scale
+                            ix1 := (pl.inner.x + pl.inner.width + scale - 1) / scale
+                            iy1 := (pl.inner.y + pl.inner.height + scale - 1) / scale
+                            assert(ix0 - 1 >= ox0 and iy0 - 1 >= oy0 and ix1 <= ox1 - 1 and iy1 <= oy1 - 1)
+
+                            // Bilinear tap at exact inner edges (u0, u1) x (v0,
+                            // v1) samples floor(coord - 0.5) and floor(coord -
+                            // 0.5) + 1.
+                            u_coords := [2] f64⟦f64'pl.inner.x / f64'scale, f64'(pl.inner.x + pl.inner.width) / f64'scale⟧
+                            v_coords := [2] f64⟦f64'pl.inner.y / f64'scale, f64'(pl.inner.y + pl.inner.height) / f64'scale⟧
+                            for vc: v_coords {
+                                ty0 := i64'Math.floor(vc - 0.5)
+                                ty1 := ty0 + 1
+                                for uc: u_coords {
+                                    tx0 := i64'Math.floor(uc - 0.5)
+                                    tx1 := tx0 + 1
+                                    for ty: [2] i64⟦ty0, ty1⟧ {
+                                        for tx: [2] i64⟦tx0, tx1⟧ {
+                                            assert(tx >= ox0 and tx < ox1 and ty >= oy0 and ty < oy1)
+                                            tap := ml.pixels[ty * ml.width + tx]
+                                            if is_red then assert(tap == 0xFFFF0000) else assert(tap == 0xFF00FF00)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+multi_page_and_rotated_blit :: () #test {
+    // Verify multi-page forced spill, exact per-page stats, asymmetric
+    // alignment gutter extrusion, and 90-deg CW pixel rotation.
+    spill := [] Item⟦
+        ⟨1, 44, 44⟩,
+        ⟨2, 44, 44⟩,
+        ⟨3, 44, 44⟩,
+    ⟧
+    page_sz := Size⟨64, 64⟩
+    if lo := pack(spill, page_sz, padding: 2, options: ⟨max_pages: 4⟩) is too_large or full or bad_size {
+        assert(false)
+    }
+    else {
+        verify_layout_invariants(spill, lo)
+        assert(lo.page_count == 3)
+        assert(lo.pages.count == 3)
+        for ps, p: lo.pages {
+            assert(ps.page == p and ps.item_count == 1)
+            assert(ps.content_area == 44 * 44 and ps.padded_area == 48 * 48)
+        }
+    }
+
+    // Non-square page (128x64) with asymmetric alignment slack (padding=2,
+    // alignment=8 on 10x10 => outer 16x16, left/top pad=2, right/bottom pad=4).
+    slack_items := [] Item⟦⟨10, 10, 10⟩⟧
+    if slo := pack(slack_items, ⟨128, 64⟩, padding: 2, options: ⟨alignment: 8, mip_levels: 2⟩) is too_large or full or bad_size {
+        assert(false)
+    }
+    else {
+        verify_layout_invariants(slack_items, slo)
+        pl := slo.placements[0]
+        assert(pl.outer.width == 16 and pl.outer.height == 16)
+        assert(pl.inner.x == pl.outer.x + 2 and pl.inner.y == pl.outer.y + 2)
+        *dst_ns: [128 * 64] u32 in scratch
+        for *px: dst_ns { px = 0xFF0000FF }
+        *src_ns: [10 * 10] u32 in scratch
+        for *px: src_ns { px = 0xFFFF8800 }
+        if blit_and_pad(dst_ns, ⟨128, 64⟩, pl, src_ns, 10, 10) is bad_size then assert(false)
+        for dy: pl.outer.y < pl.outer.y + pl.outer.height {
+            for dx: pl.outer.x < pl.outer.x + pl.outer.width {
+                assert(dst_ns[dy * 128 + dx] == 0xFFFF8800)
+            }
+        }
+
+        if mips := `scratch build_mip_chain(dst_ns, ⟨128, 64⟩, slo.promised_mip_levels) is bad_size {
+            assert(false)
+        }
+        else {
+            assert(mips.count == 2 and mips[1].width == 64 and mips[1].height == 32)
+            for y: 0 < 8 {
+                for x: 0 < 8 {
+                    assert(mips[1].pixels[y * 64 + x] == 0xFFFF8800)
+                }
+            }
+        }
+    }
+
+    // Blit an asymmetric 4x2 sprite rotated 90 deg CW into a 4x6 page.
+    asym := [] Item⟦⟨99, 4, 2⟩⟧
+    if rlo2 := pack(asym, ⟨4, 6⟩, padding: 1, options: ⟨allow_rotate: true⟩) is too_large or full or bad_size {
+        assert(false)
+    }
+    else {
+        pl := rlo2.placements[0]
+        assert(pl.rotated and pl.inner.width == 2 and pl.inner.height == 4)
+
+        // Source 4x2: row 0 = [1,2,3,4], row 1 = [5,6,7,8]
+        src := [] u32⟦1, 2, 3, 4, 5, 6, 7, 8⟧
+        *dst: [4 * 6] u32
+        if blit_and_pad(dst, ⟨4, 6⟩, pl, src, 4, 2) is bad_size then assert(false)
+
+        // Rotated 90 deg CW (2x4):
+        // row 0: [5, 1], row 1: [6, 2], row 2: [7, 3], row 3: [8, 4]
+        assert(dst[1 * 4 + 1] == 5 and dst[1 * 4 + 2] == 1)
+        assert(dst[4 * 4 + 1] == 8 and dst[4 * 4 + 2] == 4)
+
+        // Gutter corners clamp cleanly to inner corners!
+        assert(dst[0 * 4 + 0] == 5 and dst[0 * 4 + 3] == 1)
+        assert(dst[5 * 4 + 0] == 8 and dst[5 * 4 + 3] == 4)
+    }
+}
+
+many_distinct_height_slivers_and_alpha_mips :: () #test {
+    // Regression 1: 20,000 distinct-height 1 x k slivers on one 20,000 x 20,000
+    // page must pack cleanly with O(N) skyline memory (no OOM or quadratic
+    // skyline-pool blowup), exact coverage, and zero overlaps.
+    {
+        with scratch.rewind()
+
+        N :: i64'20_000
+        *slivers: [N] Item in scratch
+        for k: 0 < N { slivers[k] = ⟨k + 1, 1, k + 1⟩ }
+
+        if lo := `scratch pack(slivers, ⟨N, N⟩, padding: 0, options: ⟨max_pages: 1⟩) is too_large or full or bad_size {
+            assert(false, "20,000 distinct-height slivers must pack on one 20000x20000 page")
+        }
+        else {
+            assert(lo.page_count == 1 and lo.placements.count == N)
+            assert(lo.content_area == N * (N + 1) / 2 and lo.padded_area == lo.content_area)
+
+            // Every column x in [0, n) must be occupied by exactly one sliver.
+            *col_seen: [N] bool in scratch
+            for pl: lo.placements {
+                assert(pl.page == 0 and pl.outer.width == 1 and pl.outer.y == 0)
+                assert(pl.outer.x >= 0 and pl.outer.x < N and !col_seen[pl.outer.x])
+                col_seen[pl.outer.x] = true
+            }
+        }
+    }
+
+    // Regression 2: build_mip_chain weights RGB by alpha so hidden RGB on
+    // clear texels (alpha == 0) never bleeds into mip levels.
+    {
+        with scratch.rewind()
+
+        // 4x4 page of 2x2 blocks testing four cases:
+        // (0,0) 2 opaque red + 2 clear green -> 0x80FF0000 (zero green bleed)
+        // (1,0) 4 clear texels with bright hidden RGB -> 0x00000000
+        // (0,1) 4 opaque texels (red/green/blue/white) -> exact box mean
+        // (1,1) 4 identical semi-transparent texels -> exact preservation
+        base := [] u32⟦
+            0xFFFF0000,
+            0x0000FF00,
+            0x00FF00FF,
+            0x0000FFFF,
+            0x0000FF00,
+            0xFFFF0000,
+            0x00FFFF00,
+            0x00FFFFFF,
+            0xFFFF0000,
+            0xFF00FF00,
+            0x40123456,
+            0x40123456,
+            0xFF0000FF,
+            0xFFFFFFFF,
+            0x40123456,
+            0x40123456,
+        ⟧
+        if mips := `scratch build_mip_chain(base, ⟨4, 4⟩, 2) is bad_size {
+            assert(false)
+        }
+        else {
+            assert(mips.count == 2 and mips[1].width == 2 and mips[1].height == 2)
+            assert(mips[1].pixels[0] == 0x80FF0000, "got 0x«mips[1].pixels[0], ⟨base: 16⟩»")
+            assert(mips[1].pixels[1] == 0x00000000, "got 0x«mips[1].pixels[1], ⟨base: 16⟩»")
+            assert(mips[1].pixels[2] == 0xFF808080, "got 0x«mips[1].pixels[2], ⟨base: 16⟩»")
+            assert(mips[1].pixels[3] == 0x40123456, "got 0x«mips[1].pixels[3], ⟨base: 16⟩»")
+        }
+    }
+}
+
+pack_512_sprites :: () #benchmark {
+    with scratch.rewind()
+
+    *items: [512] Item in scratch
+    *rng := Random.generator(seed: 0x517C_C1B7_2722_0A95)
+    for i: 0 < 512 {
+        w := rng.through(8, 64)
+        h := rng.through(8, 64)
+        items[i] = ⟨i + 1, w, h⟩
+    }
+
+    if lo := `scratch pack(items, ⟨1024, 1024⟩, padding: 4, options: ⟨allow_rotate: true, alignment: 4, max_pages: 4, mip_levels: 3⟩) is too_large or full or bad_size {
+        unreachable
+    }
+    else if lo.placements.count != 512 {
+        unreachable
+    }
+}

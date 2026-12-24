@@ -1,0 +1,408 @@
+// Looking a host's name up on Linux (and Android), with no C library: here, as
+// glibc's resolver would, in /etc/hosts, then by asking the DNS servers
+// /etc/resolv.conf names. Android has none: an app there asks the system
+// (OS_Android's dns_answer), and a command-line program connects by address
+// alone.
+
+// How long a DNS server is given to answer, and how many times each is asked.
+DNS_WAIT_MILLISECONDS :: 2000
+DNS_TRIES :: 2
+
+// DNS's record types (RFC 1035, and RFC 3596's AAAA).
+DNS_A : u16 : 1
+DNS_AAAA : u16 : 28
+
+// The host's addresses at `port`, in the current arena: the host itself
+// where it's an address written out; otherwise /etc/hosts's for it, or else
+// DNS's (IPv4's first, then IPv6's, as most networks reach them).
+addresses_of :: (host: string, port: u16 -> addresses: [] OS.Socket_Address) [absent, os_error: System_Error] {
+    addresses = ⟨⟩
+    *work := arena()
+    *found: [..] OS.Socket_Address
+    if literal := OS.socket_address(host, port) {
+        `work found.add(literal)
+    }
+    else if invalid {
+        name := if host.count > 1 and host[host.count - 1] == "." then host[:host.count - 1] else host
+        if name.count == 0 or name.count > 253
+            fail: absent
+
+        // (what isn't a name of DNS's is nobody's)
+        for label: String.split(name, ".") {
+            if label.count == 0 or label.count > 63
+                fail: absent
+        }
+
+        listed := `work hosts_file_addresses(name, port)
+        `work found.append(listed)
+        if found.count == 0 and String.equals(name, "localhost", .IGNORING_CASE) {
+            loopback := [4] u8⟦127, 0, 0, 1⟧
+            if a := OS.socket_address(loopback[:], port) is not invalid then `work found.add(a)
+        }
+
+        if found.count == 0 {
+            // (an Android app's by the system, which tells it of no servers)
+            #if #program.os == .ANDROID and #program.subsystem == .WINDOWS {
+                if known := `work system_addresses(name, port) is {
+                    case absent: fail: absent
+                    case os_error: fail: os_error
+                }
+                else {
+                    `work found.append(known)
+                }
+            }
+            #else {
+                if answered := `work dns_addresses(name, port) is {
+                    case absent: fail: absent
+                    case os_error: fail: os_error
+                }
+                else {
+                    `work found.append(answered)
+                }
+            }
+        }
+    }
+
+    if found.count == 0 then fail: absent
+
+    addresses = kept_addresses(found)
+}
+
+// A copy of the addresses, in the current arena.
+kept_addresses :: (list: [] OS.Socket_Address -> [] OS.Socket_Address) {
+    *kept: [list.count] OS.Socket_Address in #arena
+    for a, i: list { kept[i] = a }
+
+    return kept
+}
+
+// /etc/hosts's addresses for the name: each line an address, then names
+// (compared without case), # starting a comment.
+hosts_file_addresses :: (name: string, port: u16 -> addresses: [] OS.Socket_Address) {
+    *work := arena()
+    *found: [..] OS.Socket_Address
+    text := if contents := `work File.read_file("/etc/hosts") is absent or os_error then "" else contents
+    for raw: String.line_split(text) {
+        *line := raw
+        if hash := String.first_index(line, "#") is not absent then line = line[:hash]
+        *first := true
+        *address: OS.Socket_Address
+        *usable := false
+        for field: String.split_any(line, " \t", skip_empty: true) {
+            if first {
+                first = false
+                if a := OS.socket_address(field, port) is invalid
+                    break field
+
+                address = a
+                usable = true
+
+                continue field
+            }
+
+            if usable and String.equals(field, name, .IGNORING_CASE) {
+                `work found.add(address)
+                break field
+            }
+        }
+    }
+
+    addresses = kept_addresses(found)
+}
+
+// /etc/resolv.conf's servers (its nameserver lines), or the machine's own
+// where it names none, as glibc does.
+dns_servers :: (-> servers: [] OS.Socket_Address) {
+    servers = ⟨⟩
+    *work := arena()
+    *found: [..] OS.Socket_Address
+    text := if contents := `work File.read_file("/etc/resolv.conf") is absent or os_error then "" else contents
+    for raw: String.line_split(text) {
+        *fields: [2] string
+        *count: i64 = 0
+        for field: String.split_any(raw, " \t", skip_empty: true) {
+            if count == 2 then break field
+
+            fields[count] = field
+            count += 1
+        }
+
+        if count < 2 or fields[0] != "nameserver"
+            continue
+
+        // (an IPv6 server's zone, fe80::1%eth0, isn't kept: its address alone)
+        *server := fields[1]
+        if percent := String.first_index(server, "%") is not absent then server = server[:percent]
+        if a := OS.socket_address(server, 53) is not invalid then `work found.add(a)
+    }
+
+    if found.count == 0 {
+        loopback := [4] u8⟦127, 0, 0, 1⟧
+        if a := OS.socket_address(loopback[:], 53) is not invalid then `work found.add(a)
+    }
+
+    servers = kept_addresses(found)
+}
+
+// The name's A records, then its AAAA records, from the first server that
+// answers. absent where a server says the name isn't there, or has neither;
+// os_error (ETIMEDOUT, or what the last one met) where none answers.
+dns_addresses :: (name: string, port: u16 -> addresses: [] OS.Socket_Address) [absent, os_error: System_Error] {
+    addresses = ⟨⟩
+    *work := arena()
+    *found: [..] OS.Socket_Address
+    servers := `work dns_servers()
+    *query_id: [2] u8
+    if Random.secure_bytes(query_id) is { case os_error: _ }
+    *last := System_Error.ETIMEDOUT
+    for server: servers {
+        *answered := false
+        for type: [2] u16⟦DNS_A, DNS_AAAA⟧ {
+            *step := arena()
+            *answer: [] u8
+            if got := `step ask_dns(server, name, type, query_id) is os_error {
+                last = os_error
+                break type
+            }
+
+            answer = got
+
+            if given := `step read_dns_answer(answer, query_id, port) is {
+                case absent: fail: absent
+                case refused: break type
+            }
+            else {
+                `work found.append(given)
+            }
+
+            answered = true
+        }
+
+        if answered {
+            if found.count == 0 then fail: absent
+
+            addresses = kept_addresses(found)
+
+            return
+        }
+    }
+
+    fail: os_error = last
+}
+
+#if #program.os == .ANDROID {
+    // The name's A records, then its AAAA records, as an app asks for them: of
+    // Android, which knows the network's servers.
+    system_addresses :: (name: string, port: u16 -> addresses: [] OS.Socket_Address) [absent, os_error: System_Error] {
+        addresses = ⟨⟩
+        *work := arena()
+        *found: [..] OS.Socket_Address
+        for type: [2] u16⟦DNS_A, DNS_AAAA⟧ {
+            with scratch.rewind()
+
+            if answer := `scratch OS_Android.dns_answer(name, type, DNS_WAIT_MILLISECONDS * DNS_TRIES) is os_error {
+                // (an address of one kind will do)
+                if found.count > 0 then break type
+
+                fail: os_error
+            }
+
+            if answer.count < 12 then fail: os_error = .EPROTO
+
+            if given := `scratch read_dns_answer(answer, ⟦answer[0], answer[1]⟧, port) is {
+                case absent: fail: absent
+                case refused: continue type
+            }
+            else {
+                `work found.append(given)
+            }
+        }
+
+        if found.count == 0 then fail: absent
+
+        addresses = kept_addresses(found)
+    }
+}
+
+// A question sent to the server, by UDP, asked again (DNS_TRIES times) where
+// no answer comes in time; by TCP where the answer was too long for UDP (its
+// TC flag set). The answer, in the current arena.
+ask_dns :: (server: OS.Socket_Address, name: string, type: u16, query_id: [2] u8 -> answer: [] u8) [os_error: System_Error] {
+    answer = ⟨⟩
+    *work := arena()
+    *query: [..] u8
+    `work {
+        query.add(query_id[0])
+        query.add(query_id[1])
+
+        // (recursion desired; one question)
+        query.append([] u8⟦0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0⟧)
+        for label: String.split(name, ".") {
+            query.add(u8'label.count)
+            query.append([] u8'label)
+        }
+
+        query.add(0)
+        query.add(u8'(type >> 8))
+        query.add(u8''type)
+        query.append([] u8⟦0, 1⟧)
+    }
+
+    *descriptor: i64 = -1
+    if d := OS.connect_udp(server) is os_error
+        fail: os_error
+
+    descriptor = d
+    defer OS.close(descriptor)
+    *received: [4096] u8
+    *count: i64 = 0
+    for 1 <= DNS_TRIES {
+        if _ := OS.send_socket(descriptor, query) is os_error
+            fail: os_error
+
+        // (what isn't this question's answer is passed over)
+        loop waiting: {
+            *entries: [1] OS.Poll_Entry
+            entries[0] = ⟨descriptor: i32'descriptor, events: OS.POLLIN⟩
+            *ready: i64 = 0
+            if r := OS.poll(entries, DNS_WAIT_MILLISECONDS) is os_error
+                fail: os_error
+
+            ready = r
+            if ready == 0 then break waiting
+
+            if n := OS.read(descriptor, received) is os_error {
+                // (ECONNREFUSED: nothing listens there)
+                fail: os_error
+            }
+
+            count = n
+
+            if count >= 12 and received[0] == query_id[0] and received[1] == query_id[1]
+                break waiting
+
+            count = 0
+        }
+
+        if count > 0 then break
+    }
+
+    if count == 0 then fail: os_error = .ETIMEDOUT
+
+    if received[2] & 0x02 == 0 {
+        answer = copy_of(received[:count])
+        return
+    }
+
+    // Too long for UDP: again by TCP, its length first each way.
+    *stream: i64 = -1
+    if s := OS.connect_tcp(server, DNS_WAIT_MILLISECONDS) is os_error
+        fail: os_error
+
+    stream = s
+    OS.set_socket_timeout(stream, DNS_WAIT_MILLISECONDS)
+    defer OS.close(stream)
+    *framed: [..] u8
+    `work {
+        framed.add(u8'(query.count >> 8))
+        framed.add(u8''query.count)
+        framed.append(query)
+    }
+
+    if send(⟨socket: stream, open: true⟩, framed) is os_error
+        fail: os_error
+
+    *length_bytes: [2] u8
+    if read_exactly(stream, length_bytes) is os_error
+        fail: os_error
+
+    length := i64'Bytes.load_u16_be(length_bytes, 0)
+    *whole: [length] u8 in #arena
+    if read_exactly(stream, whole) is os_error
+        fail: os_error
+
+    answer = whole
+}
+
+read_exactly :: (descriptor: i64, buffer: [] *u8) [os_error: System_Error] {
+    *at: i64 = 0
+    while at < buffer.count {
+        *n: i64 = 0
+        if got := OS.read(descriptor, buffer[at:]) is os_error
+            fail: os_error = waited(os_error)
+
+        n = got
+        if n == 0 then fail: os_error = .ECONNRESET
+
+        at += n
+    }
+}
+
+copy_of :: (bytes: [] u8 -> [] u8) {
+    *copied: [bytes.count] u8 in #arena
+    for b, i: bytes { copied[i] = b }
+
+    return copied
+}
+
+// The addresses a DNS answer gives (its A and AAAA records, whatever names
+// they're for: a CNAME's chain comes with them), in the current arena. absent
+// where the server says the name isn't there (NXDOMAIN); refused where it
+// won't answer (another error, or an answer to another question).
+read_dns_answer :: (answer: [] u8, query_id: [2] u8, port: u16 -> addresses: [] OS.Socket_Address) [absent, refused] {
+    addresses = ⟨⟩
+    *work := arena()
+    *found: [..] OS.Socket_Address
+    if answer.count < 12 or answer[0] != query_id[0] or answer[1] != query_id[1] or answer[2] & 0x80 == 0
+        fail: refused
+
+    code := answer[3] & 0x0F
+    if code == 3 then fail: absent
+    if code != 0 then fail: refused
+
+    questions := i64'Bytes.load_u16_be(answer, 4)
+    answers := i64'Bytes.load_u16_be(answer, 6)
+    *at: i64 = 12
+    for 1 <= questions {
+        at = past_name(answer, at)
+        at += 4
+    }
+
+    for 1 <= answers {
+        at = past_name(answer, at)
+        if at + 10 > answer.count
+            fail: refused
+
+        type := Bytes.load_u16_be(answer, at)
+        length := i64'Bytes.load_u16_be(answer, at + 8)
+        at += 10
+        if at + length > answer.count
+            fail: refused
+
+        if (type == DNS_A and length == 4) or (type == DNS_AAAA and length == 16) {
+            if a := OS.socket_address(answer[at:at + length], port) is not invalid then `work found.add(a)
+        }
+
+        at += length
+    }
+
+    addresses = kept_addresses(found)
+}
+
+// Past a name in a DNS message: its labels, to a zero or a pointer (two
+// bytes whose top bits are set) to the rest elsewhere.
+past_name :: (message: [] u8, from: i64 -> i64) {
+    *at := from
+    while at < message.count {
+        n := message[at]
+        if n == 0
+            return at + 1
+
+        if n & 0xC0 == 0xC0
+            return at + 2
+
+        at += 1 + i64'n
+    }
+
+    return message.count
+}

@@ -1,0 +1,328 @@
+// Draw_Software on Linux: a canvas's pixels in memory, as a 32-bit
+// ZPixmap's rows (0x00RRGGBB, little-endian), presented to an X window on
+// the connection Window shares.
+//
+// Where the server has MIT-SHM 1.2 and Present (Xwayland and Xorg have
+// both), a canvas's memory is shared with the server (a memory file, given
+// to it with ShmAttachFd) from its first present, or from the start once
+// that's known to work. Presenting copies it, on the server, into whichever
+// of two pixmaps isn't being shown (ShmPutImage) and shows that at the next
+// frame (PresentPixmap): no pixels go through the socket, a frame is never
+// shown half drawn, and Window's wait_for_next_frame waits for that frame
+// (its CompleteNotify): the compositor's own pace (GNOME's, WSLg's). Where
+// Present's frames stop coming (three presents in a row, each 250 ms or more
+// late: a window that isn't on the screen gets none), it's let go: the
+// canvas is put straight into the window from the shared memory, and the
+// clock times frames. Without MIT-SHM, PutImage sends the pixels.
+
+#import Wayland // (used where Window's BACKEND is .WAYLAND)
+
+// A font that won't open (what's missing is the block's `NOT_FOUND`).
+BAD_FONT :: Draw_Error.EINVAL
+
+// How presenting goes, decided at the first present.
+Presenting :: enum u8 {
+    UNKNOWN
+    PRESENT // MIT-SHM and Present
+    SHARED // MIT-SHM, put straight into the window
+    SENT // PutImage
+}
+
+presenting: Presenting
+shm_opcode: u8
+present_opcode: u8
+present_serial: u32
+
+// The windows Present's events have been asked for (once each).
+present_windows: [..] X11.Resource
+
+// How many presents in a row Present's frame didn't come for, and when the
+// last was asked: three, each 250 ms or more late, and Present is let go.
+present_stalls: i64
+present_asked_at: i64
+
+create_canvas :: (size: Wide.i32x2, window: Window_Handle = ⟨⟩ -> canvas: Canvas) [os_error: Draw_Error] {
+    canvas = ⟨⟩
+    canvas.size = ⟨Math.max(size[0], 1), Math.max(size[1], 1)⟩
+    bytes := i64'canvas.size[0] * i64'canvas.size[1] * 4
+    canvas.native.bytes = bytes
+    canvas.unclip()
+
+    // Shared from the start, once sharing's known to work.
+    if presenting == .PRESENT or presenting == .SHARED {
+        if c := X11.shared() is not absent or os_error or refused {
+            if share_new(c, canvas) then return
+        }
+    }
+
+    if memory := OS_Linux.allocate_memory(bytes) is os_error
+        fail: os_error
+
+    canvas.pixels = ^u32'memory // zeroed: black
+}
+
+destroy :: (canvas: *Canvas) {
+    if canvas.pixels == null then return
+
+    if canvas.native.segment != 0 {
+        if c := X11.shared() is not absent or os_error or refused {
+            for p: canvas.native.pixmaps { if p != 0 then X11.free_pixmap(c, p) }
+            X11.shm_detach(c, shm_opcode, canvas.native.segment)
+            if X11.flush(c) is { case os_error: _ }
+        }
+    }
+
+    OS_Linux.free_memory(canvas.pixels, canvas.native.bytes)
+
+    // (its label kept, for a resize)
+    canvas.size = ⟨0, 0⟩
+    canvas.pixels = null
+    canvas.native = ⟨⟩
+}
+
+// The graphics context presenting uses, made the first time (on the root,
+// so it serves any window or pixmap at its depth).
+present_gc: X11.Resource
+
+present :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2 = ⟨0, 0⟩, size: Wide.i32x2 = ⟨-1, -1⟩, vsync := false) {
+    #if Wayland.USED {
+        if u32'window > Wayland.HANDLE_BASE {
+            present_wayland(canvas, u32'window, vsync)
+            return
+        }
+    }
+
+    if c := X11.shared() is absent or os_error or refused
+        return
+
+    // With vsync, shown at the next frame and waited for (Present's
+    // CompleteNotify, as Window's wait_for_next_frame waits).
+    defer {
+        if vsync and presenting == .PRESENT {
+            if _ := X11.wait_for_presented(c, 50) is { case os_error: _ }
+        }
+    }
+
+    if present_gc == 0 {
+        present_gc = X11.new_id(c)
+        *values: X11.Values
+        X11.set(values, X11.GC_GRAPHICS_EXPOSURES, 0)
+        X11.create_gc(c, present_gc, c.root, values)
+    }
+
+    area := if size[0] >= 0 then Wide.i32x2⟨Math.min(size[0], canvas.size[0]), Math.min(size[1], canvas.size[1])⟩ else canvas.size
+    if presenting == .UNKNOWN then decide_presenting(c)
+    if presenting != .SENT and share(c, canvas) {
+        if presenting == .PRESENT and area == canvas.size and present_frame(c, canvas, window, at)
+            return
+
+        // Straight into the window: the server reads the memory as it
+        // handles this, and the round trip says it has.
+        X11.shm_put_image(c, shm_opcode, window, present_gc, canvas.size, ⟨0, 0⟩, area, at, canvas.native.segment)
+        if X11.sync(c) is { case os_error: _ }
+
+        return
+    }
+
+    bytes := view_from(^u8'canvas.pixels, i64'canvas.size[0] * i64'canvas.size[1] * 4)
+    X11.put_image(c, window, present_gc, area, at, bytes, i64'canvas.size[0] * 4)
+    if X11.flush(c) is { case os_error: _ }
+}
+
+#if Wayland.USED {
+    // A Wayland window's: the pixels copied into one of its surface's
+    // shared-memory buffers the compositor isn't reading, and committed (a
+    // frame the compositor's busy with every buffer for is skipped); with
+    // vsync, waited for until it's shown.
+    present_wayland :: (canvas: *Canvas, handle: u32, vsync: bool) {
+        if c := Wayland.shared() is not absent or os_error {
+            s := Wayland.surface_of(handle)
+            if s == null then return
+
+            // (one that isn't shown has no refresh: a program that draws on is
+            // paced as if it had)
+            if s.hidden {
+                if vsync then OS_Linux.sleep(16)
+                return
+            }
+
+            if _ := Wayland.present_pixels(c, s, canvas.pixels, ⟦canvas.size[0], canvas.size[1]⟧) is os_error
+                return
+
+            if vsync {
+                if _ := Wayland.wait_for_frame(c, 50) is { case os_error: _ }
+            }
+        }
+    }
+}
+
+// MIT-SHM 1.2 (for ShmAttachFd), and Present, or SENT.
+decide_presenting :: (c: ^X11.Connection) {
+    presenting = .SENT
+    with scratch.rewind() {
+        `scratch {
+            if has_shm, shm, _ := X11.query_extension(c, "MIT-SHM") is not os_error or x_error {
+                if has_shm {
+                    if major, minor, _ := X11.shm_query_version(c, shm) is not os_error or x_error {
+                        if major > 1 or (major == 1 and minor >= 2) {
+                            shm_opcode = shm
+                            presenting = .SHARED
+                        }
+                    }
+                }
+            }
+
+            if presenting == .SHARED {
+                if has_present, present_major, _ := X11.query_extension(c, "Present") is not os_error or x_error {
+                    if has_present {
+                        present_opcode = present_major
+                        presenting = .PRESENT
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The canvas's pixels in memory shared with the server, moved there if
+// they aren't yet: false if they can't be (they stay as they were, and
+// sharing isn't tried again).
+share :: (c: ^X11.Connection, canvas: *Canvas -> bool) {
+    if canvas.native.segment != 0 then return true
+
+    old := canvas.pixels
+    if !share_new(c, canvas) {
+        presenting = .SENT
+        return false
+    }
+
+    // (once: from now on canvases are made shared)
+    copy_bytes(^u8'canvas.pixels, ^u8'old, u64'canvas.native.bytes)
+    OS_Linux.free_memory(old, canvas.native.bytes)
+
+    return true
+}
+
+// The canvas's pixels made in a memory file the server maps too: false if
+// it can't be had or the server won't take it (its errors, seen by a round
+// trip, don't go to the connection's handler).
+share_new :: (c: ^X11.Connection, canvas: *Canvas -> bool) {
+    bytes := canvas.native.bytes
+    *descriptor: i64 = -1
+    if made := OS_Linux.create_memory_file("rain canvas") is os_error
+        return false
+
+    descriptor = made
+    defer OS_Linux.close(descriptor) // (the mapping, and the server's, outlive it)
+    if OS_Linux.set_file_size(descriptor, bytes) is os_error
+        return false
+
+    *memory: ^void = null
+    if mapped := OS_Linux.map_shared(descriptor, bytes) is os_error
+        return false
+
+    memory = mapped
+    segment := X11.new_id(c)
+    handler := c.on_error
+    before := c.error_count
+    c.on_error = null
+    *attached := true
+    if X11.shm_attach_fd(c, shm_opcode, segment, descriptor) is os_error then attached = false
+    if attached {
+        if X11.sync(c) is os_error then attached = false
+    }
+
+    attached = attached and c.error_count == before
+    c.on_error = handler
+    if !attached {
+        OS_Linux.free_memory(memory, bytes)
+        return false
+    }
+
+    canvas.pixels = ^u32'memory
+    canvas.native.segment = segment
+
+    return true
+}
+
+// A frame presented by Present, from one of the canvas's two pixmaps the
+// server isn't showing: false if it can't be (the window's pixmaps can't be
+// had, or Present's frames have stopped coming, when it's let go).
+present_frame :: (c: ^X11.Connection, canvas: *Canvas, window: X11.Resource, at: Wide.i32x2 -> bool) {
+    // The last frame still not shown, long after it was asked for.
+    if c.present_completed != c.present_sent {
+        if _ := X11.wait_for_presented(c, 0) is { case os_error: _ }
+        if c.present_completed != c.present_sent and OS_Linux.clock_milliseconds() - present_asked_at >= 250 {
+            present_stalls += 1
+            if present_stalls >= 3 {
+                give_up_present(c, canvas)
+                return false
+            }
+        }
+    }
+    else {
+        present_stalls = 0
+    }
+
+    if canvas.native.window != window or canvas.native.pixmaps[0] == 0 then make_pixmaps(c, canvas, window)
+    *index: i64 = -1
+    for k: 0 < 2 {
+        if canvas.native.busy[k] and X11.take_idle(c, canvas.native.pixmaps[k]) then canvas.native.busy[k] = false
+    }
+
+    for k: 0 < 2 {
+        if !canvas.native.busy[k] {
+            index = k
+            break
+        }
+    }
+
+    if index < 0 {
+        if idle := X11.wait_for_idle(c, canvas.native.pixmaps[:], 100) is timed_out or os_error
+            return false
+
+        index = if idle == canvas.native.pixmaps[0] then 0 else 1
+    }
+
+    pixmap := canvas.native.pixmaps[index]
+    X11.shm_put_image(c, shm_opcode, pixmap, present_gc, canvas.size, ⟨0, 0⟩, canvas.size, ⟨0, 0⟩, canvas.native.segment)
+    present_serial += 1
+    X11.present_pixmap(c, present_opcode, window, pixmap, present_serial, at: at)
+    canvas.native.busy[index] = true
+    present_asked_at = OS_Linux.clock_milliseconds()
+
+    // (the canvas can be drawn into once the server has copied it)
+    if X11.sync(c) is os_error
+        return false
+
+    return true
+}
+
+// The canvas's two pixmaps, for window (Present's events asked for it the
+// first time).
+make_pixmaps :: (c: ^X11.Connection, canvas: *Canvas, window: X11.Resource) {
+    for p: canvas.native.pixmaps { if p != 0 then X11.free_pixmap(c, p) }
+    for k: 0 < 2 {
+        canvas.native.pixmaps[k] = X11.new_id(c)
+        X11.create_pixmap(c, canvas.native.pixmaps[k], window, canvas.size, c.root_depth)
+        canvas.native.busy[k] = false
+    }
+
+    canvas.native.window = window
+    for w: present_windows { if w == window then return }
+    X11.present_select_input(c, present_opcode, X11.new_id(c), window, X11.PRESENT_COMPLETE_NOTIFY_MASK | X11.PRESENT_IDLE_NOTIFY_MASK)
+    `global present_windows.add(window)
+}
+
+// Present's frames don't come here: the canvas's pixmaps freed, and
+// presents put straight into the window from now on.
+give_up_present :: (c: ^X11.Connection, canvas: *Canvas) {
+    presenting = .SHARED
+    for k: 0 < 2 {
+        if canvas.native.pixmaps[k] != 0 then X11.free_pixmap(c, canvas.native.pixmaps[k])
+        canvas.native.pixmaps[k] = 0
+        canvas.native.busy[k] = false
+    }
+
+    X11.forget_presents(c)
+}

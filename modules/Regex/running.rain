@@ -1,0 +1,191 @@
+// Running a Regex over text: the Pike VM, RE2's way. It follows every way
+// the pattern could match at once, a thread for each, through the text one
+// code point at a time. The threads are kept in the order a backtracking
+// matcher would try them, so the first to match is the match Perl's would
+// find; and each instruction has at most one thread a step, so a search
+// takes time linear in the text.
+
+// What a search looks for: a match from `from` on, which (`anchored`) must
+// start there, and (`to_end`) must end at the text's end.
+Search :: struct {
+    from: i64
+    anchored: bool
+    to_end: bool
+}
+
+// A step of following a thread's empty moves (JUMP, SPLIT, SAVE, ASSERT):
+// an instruction to go on at, or (`pc` -1) a slot to set back as it was.
+Stack_Entry :: struct {
+    pc: i64
+    slot: i64
+    value: i64
+}
+
+// Runs the program over the text as `how` says. Fills `slots` (each group's
+// start and end, the whole match's first; -1 for one that didn't take part)
+// for the first match, and says whether there was one.
+search :: (text: string, program: [] Instruction, ranges: [] Code_Range, slot_count: i64, how: Search, slots: [] *i64 -> found: bool) {
+    found = false
+    with scratch.rewind() {
+        n := program.count
+
+        // Two lists of threads, the current step's and the next's: list k's
+        // threads are pcs[k * n:] and their slots threads[k * n * slot_count:].
+        *pcs: [2 * n] i64 in scratch
+        *threads: [2 * n * slot_count] i64 in scratch
+        *marks: [n] i64 in scratch // the fill that last reached each instruction
+        *work: [slot_count] i64 in scratch // the slots of the thread being followed
+        *stack: [n + 2] Stack_Entry in scratch
+        for *mark: marks { mark = -1 }
+        *counts: [2] i64 = ⟦0, 0⟧
+        *fills: [2] i64 = ⟦0, 0⟧ // which fill made each list
+        *fill: i64 = 0
+        *current: i64 = 0
+        *at := how.from
+        loop {
+            if !found and (!how.anchored or at == how.from) {
+                // A thread that starts here, after (so tried after) those
+                // already going.
+                for *w: work { w = -1 }
+                counts[current] = follow(text, program, at, 0, fills[current], marks, stack, work, pcs, threads, current * n, slot_count, counts[current])
+            }
+
+            if counts[current] == 0 and (found or how.anchored)
+                break
+
+            *code_point: u32 = 0
+            *length: i64 = 0
+            if at < text.count {
+                code_point, length = Unicode.decode_utf8(text, at)
+            }
+
+            next := 1 - current
+            fill += 1
+            fills[next] = fill
+            counts[next] = 0
+            for i: 0 < counts[current] {
+                k := current * n + i
+                pc := pcs[k]
+                instruction := program[pc]
+                if instruction.op == .MATCH {
+                    if how.to_end and at != text.count
+                        continue i
+
+                    for s: 0 < slot_count { slots[s] = threads[k * slot_count + s] }
+                    found = true
+                    break i // the threads after this one would be tried after it: they lose
+                }
+
+                if at < text.count and reads(instruction, ranges, code_point) {
+                    for s: 0 < slot_count { work[s] = threads[k * slot_count + s] }
+                    counts[next] = follow(text, program, at + length, pc + 1, fills[next], marks, stack, work, pcs, threads, next * n, slot_count, counts[next])
+                }
+            }
+
+            current = next
+            if at >= text.count then break
+
+            at += length
+        }
+    }
+}
+
+// Adds a thread at start_pc to a list, following its empty moves to the
+// instructions that read (or MATCH), each a thread with the slots it has
+// there. An instruction this fill has reached already is left: the thread
+// that reached it first is tried first. Gives the list's count.
+follow :: (text: string, program: [] Instruction, at: i64, start_pc: i64, fill: i64, marks: [] *i64, stack: [] *Stack_Entry, work: [] *i64, pcs: [] *i64, threads: [] *i64, base: i64, slot_count: i64, count: i64 -> new_count: i64) {
+    new_count = count
+    *top: i64 = 1
+    stack[0] = ⟨start_pc, -1, 0⟩
+    while top > 0 {
+        top -= 1
+        entry := stack[top]
+        if entry.pc < 0 {
+            work[entry.slot] = entry.value
+            continue
+        }
+
+        *pc := entry.pc
+        loop moves: {
+            if marks[pc] == fill then break moves
+
+            marks[pc] = fill
+            instruction := program[pc]
+            if instruction.op is {
+                case .JUMP:
+                    pc = i64'instruction.x
+                case .SPLIT:
+                    stack[top] = ⟨i64'instruction.y, -1, 0⟩
+                    top += 1
+                    pc = i64'instruction.x
+                case .SAVE:
+                    slot := i64'instruction.x
+                    stack[top] = ⟨-1, slot, work[slot]⟩
+                    top += 1
+                    work[slot] = at
+                    pc += 1
+                case .ASSERT:
+                    if !holds(text, at, Assertion'instruction.x)
+                        break moves
+
+                    pc += 1
+                case .CODE_POINT, .ANY, .ANY_BUT_NEWLINE, .CLASS, .MATCH:
+                    k := base + new_count
+                    pcs[k] = pc
+                    for s: 0 < slot_count { threads[k * slot_count + s] = work[s] }
+                    new_count += 1
+                    break moves
+            }
+        }
+    }
+}
+
+// Does the instruction read the code point?
+reads :: (instruction: Instruction, ranges: [] Code_Range, code_point: u32 -> bool) {
+    if instruction.op is {
+        case .CODE_POINT:
+            if instruction.ignoring_case
+                return Unicode.fold_case(code_point) == instruction.code_point
+
+            return code_point == instruction.code_point
+        case .ANY: return true
+        case .ANY_BUT_NEWLINE: return code_point != "\n"
+        case .CLASS:
+            first := i64'instruction.x
+            class := ranges[first:first + i64'instruction.y]
+
+            // Ignoring case, the ranges hold the folds of what's in them.
+            c := if instruction.ignoring_case then Unicode.fold_case(code_point) else code_point
+
+            return in_ranges(class, c) != instruction.negated
+        case .SPLIT, .JUMP, .SAVE, .ASSERT, .MATCH: return false
+    }
+}
+
+in_ranges :: (ranges: [] Code_Range, code_point: u32 -> bool) {
+    for range: ranges {
+        if code_point >= range.low and code_point <= range.high
+            return true
+    }
+
+    return false
+}
+
+// Is the text at `at` as the assertion says?
+holds :: (text: string, at: i64, assertion: Assertion -> bool) {
+    if assertion is {
+        case .TEXT_START: return at == 0
+        case .TEXT_END: return at == text.count
+        case .LINE_START: return at == 0 or text[at - 1] == "\n"
+        case .LINE_END: return at == text.count or text[at] == "\n"
+        case .WORD_EDGE, .NOT_WORD_EDGE: _
+    }
+
+    before := at > 0 and is_word_byte(text[at - 1])
+    after := at < text.count and is_word_byte(text[at])
+    if assertion == .WORD_EDGE
+        return before != after
+
+    return before == after
+}

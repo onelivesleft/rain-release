@@ -1,0 +1,320 @@
+// AES-256 (FIPS 197) and GCM (NIST SP 800-38D). Each step takes hardware:
+// true uses the processor's AES-NI and PCLMUL where it has them (asked as
+// it runs), false always the steps in rain, which the tests compare.
+
+// - AES-256
+
+// AES-256's rounds (FIPS 197's Nr).
+ROUNDS :: 14
+
+// Its round keys, one more than its rounds, each in AES's byte order.
+Aes256_Keys :: [ROUNDS + 1] Wide.u8x16
+
+ROUND_CONSTANTS :: [7] u8⟦0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40⟧
+
+// aeskeygenassist with rcon 0: SubWord of `a`'s word 1, then rotated.
+key_assist :: (a: Wide.u8x16, hardware: bool -> Wide.u8x16) #pure {
+    if hardware {
+        if #cpu(.AES)
+            return x64.aeskeygenassist_si128(a, 0)
+    }
+
+    return x64.aeskeygenassist_portable(a, 0)
+}
+
+// SubWord of the `word`, after RotWord when `rotate`.
+sub_word :: (word: [4] u8, rotate: bool, hardware: bool -> out: [4] u8) #pure {
+    *a: Wide.u8x16
+    for i: 0 < 4 { a[4 + i] = word[i] }
+    assisted := key_assist(a, hardware)
+    from := if rotate then 4 else 0
+    out = ⟨⟩
+    for i: 0 < 4 { out[i] = assisted[from + i] }
+}
+
+// The key expansion: 4 words to a round key.
+expand_key :: (key: [32] u8, hardware: bool -> keys: Aes256_Keys) #pure {
+    *w: [4 * (ROUNDS + 1)] [4] u8
+    for i: 0 < 8 {
+        for b: 0 < 4 { w[i][b] = key[4 * i + b] }
+    }
+
+    for i: 8 < w.count {
+        *t := w[i - 1]
+        if i % 8 == 0 {
+            t = sub_word(t, true, hardware)
+            t[0] = t[0] ~ ROUND_CONSTANTS[i / 8 - 1]
+        }
+        else if i % 8 == 4 {
+            t = sub_word(t, false, hardware)
+        }
+
+        for b: 0 < 4 { w[i][b] = w[i - 8][b] ~ t[b] }
+    }
+
+    keys = ⟨⟩
+    for r: 0 < keys.count {
+        for c: 0 < 4 {
+            for b: 0 < 4 { keys[r][4 * c + b] = w[4 * r + c][b] }
+        }
+    }
+}
+
+encrypt_aes :: (keys: Aes256_Keys, block: Wide.u8x16 -> Wide.u8x16) #cpu(.AES) {
+    *s := block ~ keys[0]
+    for r: 1 < ROUNDS { s = x64.aesenc_si128(s, keys[r]) }
+
+    return x64.aesenclast_si128(s, keys[ROUNDS])
+}
+
+encrypt_portable :: (keys: Aes256_Keys, block: Wide.u8x16 -> Wide.u8x16) #pure {
+    *s := block ~ keys[0]
+    for r: 1 < ROUNDS { s = x64.aesenc_portable(s, keys[r]) }
+
+    return x64.aesenclast_portable(s, keys[ROUNDS])
+}
+
+// The `block` encrypted.
+encrypt_block :: (keys: Aes256_Keys, block: Wide.u8x16, hardware: bool -> Wide.u8x16) #pure {
+    if hardware {
+        if #cpu(.AES)
+            return encrypt_aes(keys, block)
+    }
+
+    return encrypt_portable(keys, block)
+}
+
+// - GHASH, in GF(2^128) mod x^128 + x^7 + x^2 + x + 1
+//
+// An element is a u128 whose bit i is x^i's coefficient. GCM writes x^0
+// as its first byte's top bit, so a block's bytes each have their bits
+// reversed and are read little-endian.
+
+reverse_bits :: (b: u8 -> u8) #pure {
+    pairs := ((b >> 1) & 0x55) | ((b & 0x55) << 1)
+    nibbles := ((pairs >> 2) & 0x33) | ((pairs & 0x33) << 2)
+
+    return (nibbles >> 4) | (nibbles << 4)
+}
+
+element_of :: (block: Wide.u8x16 -> u128) #pure {
+    *x: u128 = 0
+    for i: 0 < 16 { x = x | (u128'reverse_bits(block[i]) << u128'(8 * i)) }
+
+    return x
+}
+
+block_of :: (x: u128 -> block: Wide.u8x16) #pure {
+    block = ⟨⟩
+    for i: 0 < 16 { block[i] = reverse_bits(u8''(x >> u128'(8 * i))) }
+}
+
+// The carry-less product of two 64-bit polynomials, by masks (no branch on
+// their bits, unlike `x64.clmulepi64_portable`).
+carryless_64 :: (x: u64, y: u64 -> u128) #pure {
+    *product: u128 = 0
+    wide := u128'x
+    for i: 0 < 64 {
+        mask := u128''(-i128'((y >> u64'i) & 1))
+        product = product ~ ((wide << u128'i) & mask)
+    }
+
+    return product
+}
+
+as_u128 :: (v: Wide.u64x2 -> u128) #pure {
+    return (u128'v[1] << 64) | u128'v[0]
+}
+
+// The four 64-bit products of `a` and `b`, by pclmulqdq: a0 b0, a1 b1, and the
+// middle two xored.
+products_pclmul :: (a: u128, b: u128 -> low: u128, high: u128, middle: u128) #cpu(.PCLMUL) {
+    x := Wide.u64x2⟨u64''a, u64''(a >> 64)⟩
+    y := Wide.u64x2⟨u64''b, u64''(b >> 64)⟩
+    low = as_u128(x64.clmulepi64_si128(x, y, 0x00))
+    high = as_u128(x64.clmulepi64_si128(x, y, 0x11))
+    middle = as_u128(x64.clmulepi64_si128(x, y, 0x01)) ~ as_u128(x64.clmulepi64_si128(x, y, 0x10))
+}
+
+products_portable :: (a: u128, b: u128 -> low: u128, high: u128, middle: u128) #pure {
+    a0 := u64''a
+    a1 := u64''(a >> 64)
+    b0 := u64''b
+    b1 := u64''(b >> 64)
+    low = carryless_64(a0, b0)
+    high = carryless_64(a1, b1)
+    middle = carryless_64(a1, b0) ~ carryless_64(a0, b1)
+}
+
+// `a` `b` in the field.
+field_times :: (a: u128, b: u128, hardware: bool -> u128) #pure {
+    *low: u128 = 0
+    *high: u128 = 0
+    *middle: u128 = 0
+    if hardware {
+        if #cpu(.PCLMUL) {
+            low, high, middle = products_pclmul(a, b)
+        }
+        else {
+            low, high, middle = products_portable(a, b)
+        }
+    }
+    else {
+        low, high, middle = products_portable(a, b)
+    }
+
+    // The 255-bit product, as top x^128 + `bottom`.
+    bottom := low ~ (middle << 64)
+    top := high ~ (middle >> 64)
+
+    // x^128 is x^7 + x^2 + x + 1: `top` folded in once, and what that puts
+    // past x^127 (under 7 bits) folded in again.
+    over := (top >> 127) ~ (top >> 126) ~ (top >> 121)
+
+    return bottom ~ top ~ (top << 1) ~ (top << 2) ~ (top << 7) ~ over ~ (over << 1) ~ (over << 2) ~ (over << 7)
+}
+
+// 16 bytes from `at`, zeros past the end.
+block_from :: (bytes: [] u8, at: i64 -> block: Wide.u8x16) #pure {
+    block = ⟨⟩
+    left := bytes.count - at
+    n := if left < 16 then left else 16
+    for i: 0 < n { block[i] = bytes[at + i] }
+}
+
+// GHASH of the `associated` data and the `ciphertext`, each padded to 16
+// bytes, then their lengths in bits.
+ghash :: (h: u128, associated: [] u8, ciphertext: [] u8, hardware: bool -> u128) #pure {
+    *x: u128 = 0
+    *at := 0
+    while at < associated.count {
+        x = field_times(x ~ element_of(block_from(associated, at)), h, hardware)
+        at += 16
+    }
+
+    at = 0
+    while at < ciphertext.count {
+        x = field_times(x ~ element_of(block_from(ciphertext, at)), h, hardware)
+        at += 16
+    }
+
+    *lengths: [16] u8
+    Bytes.store_u64_be(lengths, 0, u64'associated.count << 3)
+    Bytes.store_u64_be(lengths, 8, u64'ciphertext.count << 3)
+
+    return field_times(x ~ element_of(block_from(lengths, 0)), h, hardware)
+}
+
+// - GCM
+
+// The counter `block`: the `nonce`, then the 32-bit `count` (big-endian). J0,
+// the tag's, is 1; the data's blocks are 2 on.
+counter_block :: (nonce: [12] u8, count: u32 -> block: Wide.u8x16) #pure {
+    block = ⟨⟩
+    for i: 0 < 12 { block[i] = nonce[i] }
+    for i: 0 < 4 { block[12 + i] = u8''(count >> u32'(24 - 8 * i)) }
+}
+
+// The `input` xored with the key stream (GCTR from J0 + 1), into `out`.
+counter_xor :: (keys: Aes256_Keys, nonce: [12] u8, input: [] u8, out: [] *u8, hardware: bool) #pure {
+    *count: u32 = 2
+    *at := 0
+    while at < input.count {
+        stream := encrypt_block(keys, counter_block(nonce, count), hardware)
+        left := input.count - at
+        n := if left < 16 then left else 16
+        for i: 0 < n { out[at + i] = input[at + i] ~ stream[i] }
+        at += 16
+        count = Wide.add_wrapping(count, 1)
+    }
+}
+
+gcm_tag :: (keys: Aes256_Keys, nonce: [12] u8, ciphertext: [] u8, associated: [] u8, hardware: bool -> tag: [16] u8) #pure {
+    h := element_of(encrypt_block(keys, ⟨⟩, hardware))
+    s := ghash(h, associated, ciphertext, hardware)
+    masked := encrypt_block(keys, counter_block(nonce, 1), hardware) ~ block_of(s)
+    tag = ⟨⟩
+    for i: 0 < 16 { tag[i] = masked[i] }
+}
+
+gcm_seal :: (key: [32] u8, nonce: [12] u8, plaintext: [] u8, associated: [] u8, hardware: bool -> [] u8) #pure {
+    keys := expand_key(key, hardware)
+    n := plaintext.count
+    *sealed: [n + 16] u8 in #arena
+    counter_xor(keys, nonce, plaintext, sealed[:n], hardware)
+    tag := gcm_tag(keys, nonce, sealed[:n], associated, hardware)
+    for b, i: tag { sealed[n + i] = b }
+
+    return sealed[:]
+}
+
+gcm_open :: (key: [32] u8, nonce: [12] u8, sealed: [] u8, associated: [] u8, hardware: bool -> [] u8) [forged] #pure {
+    if sealed.count < 16 then fail: forged
+
+    keys := expand_key(key, hardware)
+    n := sealed.count - 16
+    tag := gcm_tag(keys, nonce, sealed[:n], associated, hardware)
+    if !equal_constant_time(tag, sealed[n:])
+        fail: forged
+
+    *plaintext: [n] u8 in #arena
+    counter_xor(keys, nonce, sealed[:n], plaintext, hardware)
+
+    return plaintext[:]
+}
+
+// - CTR
+
+ctr_start :: (key: [32] u8, iv: [16] u8, hardware: bool -> ctr: Aes256_Ctr) #pure {
+    ctr = ⟨keys: [15] Wide.u8x16'expand_key(key, hardware), used: 16, hardware: hardware⟩
+    for b, i: iv { ctr.counter[i] = b }
+}
+
+aes256_ctr :: (key: [32] u8, iv: [16] u8 -> Aes256_Ctr) {
+    return ctr_start(key, iv, true)
+}
+
+xor_key_stream :: (ctr: *Aes256_Ctr, bytes: [] *u8) {
+    *at := 0
+    while at < bytes.count {
+        if ctr.used == 16 {
+            ctr.stream = encrypt_block(Aes256_Keys'ctr.keys, ctr.counter, ctr.hardware)
+            ctr.used = 0
+
+            // (the counter one more, big-endian: carried by arithmetic, not
+            // a branch on its bytes)
+            *carry: u16 = 1
+            for k: 0 < 16 {
+                i := 15 - k
+                sum := u16'ctr.counter[i] + carry
+                ctr.counter[i] = u8''sum
+                carry = sum >> 8
+            }
+        }
+
+        // (whole blocks while the stream's at a block's start)
+        if ctr.used == 0 and bytes.count - at >= 16 {
+            for i: 0 < 16 { bytes[at + i] = bytes[at + i] ~ ctr.stream[i] }
+            at += 16
+            ctr.used = 16
+            continue
+        }
+
+        bytes[at] = bytes[at] ~ ctr.stream[ctr.used]
+        ctr.used += 1
+        at += 1
+    }
+}
+
+aes256_gcm_seal :: (key: [32] u8, nonce: [12] u8, plaintext: [] u8, associated: [] u8 -> [] u8) {
+    return gcm_seal(key, nonce, plaintext, associated, true)
+}
+
+aes256_gcm_open :: (key: [32] u8, nonce: [12] u8, sealed: [] u8, associated: [] u8 -> [] u8) [forged] {
+    if opened := gcm_open(key, nonce, sealed, associated, true) {
+        return opened
+    }
+    else if forged {
+        fail: forged
+    }
+}

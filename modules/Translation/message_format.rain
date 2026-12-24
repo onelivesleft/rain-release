@@ -1,0 +1,848 @@
+// ICU MessageFormat, as translators' tools write it: text, {name},
+// {name, number[, integer | percent]}, {name, date | time[, short | medium |
+// long | full]}, {name, plural, [offset:n] =0 {...} one {...} other {...}}
+// (# the number), {name, selectordinal, ...} and {name, select, a {...} other
+// {...}}; '' is an apostrophe, and '{...}' quotes what's inside it.
+// Checked while compiling (check_message, pure) and written as the program
+// runs (format_message).
+
+Cursor :: struct {
+    text: string
+    at: i64
+    depth: i64 // how many cases' messages it's in, as a message is checked
+}
+
+// How many cases' messages can be in one another, and the digits a whole
+// number in a message (=n, offset:n) can have.
+MAX_DEPTH :: 50
+MAX_DIGITS :: 18
+
+is_name_byte :: (c: u8 -> bool) #pure {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
+}
+
+skip_space :: (r: *Cursor) #pure {
+    while r.at < r.text.count and String.is_space(r.text[r.at]) { r.at += 1 }
+}
+
+// A name (an argument's, a keyword's), or "" where there's none.
+read_name :: (r: *Cursor -> string) #pure {
+    from := r.at
+    while r.at < r.text.count and is_name_byte(r.text[r.at]) { r.at += 1 }
+
+    return r.text[from:r.at]
+}
+
+// A whole number, perhaps negative; `ok` false where there's none, or it has
+// more than `MAX_DIGITS`.
+read_integer :: (r: *Cursor -> n: i64, ok: bool) #pure {
+    n = 0
+    *digits := 0
+    *negative := false
+    if r.at < r.text.count and r.text[r.at] == "-" {
+        negative = true
+        r.at += 1
+    }
+
+    while r.at < r.text.count and r.text[r.at] >= "0" and r.text[r.at] <= "9" {
+        digits += 1
+        n = if digits <= MAX_DIGITS then n * 10 + i64'(r.text[r.at] - "0") else 0
+        r.at += 1
+    }
+
+    ok = (digits > 0 and digits <= MAX_DIGITS)
+    if negative then n = -n
+}
+
+// Does an apostrophe at `at` start quoted text: before {, } or (in a
+// plural's message) #?
+quotes :: (text: string, at: i64, in_plural: bool -> bool) #pure {
+    if at + 1 >= text.count
+        return false
+
+    c := text[at + 1]
+
+    return c == "{" or c == "}" or (in_plural and c == "#")
+}
+
+// Is there an apostrophe after the one at `at` (the two are one, as text)?
+is_double :: (text: string, at: i64 -> bool) #pure {
+    return at + 1 < text.count and text[at + 1] == "'"
+}
+
+// Past literal text, to the next {, } or (in a plural's message) #, or the
+// end; `bad` if quoted text isn't closed.
+skip_literal :: (r: *Cursor, in_plural: bool) [bad: string] #pure {
+    *quoted := false
+    while r.at < r.text.count {
+        c := r.text[r.at]
+        if !quoted and (c == "{" or c == "}" or (in_plural and c == "#"))
+            return
+
+        if c == "'" {
+            if is_double(r.text, r.at) {
+                r.at += 2
+                continue
+            }
+
+            if quoted or quotes(r.text, r.at, in_plural) then quoted = !quoted
+        }
+
+        r.at += 1
+    }
+
+    if quoted then fail: bad = "quoted text ('...) isn't closed"
+}
+
+// What a message does with an argument, as checking finds it.
+Use :: enum {
+    NONE // it isn't in the message
+    PLAIN // {name}: written as what it is
+    NUMBER // {name, number}, a plural, an ordinal
+    DATE // {name, date} or {name, time}
+    SELECT // {name, select, ...}: text or an enum
+}
+
+Found :: struct {
+    name: string
+    use: Use
+}
+
+// What a message holds, and what its language allows.
+Check :: struct {
+    found: [..] Found
+    plurals: Locale.Plurals
+    ordinals: Locale.Plurals
+}
+
+note_use :: (c: *Check, name: string, usage: Use) #pure {
+    for *f: c.found {
+        if f.name == name {
+            if f.use == .PLAIN then f.use = usage
+            return
+        }
+    }
+
+    c.found.add(⟨name, usage⟩)
+}
+
+has_form :: (forms: Locale.Plurals, keyword: string -> known: bool, has: bool) #pure {
+    known = true
+    has = if keyword is {
+        case "zero": forms.ZERO
+        case "one": forms.ONE
+        case "two": forms.TWO
+        case "few": forms.FEW
+        case "many": forms.MANY
+        case "other": forms.OTHER
+        case: false
+    }
+
+    if !has and keyword != "zero" and keyword != "one" and keyword != "two" and keyword != "few" and keyword != "many" and keyword != "other" then known = false
+}
+
+// A message's text up to the } that ends it (or the end, at the top),
+// checked: what's wrong with it, as `bad`.
+check_part :: (r: *Cursor, c: *Check, in_plural: bool, top: bool) [bad: string] #pure {
+    loop {
+        if r.skip_literal(in_plural) is bad
+            fail: bad
+
+        if r.at >= r.text.count {
+            if !top then fail: bad = "a { isn't closed"
+
+            return
+        }
+
+        ch := r.text[r.at]
+        if ch == "#" {
+            r.at += 1
+            continue
+        }
+
+        if ch == "}" {
+            if top then fail: bad = "a } has no { before it (write '}' for one)"
+
+            return
+        }
+
+        // {name, ...}
+        r.at += 1
+        if check_argument(r, c) is bad
+            fail: bad
+    }
+}
+
+check_argument :: (r: *Cursor, c: *Check) [bad: string] #pure {
+    r.skip_space()
+    name := r.read_name()
+    if name == "" then fail: bad = "a { has no argument's name after it (write '{' for one)"
+
+    r.skip_space()
+    if r.at >= r.text.count then fail: bad = "{«name» isn't closed"
+
+    if r.text[r.at] == "}" {
+        r.at += 1
+        c.note_use(name, .PLAIN)
+
+        return
+    }
+
+    if r.text[r.at] != "," then fail: bad = "{«name» is followed by what isn't , or }"
+
+    r.at += 1
+    r.skip_space()
+    kind := r.read_name()
+    r.skip_space()
+    if kind == "number" or kind == "date" or kind == "time" {
+        if r.at < r.text.count and r.text[r.at] == "," {
+            r.at += 1
+            r.skip_space()
+            style := r.read_name()
+            r.skip_space()
+            known := if kind == "number" then style == "integer" or style == "percent" else style == "short" or style == "medium" or style == "long" or style == "full"
+            styles := if kind == "number" then "integer or percent" else "short, medium, long or full"
+            if !known then fail: bad = "{«name», «kind», «style»}: a «kind»'s style is «styles»"
+        }
+
+        if r.at >= r.text.count or r.text[r.at] != "}"
+            fail: bad = "{«name», «kind»} isn't closed"
+
+        r.at += 1
+        taken: Use = if kind == "number" then .NUMBER else .DATE
+        c.note_use(name, taken)
+
+        return
+    }
+
+    is_plural := kind == "plural" or kind == "selectordinal"
+    if !is_plural and kind != "select"
+        fail: bad = "{«name», «kind»}: an argument is plain, or a number, date, time, plural, selectordinal or select"
+
+    chosen_use: Use = if is_plural then .NUMBER else .SELECT
+    c.note_use(name, chosen_use)
+    if r.at >= r.text.count or r.text[r.at] != ","
+        fail: bad = "{«name», «kind»} needs its cases after a comma: {«name», «kind», other {...}}"
+
+    r.at += 1
+    *has_other := false
+    loop {
+        r.skip_space()
+        if r.at >= r.text.count then fail: bad = "{«name», «kind», ...} isn't closed"
+
+        if r.text[r.at] == "}" {
+            r.at += 1
+            break
+        }
+
+        *selector: string
+        if r.text[r.at] == "=" {
+            if !is_plural then fail: bad = "{«name», select}'s cases are words: =n is a plural's"
+
+            r.at += 1
+            _, ok := r.read_integer()
+            if !ok then fail: bad = "{«name», «kind»}: = is followed by a whole number, =0, of «MAX_DIGITS» digits at most"
+
+            selector = "="
+        }
+        else {
+            selector = r.read_name()
+            if selector == "" then fail: bad = "{«name», «kind», ...}: a case is a word or =n, then its message in { }"
+
+            if selector == "offset" and kind == "plural" and r.at < r.text.count and r.text[r.at] == ":" {
+                r.at += 1
+                r.skip_space()
+                _, ok := r.read_integer()
+                if !ok then fail: bad = "{«name», plural, offset:n}: offset: is followed by a whole number, of «MAX_DIGITS» digits at most"
+
+                continue
+            }
+
+            if is_plural {
+                forms := if kind == "plural" then c.plurals else c.ordinals
+                known, has := has_form(forms, selector)
+                if !known then fail: bad = "{«name», «kind»}: '«selector»' isn't a plural form (zero, one, two, few, many, other, or =n)"
+
+                counted := if kind == "plural" then "numbers" else "ordinals"
+                if !has then fail: bad = "{«name», «kind»}: this language's «counted» have no '«selector»' form"
+            }
+
+            if selector == "other" then has_other = true
+        }
+
+        r.skip_space()
+        if r.at >= r.text.count or r.text[r.at] != "{"
+            fail: bad = "{«name», «kind»}: its case '«selector»' needs its message in { }"
+
+        r.at += 1
+        if r.depth >= MAX_DEPTH then fail: bad = "its cases are more than «MAX_DEPTH» deep in one another"
+
+        r.depth += 1
+        if check_part(r, c, is_plural, false) is bad
+            fail: bad
+
+        r.depth -= 1
+        r.at += 1 // its }
+    }
+
+    if !has_other then fail: bad = "{«name», «kind», ...} has no other {...}, which every one needs"
+}
+
+// What's wrong with a message ("" if nothing), and the arguments it uses.
+check_message :: (text: string, c: *Check -> problem: string) #pure {
+    *r: Cursor = ⟨text, 0⟩
+    problem = ""
+    if check_part(r, c, false, true) is bad then problem = bad
+}
+
+every_form :: (-> Locale.Plurals) #pure {
+    return .ZERO | .ONE | .TWO | .FEW | .MANY | .OTHER
+}
+
+// What's wrong with a source's message, "" if nothing (its plural forms
+// its language's).
+source_problem :: (text: string, locale: Locale -> problem: string) #pure {
+    *found: string
+    `scratch {
+        *c: Check = ⟨plurals: locale.plurals(), ordinals: locale.ordinals()⟩
+        found = check_message(text, c)
+    }
+
+    problem = if found == "" then "" else String.copy(found)
+}
+
+// What a message does with an argument.
+use_of :: (text: string, name: string -> usage: Use) #pure {
+    with scratch.rewind()
+
+    usage = .NONE
+    `scratch {
+        *c: Check = ⟨plurals: every_form(), ordinals: every_form()⟩
+        if check_message(text, c) == "" {
+            for f: c.found { if f.name == name then usage = f.use }
+        }
+    }
+}
+
+// How many arguments a message takes.
+argument_count :: (text: string -> count: i64) #pure {
+    with scratch.rewind()
+
+    count = 0
+    `scratch {
+        *c: Check = ⟨plurals: every_form(), ordinals: every_form()⟩
+        if check_message(text, c) == "" then count = c.found.count
+    }
+}
+
+// What's wrong with a translation of a source's message, "" if nothing:
+// its own form, an argument the source hasn't, a plural form its language
+// lacks.
+translation_problem :: (source_text: string, text: string, locale: Locale -> problem: string) #pure {
+    *found: string
+    `scratch {
+        *theirs: Check = ⟨plurals: every_form(), ordinals: every_form()⟩
+        _ := check_message(source_text, theirs)
+        *ours: Check = ⟨plurals: locale.plurals(), ordinals: locale.ordinals()⟩
+        found = check_message(text, ours)
+        if found == "" {
+            for f: ours.found {
+                *in_source := Use.NONE
+                for e: theirs.found { if e.name == f.name then in_source = e.use }
+                if in_source == .NONE {
+                    found = "it names {«f.name»}, which the source doesn't"
+                    break
+                }
+
+                if f.use != .PLAIN and in_source != .PLAIN and f.use != in_source {
+                    found = "it uses {«f.name»} as «use_words(f.use)», but the source as «use_words(in_source)»"
+                    break
+                }
+            }
+        }
+    }
+
+    problem = if found == "" then "" else String.copy(found)
+}
+
+use_words :: (usage: Use -> string) #pure {
+    return if usage is {
+        case .NONE: "nothing"
+        case .PLAIN: "text"
+        case .NUMBER: "a number"
+        case .DATE: "a date or time"
+        case .SELECT: "a choice (select)"
+    }
+}
+
+////////////////////////////////
+// Writing one
+
+// One of say's arguments, as a message reads it.
+Argument_Kind :: enum {
+    INTEGER
+    REAL
+    TEXT
+    DATE
+    DATE_TIME
+    TIME
+}
+
+Argument :: struct {
+    name: string
+    kind: Argument_Kind
+    integer: i64
+    real: f64
+    text: string
+    date: Time.Date
+    date_time: Time.Date_Time
+    time: Time.Time_Of_Day
+}
+
+Writing :: struct {
+    locale: Locale
+    arguments: [] Argument
+    isolate: bool // each argument's text set apart, U+2068 to U+2069 (a right-to-left language's)
+}
+
+// Literal text, its quoting undone.
+add_literal :: (b: *String.Builder, raw: string, in_plural: bool) {
+    *quoted := false
+    *i := 0
+    while i < raw.count {
+        c := raw[i]
+        if c == "'" {
+            if is_double(raw, i) {
+                i += 1 // (the second is the text)
+            }
+            else if quoted or quotes(raw, i, in_plural) {
+                quoted = !quoted
+                i += 1
+                continue
+            }
+        }
+
+        b.add_byte(c)
+        i += 1
+    }
+}
+
+argument_named :: (w: *Writing, name: string -> at: i64) [absent] {
+    for a, i: w.arguments { if a.name == name { return i } }
+    fail: absent
+}
+
+// Past a case's message, to the } that ends it (not past it).
+skip_part :: (r: *Cursor, in_plural: bool) {
+    loop {
+        if r.skip_literal(in_plural) is bad then r.at = r.text.count
+        if r.at >= r.text.count or r.text[r.at] == "}"
+            return
+
+        if r.text[r.at] == "{" then skip_argument(r) else r.at += 1 // (else a #)
+    }
+}
+
+// Past a {name, ...}, each of its cases' messages read as its kind reads it
+// (a # is quoted in a plural's alone).
+skip_argument :: (r: *Cursor) {
+    while r.at < r.text.count and r.text[r.at] != "," and r.text[r.at] != "}" { r.at += 1 }
+    if r.at >= r.text.count or r.text[r.at] == "}" {
+        r.at += 1
+        return
+    }
+
+    r.at += 1
+    r.skip_space()
+    in_plural := r.read_name() != "select"
+    loop {
+        // To its next case's message, or its end: what's between is words.
+        while r.at < r.text.count and r.text[r.at] != "{" and r.text[r.at] != "}" { r.at += 1 }
+        if r.at >= r.text.count then return
+
+        ends := r.text[r.at] == "}"
+        r.at += 1
+        if ends then return
+
+        skip_part(r, in_plural)
+        r.at += 1 // its }
+    }
+}
+
+// A number by a style: a whole one to its last digit.
+number_text :: (w: *Writing, a: Argument, style: string -> text: string) {
+    if a.kind == .INTEGER and style != "percent" {
+        text = w.locale.number(a.integer)
+        return
+    }
+
+    x := if a.kind == .INTEGER then f64'a.integer else a.real
+    text = if style is {
+        case "percent": w.locale.percent(x)
+        case "integer": w.locale.number(x, ⟨maximum_fraction: 0⟩)
+        case: w.locale.number(x)
+    }
+}
+
+// A number less a plural's offset, which its form and its # are of. (Where
+// that's past an i64, as a float.)
+less_offset :: (a: Argument, offset: i64 -> less: Argument) #pure {
+    less = a
+    less.real -= f64'offset
+    n := i128'a.integer - i128'offset
+    if n >= -0x8000_0000_0000_0000 and n <= 0x7FFF_FFFF_FFFF_FFFF {
+        less.integer = i64'n
+    }
+    else if a.kind == .INTEGER {
+        less.kind = .REAL
+        less.real = f64'n
+    }
+}
+
+length_of :: (style: string, otherwise: Locale.Length -> Locale.Length) {
+    return if style is {
+        case "short": .SHORT
+        case "medium": .MEDIUM
+        case "long": .LONG
+        case "full": .FULL
+        case: otherwise
+    }
+}
+
+add_argument_text :: (w: *Writing, b: *String.Builder, text: string) {
+    if w.isolate then b.add("\u{2068}")
+    b.add(text)
+    if w.isolate then b.add("\u{2069}")
+}
+
+// A message's text, written, up to the } that ends it (or the end); `number`
+// what a # in it stands for.
+format_part :: (r: *Cursor, w: *Writing, b: *String.Builder, in_plural: bool, number: Argument) {
+    loop {
+        from := r.at
+        if r.skip_literal(in_plural) is bad then r.at = r.text.count
+        b.add_literal(r.text[from:r.at], in_plural)
+        if r.at >= r.text.count then return
+
+        c := r.text[r.at]
+        if c == "}" then return
+
+        if c == "#" {
+            r.at += 1
+            text := `scratch number_text(w, number, "")
+            b.add(text)
+            continue
+        }
+
+        r.at += 1
+        format_argument(r, w, b)
+    }
+}
+
+// (No rewind of scratch here: the builder grows there.)
+format_argument :: (r: *Cursor, w: *Writing, b: *String.Builder) {
+    r.skip_space()
+    name := r.read_name()
+    r.skip_space()
+    a: Argument = if at := argument_named(w, name) is absent then ⟨name: name, kind: .TEXT, text: "{«name»}"⟩ else w.arguments[at]
+    if r.at < r.text.count and r.text[r.at] == "}" {
+        r.at += 1
+        *text: string
+        `scratch {
+            text = if a.kind is {
+                case .TEXT: a.text
+                case .INTEGER: w.locale.number(a.integer)
+                case .REAL: w.locale.number(a.real)
+                case .DATE: w.locale.date(a.date)
+                case .DATE_TIME: w.locale.date_time(a.date_time)
+                case .TIME: w.locale.time(a.time)
+            }
+        }
+
+        w.add_argument_text(b, text)
+
+        return
+    }
+
+    r.at += 1 // ,
+    r.skip_space()
+    kind := r.read_name()
+    r.skip_space()
+    if kind == "number" or kind == "date" or kind == "time" {
+        *style := ""
+        if r.at < r.text.count and r.text[r.at] == "," {
+            r.at += 1
+            r.skip_space()
+            style = r.read_name()
+            r.skip_space()
+        }
+
+        r.at += 1 // }
+        text := `scratch written(w, a, kind, style)
+        w.add_argument_text(b, text)
+
+        return
+    }
+
+    r.at += 1 // ,
+
+    // Where the case that's written starts: its =n, wherever it is among
+    // them, else its form's or its word's, else other's.
+    *exact_at: i64 = -1
+    *matched_at: i64 = -1
+    *other_at: i64 = -1
+    *number := less_offset(a, 0)
+    in_plural := kind != "select"
+    loop {
+        r.skip_space()
+        if r.at >= r.text.count then return
+
+        if r.text[r.at] == "}" {
+            r.at += 1
+            break
+        }
+
+        if r.text[r.at] == "=" {
+            r.at += 1
+            n, _ := r.read_integer()
+            matches := (a.kind == .INTEGER and a.integer == n) or (a.kind == .REAL and a.real == f64'n)
+            if matches and exact_at < 0 then exact_at = r.at
+        }
+        else {
+            selector := r.read_name()
+            if selector == "offset" and r.at < r.text.count and r.text[r.at] == ":" {
+                r.at += 1
+                r.skip_space()
+                n, _ := r.read_integer()
+                number = less_offset(a, n)
+                continue
+            }
+
+            if selector == "other" {
+                other_at = r.at
+            }
+            else if matched_at < 0 {
+                matches := if kind is {
+                    case "plural": plural_word(w.locale.plural_of(number)) == selector
+                    case "selectordinal": plural_word(w.locale.ordinal_of_number(number)) == selector
+                    case: same_words(choice_text(a), selector)
+                }
+
+                if matches then matched_at = r.at
+            }
+        }
+
+        r.skip_space()
+        r.at += 1 // {
+        skip_part(r, in_plural)
+        r.at += 1 // }
+    }
+
+    chosen_at := if exact_at >= 0 then exact_at else if matched_at >= 0 then matched_at else other_at
+    if chosen_at >= 0 {
+        *chosen: Cursor = ⟨r.text, chosen_at⟩
+        chosen.skip_space()
+        chosen.at += 1 // {
+        format_part(chosen, w, b, in_plural, number)
+    }
+}
+
+// The form a number takes as it's written: a float to three fraction digits,
+// so 1.0001, a "1", is ONE.
+plural_of :: (locale: Locale, a: Argument -> Locale.Plural) {
+    if a.kind == .INTEGER
+        return locale.plural(a.integer)
+
+    if Math.is_nan(a.real) or Math.is_infinite(a.real)
+        return .OTHER
+
+    digits := `scratch "«a.real, ⟨precision: 3⟩»"
+    *end := digits.count
+    while digits[end - 1] == "0" { end -= 1 }
+    if digits[end - 1] == "." then end -= 1
+
+    return locale.plural_of_text(digits[:end])
+}
+
+// The form an ordinal takes: OTHER for a float that isn't a whole number an
+// i64 holds.
+ordinal_of_number :: (locale: Locale, a: Argument -> Locale.Plural) {
+    if a.kind == .INTEGER
+        return locale.ordinal(a.integer)
+
+    if Math.abs(a.real) < 1.0e18 and a.real == Math.trunc(a.real)
+        return locale.ordinal(i64'a.real)
+
+    return .OTHER
+}
+
+plural_word :: (p: Locale.Plural -> string) #pure {
+    return if p is {
+        case .ZERO: "zero"
+        case .ONE: "one"
+        case .TWO: "two"
+        case .FEW: "few"
+        case .MANY: "many"
+        case .OTHER: "other"
+    }
+}
+
+choice_text :: (a: Argument -> string) {
+    return if a.kind is {
+        case .TEXT: a.text
+        case .INTEGER: `scratch "«a.integer»"
+        case .REAL, .DATE, .DATE_TIME, .TIME: ""
+    }
+}
+
+// Are two words the same, but for case (an enum's MALE is male)?
+same_words :: (a: string, b: string -> bool) #pure {
+    if a.count != b.count then return false
+
+    for c, i: a {
+        x := if c >= "A" and c <= "Z" then c + 32 else c
+        y := if b[i] >= "A" and b[i] <= "Z" then b[i] + 32 else b[i]
+        if x != y then return false
+    }
+
+    return true
+}
+
+written :: (w: *Writing, a: Argument, kind: string, style: string -> text: string) {
+    text = if kind is {
+        case "number": number_text(w, a, style)
+        case "date": if a.kind is {
+            case .DATE: w.locale.date(a.date, length_of(style, .MEDIUM))
+            case .DATE_TIME: w.locale.date(a.date_time.date, length_of(style, .MEDIUM))
+            case .INTEGER, .REAL, .TEXT, .TIME: a.text
+        }
+        case: if a.kind is {
+            case .TIME: w.locale.time(a.time, length_of(style, .SHORT))
+            case .DATE_TIME: w.locale.time(a.date_time.time, length_of(style, .SHORT))
+            case .INTEGER, .REAL, .TEXT, .DATE: a.text
+        }
+    }
+}
+
+// A message written with its arguments, in the current arena.
+format_message :: (locale: Locale, text: string, arguments: [] Argument -> result: string) {
+    *w: Writing = ⟨locale, arguments, locale.direction() == .RIGHT_TO_LEFT⟩
+    *b: String.Builder
+    *r: Cursor = ⟨text, 0⟩
+    format_part(r, w, b, false, ⟨⟩)
+    result = b.build_and_reset()
+}
+
+////////////////////////////////
+// Pseudo-localisation
+
+LOWER :: [26] string⟦"å", "ƀ", "ç", "ð", "é", "ƒ", "ĝ", "ĥ", "î", "ĵ", "ķ", "ļ", "ɱ", "ñ", "ö", "þ", "ǫ", "ŕ", "š", "ţ", "û", "ṽ", "ŵ", "ẋ", "ý", "ž"⟧
+UPPER :: [26] string⟦"Å", "Ɓ", "Ç", "Ð", "É", "Ƒ", "Ĝ", "Ĥ", "Î", "Ĵ", "Ķ", "Ļ", "Ṁ", "Ñ", "Ö", "Þ", "Ǫ", "Ŕ", "Š", "Ţ", "Û", "Ṽ", "Ŵ", "Ẋ", "Ý", "Ž"⟧
+
+add_bytes :: (out: *[..] u8, text: string) #pure {
+    for c: text { out.add(c) }
+}
+
+// Literal text accented, its quoting kept; how many letters it had.
+add_accented :: (out: *[..] u8, raw: string -> letters: i64) #pure {
+    letters = 0
+    for c: raw {
+        if c >= "a" and c <= "z" {
+            out.add_bytes(LOWER[c - "a"])
+            letters += 1
+        }
+        else if c >= "A" and c <= "Z" {
+            out.add_bytes(UPPER[c - "A"])
+            letters += 1
+        }
+        else {
+            out.add(c)
+        }
+    }
+}
+
+// A message's text accented, up to the } that ends it, its arguments kept
+// (and a plural's or select's cases accented); how many letters it had.
+pseudo_part :: (r: *Cursor, out: *[..] u8, in_plural: bool -> letters: i64) #pure {
+    letters = 0
+    loop {
+        from := r.at
+        if r.skip_literal(in_plural) is bad then r.at = r.text.count
+        letters += add_accented(out, r.text[from:r.at])
+        if r.at >= r.text.count then return
+
+        c := r.text[r.at]
+        if c == "}" then return
+
+        if c == "#" {
+            out.add(c)
+            r.at += 1
+            continue
+        }
+
+        // {name ...}: as it is to its first case, each case's message accented
+        *start := r.at
+        r.at += 1
+        r.skip_space()
+        _ := r.read_name()
+        r.skip_space()
+        if r.at < r.text.count and r.text[r.at] == "}" {
+            r.at += 1
+            out.add_bytes(r.text[start:r.at])
+            continue
+        }
+
+        r.at += 1
+        r.skip_space()
+        kind := r.read_name()
+        if kind != "plural" and kind != "selectordinal" and kind != "select" {
+            while r.at < r.text.count and r.text[r.at] != "}" { r.at += 1 }
+            if r.at < r.text.count then r.at += 1
+            out.add_bytes(r.text[start:r.at])
+            continue
+        }
+
+        while r.at < r.text.count and r.text[r.at] != "{" { r.at += 1 }
+        loop cases: {
+            // to the case's {, as written (its selector), then its message
+            while r.at < r.text.count and r.text[r.at] != "{" and r.text[r.at] != "}" { r.at += 1 }
+            if r.at >= r.text.count {
+                out.add_bytes(r.text[start:r.at])
+                return
+            }
+
+            if r.text[r.at] == "}" {
+                r.at += 1
+                out.add_bytes(r.text[start:r.at])
+                break cases
+            }
+
+            r.at += 1
+            out.add_bytes(r.text[start:r.at])
+            in_plural_case := kind != "select"
+            letters += pseudo_part(r, out, in_plural_case)
+            start = r.at
+            if r.at < r.text.count then r.at += 1
+        }
+    }
+}
+
+// A message made strange but still readable: accented, about 40% longer,
+// in [ ]; right to left (each set in U+202E ... U+202C) if asked.
+pseudo_message :: (text: string, right_to_left: bool -> result: string) #pure {
+    *out: [..] u8
+    if right_to_left then out.add_bytes("\u{202E}")
+    out.add("[")
+    *r: Cursor = ⟨text, 0⟩
+    letters := pseudo_part(r, out, false)
+    *padding := (letters * 2 + 4) / 5
+    if padding > 0 then out.add(" ")
+    while padding > 0 {
+        out.add_bytes("·")
+        padding -= 1
+    }
+
+    out.add("]")
+    if right_to_left then out.add_bytes("\u{202C}")
+    result = string'out[:]
+}

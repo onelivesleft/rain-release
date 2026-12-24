@@ -1,0 +1,568 @@
+#import Math
+#import Random
+#import Render_Graph
+#import Table
+#import Virtual_Texture
+
+// A tile's place in the atlas, as `request_tile` gives it, which a test
+// expects to be filled or put out for it (not a hit or refused).
+streamed :: (atlas: *Virtual_Atlas, key: Tile_Key, pin := false -> x: u32, y: u32) {
+    if phys_x, phys_y, outcome := request_tile(atlas, key, pin) is full {
+        assert(false, "tile «key» was refused")
+        x = 0
+        y = 0
+
+        return
+    }
+
+    assert(outcome != .HIT, "tile «key» was there already")
+    x = phys_x
+    y = phys_y
+}
+
+// Says the tile's texels are in the atlas, as a test expects it resident.
+map_resident :: (atlas: *Virtual_Atlas, key: Tile_Key) {
+    if map_tile(atlas, key) is absent then assert(false, "tile «key» isn't resident")
+}
+
+// The page table as it should be: each page the finest mapped tile covering
+// it, or not valid (as the whole table was once written on each change).
+expected_indirection :: (atlas: *Virtual_Atlas -> [] u32) {
+    *table: [atlas.indirection.count] u32 in #arena
+    *mip := i32'atlas.mip_count - 1
+    while mip >= 0 {
+        for slot, key: atlas.tiles.pages() {
+            if key.mip != u32'mip or !atlas.mapped[slot]
+                continue slot
+
+            x0, y0, x1, y1 := pages_of(atlas, key)
+            for y: y0 < y1 {
+                for x: x0 < x1 {
+                    table[indirection_index(key.vt_id, x, y, atlas.page_table_width, atlas.page_table_height)] = word_of(atlas, slot, key.mip)
+                }
+            }
+        }
+
+        mip -= 1
+    }
+
+    return table
+}
+
+// Whether the tile was there already.
+hit :: (atlas: *Virtual_Atlas, key: Tile_Key -> bool) {
+    if _, _, outcome := request_tile(atlas, key) is full {
+        assert(false, "tile «key» was refused")
+
+        return false
+    }
+
+    return outcome == .HIT
+}
+
+// Whether a request for the tile is refused, as every tile is pinned or
+// requested this frame.
+refused :: (atlas: *Virtual_Atlas, key: Tile_Key -> bool) {
+    if _, _, _ := request_tile(atlas, key) is full
+        return true
+
+    return false
+}
+
+////////////////////////////////
+// Request words, indirection words and padded UVs
+
+request_indirection_and_uv_math :: () #test {
+    if req := unpack_request(pack_request(⟨vt_id: 3, mip: 5, x: 1021, y: 2045⟩)) is empty {
+        assert(false, "a request unpacked as empty")
+    }
+    else {
+        assert(req.vt_id == 3 and req.mip == 5 and req.x == 1021 and req.y == 2045)
+    }
+
+    if _ := unpack_request(EMPTY_REQUEST) is not empty {
+        assert(false, "the empty word unpacked as a request")
+    }
+
+    // The largest request there can be isn't the empty word.
+    largest := pack_request(⟨vt_id: MAX_TEXTURES - 1, mip: MAX_MIP_LEVELS - 1, x: MAX_PAGE_TABLE_SIZE - 1, y: MAX_PAGE_TABLE_SIZE - 1⟩)
+    assert(largest != EMPTY_REQUEST)
+
+    dec := unpack_indirection(pack_indirection(⟨phys_x: 1023, phys_y: 13, resident_mip: 11, valid: true⟩))
+    assert(dec.valid and dec.phys_x == 1023 and dec.phys_y == 13 and dec.resident_mip == 11)
+    assert(!unpack_indirection(0).valid)
+    assert(pack_indirection(⟨phys_x: 7, valid: false⟩) == 0)
+
+    // Verify 4-texel border gutter math on a 2x2 tile atlas (each tile 128 + 8
+    // = 136 px, atlas 272x272). Sampling virtual UV (0.5, 0.5) inside tile (1,
+    // 0) at mip 0 on a 4x4 page table: in_tile_uv = (0, 0) -> lands right at
+    // border offset = 4 texels into tile (1, 0).
+    puv := virtual_to_physical_uv(
+        ⟨0.5, 0.5⟩,
+        ⟨phys_x: 1, phys_y: 0, resident_mip: 0, valid: true⟩,
+        page_table_width: 4,
+        page_table_height: 4,
+        atlas_tiles_x: 2,
+        atlas_tiles_y: 2,
+        tile_size: 128,
+        border: 4,
+    )
+    expected := V2⟨(136.0 + 4.0) / 272.0, 4.0 / 272.0⟩
+    assert(Math.abs(puv.x - expected.x) < 0.0001 and Math.abs(puv.y - expected.y) < 0.0001)
+
+    // Virtual mip calculation: 4 texels per screen pixel -> mip 2.
+    assert(compute_virtual_mip(⟨4.0 / 1024.0, 0⟩, ⟨0, 4.0 / 1024.0⟩, ⟨1024.0, 1024.0⟩, 8) == 2)
+    assert(compute_virtual_mip(⟨1.0, 0⟩, ⟨0, 1.0⟩, ⟨1024.0, 1024.0⟩, 8) == 8)
+    assert(compute_virtual_mip(⟨0.5 / 1024.0, 0⟩, ⟨0, 0.5 / 1024.0⟩, ⟨1024.0, 1024.0⟩, 8) == 0)
+}
+
+////////////////////////////////
+// The atlas's tiles
+
+lru_eviction_and_pinned_root :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *atlas := create_virtual_atlas(page_table_width: 4, page_table_height: 4, atlas_tiles_x: 2, atlas_tiles_y: 2) // 4 tiles
+
+        // Pin coarse root mip (mip=2, page 0,0) in slot 0.
+        rx, ry := streamed(atlas, ⟨mip: 2⟩, pin: true)
+        assert(rx == 0 and ry == 0)
+
+        // Fill the other 3 slots in the first frame.
+        _, _ = streamed(atlas, ⟨x: 0⟩) // slot 1
+        _, _ = streamed(atlas, ⟨x: 1⟩) // slot 2
+        _, _ = streamed(atlas, ⟨x: 2⟩) // slot 3
+        for key: [4] Tile_Key⟦⟨mip: 2⟩, ⟨x: 0⟩, ⟨x: 1⟩, ⟨x: 2⟩⟧ {
+            map_resident(atlas, key)
+        }
+
+        // Frame 2: touch (0,0) and (2,0) so (1,0) is the least recently used;
+        // the root is pinned.
+        begin_frame(atlas)
+        assert(hit(atlas, ⟨x: 0⟩) and hit(atlas, ⟨x: 2⟩))
+        assert(frame_stats(atlas).hits == 2)
+
+        // A new tile puts (1,0) out of slot 2 (phys_x=0, phys_y=1), not the
+        // pinned root at slot 0.
+        nx, ny := streamed(atlas, ⟨x: 3⟩)
+        assert(nx == 0 and ny == 1)
+        stats := frame_stats(atlas)
+        assert(stats.evictions == 1 and stats.filled == 0 and stats.misses == 1)
+        if root := Page_Cache.key_of(atlas.tiles, 0) is absent {
+            assert(false, "the pinned root was put out")
+        }
+        else {
+            assert(root.mip == 2 and atlas.tiles.slots[0].pinned)
+        }
+
+        // Page (1,0) falls back to the mapped mip-2 root at once, as does
+        // (3,0) until its tile's texels are there; then it reads its own.
+        e_fallback := unpack_indirection(atlas.indirection[1])
+        assert(unpack_indirection(atlas.indirection[3]).resident_mip == 2)
+        map_resident(atlas, ⟨x: 3⟩)
+        e_fine := unpack_indirection(atlas.indirection[3])
+        assert(e_fallback.valid and e_fallback.resident_mip == 2 and e_fallback.phys_x == 0 and e_fallback.phys_y == 0)
+        assert(e_fine.valid and e_fine.resident_mip == 0 and e_fine.phys_x == 0 and e_fine.phys_y == 1)
+    }
+}
+
+// Once every tile is pinned or requested this frame, a request is refused
+// (full), not given a tile in use: before, it overwrote slot 0, or put out a
+// tile drawn this frame.
+full_atlas_refuses :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *atlas := create_virtual_atlas(page_table_width: 4, page_table_height: 4, atlas_tiles_x: 2, atlas_tiles_y: 1)
+        _, _ = streamed(atlas, ⟨mip: 2⟩, pin: true)
+        _, _ = streamed(atlas, ⟨x: 0⟩)
+
+        // Frame 2: the one unpinned tile is requested, so this frame's next
+        // request has nothing to put out.
+        begin_frame(atlas)
+        assert(hit(atlas, ⟨x: 0⟩))
+        assert(refused(atlas, ⟨x: 1⟩))
+        assert(frame_stats(atlas).refused == 1)
+
+        // Frame 3: (0,0) wasn't requested, so it's put out for (1,0).
+        begin_frame(atlas)
+        x, y := streamed(atlas, ⟨x: 1⟩)
+        assert(x == 1 and y == 0)
+
+        // Every tile pinned: refused in any frame.
+        *pinned := create_virtual_atlas(page_table_width: 4, page_table_height: 4, atlas_tiles_x: 1, atlas_tiles_y: 1)
+        _, _ = streamed(pinned, ⟨mip: 2⟩, pin: true)
+        begin_frame(pinned)
+        begin_frame(pinned)
+        assert(refused(pinned, ⟨x: 3, y: 3⟩))
+        assert(hit(pinned, ⟨mip: 2⟩))
+    }
+}
+
+// Each virtual texture has its own page table: before, every vt_id's tiles
+// were painted into one, so a page of texture 0 pointed at texture 1's tile.
+textures_keep_their_own_pages :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *atlas := create_virtual_atlas(page_table_width: 4, page_table_height: 4, atlas_tiles_x: 2, atlas_tiles_y: 2, texture_count: 2)
+        ax, ay := streamed(atlas, ⟨vt_id: 0, x: 1⟩)
+        bx, by := streamed(atlas, ⟨vt_id: 1, x: 2⟩)
+        root_x, root_y := streamed(atlas, ⟨vt_id: 1, mip: 2⟩, pin: true)
+        for key: [3] Tile_Key⟦⟨vt_id: 0, x: 1⟩, ⟨vt_id: 1, x: 2⟩, ⟨vt_id: 1, mip: 2⟩⟧ {
+            map_resident(atlas, key)
+        }
+
+        assert(atlas.indirection.count == 2 * 16)
+
+        at :: (vt_id: u32, x: u32, y: u32 -> Page_Table_Entry) {
+            return unpack_indirection(atlas.indirection[indirection_index(vt_id, x, y, 4, 4)])
+        }
+
+        a := at(0, 1, 0)
+        assert(a.valid and a.resident_mip == 0 and a.phys_x == ax and a.phys_y == ay)
+        b := at(1, 2, 0)
+        assert(b.valid and b.resident_mip == 0 and b.phys_x == bx and b.phys_y == by)
+
+        // Texture 0 has nothing at (2,0) (texture 1's) or anywhere else but
+        // (1,0); texture 1's (1,0) falls back to its own root, not texture
+        // 0's tile.
+        assert(!at(0, 2, 0).valid and !at(0, 0, 0).valid and !at(0, 3, 3).valid)
+        b_fallback := at(1, 1, 0)
+        assert(b_fallback.valid and b_fallback.resident_mip == 2 and b_fallback.phys_x == root_x and b_fallback.phys_y == root_y)
+        assert(at(1, 3, 3).resident_mip == 2)
+    }
+}
+
+// Mapping a tile writes only the pages it covers: before, the whole page
+// table was cleared and written again from every tile on each change.
+mapping_writes_only_its_pages :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *atlas := create_virtual_atlas(page_table_width: 4, page_table_height: 4, atlas_tiles_x: 2, atlas_tiles_y: 2)
+        _, _ = streamed(atlas, ⟨mip: 2⟩, pin: true)
+        map_resident(atlas, ⟨mip: 2⟩)
+        SENTINEL : u32 : 0x0123
+        far := indirection_index(0, 3, 3, 4, 4)
+        atlas.indirection[far] = SENTINEL
+        _, _ = streamed(atlas, ⟨x: 1⟩)
+        map_resident(atlas, ⟨x: 1⟩)
+        assert(atlas.indirection[far] == SENTINEL, "mapping page (1,0)'s tile wrote page (3,3)")
+        assert(unpack_indirection(atlas.indirection[1]).resident_mip == 0)
+    }
+}
+
+// Tiles requested, mapped and put out at random: the page table written as
+// they change is the one written whole from what's mapped.
+page_table_follows_its_tiles :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *random := Random.generator(seed: 11)
+        *atlas := create_virtual_atlas(page_table_width: 8, page_table_height: 6, atlas_tiles_x: 3, atlas_tiles_y: 2, texture_count: 2)
+        _, _ = streamed(atlas, ⟨vt_id: 0, mip: 3⟩, pin: true)
+        map_resident(atlas, ⟨vt_id: 0, mip: 3⟩)
+        *waiting: [..] Tile_Key
+        for 1 <= 400 {
+            if random.chance(0.3) then begin_frame(atlas)
+
+            mip := u32'random.below(i64'atlas.mip_count)
+            key := Tile_Key⟨
+                vt_id: u32'random.below(2),
+                mip: mip,
+                x: u32'random.below(i64'pages_at(8, mip)),
+                y: u32'random.below(i64'pages_at(6, mip)),
+            ⟩
+            if _, _, _ := request_tile(atlas, key) is not full then waiting.add(key)
+
+            // Some tiles' texels come later, some never (put out first).
+            if waiting.count > 0 and random.chance(0.7) {
+                at := random.below(waiting.count)
+                if map_tile(atlas, waiting[at]) is { case absent: _ }
+
+                waiting[at] = waiting[waiting.count - 1]
+                waiting.pop()
+            }
+
+            expected := expected_indirection(atlas)
+            for word, i: atlas.indirection {
+                assert(word == expected[i], "page «i» reads «unpack_indirection(word)», not «unpack_indirection(expected[i])»")
+            }
+        }
+    }
+}
+
+////////////////////////////////
+// Feedback
+
+feedback_deduplication_and_sorting :: () #test {
+    with scratch.rewind()
+
+    raw := [7] u32⟦
+        EMPTY_REQUEST,
+        pack_request(⟨x: 3, y: 2⟩),
+        pack_request(⟨mip: 2⟩),
+        pack_request(⟨x: 3, y: 2⟩), // duplicate
+        pack_request(⟨mip: 1, x: 1, y: 1⟩),
+        EMPTY_REQUEST,
+        pack_request(⟨mip: 2⟩), // duplicate
+    ⟧
+    uniq := `scratch deduplicate_feedback(raw)
+    assert(uniq.count == 3)
+
+    // Must be ordered coarsest mip first: mip 2 -> mip 1 -> mip 0.
+    mips := [3] u32⟦2, 1, 0⟧
+    for word, i: uniq {
+        if key := unpack_request(word) is empty {
+            assert(false, "an empty request was kept")
+        }
+        else {
+            assert(key.mip == mips[i])
+        }
+    }
+
+    assert(`scratch deduplicate_feedback(⟦EMPTY_REQUEST, EMPTY_REQUEST⟧).count == 0)
+}
+
+// A screen's worth of words, many the same: each request kept once, in
+// streaming order.
+feedback_of_a_screen :: () #test {
+    with scratch.rewind()
+
+    *random := Random.generator(seed: 7)
+    *raw: [200_000] u32 in scratch
+    for *w: raw {
+        w = if random.chance(0.25) then EMPTY_REQUEST else pack_request(⟨
+            vt_id: u32'random.below(3),
+            mip: u32'random.below(4),
+            x: u32'random.below(20),
+            y: u32'random.below(20),
+        ⟩)
+    }
+
+    uniq := `scratch deduplicate_feedback(raw)
+
+    // Every word in it was asked for, none twice, coarser mips first.
+    *asked: Table(u32, bool)
+    for w: raw {
+        if w != EMPTY_REQUEST then `scratch asked.set(w, true)
+    }
+
+    assert(uniq.count == asked.count, "«uniq.count» kept of «asked.count» asked for")
+    for w, i: uniq {
+        if _ := asked.get(w) is absent then assert(false, "«w» wasn't asked for")
+
+        if i == 0 then continue
+
+        before := uniq[i - 1]
+        mip := (w >> 24) & 0xF
+        mip_before := (before >> 24) & 0xF
+        assert(mip_before > mip or (mip_before == mip and before < w), "words «before» then «w» are out of order")
+    }
+}
+
+////////////////////////////////
+// RVT baking
+
+rvt_bake_border_continuity :: () #test {
+    with scratch.rewind()
+
+    desc := Rvt_Bake_Desc⟨world_origin: ⟨0, 0⟩, world_size: ⟨100, 100⟩, tile_size: 8, border: 2⟩
+    PADDED :: 12
+    *tile0: [PADDED * PADDED] V4 in scratch
+    *tile1: [PADDED * PADDED] V4 in scratch
+
+    eval_terrain :: (w: V2 -> V4) {
+        return ⟨w.x * 0.01, w.y * 0.01, 0.5, 1.0⟩
+    }
+
+    bake_rvt_tile_cpu(desc, px: 0, py: 0, mip: 0, page_table_width: 2, page_table_height: 2, eval: eval_terrain, out_pixels: tile0)
+    bake_rvt_tile_cpu(desc, px: 1, py: 0, mip: 0, page_table_width: 2, page_table_height: 2, eval: eval_terrain, out_pixels: tile1)
+
+    // Right border texel (tx = 10 = border + tile_size) of tile (0,0) must
+    // match first interior texel (tx = 2 = border) of adjacent tile (1,0)
+    // identically!
+    a := tile0[4 * PADDED + 10]
+    b := tile1[4 * PADDED + 2]
+    assert(Math.abs(a.x - b.x) < 0.0001 and Math.abs(a.y - b.y) < 0.0001, "RVT border gutter must seamlessly match adjacent tile")
+}
+
+////////////////////////////////
+// Live GPU SVT sampling and feedback streaming (Software and Vulkan)
+
+// Two virtual textures in one atlas, so the shader's page lookup must find
+// texture 1's own page table: texture 0's has a tile (blue) at the page pixel
+// 0 samples. Then a tile on screen frame after frame, while others come and
+// go: its pixels ask for it each frame, so it's never put out (before, only
+// pixels that missed asked, and the tile seen most was the least recently
+// used).
+svt_gpu_feedback_and_stream :: () #test {
+    W :: 4
+    H :: 1
+    PT_W :: 4
+    PT_H :: 4
+    T_SIZE :: 8
+    BORDER :: 2
+    PADDED :: T_SIZE + BORDER * 2 // 12
+    AT_X :: 2
+    AT_Y :: 2
+    ATLAS_W :: AT_X * PADDED // 24
+    ATLAS_H :: AT_Y * PADDED // 24
+    TEXTURES :: 2
+
+    // Screen UV+mip input: pixel 0 wants UV (0.375, 0.625) at mip 0
+    // (page 1, 2).
+    *uv_mips: [W * H] V4
+    uv_mips[0] = ⟨0.375, 0.625, 0.0, 1.0⟩
+    uv_mips[1] = ⟨0.125, 0.125, 2.0, 1.0⟩
+    uv_mips[2] = ⟨0.0, 0.0, 0.0, 0.0⟩ // background
+    uv_mips[3] = ⟨0.375, 0.625, 0.0, 1.0⟩ // duplicate request of page (1,2)
+
+    uv_desc := Render_Graph.Texture_Desc⟨name: "uv_mip", format: .RGBA32F, width: W, height: H⟩
+    atlas_desc := Render_Graph.Texture_Desc⟨name: "vt_atlas", format: .RGBA32F, width: ATLAS_W, height: ATLAS_H⟩
+    out_desc := Render_Graph.Texture_Desc⟨name: "vt_out", format: .RGBA32F, width: W, height: H⟩
+    indir_bytes := i64'(TEXTURES * PT_W * PT_H) * #size_of(u32)
+    fb_bytes := i64'(W * H) * #size_of(u32)
+    with *dev := Render_Graph.create_device() {
+        with pipes := create_pipelines(dev), ext_uv := Render_Graph.create_texture(dev, uv_desc), ext_atlas := Render_Graph.create_texture(dev, atlas_desc), ext_out := Render_Graph.create_texture(dev, out_desc), ext_indir := Render_Graph.create_buffer(dev, indir_bytes), ext_fb := Render_Graph.create_buffer(dev, fb_bytes) {
+            with scratch.rewind()
+
+            if Render_Graph.write_texture(dev, ext_uv, [] u8''uv_mips) is os_error then assert(false, "«os_error»")
+
+            // vt_id 1 checks a non-zero index into the indirection.
+            *atlas := `scratch create_virtual_atlas(PT_W, PT_H, AT_X, AT_Y, texture_count: TEXTURES)
+            *atlas_px: [ATLAS_W * ATLAS_H] V4 in scratch
+
+            // A tile's texels, all one colour.
+            paint :: (x: u32, y: u32, colour: V4) {
+                for row: i32'0 < PADDED {
+                    for column: i32'0 < PADDED {
+                        atlas_px[(i32'(y * PADDED) + row) * ATLAS_W + i32'(x * PADDED) + column] = colour
+                    }
+                }
+            }
+
+            // The atlas's texels and the page table, to the GPU.
+            upload :: () {
+                if Render_Graph.write_texture(dev, ext_atlas, [] u8''atlas_px) is os_error then assert(false, "«os_error»")
+                if Render_Graph.write_values(dev, ext_indir, 0, atlas.indirection) is os_error then assert(false, "«os_error»")
+            }
+
+            rx, ry := `scratch streamed(atlas, ⟨vt_id: 1, mip: 2⟩, pin: true)
+            paint(rx, ry, ⟨0.0, 1.0, 0.0, 1.0⟩) // green: texture 1's coarse root mip
+            map_resident(atlas, ⟨vt_id: 1, mip: 2⟩)
+            bx, by := `scratch streamed(atlas, ⟨vt_id: 0, x: 1, y: 2⟩)
+            paint(bx, by, ⟨0.0, 0.0, 1.0, 1.0⟩) // blue: texture 0's tile
+            map_resident(atlas, ⟨vt_id: 0, x: 1, y: 2⟩)
+            upload()
+
+            params := Sample_Feedback_Params⟨
+                width: W,
+                height: H,
+                page_table_width: PT_W,
+                page_table_height: PT_H,
+                atlas_tiles_x: AT_X,
+                atlas_tiles_y: AT_Y,
+                tile_size: T_SIZE,
+                border: BORDER,
+                vt_id: 1,
+                max_mip: 2,
+            ⟩
+
+            // The frame's graph run: what it sampled, and its feedback.
+            run_frame :: (got_px: [] *V4, got_fb: [] *u32) {
+                *g: Render_Graph.Graph
+                h_uv := `scratch g.import_texture(uv_desc)
+                h_atlas := `scratch g.import_texture(atlas_desc)
+                h_ind := `scratch g.import_buffer(⟨name: "indir", bytes: indir_bytes⟩)
+                h_fb := `scratch g.import_buffer(⟨name: "fb", bytes: fb_bytes⟩)
+                h_out := `scratch g.import_texture(out_desc)
+                sampled := `scratch add_sample_and_feedback_pass(g, pipes, h_uv, h_ind, h_atlas, h_fb, params)
+                copy := `scratch g.add_pass("copy", .TRANSFER)
+                `scratch g.set_copy_texture(copy, sampled, h_out)
+                if compiled := `scratch g.compile() is cycle {
+                    assert(false, "the graph has a cycle")
+                    return
+                }
+
+                bindings := Render_Graph.Execution_Bindings⟨
+                    textures: ⟦⟨h_uv, ext_uv⟩, ⟨h_atlas, ext_atlas⟩, ⟨h_out, ext_out⟩⟧,
+                    buffers: ⟦⟨h_ind, ext_indir⟩, ⟨h_fb, ext_fb⟩⟧,
+                ⟩
+                if _ := `scratch Render_Graph.submit(dev, compiled, bindings) is unbound {
+                    assert(false, "«unbound» isn't bound")
+                    return
+                }
+                else if os_error {
+                    assert(false, "«os_error»")
+                    return
+                }
+
+                if Render_Graph.read_texture(dev, ext_out, [] *u8''got_px) is os_error then assert(false, "«os_error»")
+                if Render_Graph.read_values(dev, ext_fb, 0, got_fb) is os_error then assert(false, "«os_error»")
+            }
+
+            // Frame 1: pixel 0 falls back to texture 1's green root (not
+            // texture 0's blue tile at its page) and asks for mip 0's (1, 2).
+            *got_px: [W * H] V4
+            *got_fb: [W * H] u32
+            run_frame(got_px, got_fb)
+            assert(got_px[0].x < 0.05 and got_px[0].y > 0.95 and got_px[0].z < 0.05, "pixel 0 is «got_px[0]», not texture 1's root")
+            wanted := Tile_Key⟨vt_id: 1, x: 1, y: 2⟩
+            begin_frame(atlas)
+            to_stream := `scratch request_feedback(atlas, got_fb)
+            assert(to_stream.count == 1, "«to_stream.count» tiles to stream")
+            assert(to_stream[0].key == wanted, "the request was «to_stream[0].key»")
+            assert(to_stream[0].phys_x != rx or to_stream[0].phys_y != ry)
+
+            // Stream it, painted red.
+            paint(to_stream[0].phys_x, to_stream[0].phys_y, ⟨1.0, 0.0, 0.0, 1.0⟩)
+            map_resident(atlas, wanted)
+            upload()
+
+            // Frame 2: pixel 0 samples the mip-0 red tile, and still asks for
+            // it, as it's on screen.
+            run_frame(got_px, got_fb)
+            assert(got_px[0].x > 0.95 and got_px[0].y < 0.05, "streamed mip-0 tile must sample RED")
+            assert(got_fb[0] == pack_request(wanted), "the resident tile on screen wasn't asked for: «got_fb[0]»")
+            if slot := Page_Cache.find(atlas.tiles, wanted) is absent {
+                assert(false, "the streamed tile isn't resident")
+                return
+            }
+
+            // Frames 3 on: pixel 3 looks at a new page each frame, streamed
+            // into the atlas's other tiles; pixel 0's tile stays where it is.
+            for k: 0 < 6 {
+                uv_mips[3] = ⟨(f32'(k % 4) + 0.5) / 4, 3.5 / 4, 0.0, 1.0⟩
+                if Render_Graph.write_texture(dev, ext_uv, [] u8''uv_mips) is os_error then assert(false, "«os_error»")
+
+                run_frame(got_px, got_fb)
+                assert(got_px[0].x > 0.95 and got_px[0].y < 0.05, "frame «k + 3»: pixel 0 is «got_px[0]»")
+                begin_frame(atlas)
+                for t: `scratch request_feedback(atlas, got_fb) {
+                    paint(t.phys_x, t.phys_y, ⟨0.0, 0.0, 1.0, 1.0⟩)
+                    map_resident(atlas, t.key)
+                }
+
+                upload()
+                if now := Page_Cache.find(atlas.tiles, wanted) is absent {
+                    assert(false, "frame «k + 3» put out the tile on screen")
+                    return
+                }
+
+                assert(now == slot)
+            }
+        }
+        else if compile_error {
+            assert(false, "«compile_error»")
+        }
+        else if os_error {
+            assert(false, "«os_error»")
+        }
+    }
+    else if unsupported or os_error {
+        assert(false, "no device")
+    }
+}

@@ -1,0 +1,1262 @@
+// Renderer_3D: a 3D frame from a deferred G-buffer, as one Render_Graph
+// frame: its surfaces lit (every light by Scene_GPU's light grid and
+// Materials' Substrate slabs, or by Stochastic_Lighting), shadowed (cascaded
+// shadow maps, or Virtual_Shadows' virtual ones), given their indirect light
+// (the sky's, or Global_Illumination's), the sky drawn from Atmosphere's LUTs
+// with its aerial perspective, Virtual_Geometry's clusters drawn among them,
+// then resolved in time (Temporal's TAA, or its TSR upscaling from a lower
+// resolution), bloomed and graded (Post).
+//
+// Choose a profile at import: what it leaves out isn't compiled (`#if`).
+//
+//     #import Renderer_3D(SHADOWS: .VIRTUAL, UPSCALER: .TSR)
+//
+//     with *renderer := Renderer_3D.create() {
+//         ... each frame:
+//         if result := Renderer_3D.render_frame(renderer, inputs) { ... }
+//         else if bad_frame or cycle or os_error { ... }
+//     }
+//     else if unsupported or compile_error or os_error { ... }
+//
+// Positions on the GPU are relative to the frame's origin,
+// `LWC.make_origin(camera.position)`, as Scene_GPU's are. The names of
+// Unreal Engine's systems these follow (Nanite, Lumen, MegaLights) are in the
+// comments alone: the API's are the modules'.
+//
+// The declarations in its module block are the interface.
+
+
+Renderer_3D :: module(
+    GEOMETRY: Geometry_Mode = .STANDARD,
+    SHADOWS: Shadow_Mode = .CASCADED,
+    GI: GI_Mode = .SKY_IBL,
+    DIRECT_LIGHTING: Direct_Mode = .TILED,
+    UPSCALER: Upscaler_Mode = .TAA,
+    SPRITES: bool = false,
+    REFLECTIONS: bool = false,
+) {
+    #import Atmosphere
+    #import Denoise
+    #import LWC
+    #import Math
+    #import Post
+    #import Render_Graph
+    #import Scene_GPU
+    #import String
+    #import Time
+
+    ////////////////////////////////
+    // Profiles
+
+    // The surfaces drawn: the G-buffer's alone, or Virtual_Geometry's
+    // clusters (Unreal's Nanite) too, each pixel the nearer of the two.
+    Geometry_Mode :: enum { STANDARD; VIRTUAL }
+
+    // The sun's shadows: none; cascaded shadow maps (the view's depth split
+    // into cascades, each a light-space map fitted to its part and snapped to
+    // its texels, filtered by PCF), their casters a list of triangles a
+    // compute shader draws (some thousands); Virtual_Shadows' virtual shadow
+    // maps; traced, rays a pixel toward the sun's disc through the frame's
+    // acceleration structure (`Frame_Inputs.tlas`), for a scene of any number
+    // of triangles, its shadows softer the further what casts them is; or
+    // cascaded shadow maps the GPU draws of the frame's models
+    // (`Frame_Inputs.models`, Model_Scene's as it draws them), for a scene of
+    // millions of triangles on a GPU with no ray queries (a phone's).
+    Shadow_Mode :: enum { NONE; CASCADED; VIRTUAL; TRACED; DRAWN }
+
+    // The indirect light: the sky's, from Atmosphere's sky-view LUT; or
+    // Global_Illumination's (Unreal's Lumen), its rays traced in software
+    // (through the instances' tree to their cards' boxes, with no ray queries
+    // or acceleration structure) or by the hardware's ray queries. Stochastic
+    // lighting's shadow rays are traced as the GI's are (by the hardware's
+    // without traced GI). Or the sky's, traced: rays a pixel through the
+    // acceleration structure, so a place hidden from the sky is darker, lit by
+    // the sunlight what hides it reflects (one bounce, of one albedo), and a
+    // smooth surface mirrors the sky; with no cards, for a scene of any
+    // number of triangles, outdoors. Or the sky's, hidden where the frame's
+    // models (`Frame_Inputs.models`, as `Shadow_Mode`'s DRAWN takes them) are
+    // overhead or stand near, by a map of them drawn from straight above: much
+    // of what tracing shows of it, with no ray queries, nor noise to take out.
+    GI_Mode :: enum {
+        SKY_IBL
+        SOFTWARE_TRACED
+        HARDWARE_TRACED
+        SKY_TRACED
+        SKY_DRAWN
+    }
+
+    // Whether the indirect light is Global_Illumination's.
+    TRACED_GI :: GI == .SOFTWARE_TRACED or GI == .HARDWARE_TRACED
+
+    // The direct light: every light of each pixel's Scene_GPU light grid
+    // cluster, by Materials.light_slab (the sun's shadowed by the shadow
+    // map); or Stochastic_Lighting's (Unreal's MegaLights) for the local
+    // lights, a few shadow rays a pixel, the sun's still by the shadow map.
+    Direct_Mode :: enum { TILED; STOCHASTIC }
+
+    // The resolve in time: none (rendered at the display's size); TAA
+    // (Temporal's, rendered at the display's size); or TSR (Temporal's
+    // upscaling, rendered at a lower size and reconstructed at the
+    // display's).
+    Upscaler_Mode :: enum { NONE; TAA; TSR }
+
+    // The profile this module was imported with.
+    Profile_Info :: struct {
+        geometry: Geometry_Mode
+        shadows: Shadow_Mode
+        gi: GI_Mode
+        direct_lighting: Direct_Mode
+        upscaler: Upscaler_Mode
+    }
+
+    // The profile this module was imported with.
+    profile_info :: (-> Profile_Info) #pure
+
+    // Math's f32 vectors and matrices, by their short names.
+    V2 :: #alias Math.Vector2(f32)
+    V3 :: #alias Math.Vector3(f32)
+    V4 :: #alias Math.Vector4(f32)
+    M4 :: #alias Math.Matrix4(f32)
+
+    ////////////////////////////////
+    // Settings
+
+    // The most cascades a cascaded shadow map has.
+    MAX_CASCADES :: 4
+
+    // The sky: the atmosphere, how high the world's y = 0 is above the
+    // planet's surface, its brightness (as the lights' intensities are: the
+    // atmosphere's sun irradiance is 1.5 to 1.9), the aerial perspective's
+    // reach, and the LUTs' sizes and the steps their marches take.
+    Sky_Settings :: struct {
+        atmosphere: Atmosphere.Atmosphere_Desc = Atmosphere.EARTH
+        altitude_km: f32 = 0
+        brightness: f32 = 1
+        aerial_reach_km: f32 = 32
+        transmittance_size: Math.Vector2(i32) = ⟨Atmosphere.TRANSMITTANCE_WIDTH, Atmosphere.TRANSMITTANCE_HEIGHT⟩
+        multi_scatter_size: i32 = Atmosphere.MULTI_SCATTER_SIZE
+        sky_view_size: Math.Vector2(i32) = ⟨Atmosphere.SKY_VIEW_WIDTH, Atmosphere.SKY_VIEW_HEIGHT⟩
+        aerial_size: i32 = Atmosphere.AERIAL_SIZE
+        transmittance_steps: i32 = 40
+        scatter_steps: i32 = 24
+    }
+
+    // The sun's shadows. Cascaded: how many cascades (1 to MAX_CASCADES),
+    // each one's texels a side, how the view's depth is split (Nvidia's
+    // practical scheme: 0 uniform, 1 logarithmic), how far from the camera
+    // there are shadows, and how far toward the sun past a cascade a caster
+    // can be. Virtual: the clipmap's levels, its finest level's half width
+    // and depth range (each level's twice the one before's), the atlas's
+    // pages and a page's texels. Both: the PCF filter's radius in texels, and
+    // the biases, in texels. Traced: rays a pixel (1 to 64), the sun's half
+    // angle in radians (the Sun's unless given: larger, softer shadows), how
+    // far a ray goes, and the instances it meets (`Ray_Instance.mask`s).
+    // Drawn: the cascaded maps' settings, and the models that cast them
+    // (`ray_mask`, their masks').
+    Shadow_Settings :: struct {
+        cascade_count: i32 = 4
+        cascade_size: i32 = 1024
+        split_lambda: f32 = 0.75
+        max_distance: f32 = 200
+        caster_reach: f32 = 100
+        virtual_levels: i32 = 8
+        virtual_base_radius: f32 = 8
+        virtual_depth_range: f32 = 64
+        virtual_atlas_pages: Math.Vector2(i32) = ⟨8, 8⟩
+        virtual_page_size: i32 = 128
+        pcf_radius: i32 = 1
+        depth_bias: f32 = 1
+        normal_bias: f32 = 1
+        split_blend: f32 = 0
+        quantize_octaves: i32 = 0
+        contraction_hold_seconds: f32 = 0.5
+        slope_normal_bias: bool = false
+        fixed_radii: [MAX_CASCADES] f32
+        rays: i32 = 1
+        sun_angular_radius: f32 = 0.004675
+        ray_reach: f32 = 1000
+        ray_mask: u32 = 0xFF
+    }
+
+    // Per-cascade radius hysteresis state (used when
+    // Shadow_Settings.quantize_octaves > 0).
+    Cascade_Hold :: struct {
+        step: i32
+        hold_seconds: f32
+        valid: bool
+    }
+
+    // Per-cascade placement telemetry returned in Frame_Result for diagnostics.
+    Cascade_Info :: struct {
+        far_depth: f32
+        blend_start: f32
+        radius: f32
+        raw_radius: f32
+        texel_size: f32
+        centre_light: V2
+    }
+
+    // Pure cascade radius quantisation and hysteresis helpers.
+    quantize_cascade_step :: (radius: f32, steps_per_octave: i32 -> i32) #pure
+    cascade_step_radius :: (step: i32, steps_per_octave: i32 -> f32) #pure
+    update_cascade_hold :: (hold: *Cascade_Hold, raw_radius: f32, steps_per_octave: i32, hold_limit: f32, frame_seconds: f32, reset: bool -> f32)
+
+    // That this module supports analytic projected contact footprints
+    // (`Frame_Inputs.contacts` and `Inspection.CONTACT`).
+    HAS_CONTACTS :: true
+
+    // Maximum contact footprints accepted per frame.
+    MAX_CONTACTS :: 384
+
+    // Analytic projected contact footprint (tyre patch or underbody ellipse)
+    // aligned to a support plane (road, slope, bridge deck). Attenuates
+    // indirect diffuse only, combined via max across footprints.
+    Contact_Footprint :: struct {
+        centre: LWC.World_Point
+        forward: V3 = ⟨0, 0, -1⟩
+        normal: V3 = ⟨0, 1, 0⟩
+        half_width: f32
+        half_length: f32
+        strength: f32
+        band: f32 = 0.30
+        softness: f32 = 0.45
+        kind: u32 = 0
+    }
+
+    // Persistent GPU state for contact footprint binning and evaluation.
+    Contact_State :: struct {
+        bin: Render_Graph.Pipeline
+        eval: Render_Graph.Pipeline
+        buffer: Render_Graph.External_Buffer
+    }
+
+    // The sky's light traced (GI: .SKY_TRACED): rays a pixel (1 to 64) beside
+    // the one a smooth surface mirrors by, how far they go, the instances
+    // they meet (`Ray_Instance.mask`s), what a surface they meet reflects of
+    // the sun's light and the sky's, and how their noise is taken out (over
+    // the frames where the frame is given its motion vectors, and over each
+    // pixel's neighbours; neither, with 1 frame and 0 passes).
+    Sky_Ray_Settings :: struct {
+        rays: i32 = 2
+        reach: f32 = 200
+        ray_mask: u32 = 0xFF
+        bounce_albedo: V3 = ⟨0.2, 0.19, 0.175⟩
+        denoise: Denoise.Settings
+    }
+
+    // The map from above (GI: .SKY_DRAWN): its texels a side (what's sampled is
+    // a quarter of that), how far from the camera it reaches, how far above the
+    // view what hides the sky can be, and the models in it (their masks').
+    Sky_Map_Settings :: struct {
+        size: i32 = 2048
+        max_distance: f32 = 200
+        caster_reach: f32 = 100
+        mask: u32 = 0xFF
+    }
+
+    // The light grid's depth slices, the most lights a cluster lists (more
+    // reaching it are left out), and the room for the lists, in lights a
+    // cluster, half of it shared by the crowded ones (a 4K frame's 518,400
+    // clusters at 64 take 133 MB).
+    Light_Grid_Settings :: struct {
+        z_slices: u32 = Scene_GPU.LIGHT_GRID_Z_SLICES
+        max_per_cluster: u32 = Scene_GPU.LIGHT_GRID_MAX_PER_CLUSTER
+        room_per_cluster: u32 = Scene_GPU.LIGHT_GRID_ROOM_PER_CLUSTER
+    }
+
+    // Post's bloom: how much of it is added before grading (0 for none), and
+    // its pyramid's levels (1 to 32).
+    Bloom_Settings :: struct {
+        strength: f32 = 0.04
+        levels: i32 = 5
+    }
+
+    // The exposure the grade applies, in stops, after the frame's
+    // `Frame_Config.exposure_scale` (applied as it's lit): fixed at `stops`,
+    // or, where `automatic`, metered from each frame's image before bloom and
+    // adapted toward what it asks for (Post's add_metering, by `meter`, its
+    // first frame's taken at once), on the GPU, nothing read back.
+    Exposure_Settings :: struct {
+        automatic: bool = false
+        stops: f32 = 0
+        meter: Post.Meter_Settings = ⟨every: 7⟩
+    }
+
+    // A renderer's settings, fixed when it's made. Post's motion blur is none
+    // unless its shutter is open a while (and the frame's given its motion
+    // vectors). Where `async_compute`,
+    // a frame's ASYNC_COMPUTE passes (the atmosphere's LUTs, the light
+    // grid's cull) run on the device's async queue, where it has one, beside
+    // the graphics queue's work; else every pass is on the graphics queue.
+    Settings :: struct {
+        grade: Post.Grade
+        sky: Sky_Settings
+        shadows: Shadow_Settings
+        sky_rays: Sky_Ray_Settings
+        sky_map: Sky_Map_Settings
+        light_grid: Light_Grid_Settings
+        bloom: Bloom_Settings
+        exposure: Exposure_Settings
+        motion_blur: Post.Motion_Blur_Settings = ⟨shutter: 0⟩
+        async_compute: bool = true
+    }
+
+    ////////////////////////////////
+    // A frame's inputs
+
+    // The camera, in the world's 64 bits.
+    Camera_Desc :: struct {
+        position: LWC.World_Point
+        target: LWC.World_Point
+        up: Math.Vector3(f64) = ⟨0, 1, 0⟩
+        fov_y_radians: f32 = 1.04719755 // 60 degrees
+        near_plane: f32 = 0.1
+        far_plane: f32 = 1000.0
+    }
+
+    // A frame's sizes (the render's, the display's: equal but for TSR, whose
+    // render is the smaller), its exposure (a scale applied as it's lit,
+    // before the grade's own: Exposure_Settings), its length in seconds (what
+    // an automatic exposure adapts over), the way the sun's light goes (the
+    // sky's sun and the shadows'), the irradiance it gives a surface facing it
+    // (its light's colour × intensity: what traced sky light bounces), how
+    // bright the sky is and the stops an automatic exposure is brighter by
+    // (the settings' times this, and more than theirs by this: a world whose
+    // day turns to night), and whether the history is let go (a cut). And how
+    // many pixels a side one of the soft light's is (1, or 2 for a quarter of
+    // the work in a big picture; GI: .SKY_TRACED alone): the traced sky's light
+    // and stochastic lighting's are then worked out for the nearest surface in
+    // each such square, and each pixel takes them from the squares about it
+    // that are of its own surface. Its surfaces, textures and the sun's shadows
+    // are every pixel's all the same. Stochastic_Lighting_Inputs' textures and
+    // guide are `soft_light_size`'s then.
+    Frame_Config :: struct {
+        render_width: i32
+        render_height: i32
+        display_width: i32
+        display_height: i32
+        exposure_scale: f32 = 1.0
+        frame_seconds: f32 = 1.0 / 60
+        sun_direction: V3 = ⟨0.3, -0.9, 0.25⟩
+        sun_irradiance: V3 = ⟨0, 0, 0⟩
+        sky_brightness: f32 = 1
+        exposure_compensation: f32 = 0
+        reset_history: bool = false
+        soft_light_share: i32 = 1
+    }
+
+    // How many pixels the soft light is worked out for across (or down) a
+    // picture so many across, where one of its is `share` a side.
+    soft_light_size :: (size: i32, share: i32 -> i32) #pure
+
+    // A triangle that casts the sun's shadow, its corners frame-relative;
+    // `dynamic` not 0 for moving geometry's (Virtual_Shadows keeps a static
+    // page's depth from frame to frame). Its layout is Virtual_Shadows'
+    // Caster_Triangle's.
+    Shadow_Caster :: struct {
+        a: V3
+        dynamic: u32
+        b: V3
+        pad_b: u32
+        c: V3
+        pad_c: u32
+    }
+
+    #if GEOMETRY == .VIRTUAL {
+        #import Virtual_Geometry
+
+        // Virtual_Geometry's clusters drawn this frame: its instances
+        // (Scene_GPU.Gpu_Instance), clusters (Virtual_Geometry.Gpu_Cluster),
+        // vertices (Virtual_Geometry.Gpu_Vertex) and indexes (u32); the
+        // cut's threshold in pixels (and in the shadow maps' texels); their
+        // material; if given, a buffer the cull's Virtual_Geometry.Cull_Stats
+        // are written to; and the instances as the CPU has them (the same, in
+        // the same order), for a virtual shadow map's pages that a moving one
+        // leaves and comes to, drawn again (with none, ever, a page is drawn
+        // only as it's mapped). As
+        // Unreal's Nanite writes the G-buffer from its visibility buffer,
+        // each pixel where a cluster is nearer than the G-buffer's surface
+        // (or where it has none) is that cluster's surface, its material
+        // packed as the G-buffer's are, in a copy of the G-buffer every
+        // stage reads: so it's lit as the G-buffer's surfaces are, its
+        // shadows, direct light, GI and motion theirs. As Unreal's Nanite
+        // draws its clusters into the virtual shadow map's pages, the sun's
+        // shadow maps take the clusters as casters (those of instances that
+        // cast shadows: Scene_GPU.Instance_Flags.CAST_SHADOW), each cut for
+        // the map's texels, a static instance's into a page's static layer.
+        // Traced GI sees them
+        // in the world too, as the frame's ray scene has them, which the
+        // program makes: each instance's mesh's fallback
+        // (Virtual_Geometry.fallback_mesh, made once) a ray mesh
+        // (Virtual_Geometry.fallback_ray_mesh's), which an instance in the
+        // acceleration structure places by its transform (a camera's rays'
+        // cull mask leaving them out), and its box's cards in the Surface
+        // Cache and the instances' tree, each by an instance id after the
+        // scene's own (Global_Illumination_Inputs).
+        Virtual_Geometry_Inputs :: struct {
+            enabled: bool
+            instances: Render_Graph.External_Buffer
+            clusters: Render_Graph.External_Buffer
+            vertices: Render_Graph.External_Buffer
+            indices: Render_Graph.External_Buffer
+            cluster_count: u32
+            instance_count: u32
+            error_threshold_px: f32 = 1.0
+            albedo: V3 = ⟨0.78, 0.75, 0.70⟩
+            roughness: f32 = 0.45
+            metallic: f32 = 0.0
+            stats: Render_Graph.External_Buffer
+            worlds: [] Scene_GPU.Instance_World
+        }
+
+        // Virtual_Geometry's pipelines, the pass that clears its buffers,
+        // the pass that puts its surfaces among the G-buffer's, the pass that
+        // draws its clusters into the sun's shadow maps, and the buffer of
+        // the shadow maps' views' texel widths its texel cut takes (none
+        // where the profile has no shadows).
+        Geometry_State :: struct {
+            pipelines: Virtual_Geometry.Pipelines
+            clear: Render_Graph.Pipeline
+            merge: Render_Graph.Pipeline
+            casters: Render_Graph.Pipeline
+            texel_sizes: Render_Graph.External_Buffer
+        }
+    }
+    #else {
+        // Nothing: the profile draws no virtual geometry.
+        Virtual_Geometry_Inputs :: struct { }
+
+        // Nothing: the profile draws no virtual geometry.
+        Geometry_State :: struct { }
+    }
+
+    #if TRACED_GI {
+        #import Global_Illumination
+
+        // Global_Illumination's frame: its uniforms (the sky, how far a ray's
+        // traced before the radiance cache stands in, `camera_trace.w`, and the
+        // radiance cache; the camera's place and the screen trace are the
+        // frame's; the sun is the lights', a DIRECTIONAL one); the cards and
+        // the Surface Cache atlas whose tiles they're in (the caller's, kept
+        // while the frame's made); how many rays; the share of this frame in
+        // its resolve (1 keeps no history; a reset keeps none); the screen
+        // trace's steps (0 for none: every ray traced in the world) and how far
+        // behind a surface a ray still meets it, a ray traced across the
+        // frame's HZB first and lit by last frame's image where it meets what's
+        // drawn (the upscaler's history: none without an upscaler, nor on a
+        // reset); the buffers the card update reads and writes and the radiance
+        // cache's probes; last frame's diffuse_gi, `history`, with where this
+        // frame's goes, `next_history` (RGBA32F textures of the render's size,
+        // w the depth: swap them each frame); and, for .SOFTWARE_TRACED, the
+        // instances' tree, `bvh_nodes` and `bvh_indices`
+        // (Scene_GPU.build_instance_bvh's, over the frame's rebased instances
+        // in the order of `instance_cards`), which stochastic lighting's rays
+        // go through too (.HARDWARE_TRACED's go through `Frame_Inputs.tlas`).
+        // Call `Global_Illumination.begin_frame(atlas)` at the frame's start,
+        // before generating its cards. Virtual geometry's instances are among
+        // them as the scene's own are (their cards from their boxes,
+        // `Scene_GPU.Gpu_Instance.bounds_min_pad` and its max, of their
+        // material), or rays traced in the world pass through them.
+        Global_Illumination_Inputs :: struct {
+            enabled: bool
+            uniforms: Global_Illumination.Lumen_Uniforms
+            card_count: u32
+            atlas: ^Global_Illumination.Surface_Cache_Atlas
+            ray_count: u32 = Global_Illumination.PROBE_RAYS_DEFAULT
+            glossy_roughness_cutoff: f32 = 0.6
+            temporal_alpha: f32 = 0.2
+            screen_trace_steps: u32 = 32
+            screen_trace_thickness: f32 = 0.25
+            cards: Render_Graph.External_Buffer
+            instance_cards: Render_Graph.External_Buffer
+            surface_cache_prev: Render_Graph.External_Buffer
+            surface_cache_cur: Render_Graph.External_Buffer
+            radiance_probes: Render_Graph.External_Buffer
+            history: Render_Graph.External_Texture
+            next_history: Render_Graph.External_Texture
+            bvh_nodes: Render_Graph.External_Buffer
+            bvh_indices: Render_Graph.External_Buffer
+        }
+
+        // Global_Illumination's pipelines.
+        GI_State :: struct {
+            pipelines: Global_Illumination.Pipelines
+        }
+    }
+    #else {
+        // Nothing: the profile's indirect light is the sky's.
+        Global_Illumination_Inputs :: struct { }
+
+        // The passes that trace the sky's light, or draw the map of what hides
+        // it and soften that, where the profile does.
+        GI_State :: struct {
+            sky_map_draw: Render_Graph.Pipeline
+            sky_map_soften: Render_Graph.Pipeline
+            sky_light: Render_Graph.Pipeline
+            sky_shade: Render_Graph.Pipeline
+            soft_surfaces: Render_Graph.Pipeline
+            soft_fold: Render_Graph.Pipeline
+            soft_shade: Render_Graph.Pipeline
+            denoise: Denoise.Pipelines
+            history: Denoise.History // the soft light's size
+        }
+    }
+
+    #if DIRECT_LIGHTING == .STOCHASTIC {
+        #import Stochastic_Lighting
+
+        // Stochastic_Lighting's frame: its shadow rays a pixel (1 to 4),
+        // the share of this frame in its denoiser (a reset keeps none), its
+        // guide's, its spatial filter's radius, its guide's cells (kept from
+        // frame to frame), and last frame's denoised_lighting, `history`,
+        // with where this frame's goes, `next_history` (RGBA32F textures of
+        // the render's size, w the depth: swap them each frame).
+        Stochastic_Lighting_Inputs :: struct {
+            enabled: bool
+            samples_per_pixel: u32 = Stochastic_Lighting.DEFAULT_SAMPLES_PER_PIXEL
+            temporal_alpha: f32 = 0.2
+            guide_blend: f32 = 0.25
+            spatial_radius: u32 = 1
+            guide_cells: Render_Graph.External_Buffer
+            history: Render_Graph.External_Texture
+            next_history: Render_Graph.External_Texture
+        }
+
+        // Stochastic_Lighting's pipelines, the pass that keeps the lights
+        // it's given to the local ones, and the one that lists the others.
+        Stochastic_State :: struct {
+            pipelines: Stochastic_Lighting.Pipelines
+            local_lights: Render_Graph.Pipeline
+            sun_list: Render_Graph.Pipeline
+        }
+    }
+    #else {
+        // Nothing: the profile's direct light is the light grid's.
+        Stochastic_Lighting_Inputs :: struct { }
+
+        // Nothing: the profile's direct light is the light grid's.
+        Stochastic_State :: struct { }
+    }
+
+    // A soft sprite (SPRITES: a profile that has them): a puff of smoke, dust
+    // or spray, or a lamp's flare, its middle `at`, `size` from there to its
+    // sides and to its top, in metres. It faces the camera, turned by `turn`
+    // (radians clockwise), or with its top along a way in the world (`along`,
+    // a spark's). A puff is lit by the frame's sun, sky and lights, `colour`
+    // what it reflects (linear), `opacity` how much its middle hides (0 to 1),
+    // and torn at its edges as `ragged` says (0 to 1), each `seed` its own
+    // way; what's solid inside it stands in it. One that `glows` adds its light
+    // instead, `colour` × `opacity` at its middle, the more sharply toward it
+    // the higher its `core` (0: evenly), and fades out over `softness` metres
+    // as it goes behind what's solid.
+    Sprite :: struct {
+        at: LWC.World_Point
+        size: V2 = ⟨1, 1⟩
+        turn: f32
+        along: V3
+        colour: V3 = ⟨0.5, 0.5, 0.5⟩
+        opacity: f32 = 1
+        glows: bool
+        core: f32
+        ragged: f32 = 1
+        seed: f32
+        softness: f32 = 0.5
+    }
+
+    // The most sprites a frame draws: past it, the furthest are left out.
+    MAX_SPRITES :: 1024
+
+    #if SPRITES {
+        // The sprites' pipelines, the frame's sprites buffer, and the baked
+        // six-way directional smoke lightmaps (positive and negative local
+        // axes in RGB with matching alpha and full mip chains).
+        Sprite_State :: struct {
+            light: Render_Graph.Pipeline
+            list: Render_Graph.Pipeline
+            draw: Render_Graph.Pipeline
+            buffer: Render_Graph.External_Buffer
+            smoke_pos: Render_Graph.External_Texture
+            smoke_neg: Render_Graph.External_Texture
+        }
+    }
+    #else {
+        // Nothing: the profile has no sprites.
+        Sprite_State :: struct { }
+    }
+
+    #if SHADOWS == .VIRTUAL {
+        #import Virtual_Shadows
+
+        #assert(#size_of(Shadow_Caster) == #size_of(Virtual_Shadows.Caster_Triangle))
+
+        // The virtual shadow map, kept from frame to frame: its pipelines,
+        // its pool of pages (in `memory`), and the device's clipmap, page
+        // request (two: a frame's marked as it's drawn, and mapped as the
+        // next starts, which reads it back once its frame's run), page table
+        // and dirty page buffers and physical atlas.
+        Shadow_State :: struct {
+            pipelines: Virtual_Shadows.Pipelines
+            memory: Arena
+            pool: Virtual_Shadows.Page_Pool
+            clipmaps: Render_Graph.External_Buffer
+            requests: [2] Render_Graph.External_Buffer
+            marked: [2] bool // whether a frame's marked the requests, not yet mapped
+            page_table: Render_Graph.External_Buffer
+            pages: Render_Graph.External_Buffer
+            atlas: Render_Graph.External_Texture
+        }
+    }
+    #elseif SHADOWS == .CASCADED {
+        // The cascades' pipelines: one bins the casters by the cascades'
+        // tiles, one draws their depth into each cascade, the other each
+        // pixel's visibility from them.
+        Shadow_State :: struct {
+            bin: Render_Graph.Pipeline
+            render: Render_Graph.Pipeline
+            project: Render_Graph.Pipeline
+            holds: [MAX_CASCADES] Cascade_Hold
+        }
+    }
+    #elseif SHADOWS == .DRAWN {
+        // The cascades' and spotlight's pipelines: depth-only rasterisers for
+        // the cascades and spotlight, a diagnostic caster-ID rasteriser for
+        // SPOT_CASTER inspection, and the cascade projection pass.
+        Shadow_State :: struct {
+            draw: Render_Graph.Pipeline
+            project: Render_Graph.Pipeline
+            spot_draw: Render_Graph.Pipeline
+            spot_id_draw: Render_Graph.Pipeline
+            holds: [MAX_CASCADES] Cascade_Hold
+        }
+    }
+    #elseif SHADOWS == .TRACED {
+        // The pass that traces the sun's rays.
+        Shadow_State :: struct { trace: Render_Graph.Pipeline }
+    }
+    #else {
+        // Nothing: the profile has no shadows.
+        Shadow_State :: struct { }
+    }
+
+    // That a frame gives its scene's light where it's wanted (Frame_Inputs'
+    // out_scene): what builds with older copies of this module too asks
+    // `#if #has(Renderer_3D, GIVES_SCENE)`.
+    GIVES_SCENE :: true
+
+    // That this module supports `Frame_Inputs.spot_shadow` and `SPOT_*`
+    // inspection modes (`#if #has(Renderer_3D, HAS_SPOT_SHADOW)`).
+    HAS_SPOT_SHADOW :: true
+
+    // That this module supports six-way directional smoke lightmaps, shadowing,
+    // aerial perspective and `Frame_Inputs.legacy_sprites` fallback
+    // (`#if #has(Renderer_3D, HAS_DIRECTIONAL_SMOKE)`).
+    HAS_DIRECTIONAL_SMOKE :: true
+
+    // Size and mip count of the baked six-way volumetric smoke lightmaps.
+    SMOKE_LIGHTMAP_SIZE : i32 : 64
+    SMOKE_LIGHTMAP_MIPS : i32 : 7
+
+    // Pre-baked offline six-way directional smoke lightmaps (2 x 21,844 bytes,
+    // 64x64 RGBA8 with full mip chain), uploaded directly at renderer start.
+    SMOKE_LIGHTMAP_POS_DATA :: #data "smoke_lightmap_pos.bin"
+    SMOKE_LIGHTMAP_NEG_DATA :: #data "smoke_lightmap_neg.bin"
+
+    // Baked linear six-way directional smoke lightmaps (RGBA8, full mip chain):
+    // `pos_bytes` holds (+X, +Y, +Z, alpha) and `neg_bytes` holds
+    // (-X, -Y, -Z, alpha) in sprite-local space, normalised against a uniformly
+    // lit reference.
+    Smoke_Lightmap_Data :: struct {
+        pos_bytes: [] u8
+        neg_bytes: [] u8
+        width: i32
+        height: i32
+        levels: i32
+    }
+
+    // Pure offline volumetric bake and runtime directional smoke helpers.
+    bake_smoke_lightmaps :: (-> out: Smoke_Lightmap_Data)
+    smoke_local_direction :: (world_dir: V3, right: V3, up: V3 -> V3) #pure
+    smoke_directional_response :: (pos_rgb: V3, neg_rgb: V3, local_dir: V3 -> f32) #pure
+    smoke_aerial_premul :: (premul_rgb: V3, alpha: f32, air: V4 -> V3) #pure
+
+    // A finite shadowed spotlight (SHADOWS: .DRAWN): a perspective depth map
+    // drawn from the lamp with a one-texel guard, normal-slope bias, 3x3 PCF,
+    // and an optional beam pattern in projected lamp UV. When valid, the lamp
+    // at `light_index` bypasses the overhead openness heuristic and applies
+    // this visibility and pattern once; when resources are missing or in
+    // non-DRAWN profiles, falls back to the overhead path and increments
+    // `Frame_Result.spot_shadow_misses`. Its place, direction, cone and width
+    // are the light's own: a wide spot's (Gpu_Light) `width`, over 1, and the
+    // `right` axis it's wide along, or its sides are left dark.
+    Spot_Shadow :: struct {
+        enabled: bool
+        light_index: u32
+        position: LWC.World_Point
+        direction: V3 = ⟨0, -1, 0⟩
+        cos_outer: f32 = 0.9972
+        width: f32 = 1
+        right: V3
+        near_plane: f32 = 1
+        far_plane: f32 = 420
+        size: i32 = 512
+        caster_mask: u32 = 1
+        bias_scale: f32 = 1
+        pattern_strength: f32 = 0
+        pattern_rotation: f32 = 0
+    }
+
+    // Pure spotlight projection, depth-convention and beam-pattern helpers.
+    spot_shadow_basis :: (direction: V3 -> right: V3, up: V3, forward: V3) #pure
+    spot_shadow_matrix :: (position: V3, direction: V3, cos_outer: f32, near_plane: f32, far_plane: f32, size: i32, width: f32 = 1, right: V3 = ⟨⟩ -> clip_from_world: M4, tan_map: f32, guard_scale: f32) #pure
+    spot_clip_depth :: (clip_z: f32, clip_w: f32, reverse_depth: bool = false -> f32) #pure
+    spot_depth_occluded :: (receiver_depth: f32, stored_depth: f32, reverse_depth: bool = false -> bool) #pure
+    spot_beam_pattern :: (uv: V2, strength: f32, rotation: f32 -> f32) #pure
+
+    // Part of a deck or a roof with a way beneath it (GI: .SKY_DRAWN), which
+    // the map from above sees only the top of: the middle of its top at each
+    // end, as it slopes, half its width, and how far down its underside is. Its
+    // sides are open, and its ends unless they're closed (by what holds a
+    // bridge up). One that bends is several of one `id`, end to end. In any
+    // order: a place is lit by the nearest of them.
+    Covered_Span :: struct {
+        id: u32
+        from: LWC.World_Point
+        to: LWC.World_Point
+        half_width: f32
+        thickness: f32
+        from_closed: bool
+        to_closed: bool
+    }
+
+    // That this module takes REFLECTIONS: what builds with older copies of it
+    // too asks `#if #has(Renderer_3D, HAS_REFLECTIONS)`.
+    HAS_REFLECTIONS :: true
+
+    #if REFLECTIONS {
+        #import Reflection_Probes
+
+        // What stands about the frame's smooth things for them to mirror
+        // (GI: .SKY_IBL or .SKY_DRAWN): Reflection_Probes' atlas and bank, and
+        // each receiver's pair. While they're enabled, every pixel's
+        // Materials.Slab.mirrored_emission is Reflection_Probes' pack_receiver
+        // or pack_share. A receiver mirrors what its probes have, and the sky
+        // with these clouds past that; where they've nothing to say (or
+        // there's no atlas: Frame_Result.reflection_misses), the sky and those
+        // clouds alone, as far as the map from above leaves it open. The rest
+        // mirror the sky as they did.
+        Reflection_Inputs :: #alias Reflection_Probes.Frame
+    }
+    #else {
+        // Nothing: the profile mirrors the sky alone.
+        Reflection_Inputs :: struct { }
+    }
+
+    // The most spans a frame takes: one with more is refused.
+    MAX_COVERED_SPANS :: 16
+
+    // The shortest a span may be along the ground, in metres: one that's no
+    // length has no way along it, and is refused.
+    LEAST_SPAN :: f32'0.01
+
+    // How the sky's light is hidden (GI: .SKY_DRAWN). Unless `split`, all of it
+    // is hidden alike, as far as the map from above says. Split, what a surface
+    // scatters goes by how much of the sky it's open to, with `bounce` of it
+    // (by colour, 0 to 1) coming off what's round about to what's hidden; what
+    // a smooth one mirrors is kept where it sees the sky that way, whatever's
+    // overhead, and so with the share of its emission that's said to be
+    // mirrored (a slab's mirrored_emission); what's under one of `spans` is lit
+    // by the sky past its sides, and never what's on it; and past the map's
+    // edges nothing's hidden. The lamps overhead go by the map as before.
+    Sky_Shelter :: struct {
+        split: bool
+        bounce: V3 = ⟨0.12, 0.12, 0.12⟩
+        spans: [] Covered_Span
+    }
+
+    // What's rendered in a frame, on the renderer's device: the camera and the
+    // config; the instances (for their count); the G-buffer (a
+    // Materials.Substrate_Pixel_Gbuffer a pixel, rows from the top), its world
+    // positions (an RGBA32F texture: xyz frame-relative, w the linear depth, 0
+    // or less for the sky); the lights (Scene_GPU.Gpu_Light, frame-relative; at
+    // least one); the motion vectors (Temporal's motion vectors, as its
+    // module's comment says: a Vector4(f32) a render pixel, rows from the top,
+    // xy a fraction of the screen), which the upscaler and traced GI and
+    // stochastic lighting need; the upscaler's history (display-sized,
+    // Vector4(f32) a pixel: swap them each frame); the display's output
+    // (display-linear RGBA, a Vector4(f32) a pixel), or as a window shows it
+    // (`out_display_srgb`: Post.packed_srgb's 0xAARRGGBB, a u32 a pixel, as
+    // Draw's images take it), or both (one at least), and the scene's own light
+    // if it's wanted (`out_scene`: for measuring what a change to the lighting
+    // does, or a grade of the program's own; not made unless given), linear and
+    // before the motion blur, the exposure, the bloom and the grade, a
+    // Vector4(f32) a display pixel, w its linear depth; the sun's shadow
+    // casters; the scene's acceleration structure (for traced GI and stochastic
+    // lighting's rays); its models as they're drawn (for drawn shadows, and the
+    // sky's light by a map from above); how that hides the sky's light, if not
+    // all alike (`shelter`); each optional subsystem's inputs; and
+    // the soft sprites over it all (where the profile has SPRITES).
+    Frame_Inputs :: struct {
+        camera: Camera_Desc
+        config: Frame_Config
+        instances: [] Scene_GPU.Instance_World
+        gbuffer: Render_Graph.External_Buffer
+        world_pos: Render_Graph.External_Texture
+        lights: Render_Graph.External_Buffer
+        light_count: u32
+        motion: Render_Graph.External_Buffer
+        history_prev: Render_Graph.External_Buffer
+        history_next: Render_Graph.External_Buffer
+        out_display: Render_Graph.External_Buffer
+        out_display_srgb: Render_Graph.External_Buffer
+        out_scene: Render_Graph.External_Buffer
+        shadow_casters: Render_Graph.External_Buffer
+        shadow_caster_count: u32
+        tlas: Render_Graph.External_Acceleration_Structure
+        models: Scene_GPU.Drawn_Models
+        shelter: Sky_Shelter
+        spot_shadow: Spot_Shadow
+        reflections: Reflection_Inputs
+        contacts: [] Contact_Footprint
+        virtual_geometry: Virtual_Geometry_Inputs
+        global_illumination: Global_Illumination_Inputs
+        stochastic_lighting: Stochastic_Lighting_Inputs
+        sprites: [] Sprite
+        legacy_sprites: bool // neutral-density fallback without 6-way smoke lightmaps
+        inspection: Inspection
+        lamp_index: u32 // zero-based index in lights for LAMP and OMIT_LAMP
+        name_passes: bool // whether the renderer keeps its passes' names (Renderer's last_passes)
+    }
+
+    // For drawn shadows, tiled lights, SKY_DRAWN or SKY_IBL and no upscaler.
+    // A non-NONE choice stops before sprites and post. Give only out_display,
+    // render-sized float4. xyz is raw linear light (or the scalar in x),
+    // w is linear depth in metres, zero where there is no surface. Cascade
+    // is zero-based, -1 outside the maps. HDR and OMIT_* include aerial
+    // perspective at unit exposure. SUN and OPEN are visibility in [0,1].
+    // With the sky's light split (`Sky_Shelter`), ACCESS is how far what's
+    // scattered is open to the sky, how far what's mirrored is, and the id of
+    // the nearest span overhead from 1 (0 for none), and BOUNCE what comes off
+    // what's round about, which DIFFUSE has in it. With reflections, MIRRORED
+    // is what a pixel's probes give along the way it mirrors, before its own
+    // share of it, and PROBES how much they have to say, the share of the sky
+    // seen past that, and its receiver's number (-1 for a pixel that has none).
+    Inspection :: enum {
+        NONE
+        SUN
+        CASCADE
+        OPEN
+        DIFFUSE
+        SPECULAR
+        DIRECT
+        LAMP
+        HDR
+        OMIT_DIFFUSE
+        OMIT_SPECULAR
+        OMIT_LAMP
+        OMIT_SUN
+        OMIT_EMISSION
+        NO_SHADOW
+        NO_COVER
+        ACCESS
+        BOUNCE
+        SPOT_VIS
+        SPOT_DEPTH
+        SPOT_PATTERN
+        SPOT_CASTER
+        MIRRORED
+        PROBES
+        CONTACT
+    }
+
+    // What a frame did: its view, its graph's stats, how long the GPU took
+    // over the frame before (a frame's graph is queued, with nothing waited
+    // for: 0 where that one's still running, or for the first), the HZB's
+    // levels, how many virtual shadow pages it drew, which optional
+    // subsystems ran, and its graph's run (for Render_Graph.run_timings, once
+    // it's done).
+    Frame_Result :: struct {
+        view: Scene_GPU.View_Uniforms
+        compile_stats: Render_Graph.Compile_Stats
+        total: Time.Duration
+        hzb_levels: i32
+        shadow_pages_rendered: i64
+        caster_draws: [MAX_CASCADES] i64 // submitted ranges per drawn sun cascade, zero for unused maps
+        cascades: [MAX_CASCADES] Cascade_Info
+        cascade_count: i32
+        spot_caster_draws: i64 // submitted ranges for the shadowed spotlight depth map
+        spot_shadow_misses: i64 // fallback count when spot_shadow was enabled without drawn resources
+        reflection_misses: i64 // not 0 where reflections were enabled with no atlas
+        geometry_ran: bool
+        gi_ran: bool
+        stochastic_ran: bool
+        run: i64
+    }
+
+    ////////////////////////////////
+    // The renderer
+
+    // A renderer's device and what it keeps from frame to frame: its
+    // pipelines, the grading LUT, the exposure (Post.Exposure, in a buffer
+    // of the device's), the shadow map's state, the last frame's view, and
+    // where that frame's inputs asked for them (name_passes) its passes'
+    // names, in the order its run's timings have them (one name can be
+    // several passes').
+    Renderer :: struct {
+        device: Render_Graph.Device
+        settings: Settings
+        scene_pipelines: Scene_GPU.Pipelines
+        surface_pipeline: Render_Graph.Pipeline
+        shade_pipeline: Render_Graph.Pipeline
+        post_pipeline: Render_Graph.Pipeline
+        srgb_pipeline: Render_Graph.Pipeline
+        metering: Post.Metering
+        exposure: Render_Graph.External_Buffer
+        bloom: Post.Bloom
+        motion_blur: Post.Motion_Blur
+        bloom_mix_pipeline: Render_Graph.Pipeline
+        sky_pipelines: Atmosphere.Lut_Pipelines
+        temporal_pipeline: Render_Graph.Pipeline
+        lut_texture: Render_Graph.External_Texture
+        shadows: Shadow_State
+        contacts: Contact_State
+        geometry: Geometry_State
+        gi: GI_State
+        stochastic: Stochastic_State
+        sprites: Sprite_State
+        frame_index: u32
+        prev_origin: LWC.Frame_Origin
+        prev_view_proj: M4
+        prev_jitter: V2
+        has_prev_frame: bool
+        last_run: i64 // the last frame's graph's run (Render_Graph.runs_submitted's), for its timings
+        last_passes: [..] String.Array_String(40)
+    }
+
+    // A renderer on the graph's device, with its pipelines and the grading
+    // LUT baked; destroyed by `destroy`, or by the `with` form as its block
+    // ends. Fails as the device does (unsupported, os_error), or where a
+    // pipeline's shader doesn't compile.
+    create :: (settings: Settings = ⟨⟩ -> renderer: Renderer) [unsupported, compile_error: string, os_error: Render_Graph.Graph_Error]
+    create :: #with (settings: Settings = ⟨⟩ -> renderer: Renderer) [unsupported, compile_error: string, os_error: Render_Graph.Graph_Error]
+
+    // The light of the sky a renderer with `sky` draws, for what's lit by a
+    // sky of two colours (Global_Illumination.Lumen_Uniforms'
+    // sky_zenith_intensity and sky_horizon_bounce's xyz), so the traced GI's
+    // sky is the one on the screen: the zenith's (w 1), and the horizon's,
+    // the average about it a little above. Worked out on the CPU, with
+    // multiple scattering (some tens of milliseconds): as the sun's moved,
+    // not each frame. `sun_direction` is the way its light goes, as
+    // Frame_Config's, and `camera_y` the camera's height in the world.
+    sky_light :: (sky: Sky_Settings, sun_direction: V3, camera_y: f32 = 0 -> zenith: V4, horizon: V3) #pure
+
+    // Everything the renderer made given back, its device too.
+    destroy :: (renderer: *Renderer)
+
+    // One frame rendered into `inputs.out_display`, as a Render_Graph frame:
+    // the G-buffer's surfaces, the HZB, the light grid, the shadows, the
+    // virtual geometry, the GI, the stochastic lighting, the sky's LUTs, the
+    // lighting, the resolve in time, the bloom and the grade (a virtual
+    // shadow map's pages asked for by a graph of their own first). Fails with
+    // bad_frame (and why) for sizes the profile can't render, inputs it needs
+    // and hasn't (or a device resource given and since destroyed), or one
+    // resource given as two it writes (the histories, the outputs), cycle for
+    // a graph that can't run, and os_error as the device does.
+    render_frame :: (renderer: *Renderer, inputs: Frame_Inputs -> result: Frame_Result) [bad_frame: string, cycle, os_error: Render_Graph.Graph_Error]
+}
+
+
+#import Materials
+#import Shader
+
+#if UPSCALER != .NONE {
+    #import Temporal
+}
+
+// The cascades draw their casters' depth as a virtual shadow map's pages do.
+#if SHADOWS == .CASCADED {
+    #import Virtual_Shadows
+}
+
+// Stochastic lighting's rays are traced as Global_Illumination's are.
+#if DIRECT_LIGHTING == .STOCHASTIC and !TRACED_GI {
+    #import Global_Illumination
+}
+
+#if TRACED_GI or DIRECT_LIGHTING == .STOCHASTIC {
+    // How the profile's rays are traced: in software where its GI is, else
+    // by the hardware's ray queries.
+    RAY_TRACE :: #if GI == .SOFTWARE_TRACED { Global_Illumination.Trace.SOFTWARE } #else { Global_Illumination.Trace.HARDWARE }
+}
+
+#include "contacts.rain"
+#include "frame.rain"
+#include "passes.rain"
+#include "reflections.rain"
+#include "shadows.rain"
+#include "sky_map.rain"
+#include "spot_shadow.rain"
+#include "sprites.rain"
+#include "traced.rain"
+
+profile_info :: (-> Profile_Info) #pure {
+    return ⟨
+        geometry: GEOMETRY,
+        shadows: SHADOWS,
+        gi: GI,
+        direct_lighting: DIRECT_LIGHTING,
+        upscaler: UPSCALER,
+    ⟩
+}
+
+create :: (settings: Settings = ⟨⟩ -> renderer: Renderer) [unsupported, compile_error: string, os_error: Render_Graph.Graph_Error] {
+    renderer = ⟨settings: settings⟩
+    if device := Render_Graph.create_device() is unsupported {
+        fail: unsupported
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    renderer.device = device
+
+    // Whatever was made is given back if anything after it fails.
+    *made := false
+    defer { if !made then destroy(renderer) }
+
+    if scene := Scene_GPU.create_pipelines(renderer.device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.scene_pipelines = scene
+
+    if surface := Render_Graph.create_compute_pipeline(renderer.device, SURFACES_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.surface_pipeline = surface
+
+    if shade := Render_Graph.create_compute_pipeline(renderer.device, SHADE_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.shade_pipeline = shade
+
+    if grade := Post.create_pipeline(renderer.device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.post_pipeline = grade
+
+    if srgb := Post.create_srgb_pipeline(renderer.device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.srgb_pipeline = srgb
+
+    if metering := Post.create_metering(renderer.device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.metering = metering
+
+    // The exposure the grade applies, kept on the device from frame to
+    // frame: the settings' stops to start from (or to keep, unmetered).
+    if exposure := Render_Graph.create_buffer(renderer.device, Post.EXPOSURE_BYTES) is os_error
+        fail: os_error
+
+    renderer.exposure = exposure
+    if Render_Graph.write_values(renderer.device, renderer.exposure, 0, [1] Post.Exposure⟦Post.fixed_exposure(settings.exposure.stops)⟧) is os_error
+        fail: os_error
+
+    if bloom := Post.create_bloom(renderer.device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.bloom = bloom
+
+    if motion_blur := Post.create_motion_blur(renderer.device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.motion_blur = motion_blur
+
+    if mix := Render_Graph.create_compute_pipeline(renderer.device, BLOOM_MIX_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.bloom_mix_pipeline = mix
+
+    if sky := Atmosphere.create_lut_pipelines(renderer.device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.sky_pipelines = sky
+
+    if create_shadow_state(renderer) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    if create_contact_state(renderer) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    if create_sprite_state(renderer) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    #if GEOMETRY == .VIRTUAL {
+        if geometry := Virtual_Geometry.create_pipelines(renderer.device) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.geometry.pipelines = geometry
+
+        if clear := Render_Graph.create_compute_pipeline(renderer.device, CLEAR_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.geometry.clear = clear
+
+        if merge := Render_Graph.create_compute_pipeline(renderer.device, MERGE_SURFACES_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.geometry.merge = merge
+
+        #if SHADOWS != .NONE {
+            if casters := Render_Graph.create_compute_pipeline(renderer.device, GEOMETRY_CASTERS_CODE.code) is compile_error { fail: compile_error }
+            else if os_error { fail: os_error }
+            renderer.geometry.casters = casters
+
+            if sizes := Render_Graph.create_buffer(renderer.device, Math.max(MAX_CASCADES, Virtual_Shadows.MAX_CLIPMAP_LEVELS) * #size_of(f32)) is os_error
+                fail: os_error
+
+            renderer.geometry.texel_sizes = sizes
+        }
+    }
+
+    #if TRACED_GI {
+        if gi := Global_Illumination.create_pipelines(renderer.device, RAY_TRACE) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.pipelines = gi
+    }
+    #elseif GI == .SKY_TRACED {
+        if sky_rays := Render_Graph.create_compute_pipeline(renderer.device, SKY_LIGHT_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.sky_light = sky_rays
+
+        if sky_shade := Render_Graph.create_compute_pipeline(renderer.device, SKY_SHADE_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.sky_shade = sky_shade
+
+        if soft_surfaces := Render_Graph.create_compute_pipeline(renderer.device, SOFT_SURFACES_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.soft_surfaces = soft_surfaces
+
+        if soft_fold := Render_Graph.create_compute_pipeline(renderer.device, SOFT_FOLD_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.soft_fold = soft_fold
+
+        if soft_shade := Render_Graph.create_compute_pipeline(renderer.device, SOFT_SHADE_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.soft_shade = soft_shade
+
+        if denoise := Denoise.create_pipelines(renderer.device) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.denoise = denoise
+    }
+    #elseif GI == .SKY_DRAWN {
+        if draw := Render_Graph.create_graphics_pipeline(renderer.device, CASTER_CODE.code, depth_only: true) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.sky_map_draw = draw
+
+        if soften := Render_Graph.create_compute_pipeline(renderer.device, SKY_MAP_SOFTEN_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.gi.sky_map_soften = soften
+    }
+
+    #if DIRECT_LIGHTING == .STOCHASTIC {
+        if stochastic := Stochastic_Lighting.create_pipelines(renderer.device, RAY_TRACE) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.stochastic.pipelines = stochastic
+
+        if local := Render_Graph.create_compute_pipeline(renderer.device, LOCAL_LIGHTS_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.stochastic.local_lights = local
+
+        if suns := Render_Graph.create_compute_pipeline(renderer.device, SUN_LIST_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.stochastic.sun_list = suns
+    }
+
+    #if UPSCALER != .NONE {
+        if temporal := Temporal.create_pipeline(renderer.device) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.temporal_pipeline = temporal
+    }
+
+    // The 32 × 32 × 32 grading LUT, baked once.
+    lut_desc := Render_Graph.Texture_Desc⟨name: "grade_lut", format: .RGBA32F, width: 32, height: 32, depth: 32, shape: .D3⟩
+    if lut := Render_Graph.create_texture(renderer.device, lut_desc) is os_error
+        fail: os_error
+
+    renderer.lut_texture = lut
+    with scratch.rewind() {
+        baked := `scratch Post.bake(settings.grade)
+        if Render_Graph.write_texture(renderer.device, renderer.lut_texture, baked.image.bytes) is os_error
+            fail: os_error
+    }
+
+    made = true
+}
+
+create :: #with (settings: Settings = ⟨⟩ -> renderer: Renderer) [unsupported, compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if *made := create(settings) is unsupported {
+        fail: unsupported
+    }
+    else if compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    renderer = made
+    made = ⟨⟩
+    defer destroy(renderer)
+}
+
+destroy :: (renderer: *Renderer) {
+    Scene_GPU.destroy_pipelines(renderer.device, renderer.scene_pipelines)
+    Render_Graph.destroy_pipeline(renderer.device, renderer.surface_pipeline)
+    Render_Graph.destroy_pipeline(renderer.device, renderer.shade_pipeline)
+    Render_Graph.destroy_pipeline(renderer.device, renderer.post_pipeline)
+    Render_Graph.destroy_pipeline(renderer.device, renderer.srgb_pipeline)
+    Post.destroy_metering(renderer.device, renderer.metering)
+    Render_Graph.destroy_buffer(renderer.device, renderer.exposure)
+    Post.destroy_bloom(renderer.device, renderer.bloom)
+    Post.destroy_motion_blur(renderer.device, renderer.motion_blur)
+    Render_Graph.destroy_pipeline(renderer.device, renderer.bloom_mix_pipeline)
+    Atmosphere.destroy_lut_pipelines(renderer.device, renderer.sky_pipelines)
+    Render_Graph.destroy_texture(renderer.device, renderer.lut_texture)
+    destroy_shadow_state(renderer)
+    destroy_contact_state(renderer)
+    destroy_sprite_state(renderer)
+    #if GEOMETRY == .VIRTUAL {
+        Virtual_Geometry.destroy_pipelines(renderer.device, renderer.geometry.pipelines)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.geometry.clear)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.geometry.merge)
+        #if SHADOWS != .NONE {
+            Render_Graph.destroy_pipeline(renderer.device, renderer.geometry.casters)
+            Render_Graph.destroy_buffer(renderer.device, renderer.geometry.texel_sizes)
+        }
+    }
+
+    #if TRACED_GI {
+        Global_Illumination.destroy_pipelines(renderer.device, renderer.gi.pipelines)
+    }
+    #elseif GI == .SKY_TRACED {
+        Render_Graph.destroy_pipeline(renderer.device, renderer.gi.sky_light)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.gi.sky_shade)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.gi.soft_surfaces)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.gi.soft_fold)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.gi.soft_shade)
+        Denoise.destroy_pipelines(renderer.device, renderer.gi.denoise)
+        Denoise.destroy_history(renderer.gi.history, renderer.device)
+    }
+    #elseif GI == .SKY_DRAWN {
+        Render_Graph.destroy_pipeline(renderer.device, renderer.gi.sky_map_draw)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.gi.sky_map_soften)
+    }
+
+    #if DIRECT_LIGHTING == .STOCHASTIC {
+        Stochastic_Lighting.destroy_pipelines(renderer.device, renderer.stochastic.pipelines)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.stochastic.local_lights)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.stochastic.sun_list)
+    }
+
+    #if UPSCALER != .NONE {
+        Render_Graph.destroy_pipeline(renderer.device, renderer.temporal_pipeline)
+    }
+
+    Render_Graph.destroy(renderer.device)
+    #if SHADOWS == .VIRTUAL {
+        *memory := renderer.shadows.memory // (released as this ends)
+        renderer = ⟨⟩
+        memory.reset()
+    }
+    #else {
+        renderer = ⟨⟩
+    }
+}

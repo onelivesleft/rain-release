@@ -1,0 +1,346 @@
+// PNG, read and written: PNG's chunks, filters and Adam7
+// interlacing for every colour type and bit depth, its image data inflated
+// and deflated by the Deflate module (zlib's framing).
+
+////////////////////////////////
+// Reading a PNG
+
+PNG_SIGNATURE :: [8] u8⟦0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A⟧
+
+is_png :: (bytes: [] u8 -> bool) {
+    if bytes.count < 8 then return false
+
+    for b, i: PNG_SIGNATURE { if bytes[i] != b then return false }
+
+    return true
+}
+
+// A PNG's size, from its IHDR (the chunk that comes first).
+png_header_size :: (bytes: [] u8 -> Wide.i32x2) [bad_image] {
+    if !is_png(bytes) or bytes.count < 24 or Bytes.load_u32_be_or_zero(bytes, 8) < 13 or Bytes.load_u32_be_or_zero(bytes, 12) != Bytes.tag_of("IHDR")
+        fail: bad_image
+
+    width := i64'Bytes.load_u32_be_or_zero(bytes, 16)
+    height := i64'Bytes.load_u32_be_or_zero(bytes, 20)
+    if !size_fits(width, height) then fail: bad_image
+
+    return ⟨i32'width, i32'height⟩
+}
+
+paeth :: (a: i32, b: i32, c: i32 -> i32) {
+    p := a + b - c
+    pa := Math.abs(p - a)
+    pb := Math.abs(p - b)
+    pc := Math.abs(p - c)
+    if pa <= pb and pa <= pc
+        return a
+
+    if pb <= pc then return b
+
+    return c
+}
+
+// The PNG's pixels, as 0xAARRGGBB (alpha straight), in the current arena.
+decode_png :: (bytes: [] u8 -> size: Wide.i32x2, pixels: [] u32) [bad_image] {
+    size = ⟨0, 0⟩
+    pixels = ⟨⟩
+    if !is_png(bytes) then fail: bad_image
+
+    *width: i64 = 0
+    *height: i64 = 0
+    *depth: i64 = 0
+    *color_type: i64 = 0
+    *interlaced := false
+    *palette: [256] u32
+    for k: 0 < 256 { palette[k] = 0xFF00_0000 }
+    *key_set := false
+    *key: [3] u32
+    *temp := arena() // what's only needed here, gone as it returns
+    *compressed: [..] u8 = ⟨max_count: bytes.count⟩
+    `temp {
+        *at := 8
+        loop {
+            if at + 8 > bytes.count
+                fail: bad_image
+
+            length := i64'Bytes.load_u32_be_or_zero(bytes, at)
+            kind := Bytes.load_u32_be_or_zero(bytes, at + 4)
+            data_at := at + 8
+            if length < 0 or data_at + length + 4 > bytes.count
+                fail: bad_image
+
+            chunk := bytes[data_at:data_at + length]
+            if kind == Bytes.tag_of("IHDR") {
+                if length < 13 then fail: bad_image
+
+                width = i64'Bytes.load_u32_be_or_zero(chunk, 0)
+                height = i64'Bytes.load_u32_be_or_zero(chunk, 4)
+                depth = i64'chunk[8]
+                color_type = i64'chunk[9]
+                interlaced = chunk[12] == 1
+            }
+            else if kind == Bytes.tag_of("PLTE") {
+                for k: 0 < Math.min(256, length / 3) {
+                    palette[k] = 0xFF00_0000 | (u32'chunk[k * 3] << 16) | (u32'chunk[k * 3 + 1] << 8) | u32'chunk[k * 3 + 2]
+                }
+            }
+            else if kind == Bytes.tag_of("tRNS") {
+                if color_type == 3 {
+                    for k: 0 < Math.min(256, length) { palette[k] = (palette[k] & 0xFF_FFFF) | (u32'chunk[k] << 24) }
+                }
+                else if color_type == 0 and length >= 2 {
+                    key_set = true
+                    key[0] = u32'Bytes.load_u16_be_or_zero(chunk, 0)
+                }
+                else if color_type == 2 and length >= 6 {
+                    key_set = true
+                    key = ⟦u32'Bytes.load_u16_be_or_zero(chunk, 0), u32'Bytes.load_u16_be_or_zero(chunk, 2), u32'Bytes.load_u16_be_or_zero(chunk, 4)⟧
+                }
+            }
+            else if kind == Bytes.tag_of("IDAT") {
+                compressed.append(chunk)
+            }
+            else if kind == Bytes.tag_of("IEND") {
+                break
+            }
+
+            at = data_at + length + 4
+        }
+    }
+
+    if width <= 0 or height <= 0 or width > 0x8000 or height > 0x8000
+        fail: bad_image
+
+    channels: i64 = if color_type is { case 0, 3: 1; case 4: 2; case 2: 3; case 6: 4; case: fail: bad_image }
+    valid_depth := depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16
+    if !valid_depth or (depth < 8 and channels != 1) or (color_type == 3 and depth == 16)
+        fail: bad_image
+
+    bits := channels * depth
+    step := Math.max(1, bits / 8) // the bytes a filter looks back
+
+    // Adam7's passes: where each starts, and its steps across and down.
+    *passes: [7] [4] i64 = ⟦⟦0, 0, 8, 8⟧, ⟦4, 0, 8, 8⟧, ⟦0, 4, 4, 8⟧, ⟦2, 0, 4, 4⟧, ⟦0, 2, 2, 4⟧, ⟦1, 0, 2, 2⟧, ⟦0, 1, 1, 2⟧⟧
+    *pass_count := 7
+    if !interlaced {
+        passes[0] = ⟦0, 0, 1, 1⟧
+        pass_count = 1
+    }
+
+    // The bytes its rows take, each with its filter's: as many as that are
+    // inflated, and no more (but a few, which some writers leave at the end),
+    // before there's room made for its pixels.
+    *needed := 0
+    for p: passes[:pass_count] {
+        pw := (width - p[0] + p[2] - 1) / p[2]
+        ph := (height - p[1] + p[3] - 1) / p[3]
+        if pw > 0 and ph > 0 then needed += ph * (1 + (pw * bits + 7) / 8)
+    }
+
+    if raw := `temp Deflate.inflate_zlib(compressed, most: needed + 65536) is bad_data
+        fail: bad_image
+
+    if raw.count < needed then fail: bad_image
+
+    *out: [width * height] u32 in #arena
+    *at := 0
+    `temp {
+        for pass: 0 < pass_count {
+            p := passes[pass]
+            pw := (width - p[0] + p[2] - 1) / p[2]
+            ph := (height - p[1] + p[3] - 1) / p[3]
+            if pw <= 0 or ph <= 0
+                continue
+
+            row_bytes := (pw * bits + 7) / 8
+            *rows := arena() // a pass's two rows, released as it ends
+            *previous: [row_bytes] u8 in rows
+            *row: [row_bytes] u8 in rows
+            for y: 0 < ph {
+                filter := raw[at]
+                for i: 0 < row_bytes {
+                    x := i32'raw[at + 1 + i]
+                    *left: i32 = 0
+                    *corner: i32 = 0
+                    if i >= step {
+                        left = i32'row[i - step]
+                        corner = i32'previous[i - step]
+                    }
+
+                    up := i32'previous[i]
+                    v := if filter is {
+                        case 0: x
+                        case 1: x + left
+                        case 2: x + up
+                        case 3: x + (left + up) / 2
+                        case 4: x + paeth(left, up, corner)
+                        case: fail: bad_image
+                    }
+
+                    row[i] = u8''v
+                }
+
+                at += 1 + row_bytes
+                for x: 0 < pw {
+                    out[(p[1] + y * p[3]) * width + p[0] + x * p[2]] = pixel_of(row, x, depth, color_type, palette, key_set, key)
+                }
+
+                for i: 0 < row_bytes { previous[i] = row[i] }
+            }
+        }
+    }
+
+    size = ⟨i32'width, i32'height⟩
+    pixels = out
+}
+
+// A sample of a row: the x'th of depth bits (from the high bits of a byte,
+// below 8; big-endian at 16).
+sample :: (row: [] u8, index: i64, depth: i64 -> u32) {
+    if depth == 8
+        return u32'row[index]
+
+    if depth == 16
+        return (u32'row[index * 2] << 8) | u32'row[index * 2 + 1]
+
+    bit := index * depth
+    byte := row[bit / 8]
+    shift := 8 - depth - bit % 8
+
+    return (u32'byte >> u32'shift) & ((u32'1 << u32'depth) - 1)
+}
+
+// A sample as a byte.
+to_byte :: (value: u32, depth: i64 -> u32) {
+    if depth == 16
+        return value >> 8
+
+    if depth == 8 then return value
+
+    return value * 255 / ((u32'1 << u32'depth) - 1)
+}
+
+pixel_of :: (row: [] u8, x: i64, depth: i64, color_type: i64, palette: [256] u32, key_set: bool, key: [3] u32 -> u32) {
+    if color_type is {
+        case 3:
+            index := sample(row, x, depth)
+
+            return palette[index & 0xFF]
+        case 0:
+            v := sample(row, x, depth)
+            g := to_byte(v, depth)
+            a: u32 = if key_set and v == key[0] then 0 else 0xFF
+
+            return (a << 24) | (g << 16) | (g << 8) | g
+        case 4:
+            g := to_byte(sample(row, x * 2, depth), depth)
+            a := to_byte(sample(row, x * 2 + 1, depth), depth)
+
+            return (a << 24) | (g << 16) | (g << 8) | g
+        case 2:
+            rv := sample(row, x * 3, depth)
+            gv := sample(row, x * 3 + 1, depth)
+            bv := sample(row, x * 3 + 2, depth)
+            a: u32 = if key_set and rv == key[0] and gv == key[1] and bv == key[2] then 0 else 0xFF
+
+            return (a << 24) | (to_byte(rv, depth) << 16) | (to_byte(gv, depth) << 8) | to_byte(bv, depth)
+        case: _
+    }
+
+    r := to_byte(sample(row, x * 4, depth), depth)
+    g := to_byte(sample(row, x * 4 + 1, depth), depth)
+    b := to_byte(sample(row, x * 4 + 2, depth), depth)
+    a := to_byte(sample(row, x * 4 + 3, depth), depth)
+
+    return (a << 24) | (r << 16) | (g << 8) | b
+}
+
+////////////////////////////////
+// Writing a PNG
+
+put_chunk :: (out: *[..] u8, kind: string, data: [] u8) {
+    out.append_u32_be(u32'data.count)
+    start := out.count
+    out.append([] u8'kind)
+    out.append(data)
+    out.append_u32_be(Deflate.crc32(out[start:]))
+}
+
+// The Sub filter's byte: a's low byte less b's, mod 256 (0x100 first, so
+// it doesn't go below 0).
+byte_minus :: (a: u32, b: u32 -> u8) {
+    return u8''((a & 0xFF) + 0x100 - (b & 0xFF))
+}
+
+// Pixels as 0x00RRGGBB, size[0] a row, as a PNG (8-bit RGB; with `alpha`,
+// 0xAARRGGBB, alpha straight, as 8-bit RGBA), each row filtered by its left
+// neighbour, in the current arena.
+encode_png :: (size: Wide.i32x2, pixels: [] u32, alpha := false -> png: [] u8) {
+    width := i64'size[0]
+    height := i64'size[1]
+    channels: i64 = if alpha then 4 else 3
+    *temp := arena() // the filtered rows and their deflate, gone as it returns
+    *raw: [height * (1 + width * channels)] u8 in temp
+    *at := 0
+    for y: 0 < height {
+        raw[at] = 1 // Sub
+        at += 1
+        *before: u32 = 0
+        for x: 0 < width {
+            p := pixels[y * width + x]
+            raw[at] = byte_minus(p >> 16, before >> 16)
+            raw[at + 1] = byte_minus(p >> 8, before >> 8)
+            raw[at + 2] = byte_minus(p, before)
+            if alpha then raw[at + 3] = byte_minus(p >> 24, before >> 24)
+
+            at += channels
+            before = p
+        }
+    }
+
+    data := `temp Deflate.deflate_zlib(raw)
+    *header: [13] u8
+    Bytes.store_u32_be(header, 0, u32'width)
+    Bytes.store_u32_be(header, 4, u32'height)
+    header[8] = 8 // 8 bits a channel
+    header[9] = if alpha then 6 else 2 // RGBA, or RGB
+
+    // (a chunk is 12 bytes and its data)
+    *out: [..] u8 = ⟨max_count: PNG_SIGNATURE.count + 12 + header.count + 12 + data.count + 12⟩
+    out.append(PNG_SIGNATURE)
+    out.put_chunk("IHDR", header)
+    out.put_chunk("IDAT", data)
+    out.put_chunk("IEND", ⟨⟩)
+    png = out
+}
+
+// Pixels written as a PNG are read back the same: with alpha, each one's
+// alpha too (RGBA); without, each opaque (RGB).
+pngs_round_trip :: () #test {
+    with scratch.rewind()
+
+    WIDTH :: 23
+    HEIGHT :: 5
+    *pixels: [WIDTH * HEIGHT] u32
+    for y: 0 < HEIGHT {
+        for x: 0 < WIDTH {
+            pixels[y * WIDTH + x] = (u32'(x * 11) << 24) | (u32'(x * 9) << 16) | (u32'(y * 40) << 8) | u32'((x * y * 7) & 0xFF)
+        }
+    }
+
+    for alpha: [2] bool⟦false, true⟧ {
+        file := `scratch encode_png(⟨WIDTH, HEIGHT⟩, pixels, alpha: alpha)
+        colour_type: u8 = if alpha then 6 else 2
+        assert(file[25] == colour_type, "its colour type: «file[25]»")
+        if size, got := `scratch decode_image(file) {
+            assert(size == ⟨WIDTH, HEIGHT⟩)
+            for p, i: pixels {
+                want := if alpha then p else 0xFF00_0000 | (p & 0xFF_FFFF)
+                assert(got[i] == want, "pixel «i»: «got[i], ⟨base: 16⟩», not «want, ⟨base: 16⟩»")
+            }
+        }
+        else if bad_image {
+            assert(false, "the PNG's read")
+        }
+    }
+}

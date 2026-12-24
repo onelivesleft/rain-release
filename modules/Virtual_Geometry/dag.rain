@@ -1,0 +1,1542 @@
+// Virtual_Geometry's work on the CPU: a mesh split into clusters, the DAG
+// of their simplified groups, the check of what it promises, and the
+// quantized pages of its groups.
+
+////////////////////////////////
+// Splitting triangles into clusters
+
+// A triangle of the mesh, by its vertices' indexes, its centroid, and optional
+// material id (0 when no per-triangle materials were supplied).
+Tri_Entry :: struct {
+    i0: u32
+    i1: u32
+    i2: u32
+    material_id: i32
+    centroid: V3
+}
+
+// A run of a level's triangles that's one cluster.
+Meshlet_Span :: struct {
+    start: i64
+    count: i64
+}
+
+tri_entry :: (vertices: [] Gpu_Vertex, i0: u32, i1: u32, i2: u32, material_id: i32 = 0 -> Tri_Entry) #pure {
+    p0 := vertices[i64'i0].pos_u.xyz
+    p1 := vertices[i64'i1].pos_u.xyz
+    p2 := vertices[i64'i2].pos_u.xyz
+
+    return ⟨i0, i1, i2, material_id, (p0 + p1 + p2) * (1.0 / 3.0)⟩
+}
+
+// What building a DAG works with throughout: its settings, and arrays with
+// an entry for each of the mesh's vertices, in the build's own arena.
+Dag_Builder :: struct {
+    max_tris: i64
+    has_materials: bool
+    stamps: [] *u32 // when a vertex was last counted (vertices_in)
+    stamp: u32
+    owner: [] *i32 // the group of this level that first used a vertex
+    shared: [] *bool // whether two of this level's groups use a vertex
+    protected: [] bool // caller-protected vertices (empty if none)
+    local_of: [] *i32 // a vertex's place in the group being simplified (-1 outside it)
+}
+
+// How many vertices `tris` use.
+vertices_in :: (tris: [] Tri_Entry, b: *Dag_Builder -> i64) {
+    b.stamp += 1
+    *count: i64 = 0
+    for t: tris {
+        for v: [3] u32⟦t.i0, t.i1, t.i2⟧ {
+            if b.stamps[i64'v] != b.stamp {
+                b.stamps[i64'v] = b.stamp
+                count += 1
+            }
+        }
+    }
+
+    return count
+}
+
+// A triangle's centroid's place on each axis, to sort by.
+centroid_x :: (t: Tri_Entry -> f32) #pure { return t.centroid.x }
+centroid_y :: (t: Tri_Entry -> f32) #pure { return t.centroid.y }
+centroid_z :: (t: Tri_Entry -> f32) #pure { return t.centroid.z }
+
+// The axis along which `tris`' centroids spread the most.
+widest_axis :: (tris: [] Tri_Entry -> i32) #pure {
+    *low := tris[0].centroid
+    *high := low
+    for t: tris {
+        low = Math.min(low, t.centroid)
+        high = Math.max(high, t.centroid)
+    }
+
+    spread := high - low
+
+    return if spread.x >= spread.y and spread.x >= spread.z then 0 else if spread.y >= spread.z then 1 else 2
+}
+
+// `tris` split into runs of at most `b.max_tris` triangles using at most
+// CLUSTER_MAX_VERTICES vertices, in the current arena: each run too big is
+// halved at its centroids' median along its widest axis (the triangles
+// reordered so each run is together), so the runs come out in space's order.
+partition_meshlets :: (tris: [] *Tri_Entry, b: *Dag_Builder -> spans: [..] Meshlet_Span) {
+    spans = ⟨⟩
+
+    // The runs still to split, the next on top: halving each time, there are
+    // never more than the halvings' depth.
+    *stack: [64] Meshlet_Span
+    stack[0] = ⟨0, tris.count⟩
+    *depth := 1
+    while depth > 0 {
+        depth -= 1
+        span := stack[depth]
+        if span.count == 0 then continue
+
+        piece := tris[span.start:span.start + span.count]
+        if span.count == 1 or (span.count <= b.max_tris and vertices_in(piece, b) <= CLUSTER_MAX_VERTICES) {
+            spans.add(span)
+            continue
+        }
+
+        half := span.count / 2
+        if widest_axis(piece) is {
+            case 0: piece.select_nth(half, key: centroid_x)
+            case 1: piece.select_nth(half, key: centroid_y)
+            case: piece.select_nth(half, key: centroid_z)
+        }
+
+        // The second half below the first, so the first is split (and its
+        // runs added) first.
+        stack[depth] = ⟨span.start + half, span.count - half⟩
+        stack[depth + 1] = ⟨span.start, half⟩
+        depth += 2
+    }
+}
+
+// The sphere around `tris`' vertices, and their longest edge.
+bounds_of :: (vertices: [] Gpu_Vertex, tris: [] Tri_Entry -> center: V3, radius: f32, max_edge: f32) #pure {
+    first := vertices[i64'tris[0].i0].pos_u.xyz
+    *low := first
+    *high := first
+    max_edge = 0
+    for t: tris {
+        p0 := vertices[i64't.i0].pos_u.xyz
+        p1 := vertices[i64't.i1].pos_u.xyz
+        p2 := vertices[i64't.i2].pos_u.xyz
+        low = Math.min(low, Math.min(p0, Math.min(p1, p2)))
+        high = Math.max(high, Math.max(p0, Math.max(p1, p2)))
+        max_edge = Math.max(max_edge, Math.max(Math.length(p1 - p0), Math.max(Math.length(p2 - p1), Math.length(p0 - p2))))
+    }
+
+    center = (low + high) * 0.5
+    *r2: f32 = 0
+    for t: tris {
+        for v: [3] u32⟦t.i0, t.i1, t.i2⟧ {
+            d := vertices[i64'v].pos_u.xyz - center
+            r2 = Math.max(r2, Math.dot(d, d))
+        }
+    }
+
+    radius = Math.sqrt(r2)
+}
+
+// The smallest sphere holding both spheres (a radius of 0 is none).
+merge_spheres :: (c0: V3, r0: f32, c1: V3, r1: f32 -> center: V3, radius: f32) #pure {
+    if r0 <= 0
+        return c1, r1
+
+    if r1 <= 0
+        return c0, r0
+
+    diff := c1 - c0
+    dist := Math.length(diff)
+    if dist + r1 <= r0
+        return c0, r0
+
+    if dist + r0 <= r1
+        return c1, r1
+
+    radius = (dist + r0 + r1) * 0.5
+    center = if dist > 1e-6 then c0 + diff * ((radius - r0) / dist) else c0
+}
+
+////////////////////////////////
+// Simplifying a group: edge collapses by quadric error
+
+// The sum of the squared distances to some planes, as Garland and Heckbert's
+// symmetric 4 × 4 matrix: xx xy xz xw yy yz yw zz zw ww.
+Quadric :: struct {
+    a: [10] f64
+}
+
+D3 :: #alias Math.Vector3(f64)
+
+plane_quadric :: (n: D3, d: f64 -> Quadric) #pure {
+    return ⟨⟦n.x * n.x, n.x * n.y, n.x * n.z, n.x * d, n.y * n.y, n.y * n.z, n.y * d, n.z * n.z, n.z * d, d * d⟧⟩
+}
+
+operator+ :: (q: Quadric, r: Quadric -> Quadric) #pure {
+    *sum := q
+    for k: 0 < 10 { sum.a[k] += r.a[k] }
+
+    return sum
+}
+
+// The quadric's error at `p`: never below 0, though rounding would take it
+// there.
+error_at :: (q: Quadric, p: D3 -> f64) #pure {
+    a := q.a
+    e := a[0] * p.x * p.x + 2 * a[1] * p.x * p.y + 2 * a[2] * p.x * p.z + 2 * a[3] * p.x + a[4] * p.y * p.y + 2 * a[5] * p.y * p.z + 2 * a[6] * p.y + a[7] * p.z * p.z + 2 * a[8] * p.z + a[9]
+
+    return Math.max(e, 0)
+}
+
+// A vertex of the group being simplified.
+Local_Vertex :: struct {
+    global: u32
+    position: D3
+    quadric: Quadric
+    locked: bool // on the group's border: never collapsed away
+    alive: bool
+    version: u32 // how many collapses have changed its quadric
+}
+
+// A triangle of the group, by its vertices' places in the group.
+Local_Tri :: struct {
+    v: [3] i32
+    material_id: i32
+    alive: bool
+}
+
+// A collapse of edge `from`-`to` onto `to`, and what it costs, as it was
+// when the versions were these.
+Collapse :: struct {
+    cost: f64
+    from: i32
+    to: i32
+    from_version: u32
+    to_version: u32
+}
+
+// Whether a collapse is cheaper than another: the collapses' heap's order,
+// the cheapest first.
+cheaper :: (a: Collapse, b: Collapse -> bool) #pure {
+    return a.cost < b.cost
+}
+
+// The triangles of a `group` of clusters (of `level_tris`) simplified
+// toward `target` triangles, in the current arena, and how far that moved
+// the surface: the square root of the greatest quadric error of a collapse
+// made. Each collapse takes an edge's vertex onto the other end (so no
+// vertex moves), the cheapest by the ends' quadrics first; a vertex on the
+// group's border (an edge with other than two of its triangles, or a vertex
+// another group uses) is never the one taken; and a collapse is refused
+// where it would turn a triangle over or join the surface to itself (the
+// link condition), so a closed surface stays closed.
+simplify_group :: (
+    vertices: [] Gpu_Vertex,
+    group: [] Level_Cluster,
+    level_tris: [] Tri_Entry,
+    b: *Dag_Builder,
+    target: i64,
+    -> kept: [] *Tri_Entry, moved: f32) {
+    *count: i64 = 0
+    for c: group { count += c.tri_count }
+    *out: [count] Tri_Entry in #arena
+    *worst: f64 = 0
+    *kept_count: i64 = 0
+    with scratch.rewind() {
+        // The group's vertices, each its place in the group.
+        *locals: [count * 3] Local_Vertex in scratch
+        *local_tris: [count] Local_Tri in scratch
+        *n: i32 = 0
+        *k: i64 = 0
+        for c: group {
+            for t: level_tris[c.tri_start:c.tri_start + c.tri_count] {
+                for v, corner: [3] u32⟦t.i0, t.i1, t.i2⟧ {
+                    if b.local_of[i64'v] < 0 {
+                        b.local_of[i64'v] = n
+                        p := vertices[i64'v].pos_u.xyz
+                        is_prot := b.protected.count > 0 and b.protected[i64'v]
+                        locals[n] = ⟨global: v, position: ⟨f64'p.x, f64'p.y, f64'p.z⟩, locked: b.shared[i64'v] or is_prot, alive: true⟩
+                        n += 1
+                    }
+
+                    local_tris[k].v[corner] = b.local_of[i64'v]
+                }
+
+                local_tris[k].material_id = t.material_id
+                local_tris[k].alive = true
+                k += 1
+            }
+        }
+
+        for l: locals[:n] { b.local_of[i64'l.global] = -1 }
+
+        // Lock vertices touching multiple materials so material discontinuities
+        // are preserved even at pinch corners or across shared seams.
+        if b.has_materials {
+            *v_mat: [n] i32 in scratch
+            *v_seen: [n] bool in scratch
+            for t: local_tris {
+                for v: t.v {
+                    if !v_seen[v] {
+                        v_seen[v] = true
+                        v_mat[v] = t.material_id
+                    }
+                    else if v_mat[v] != t.material_id {
+                        locals[v].locked = true
+                    }
+                }
+            }
+        }
+
+        // Each vertex's quadric: the planes of its triangles.
+        for t: local_tris {
+            p0 := locals[t.v[0]].position
+            p1 := locals[t.v[1]].position
+            p2 := locals[t.v[2]].position
+            normal := Math.cross(p1 - p0, p2 - p0)
+            area := Math.length(normal)
+            if area <= 0 then continue
+
+            unit := normal / area
+            q := plane_quadric(unit, -Math.dot(unit, p0))
+            for v: t.v { locals[v].quadric = locals[v].quadric + q }
+        }
+
+        // The edges, each as many times as triangles have it: one with other
+        // than two locks its ends, as the group's border.
+        *edges: [count * 3] u64 in scratch
+        for t, at: local_tris {
+            for corner: 0 < 3 { edges[at * 3 + corner] = edge_key(u32't.v[corner], u32't.v[(corner + 1) % 3]) }
+        }
+
+        edges.radix_sort()
+        *heap: [..] Collapse
+
+        // The cheaper of the edge's two collapses that may be made.
+        consider :: (one: i32, other: i32) {
+            joined := locals[one].quadric + locals[other].quadric
+            *best: Collapse = ⟨cost: -1⟩
+            if !locals[one].locked then best = ⟨error_at(joined, locals[other].position), one, other, locals[one].version, locals[other].version⟩
+            if !locals[other].locked {
+                cost := error_at(joined, locals[one].position)
+                if best.cost < 0 or cost < best.cost then best = ⟨cost, other, one, locals[other].version, locals[one].version⟩
+            }
+
+            if best.cost >= 0 then heap.heap_push(best, cheaper)
+        }
+
+        *run: i64 = 0
+        while run < edges.count {
+            *next := run + 1
+            while next < edges.count and edges[next] == edges[run] { next += 1 }
+            if next - run != 2 {
+                locals[i32'(edges[run] >> 32)].locked = true
+                locals[i32'(edges[run] & 0xFFFF_FFFF)].locked = true
+            }
+
+            run = next
+        }
+
+        run = 0
+        while run < edges.count {
+            if run == 0 or edges[run] != edges[run - 1] then `scratch consider(i32'(edges[run] >> 32), i32'(edges[run] & 0xFFFF_FFFF))
+
+            run += 1
+        }
+
+        // Marks for the link condition, a round of two values at a time.
+        *marks: [n] u32 in scratch
+        *round: u32 = 0
+
+        // Whether collapsing one end of an edge onto the other keeps the
+        // surface as it was: the vertices beside both are only those of the
+        // edge's triangles, and no triangle of the end taken turns over.
+        can_collapse :: (from: i32, to: i32 -> bool) {
+            round += 2
+            for t: local_tris {
+                if !t.alive then continue
+
+                if t.v[0] == from or t.v[1] == from or t.v[2] == from {
+                    for v: t.v { if v != from then marks[v] = round }
+                }
+            }
+
+            *common := 0
+            *sides := 0
+            to_p := locals[to].position
+            for t: local_tris {
+                if !t.alive then continue
+
+                has_from := t.v[0] == from or t.v[1] == from or t.v[2] == from
+                has_to := t.v[0] == to or t.v[1] == to or t.v[2] == to
+                if has_from and has_to {
+                    sides += 1
+                }
+                else if has_to {
+                    for v: t.v {
+                        if v != to and marks[v] == round {
+                            marks[v] = round + 1
+                            common += 1
+                        }
+                    }
+                }
+                else if has_from {
+                    p0 := locals[t.v[0]].position
+                    p1 := locals[t.v[1]].position
+                    p2 := locals[t.v[2]].position
+                    before := Math.cross(p1 - p0, p2 - p0)
+                    q0 := if t.v[0] == from then to_p else p0
+                    q1 := if t.v[1] == from then to_p else p1
+                    q2 := if t.v[2] == from then to_p else p2
+                    after := Math.cross(q1 - q0, q2 - q0)
+                    if Math.dot(before, after) <= 0
+                        return false
+                }
+            }
+
+            // The edge's triangles' third vertices are beside both ends,
+            // as marked; any more would pinch the surface.
+            for t: local_tris {
+                if !t.alive then continue
+
+                has_from := t.v[0] == from or t.v[1] == from or t.v[2] == from
+                has_to := t.v[0] == to or t.v[1] == to or t.v[2] == to
+                if has_from and has_to {
+                    for v: t.v {
+                        if v == from or v == to
+                            continue v
+
+                        if marks[v] == round + 1 {
+                            common -= 1
+                        }
+                        else {
+                            marks[v] = round + 1
+                        }
+                    }
+                }
+            }
+
+            if sides == 0 or common != 0
+                return false
+
+            // Nor may it join two locked vertices by an edge they hadn't:
+            // the group beside them may join them too, and the edge would
+            // have four triangles.
+            if !locals[to].locked then return true
+
+            for t: local_tris {
+                if !t.alive then continue
+
+                if t.v[0] == from or t.v[1] == from or t.v[2] == from {
+                    for v: t.v {
+                        if v != from and v != to and marks[v] == round and locals[v].locked
+                            return false
+                    }
+                }
+            }
+
+            return true
+        }
+
+        *alive := count
+        while alive > target and heap.count > 0 {
+            collapse := heap.heap_pop(cheaper)
+            from := collapse.from
+            to := collapse.to
+            if !locals[from].alive or !locals[to].alive
+                continue
+
+            if locals[from].version != collapse.from_version or locals[to].version != collapse.to_version
+                continue
+
+            if !can_collapse(from, to) then continue
+
+            for *t: local_tris {
+                if !t.alive then continue t
+
+                for corner: 0 < 3 {
+                    if t.v[corner] == from then t.v[corner] = to
+                }
+
+                if t.v[0] == t.v[1] or t.v[1] == t.v[2] or t.v[0] == t.v[2] {
+                    t.alive = false
+                    alive -= 1
+                }
+            }
+
+            locals[to].quadric = locals[to].quadric + locals[from].quadric
+            locals[to].version += 1
+            locals[from].alive = false
+            worst = Math.max(worst, collapse.cost)
+
+            // The edges about `to` cost more now: each again.
+            round += 2
+            for t: local_tris {
+                if !t.alive then continue t
+
+                if t.v[0] == to or t.v[1] == to or t.v[2] == to {
+                    for v: t.v {
+                        if v != to and marks[v] != round {
+                            marks[v] = round
+                            `scratch consider(to, v)
+                        }
+                    }
+                }
+            }
+        }
+
+        for t: local_tris {
+            if !t.alive then continue
+
+            out[kept_count] = tri_entry(vertices, locals[t.v[0]].global, locals[t.v[1]].global, locals[t.v[2]].global, t.material_id)
+            kept_count += 1
+        }
+    }
+
+    kept = out[:kept_count]
+    moved = f32'Math.sqrt(worst)
+}
+
+////////////////////////////////
+// Building the DAG
+
+// A cluster of the level being built from.
+Level_Cluster :: struct {
+    cluster_id: Cluster_Id
+    tri_start: i64 // in its level's triangles
+    tri_count: i64
+    error: f32 // its own error: its group's
+    lod_center: V3 // its own group's LOD sphere
+    lod_radius: f32
+}
+
+// A cluster of `tris` (in the DAG's indexes from now) added to `dag`, its
+// own LOD sphere and error those given, and its parent's for now its own
+// (the group it's simplified in sets them; a root keeps them).
+add_cluster :: (dag: *Cluster_Dag, tris: [] Tri_Entry, lod_center: V3, lod_radius: f32, error: f32, mip: i32, flags: Cluster_Flags, has_materials: bool -> Cluster_Id) {
+    center, radius, max_edge := bounds_of(dag.vertices, tris)
+    id := Cluster_Id'dag.clusters.count
+    assert(Scene_GPU.vis_ids_fit(u32'id, u32'(tris.count - 1)), "cluster «id» of «tris.count» triangles: more than the visibility buffer's ids hold")
+    offset := u32'dag.indices.count
+    for t: tris {
+        dag.indices.add(t.i0)
+        dag.indices.add(t.i1)
+        dag.indices.add(t.i2)
+        if has_materials then dag.triangle_materials.add(t.material_id)
+    }
+
+    dag.clusters.add(⟨
+        bounds_center_radius: V4⟨center, radius⟩,
+        self_lod_bounds: V4⟨lod_center, lod_radius⟩,
+        parent_lod_bounds: V4⟨lod_center, lod_radius⟩,
+        lod_errors: V4⟨error, error, max_edge, f32'mip⟩,
+        triangle_offset: offset,
+        triangle_count: u32'tris.count,
+        flags: flags,
+    ⟩)
+
+    return id
+}
+
+// One group of a level's clusters simplified: the group added to `dag`, its
+// clusters told it's their parent, and the clusters made from it added to
+// `dag` and to the next level (`next` and `next_tris`, in `memory`).
+build_group :: (
+    dag: *Cluster_Dag,
+    b: *Dag_Builder,
+    group: [] Level_Cluster,
+    level_tris: [] Tri_Entry,
+    mip: i32,
+    memory: *Arena,
+    next: *[..] Level_Cluster,
+    next_tris: *[..] Tri_Entry,
+) {
+    // What the group works with: the simplified triangles and their runs,
+    // gone as it ends.
+    *group_work := arena(reserve_size: 4 * 1024 * 1024)
+    *lod_center := group[0].lod_center
+    *lod_radius := group[0].lod_radius
+    *child_error: f32 = 0
+    *count: i64 = 0
+    for c: group {
+        lod_center, lod_radius = merge_spheres(lod_center, lod_radius, c.lod_center, c.lod_radius)
+        child_error = Math.max(child_error, c.error)
+        count += c.tri_count
+    }
+
+    kept, moved := `group_work simplify_group(dag.vertices, group, level_tris, b, Math.max(count / 2, 1))
+
+    // The parent's error is the children's and what this simplification
+    // moved, so it only grows toward the root; a little more, as a parent's
+    // error must be above its children's for the cut to choose one of them.
+    parent_error := child_error + Math.max(moved, Math.max(child_error * 1e-3, 1e-6))
+    id := Group_Id'dag.groups.count
+    dag.groups.add(⟨
+        group_id: id,
+        mip_level: mip,
+        cluster_start: group[0].cluster_id,
+        cluster_count: u32'group.count,
+        lod_center: lod_center,
+        lod_radius: lod_radius,
+        error: parent_error,
+    ⟩)
+
+    for c: group {
+        at := i64'u32'c.cluster_id
+        dag.clusters[at].parent_lod_bounds = V4⟨lod_center, lod_radius⟩
+        dag.clusters[at].lod_errors.y = parent_error
+        dag.clusters[at].group_id = u32'id
+    }
+
+    spans := `group_work partition_meshlets(kept, b)
+    for span: spans {
+        start := next_tris.count
+        `memory { for t: kept[span.start:span.start + span.count] { next_tris.add(t) } }
+        made := add_cluster(dag, next_tris[start:], lod_center, lod_radius, parent_error, mip + 1, ⟨⟩, b.has_materials)
+        `memory next.add(⟨cluster_id: made, tri_start: start, tri_count: span.count, error: parent_error, lod_center: lod_center, lod_radius: lod_radius⟩)
+    }
+}
+
+// The next level from the `current` one (mip `mip`), into `next` and
+// `next_tris` (empty), in `memory`. Its groups
+// are runs of GROUP_TARGET_CLUSTERS of the current level's clusters (which
+// are in space's order); a vertex two groups use is locked in each.
+build_level :: (
+    dag: *Cluster_Dag,
+    b: *Dag_Builder,
+    current: [] Level_Cluster,
+    current_tris: [] Tri_Entry,
+    mip: i32,
+    memory: *Arena,
+    next: *[..] Level_Cluster,
+    next_tris: *[..] Tri_Entry,
+) {
+    for k: 0 < b.owner.count {
+        b.owner[k] = -1
+        b.shared[k] = false
+    }
+
+    for c, at: current {
+        group := i32'(at / GROUP_TARGET_CLUSTERS)
+        for t: current_tris[c.tri_start:c.tri_start + c.tri_count] {
+            for v: [3] u32⟦t.i0, t.i1, t.i2⟧ {
+                if b.owner[i64'v] == -1 {
+                    b.owner[i64'v] = group
+                }
+                else if b.owner[i64'v] != group {
+                    b.shared[i64'v] = true
+                }
+            }
+        }
+    }
+
+    group_count := (current.count + GROUP_TARGET_CLUSTERS - 1) / GROUP_TARGET_CLUSTERS
+    for g: 0 < group_count {
+        from := g * GROUP_TARGET_CLUSTERS
+        build_group(dag, b, current[from:Math.min(current.count, from + GROUP_TARGET_CLUSTERS)], current_tris, mip, memory, next, next_tris)
+    }
+}
+
+cluster_dag :: (
+    vertices: [] Mesh_Vertex,
+    indices: [] u32,
+    max_tris_per_cluster: i32 = CLUSTER_MAX_TRIANGLES,
+    material_ids: [] i32 = ⟦⟧,
+    protected_vertices: [] bool = ⟦⟧,
+    -> dag: Cluster_Dag) [bad_mesh: i64] {
+    if indices.count % 3 != 0
+        fail: bad_mesh = indices.count / 3
+
+    tri_total := indices.count / 3
+    if material_ids.count != 0 and material_ids.count != tri_total
+        fail: bad_mesh = tri_total
+
+    if protected_vertices.count != 0 and protected_vertices.count != vertices.count
+        fail: bad_mesh = -1
+
+    for index, at: indices {
+        if i64'index >= vertices.count
+            fail: bad_mesh = at / 3
+    }
+
+    dag.source_triangle_count = tri_total
+    *gpu_vertices: [vertices.count] Gpu_Vertex in #arena
+    for v, k: vertices { gpu_vertices[k] = ⟨pos_u: V4⟨v.position, v.uv.x⟩, norm_v: V4⟨Math.normalize(v.normal), v.uv.y⟩⟩ }
+    dag.vertices = gpu_vertices
+
+    if protected_vertices.count > 0 {
+        *prot_copy: [protected_vertices.count] bool in #arena
+        for flag, k: protected_vertices { prot_copy[k] = flag }
+        dag.protected_vertices = prot_copy
+    }
+
+    // What's built from and into: each level's clusters and triangles in an
+    // arena of its own, the next built from the current, then the two
+    // swapped; and what the whole build works with.
+    *work := arena(reserve_size: 16 * 1024 * 1024)
+    *memory_a := arena()
+    *memory_b := arena()
+    *clusters_a: [..] Level_Cluster
+    *tris_a: [..] Tri_Entry
+    *clusters_b: [..] Level_Cluster
+    *tris_b: [..] Tri_Entry
+    *stamps: [vertices.count] u32 in work
+    *owner: [vertices.count] i32 in work
+    *shared: [vertices.count] bool in work
+    *local_of: [vertices.count] i32 in work
+    for k: 0 < vertices.count { local_of[k] = -1 }
+    *b: Dag_Builder = ⟨
+        max_tris: i64'Math.clamp(max_tris_per_cluster, 4, CLUSTER_MAX_TRIANGLES),
+        has_materials: material_ids.count > 0,
+        stamps: stamps,
+        owner: owner,
+        shared: shared,
+        protected: dag.protected_vertices,
+        local_of: local_of,
+    ⟩
+
+    `memory_a {
+        for t: 0 < dag.source_triangle_count {
+            i0 := indices[t * 3]
+            i1 := indices[t * 3 + 1]
+            i2 := indices[t * 3 + 2]
+            mat := if material_ids.count > 0 then material_ids[t] else i32'0
+            if i0 != i1 and i1 != i2 and i0 != i2 then tris_a.add(tri_entry(dag.vertices, i0, i1, i2, mat))
+        }
+    }
+
+    if tris_a.count == 0 then return
+
+    spans := `work partition_meshlets(tris_a, b)
+    for span: spans {
+        leaf := tris_a[span.start:span.start + span.count]
+        center, radius, _ := bounds_of(dag.vertices, leaf)
+        id := add_cluster(dag, leaf, center, radius, 0, 0, .LEAF, b.has_materials)
+        `memory_a clusters_a.add(⟨cluster_id: id, tri_start: span.start, tri_count: span.count, lod_center: center, lod_radius: radius⟩)
+    }
+
+    // Levels until one cluster is left, or a level makes as many as it had
+    // (its groups' borders locked too much to simplify): their clusters are
+    // the roots.
+    *mip: i32 = 0
+    loop {
+        had := if mip % 2 == 0 then clusters_a.count else clusters_b.count
+        if had <= 1 then break
+
+        if mip % 2 == 0 {
+            memory_b.reset()
+            clusters_b = ⟨⟩
+            tris_b = ⟨⟩
+            build_level(dag, b, clusters_a, tris_a, mip, memory_b, clusters_b, tris_b)
+        }
+        else {
+            memory_a.reset()
+            clusters_a = ⟨⟩
+            tris_a = ⟨⟩
+            build_level(dag, b, clusters_b, tris_b, mip, memory_a, clusters_a, tris_a)
+        }
+
+        mip += 1
+        made := if mip % 2 == 0 then clusters_a.count else clusters_b.count
+        if made >= had then break
+    }
+
+    // The roots are one group, which has no parent: the group's error the
+    // greatest of theirs, and its error and sphere each one's parent's, so
+    // they agree.
+    roots := if mip % 2 == 0 then clusters_a[:] else clusters_b[:]
+    id := Group_Id'dag.groups.count
+    *lod_center := roots[0].lod_center
+    *lod_radius := roots[0].lod_radius
+    *error: f32 = 0
+    for r: roots {
+        lod_center, lod_radius = merge_spheres(lod_center, lod_radius, r.lod_center, r.lod_radius)
+        error = Math.max(error, r.error)
+    }
+
+    for r: roots {
+        at := i64'u32'r.cluster_id
+        dag.clusters[at].flags.ROOT = true
+        dag.clusters[at].group_id = u32'id
+        dag.clusters[at].parent_lod_bounds = V4⟨lod_center, lod_radius⟩
+        dag.clusters[at].lod_errors.y = error
+    }
+
+    dag.groups.add(⟨
+        group_id: id,
+        mip_level: mip,
+        cluster_start: roots[0].cluster_id,
+        cluster_count: u32'roots.count,
+        lod_center: lod_center,
+        lod_radius: lod_radius,
+        error: error,
+        root: true,
+    ⟩)
+    dag.mip_count = mip + 1
+}
+
+////////////////////////////////
+// The cut: screen-space error
+
+projected_error_px :: (
+    lod_center: V3,
+    lod_radius: f32,
+    error: f32,
+    camera_pos: V3,
+    screen_height: f32,
+    cot_half_fov: f32,
+    -> f32) #pure {
+    if error <= 0 then return 0
+
+    dist := Math.max(Math.length(lod_center - camera_pos) - lod_radius, 0.01)
+
+    return (error / dist) * (screen_height * 0.5 * cot_half_fov)
+}
+
+max_scale :: (m: M4 -> f32) #pure {
+    return Math.max(Math.length(m.columns[0].xyz), Math.max(Math.length(m.columns[1].xyz), Math.length(m.columns[2].xyz)))
+}
+
+// Whether a cluster is a root (its ROOT flag), as a shader's stage can test
+// it (it has no flags enum's bool places).
+is_root :: (c: Gpu_Cluster -> bool) #pure {
+    return (u32'c.flags & u32'Cluster_Flags.ROOT) != 0
+}
+
+cut_at :: (c: Gpu_Cluster, threshold: f32 -> bool) #pure {
+    return c.lod_errors.x <= threshold and (is_root(c) or c.lod_errors.y > threshold)
+}
+
+in_texel_cut :: (c: Gpu_Cluster, scale: f32, texel_world_size: f32, threshold_texels: f32 -> bool) #pure {
+    return cut_at(c, threshold_texels * texel_world_size / Math.max(scale, 1e-6))
+}
+
+// should_render_cluster with the transform's max_scale worked out already.
+cut_contains :: (
+    c: Gpu_Cluster,
+    world_from_local: M4,
+    scale: f32,
+    camera_pos: V3,
+    screen_height: f32,
+    cot_half_fov: f32,
+    threshold_px: f32,
+    -> bool) #pure {
+    self_center := (world_from_local * V4⟨c.self_lod_bounds.xyz, 1⟩).xyz
+    self_error := projected_error_px(self_center, c.self_lod_bounds.w * scale, c.lod_errors.x * scale, camera_pos, screen_height, cot_half_fov)
+    if self_error > threshold_px then return false
+    if is_root(c) then return true
+
+    parent_center := (world_from_local * V4⟨c.parent_lod_bounds.xyz, 1⟩).xyz
+    parent_error := projected_error_px(parent_center, c.parent_lod_bounds.w * scale, c.lod_errors.y * scale, camera_pos, screen_height, cot_half_fov)
+
+    return parent_error > threshold_px
+}
+
+should_render_cluster :: (
+    c: Gpu_Cluster,
+    world_from_local: M4,
+    camera_pos: V3,
+    screen_height: f32,
+    cot_half_fov: f32,
+    threshold_px: f32,
+    -> bool) #pure {
+    return cut_contains(c, world_from_local, max_scale(world_from_local), camera_pos, screen_height, cot_half_fov, threshold_px)
+}
+
+////////////////////////////////
+// The fallback mesh
+
+// What names no vertex of the fallback yet.
+UNPLACED : u32 : 0xFFFF_FFFF
+
+// How many triangles the cut at `threshold` takes.
+cut_triangles :: (dag: Cluster_Dag, threshold: f32 -> i64) #pure {
+    *count: i64 = 0
+    for c: dag.clusters {
+        if cut_at(c, threshold) then count += i64'c.triangle_count
+    }
+
+    return count
+}
+
+fallback_mesh :: (dag: Cluster_Dag, relative_error: f32 = FALLBACK_RELATIVE_ERROR, max_triangles: i64 = 0 -> fallback: Fallback_Mesh) {
+    fallback = ⟨⟩
+    if dag.clusters.count == 0 or dag.vertices.count == 0
+        return
+
+    // The mesh's size: the diagonal of its vertices' box.
+    *low := dag.vertices[0].pos_u.xyz
+    *high := low
+    for v: dag.vertices {
+        low = Math.min(low, v.pos_u.xyz)
+        high = Math.max(high, v.pos_u.xyz)
+    }
+
+    *work := arena()
+    *threshold := Math.max(relative_error, 0) * Math.length(high - low)
+    if max_triangles > 0 and cut_triangles(dag, threshold) > max_triangles {
+        // The cut changes only at the clusters' own errors, and has fewer
+        // triangles the coarser it is: the least of those errors past the
+        // threshold whose cut fits, by halves, or the greatest (the roots').
+        *errors: [dag.clusters.count] f32 in work
+        for c, i: dag.clusters { errors[i] = c.lod_errors.x }
+        errors.pdq_sort()
+        *first: i64 = 0
+        *last := errors.count - 1
+        while first < last {
+            middle := (first + last) / 2
+            if errors[middle] > threshold and cut_triangles(dag, errors[middle]) <= max_triangles {
+                last = middle
+            }
+            else {
+                first = middle + 1
+            }
+        }
+
+        threshold = errors[last]
+    }
+
+    // The vertices the cut's triangles use, each placed in the fallback as
+    // it's first met.
+    *place: [dag.vertices.count] u32 in work
+    for *p: place { p = UNPLACED }
+    *vertex_count: i64 = 0
+    *index_count: i64 = 0
+    for c: dag.clusters {
+        if !cut_at(c, threshold) then continue
+
+        fallback.error = Math.max(fallback.error, c.lod_errors.x)
+        first := i64'c.triangle_offset
+        for index: dag.indices[first:first + i64'c.triangle_count * 3] {
+            if place[i64'index] == UNPLACED {
+                place[i64'index] = u32'vertex_count
+                vertex_count += 1
+            }
+        }
+
+        index_count += i64'c.triangle_count * 3
+    }
+
+    *vertices: [vertex_count] V3 in #arena
+    *indices: [index_count] u32 in #arena
+    *at: i64 = 0
+    for c: dag.clusters {
+        if !cut_at(c, threshold) then continue
+
+        first := i64'c.triangle_offset
+        for index: dag.indices[first:first + i64'c.triangle_count * 3] {
+            placed := place[i64'index]
+            vertices[i64'placed] = dag.vertices[i64'index].pos_u.xyz
+            indices[at] = placed
+            at += 1
+        }
+    }
+
+    fallback.vertices = vertices
+    fallback.indices = indices
+    fallback.threshold = threshold
+}
+
+fallback_triangle_count :: (fallback: Fallback_Mesh -> i64) #pure {
+    return fallback.indices.count / 3
+}
+
+fallback_ray_mesh :: (fallback: Fallback_Mesh -> [] Shader.Ray_Triangle) {
+    corner :: (k: i64 -> V3) {
+        return fallback.vertices[i64'fallback.indices[k]]
+    }
+
+    *triangles: [fallback_triangle_count(fallback)] Shader.Ray_Triangle in #arena
+    for *t, k: triangles { t = ⟨corner(k * 3), corner(k * 3 + 1), corner(k * 3 + 2)⟩ }
+
+    return triangles
+}
+
+////////////////////////////////
+// The check
+
+// An edge's key, its ends' indexes in order.
+edge_key :: (a: u32, b: u32 -> u64) #pure {
+    return if a < b then (u64'a << 32) | u64'b else (u64'b << 32) | u64'a
+}
+
+// The edges of the clusters of mip `mip`, sorted, in the current arena:
+// each as many times as triangles have it.
+level_edges :: (dag: Cluster_Dag, mip: i32 -> [] u64) {
+    *count: i64 = 0
+    for c: dag.clusters {
+        if i32'c.lod_errors.w == mip then count += i64'c.triangle_count * 3
+    }
+
+    *edges: [count] u64 in #arena
+    *at: i64 = 0
+    for c: dag.clusters {
+        if i32'c.lod_errors.w != mip
+            continue
+
+        for k: 0 < i64'c.triangle_count {
+            base := i64'c.triangle_offset + k * 3
+            i0 := dag.indices[base]
+            i1 := dag.indices[base + 1]
+            i2 := dag.indices[base + 2]
+            edges[at] = edge_key(i0, i1)
+            edges[at + 1] = edge_key(i1, i2)
+            edges[at + 2] = edge_key(i2, i0)
+            at += 3
+        }
+    }
+
+    edges.radix_sort()
+
+    return edges
+}
+
+// Of sorted `edges`, those that some number of triangles have: one, or
+// three and more; each once, in the current arena.
+edges_with :: (edges: [] u64, single: bool -> [..] u64) {
+    *found: [..] u64
+    *run: i64 = 0
+    while run < edges.count {
+        *next := run + 1
+        while next < edges.count and edges[next] == edges[run] { next += 1 }
+        if (next - run == 1) == single and next - run != 2 then found.add(edges[run])
+
+        run = next
+    }
+
+    return found
+}
+
+passed :: (check: Dag_Check -> bool) #pure {
+    return check.cluster_count > 0 and check.max_cluster_triangles <= CLUSTER_MAX_TRIANGLES and check.max_cluster_vertices <= CLUSTER_MAX_VERTICES and check.empty_clusters == 0 and check.monotonic_violations == 0 and check.sibling_mismatches == 0 and check.cut_coverage_errors == 0 and check.crack_edges == 0 and check.non_manifold_edges == 0
+}
+
+verify_dag_invariants :: (dag: Cluster_Dag -> check: Dag_Check) {
+    with scratch.rewind()
+
+    check = ⟨cluster_count: dag.clusters.count⟩
+    if dag.clusters.count == 0 then return
+
+    *stamps: [dag.vertices.count] u32 in scratch
+    *stamp: u32 = 0
+    *roots := 0
+    *leaves := 0
+    for c: dag.clusters {
+        check.max_cluster_triangles = Math.max(check.max_cluster_triangles, c.triangle_count)
+        if c.triangle_count == 0 then check.empty_clusters += 1
+
+        stamp += 1
+        *used: u32 = 0
+        for k: 0 < i64'c.triangle_count * 3 {
+            v := i64'dag.indices[i64'c.triangle_offset + k]
+            if stamps[v] != stamp {
+                stamps[v] = stamp
+                used += 1
+            }
+        }
+
+        check.max_cluster_vertices = Math.max(check.max_cluster_vertices, used)
+        if c.flags.ROOT then roots += 1
+        if c.flags.LEAF then leaves += 1
+        if !c.flags.ROOT and c.lod_errors.y <= c.lod_errors.x then check.monotonic_violations += 1
+    }
+
+    for g: dag.groups {
+        first := dag.clusters[i64'u32'g.cluster_start]
+        for k: 0 < i64'g.cluster_count {
+            sibling := dag.clusters[i64'u32'g.cluster_start + k]
+            if sibling.group_id != u32'g.group_id or sibling.lod_errors.y != first.lod_errors.y or sibling.parent_lod_bounds != first.parent_lod_bounds then check.sibling_mismatches += 1
+        }
+    }
+
+    identity := Math.identity(M4)
+    camera := V3⟨0, 2, 10⟩
+    for threshold, at: [5] f32⟦0, 0.5, 2, 10, 1e9⟧ {
+        *active := 0
+        for c: dag.clusters {
+            if should_render_cluster(c, identity, camera, 1080, 1, threshold) then active += 1
+        }
+
+        if active == 0 then check.cut_coverage_errors += 1
+        if at == 0 and active != leaves then check.cut_coverage_errors += 1
+        if at == 4 and active != roots then check.cut_coverage_errors += 1
+    }
+
+    // Each level's mesh is as whole as the mesh: its edges with one
+    // triangle (its border) the mesh's, and none with more than two that
+    // the mesh hasn't.
+    mesh_edges := `scratch level_edges(dag, 0)
+    border := `scratch edges_with(mesh_edges, single: true)
+    folds := `scratch edges_with(mesh_edges, single: false)
+    for mip: 1 < dag.mip_count {
+        edges := `scratch level_edges(dag, mip)
+        level_border := `scratch edges_with(edges, single: true)
+        for e: level_border {
+            if !border.contains_in_sorted(e) then check.crack_edges += 1
+        }
+
+        for e: border {
+            if !level_border.contains_in_sorted(e) then check.crack_edges += 1
+        }
+
+        for e: `scratch edges_with(edges, single: false) {
+            if !folds.contains_in_sorted(e) then check.non_manifold_edges += 1
+        }
+    }
+}
+
+level_mesh :: (dag: Cluster_Dag, mip: i32 -> vertices: [] Mesh_Vertex, indices: [] u32, material_ids: [] i32) [absent] {
+    if mip < 0 or mip >= dag.mip_count
+        fail: absent
+
+    *tri_count: i64 = 0
+    for c: dag.clusters {
+        if i32'c.lod_errors.w == mip then tri_count += i64'c.triangle_count
+    }
+
+    has_mats := dag.triangle_materials.count == dag.indices.count / 3 and dag.triangle_materials.count > 0
+    *work := arena()
+    *place: [dag.vertices.count] u32 in work
+    for *p: place { p = UNPLACED }
+    *vert_count: i64 = 0
+    for c: dag.clusters {
+        if i32'c.lod_errors.w != mip
+            continue
+
+        first := i64'c.triangle_offset
+        for index: dag.indices[first:first + i64'c.triangle_count * 3] {
+            if place[i64'index] == UNPLACED {
+                place[i64'index] = u32'vert_count
+                vert_count += 1
+            }
+        }
+    }
+
+    *out_v: [vert_count] Mesh_Vertex in #arena
+    *out_i: [tri_count * 3] u32 in #arena
+    *out_m: [if has_mats then tri_count else i64'0] i32 in #arena
+    *ia: i64 = 0
+    *ma: i64 = 0
+    for c: dag.clusters {
+        if i32'c.lod_errors.w != mip
+            continue
+
+        first := i64'c.triangle_offset
+        tri_base := first / 3
+        for t: 0 < i64'c.triangle_count {
+            for corner: 0 < 3 {
+                orig := i64'dag.indices[first + t * 3 + corner]
+                p := place[orig]
+                gv := dag.vertices[orig]
+                out_v[i64'p] = ⟨position: gv.pos_u.xyz, normal: gv.norm_v.xyz, uv: V2⟨gv.pos_u.w, gv.norm_v.w⟩⟩
+                out_i[ia] = p
+                ia += 1
+            }
+
+            if has_mats {
+                out_m[ma] = dag.triangle_materials[tri_base + t]
+                ma += 1
+            }
+        }
+    }
+
+    vertices = out_v
+    indices = out_i
+    material_ids = out_m
+}
+
+Edge_Mat :: struct {
+    key: u64
+    mat: i32
+}
+
+edge_mat_before :: (a: Edge_Mat, b: Edge_Mat -> bool) #pure {
+    if a.key != b.key
+        return a.key < b.key
+
+    return a.mat < b.mat
+}
+
+// Sorted unique edge keys of mip `mip` whose incident triangles span at least
+// two distinct material IDs.
+level_material_seam_edges :: (dag: Cluster_Dag, mip: i32 -> seams: [..] u64) {
+    seams = ⟨⟩
+    if dag.triangle_materials.count == 0 or dag.triangle_materials.count != dag.indices.count / 3
+        return
+
+    *count: i64 = 0
+    for c: dag.clusters {
+        if i32'c.lod_errors.w == mip then count += i64'c.triangle_count * 3
+    }
+
+    if count == 0 then return
+
+    *work := arena()
+    *recs: [count] Edge_Mat in work
+    *at: i64 = 0
+    for c: dag.clusters {
+        if i32'c.lod_errors.w != mip
+            continue
+
+        first := i64'c.triangle_offset
+        tri_base := first / 3
+        for t: 0 < i64'c.triangle_count {
+            mat := dag.triangle_materials[tri_base + t]
+            i0 := dag.indices[first + t * 3]
+            i1 := dag.indices[first + t * 3 + 1]
+            i2 := dag.indices[first + t * 3 + 2]
+            recs[at] = ⟨edge_key(i0, i1), mat⟩
+            recs[at + 1] = ⟨edge_key(i1, i2), mat⟩
+            recs[at + 2] = ⟨edge_key(i2, i0), mat⟩
+            at += 3
+        }
+    }
+
+    `work Array.merge_sort(recs, edge_mat_before)
+    *run: i64 = 0
+    while run < recs.count {
+        *next := run + 1
+        *diff := false
+        while next < recs.count and recs[next].key == recs[run].key {
+            if recs[next].mat != recs[run].mat then diff = true
+            next += 1
+        }
+
+        if diff then seams.add(recs[run].key)
+        run = next
+    }
+}
+
+diagnose_dag :: (dag: Cluster_Dag -> report: Simplification_Report) {
+    report = ⟨check: verify_dag_invariants(dag)⟩
+    if dag.mip_count <= 0 or dag.clusters.count == 0
+        return
+
+    *levels: [i64'dag.mip_count] Level_Diagnostic in #arena
+    *work := arena()
+    *used: [dag.vertices.count] bool in work
+    *prot_mip0: [dag.vertices.count] bool in work
+
+    has_prot := dag.protected_vertices.count == dag.vertices.count and dag.protected_vertices.count > 0
+    mesh_edges := `work level_edges(dag, 0)
+    border0 := `work edges_with(mesh_edges, single: true)
+    folds0 := `work edges_with(mesh_edges, single: false)
+    seams0 := `work level_material_seam_edges(dag, 0)
+    report.material_boundary_edges_mip0 = i32'seams0.count
+
+    for mip: i32'0 < dag.mip_count {
+        with scratch.rewind()
+
+        for *u: used { u = false }
+
+        *cl_cnt: i32 = 0
+        *tri_cnt: i64 = 0
+        *vert_cnt: i64 = 0
+        *min_err: f32 = 0
+        *max_err: f32 = 0
+        *max_par: f32 = 0
+        *first_cl := true
+
+        for c: dag.clusters {
+            if i32'c.lod_errors.w != mip
+                continue c
+
+            cl_cnt += 1
+            tri_cnt += i64'c.triangle_count
+            if first_cl {
+                min_err = c.lod_errors.x
+                max_err = c.lod_errors.x
+                max_par = c.lod_errors.y
+                first_cl = false
+            }
+            else {
+                min_err = Math.min(min_err, c.lod_errors.x)
+                max_err = Math.max(max_err, c.lod_errors.x)
+                max_par = Math.max(max_par, c.lod_errors.y)
+            }
+
+            first := i64'c.triangle_offset
+            for index: dag.indices[first:first + i64'c.triangle_count * 3] {
+                v := i64'index
+                if !used[v] {
+                    used[v] = true
+                    vert_cnt += 1
+                }
+            }
+        }
+
+        *grp_cnt: i32 = 0
+        for g: dag.groups {
+            if g.mip_level == mip then grp_cnt += 1
+        }
+
+        if mip == 0 and has_prot {
+            for flag, v: dag.protected_vertices {
+                if flag and used[v] {
+                    prot_mip0[v] = true
+                    report.protected_vertex_count += 1
+                }
+            }
+        }
+
+        *prot_kept: i32 = 0
+        *prot_lost: i32 = 0
+        if has_prot {
+            for flag, v: prot_mip0 {
+                if !flag then continue flag
+
+                if used[v] then prot_kept += 1 else prot_lost += 1
+            }
+        }
+
+        edges := if mip == 0 then mesh_edges else `scratch level_edges(dag, mip)
+        lborder: [] u64 = if mip == 0 then border0[:] else `scratch edges_with(edges, single: true)[:]
+        *cracks: i32 = 0
+        *non_man: i32 = 0
+        if mip > 0 {
+            for e: lborder {
+                if !border0.contains_in_sorted(e) then cracks += 1
+            }
+
+            for e: border0 {
+                if !lborder.contains_in_sorted(e) then cracks += 1
+            }
+
+            for e: `scratch edges_with(edges, single: false) {
+                if !folds0.contains_in_sorted(e) then non_man += 1
+            }
+        }
+
+        lseams: [] u64 = if mip == 0 then seams0[:] else `scratch level_material_seam_edges(dag, mip)[:]
+        *seams_lost: i32 = 0
+        if mip > 0 {
+            for e: seams0 {
+                if !lseams.contains_in_sorted(e) then seams_lost += 1
+            }
+
+            for e: lseams {
+                if !seams0.contains_in_sorted(e) then seams_lost += 1
+            }
+        }
+
+        levels[i64'mip] = ⟨
+            mip_level: mip,
+            cluster_count: cl_cnt,
+            group_count: grp_cnt,
+            triangle_count: tri_cnt,
+            vertex_count: vert_cnt,
+            min_error: min_err,
+            max_error: max_err,
+            max_parent_error: max_par,
+            border_edges: i32'lborder.count,
+            crack_edges: cracks,
+            non_manifold_edges: non_man,
+            protected_vertices_kept: prot_kept,
+            protected_vertices_lost: prot_lost,
+            material_boundary_edges: i32'lseams.count,
+            material_boundary_lost: seams_lost,
+        ⟩
+    }
+
+    report.levels = levels
+}
+
+passed :: (report: Simplification_Report -> bool) #pure {
+    if !passed(report.check) then return false
+
+    for lvl: report.levels {
+        if lvl.protected_vertices_lost > 0 or lvl.material_boundary_lost > 0
+            return false
+    }
+
+    return true
+}
+
+////////////////////////////////
+// Streaming pages
+
+// The most a page's quantized number is.
+QUANT_MAX : f32 : f32'((1 << PAGE_QUANT_BITS) - 1)
+
+// The bytes a page's vertex takes: position, normal and UV, 16 bits each.
+PAGE_VERTEX_BYTES :: 14
+
+// `x` from 0 to 1 over its range, as a page's 16 bits.
+quantized :: (x: f32 -> u16) #pure {
+    return u16'Math.round(Math.clamp(x, 0, 1) * QUANT_MAX)
+}
+
+// A number from -1 to 1 as 16 bits (0 at 32768).
+signed_quantized :: (x: f32 -> u16) #pure {
+    return u16'(i32'Math.round(Math.clamp(x, -1, 1) * 32767) + 32768)
+}
+
+encode_page :: (dag: Cluster_Dag, group_id: Group_Id -> page: Quantized_Page) [absent, too_big: i64] {
+    if i64'u32'group_id >= dag.groups.count
+        fail: absent
+
+    g := dag.groups[i64'u32'group_id]
+    page = ⟨group_id: group_id⟩
+    clusters := dag.clusters[i64'u32'g.cluster_start:i64'u32'g.cluster_start + i64'g.cluster_count]
+
+    // The group's vertices (its triangles' corners, sorted, each once), and
+    // each corner's place among them, in an arena of this call's own (the
+    // page's bytes are made after them, in the current arena): the group's
+    // own work, not the whole mesh's.
+    *work := arena(reserve_size: 16 * 1024 * 1024)
+    *corner_count: i64 = 0
+    for c: clusters { corner_count += i64'c.triangle_count * 3 }
+    *corners: [corner_count] u32 in work
+    *filled: i64 = 0
+    for c: clusters {
+        for index: dag.indices[i64'c.triangle_offset:i64'c.triangle_offset + i64'c.triangle_count * 3] {
+            corners[filled] = index
+            filled += 1
+        }
+    }
+
+    *sorted: [corner_count] u32 in work
+    for index, k: corners { sorted[k] = index }
+    sorted.radix_sort()
+    *unique: i64 = 0
+    for k: 0 < sorted.count {
+        if unique > 0 and sorted[k] == sorted[unique - 1]
+            continue
+
+        sorted[unique] = sorted[k]
+        unique += 1
+    }
+
+    globals := sorted[:unique]
+    if globals.count > PAGE_MAX_VERTICES then fail: too_big = globals.count
+
+    *local_indices: [corner_count] u16 in work
+    for index, k: corners {
+        if place := globals.find_in_sorted(index) is absent {
+            unreachable "every corner is among the sorted corners"
+        }
+
+        local_indices[k] = u16'place
+    }
+
+    first := dag.vertices[i64'globals[0]]
+    *low := first.pos_u.xyz
+    *high := low
+    *uv_low := V2⟨first.pos_u.w, first.norm_v.w⟩
+    *uv_high := uv_low
+    for index: globals {
+        v := dag.vertices[i64'index]
+        low = Math.min(low, v.pos_u.xyz)
+        high = Math.max(high, v.pos_u.xyz)
+        uv_low = Math.min(uv_low, V2⟨v.pos_u.w, v.norm_v.w⟩)
+        uv_high = Math.max(uv_high, V2⟨v.pos_u.w, v.norm_v.w⟩)
+    }
+
+    page.bounds_min = low
+    page.bounds_extent = Math.max(high - low, V3⟨1e-4, 1e-4, 1e-4⟩)
+    page.uv_min = uv_low
+    page.uv_extent = Math.max(uv_high - uv_low, V2⟨1e-4, 1e-4⟩)
+    page.vertex_count = u32'globals.count
+    page.index_count = u32'local_indices.count
+
+    *bytes: [globals.count * PAGE_VERTEX_BYTES + local_indices.count * 2] u8 in #arena
+    for index, k: globals {
+        v := dag.vertices[i64'index]
+        at := k * PAGE_VERTEX_BYTES
+        place := (v.pos_u.xyz - low) / page.bounds_extent
+        uv := (V2⟨v.pos_u.w, v.norm_v.w⟩ - uv_low) / page.uv_extent
+        normal := Math.octahedral(v.norm_v.xyz)
+        Bytes.store_u16_le(bytes, at, quantized(place.x))
+        Bytes.store_u16_le(bytes, at + 2, quantized(place.y))
+        Bytes.store_u16_le(bytes, at + 4, quantized(place.z))
+        Bytes.store_u16_le(bytes, at + 6, signed_quantized(normal.x))
+        Bytes.store_u16_le(bytes, at + 8, signed_quantized(normal.y))
+        Bytes.store_u16_le(bytes, at + 10, quantized(uv.x))
+        Bytes.store_u16_le(bytes, at + 12, quantized(uv.y))
+    }
+
+    indices_at := globals.count * PAGE_VERTEX_BYTES
+    for index, k: local_indices { Bytes.store_u16_le(bytes, indices_at + k * 2, index) }
+    page.bytes = bytes
+}
+
+decode_page :: (page: Quantized_Page -> vertices: [] Gpu_Vertex, indices: [] u32) [bad_page] {
+    vertex_count := i64'page.vertex_count
+    index_count := i64'page.index_count
+    if page.bytes.count < vertex_count * PAGE_VERTEX_BYTES + index_count * 2
+        fail: bad_page
+
+    // The 16 bits at a place as a number from 0 to 1, and from -1 to 1.
+    unit :: (at: i64 -> f32) {
+        return f32'Bytes.load_u16_le(page.bytes, at) / QUANT_MAX
+    }
+
+    signed :: (at: i64 -> f32) {
+        return f32'(i32'Bytes.load_u16_le(page.bytes, at) - 32768) / 32767
+    }
+
+    *decoded: [vertex_count] Gpu_Vertex in #arena
+    for k: 0 < vertex_count {
+        base := k * PAGE_VERTEX_BYTES
+        position := page.bounds_min + V3⟨unit(base), unit(base + 2), unit(base + 4)⟩ * page.bounds_extent
+        normal := Math.from_octahedral(V2⟨signed(base + 6), signed(base + 8)⟩)
+        uv := page.uv_min + V2⟨unit(base + 10), unit(base + 12)⟩ * page.uv_extent
+        decoded[k] = ⟨pos_u: V4⟨position, uv.x⟩, norm_v: V4⟨normal, uv.y⟩⟩
+    }
+
+    *read: [index_count] u32 in #arena
+    indices_at := vertex_count * PAGE_VERTEX_BYTES
+    for k: 0 < index_count { read[k] = u32'Bytes.load_u16_le(page.bytes, indices_at + k * 2) }
+    vertices = decoded
+    indices = read
+}
+
+////////////////////////////////
+// A mesh for tests and demos
+
+make_grid_mesh :: (
+    rows: i32,
+    cols: i32,
+    size: f32 = 4.0,
+    height_amp: f32 = 0.25,
+    -> vertices: [] *Mesh_Vertex, indices: [] *u32) {
+    r := Math.max(rows, 1)
+    c := Math.max(cols, 1)
+    *grid: [(i64'r + 1) * (i64'c + 1)] Mesh_Vertex in #arena
+    *triangles: [i64'r * i64'c * 6] u32 in #arena
+    *made: i64 = 0
+    for iy: 0 <= r {
+        v := f32'iy / f32'r
+        z := (v - 0.5) * size
+        for ix: 0 <= c {
+            u := f32'ix / f32'c
+            x := (u - 0.5) * size
+            h := height_amp * Math.sin(u * Math.PI * 2) * Math.cos(v * Math.PI * 2)
+            dhdx := height_amp * (Math.PI * 2 / size) * Math.cos(u * Math.PI * 2) * Math.cos(v * Math.PI * 2)
+            dhdz := -height_amp * (Math.PI * 2 / size) * Math.sin(u * Math.PI * 2) * Math.sin(v * Math.PI * 2)
+            grid[made] = ⟨position: V3⟨x, h, z⟩, normal: Math.normalize(V3⟨-dhdx, 1, -dhdz⟩), uv: V2⟨u, v⟩⟩
+            made += 1
+        }
+    }
+
+    stride := u32'(c + 1)
+    *quad: i64 = 0
+    for iy: 0 < r {
+        for ix: 0 < c {
+            v00 := u32'iy * stride + u32'ix
+            v10 := v00 + 1
+            v01 := v00 + stride
+            v11 := v01 + 1
+            for corner, k: [6] u32⟦v00, v01, v10, v10, v01, v11⟧ { triangles[quad * 6 + k] = corner }
+            quad += 1
+        }
+    }
+
+    vertices = grid
+    indices = triangles
+}

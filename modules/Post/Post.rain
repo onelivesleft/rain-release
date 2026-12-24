@@ -1,0 +1,607 @@
+// Scene-linear HDR to display-linear RGB. Meter the scene before bloom,
+// adapt in stops, then apply exposure and the baked grade in one pass, the
+// exposed colour looked up in the cube. On the GPU the metering, the
+// adaptation and the grade are the graph's passes, the exposure kept in a
+// buffer of the device's from frame to frame and never read back; `meter`,
+// `exposure` and `adapt` are the same arithmetic on the CPU. Rebuild the
+// cube only when the grade changes. The sRGB transfer and luminance are
+// Color's (`Color.srgb_of`, `Color.luminance`).
+
+
+Post :: module {
+    #import Math
+    #import Render_Graph
+    #import Shader
+
+    ////////////////////////////////
+    // Metering and exposure
+
+    // A luminance histogram spanning -16 to +16 stops in eighth stops.
+    Histogram :: struct { bins: [256] i64; count: i64 }
+
+    // Add a sample to a meter, ignoring nonfinite measurements.
+    meter :: (histogram: *Histogram, rgb: Math.Vector3(f32)) #pure
+
+    // Exposure in stops that puts the geometric mean of the central
+    // percentile range at middle grey: `empty` with no samples, `bad_range`
+    // unless 0 <= low < high <= 1.
+    exposure :: (histogram: Histogram, low: f32 = 0.05, high: f32 = 0.95 -> f32) [empty, bad_range] #pure
+
+    // Exponential eye adaptation in stops. The two rates are reciprocal
+    // seconds for increasing and decreasing exposure.
+    adapt :: (current: f32, target: f32, seconds: f32, brighten: f32 = 1, darken: f32 = 3 -> f32) #pure
+
+    ////////////////////////////////
+    // Metering and exposure on the GPU
+
+    // The exposure the grading pass applies (`add_pass`), one in a buffer of
+    // the device's (EXPOSURE_BYTES) kept from frame to frame: `stops` the
+    // exposure, `target` what the last metering asked for, `metered` how
+    // many frames have been metered (0: the next takes its target at once,
+    // with no adapting), and `samples` how many pixels the last one counted.
+    Exposure :: struct {
+        stops: f32
+        target: f32
+        metered: u32
+        samples: u32
+    }
+
+    // The bytes an Exposure buffer takes.
+    EXPOSURE_BYTES :: 16
+
+    // An exposure of `stops` to start from: one never metered (whose first
+    // metering replaces it), or, kept so with no metering, a fixed one.
+    fixed_exposure :: (stops: f32 = 0 -> Exposure) #pure
+
+    // How `add_metering` meters and adapts: the central range of its
+    // samples (`exposure`'s `low` and `high`), the rates it adapts by
+    // (`adapt`'s), stops added to what's metered (`compensation`), the least
+    // and most exposure it gives, and which pixels it counts: one in so many
+    // (`every`; a prime that's no factor of the width spreads them evenly. A
+    // picture's histogram hardly changes by it, and counting each pixel is
+    // slow on a GPU, as they all wait for the same few bins).
+    Meter_Settings :: struct {
+        low: f32 = 0.05
+        high: f32 = 0.95
+        brighten: f32 = 1
+        darken: f32 = 3
+        compensation: f32 = 0
+        least: f32 = -16
+        most: f32 = 16
+        every: i32 = 1
+    }
+
+    // The metering passes' pipelines: the histogram's clearing, its
+    // counting, and the adapting.
+    Metering :: struct {
+        clear: Render_Graph.Pipeline
+        meter: Render_Graph.Pipeline
+        adapt: Render_Graph.Pipeline
+    }
+
+    // The metering passes' pipelines, made once for the graph's backend;
+    // destroyed by `destroy_metering`, or by the `with` form as its block
+    // ends.
+    create_metering :: (device: *Render_Graph.Device -> pipelines: Metering) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_metering :: #with (device: *Render_Graph.Device -> pipelines: Metering) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_metering :: (device: *Render_Graph.Device, pipelines: *Metering)
+
+    // The graph's passes metering `source` (a buffer of `pixels` linear RGBA
+    // vectors: the scene, before bloom, or one in `settings.every` of them) into a luminance histogram as `meter`
+    // does, then adapting `exposure_buffer` (a buffer of one Exposure,
+    // EXPOSURE_BYTES, the device's) toward the exposure `exposure` gives of it
+    // over `seconds` (the frame's), as `adapt` does: all on the GPU, nothing
+    // read back, so a grading pass after it in the graph applies this frame's.
+    // Where no sample counts, the exposure stays as it was. `bad_size` for no
+    // pixels, `bad_range` unless 0 <= low < high <= 1 and least <= most.
+    add_metering :: (graph: *Render_Graph.Graph, pipelines: Metering, source: Render_Graph.Buffer_Handle, pixels: i32, exposure_buffer: Render_Graph.Buffer_Handle, seconds: f32, settings: Meter_Settings = ⟨⟩) [bad_size, bad_range]
+
+    ////////////////////////////////
+    // Grading
+
+    // Adjustable ACES fit, with saturation and linear RGB gain. Slope,
+    // toe and shoulder are positive, clips are fractions of output range.
+    Grade :: struct {
+        slope: f32 = 1
+        toe: f32 = 1
+        shoulder: f32 = 1
+        black_clip: f32
+        white_clip: f32
+        saturation: f32 = 1
+        gain: Math.Vector3(f32) = ⟨1, 1, 1⟩
+    }
+
+    // Reference curve and colour grading on exposed scene values.
+    filmic :: (rgb: Math.Vector3(f32), grade: Grade = ⟨⟩ -> Math.Vector3(f32)) #pure
+
+    // A 32 cubed RGBA32F lookup texture in the current arena. Red varies
+    // fastest. Use trilinear sampling with coordinates from lookup.
+    bake :: (grade: Grade = ⟨⟩ -> Shader.Texture_3D(f32))
+
+    // Sample coordinates in the baked cube of an exposed colour (as the
+    // grading pass looks one up after applying its exposure).
+    lookup :: (rgb: Math.Vector3(f32) -> Math.Vector3(f32)) #pure
+
+    // The grading pass's pipeline, made once for the graph's backend;
+    // destroyed by `Render_Graph.destroy_pipeline`, or by the `with` form as
+    // its block ends.
+    create_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+
+    // A pass that reads one scene-linear RGBA vector a pixel, exposes it by
+    // `exposure_buffer` (a buffer of one Exposure: `add_metering`'s, adapted
+    // earlier in the graph, or a `fixed_exposure` written once), grades it in
+    // the baked 3D texture, and writes one display-linear RGBA vector, keeping
+    // alpha. Source and destination are buffers of pixels * 16 bytes:
+    // `bad_size` for no pixels, `aliased` if they're the same buffer.
+    add_pass :: (graph: *Render_Graph.Graph, pipeline: Render_Graph.Pipeline, source: Render_Graph.Buffer_Handle, cube: Render_Graph.Texture_Handle, exposure_buffer: Render_Graph.Buffer_Handle, destination: Render_Graph.Buffer_Handle, pixels: i32) [bad_size, aliased]
+
+    // A display-linear colour as a window shows it: sRGB, 8 bits a channel,
+    // 0xAARRGGBB (as Draw's images take it), opaque; each channel clamped to
+    // 0 to 1. Pure arithmetic, so a shader's stage calls it too.
+    packed_srgb :: (rgb: Math.Vector3(f32) -> u32) #pure
+
+    // The grade's pipeline that writes what it grades packed_srgb, a u32 a
+    // pixel (for a window, read back with no work a pixel on the CPU), as
+    // create_pipeline's.
+    create_srgb_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_srgb_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+
+    // add_pass with create_srgb_pipeline's pipeline: the destination a
+    // buffer of pixels * 4 bytes, each packed_srgb of the graded colour.
+    add_srgb_pass :: (graph: *Render_Graph.Graph, pipeline: Render_Graph.Pipeline, source: Render_Graph.Buffer_Handle, cube: Render_Graph.Texture_Handle, exposure_buffer: Render_Graph.Buffer_Handle, destination: Render_Graph.Buffer_Handle, pixels: i32) [bad_size, aliased]
+
+    ////////////////////////////////
+    // Bloom
+
+    // A full-resolution bloom image of an image `width` pixels wide, in the
+    // current arena: a pyramid of `levels` half-resolution levels, the first
+    // reduction downweighting isolated bright samples, each level mixed into
+    // the one below on the way up. The normalized filters preserve uniform
+    // input. Mix it with the original in linear space. Bad dimensions or
+    // levels (1 to 32) give `bad_size`. The CPU's: the reference the graph's
+    // passes (`add_bloom`) are tested against.
+    bloom :: (image: [] Math.Vector3(f32), width: i64, height: i64, levels: i64 = 5 -> [] Math.Vector3(f32)) [bad_size]
+
+    // The bloom passes' two pipelines, its reduction's and its expansion's.
+    Bloom :: struct {
+        reduce: Render_Graph.Pipeline
+        expand: Render_Graph.Pipeline
+    }
+
+    // The bloom passes' pipelines, made once for the graph's backend;
+    // destroyed by `destroy_bloom`, or by the `with` form as its block ends.
+    create_bloom :: (device: *Render_Graph.Device -> pipelines: Bloom) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_bloom :: #with (device: *Render_Graph.Device -> pipelines: Bloom) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_bloom :: (device: *Render_Graph.Device, pipelines: *Bloom)
+
+    // `bloom` as the graph's compute passes: source and destination are
+    // buffers of one linear RGBA vector a pixel (`width` * `height` * 16
+    // bytes), the destination's alpha 1; the levels are transient buffers of
+    // the graph's. `bad_size` for bad dimensions or levels (1 to 32),
+    // `aliased` if source and destination are the same buffer.
+    add_bloom :: (graph: *Render_Graph.Graph, pipelines: Bloom, source: Render_Graph.Buffer_Handle, destination: Render_Graph.Buffer_Handle, width: i32, height: i32, levels: i32 = 5) [bad_size, aliased]
+
+    ////////////////////////////////
+    // Motion blur
+
+    // How long the shutter's open, as a share of a frame (0 to 1: 0.5 is a
+    // film camera's), the longest streak in pixels (64 at most), and how many
+    // samples make it (2 to 64).
+    Motion_Blur_Settings :: struct {
+        shutter: f32 = 0.5
+        longest: f32 = 48
+        samples: i32 = 10
+    }
+
+    // The motion blur passes' pipelines: the longest motion of each tile of the
+    // picture, and the blur.
+    Motion_Blur :: struct {
+        tiles: Render_Graph.Pipeline
+        blur: Render_Graph.Pipeline
+    }
+
+    // Made once for the graph's backend.
+    create_motion_blur :: (device: *Render_Graph.Device -> pipelines: Motion_Blur) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_motion_blur :: (device: *Render_Graph.Device, pipelines: *Motion_Blur)
+
+    // The picture blurred as it moved while the shutter was open: source and
+    // destination are buffers of one linear vector a pixel, its linear depth
+    // its alpha (0 or less for none: the sky), which is kept; `motion`
+    // Temporal's motion vectors, an image of them `motion_width` by
+    // `motion_height`, the picture's size or smaller. What moves streaks over
+    // what's behind it, and what's still in front of it doesn't. `bad_size` for
+    // no pixels, `aliased` if the destination is the source or the motion.
+    add_motion_blur :: (graph: *Render_Graph.Graph, pipelines: Motion_Blur, source: Render_Graph.Buffer_Handle, motion: Render_Graph.Buffer_Handle, destination: Render_Graph.Buffer_Handle, width: i32, height: i32, motion_width: i32, motion_height: i32, settings: Motion_Blur_Settings) [bad_size, aliased]
+}
+
+
+#import Color
+
+#include "bloom.rain"
+#include "motion_blur.rain"
+
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+SIDE :: 32
+
+////////////////////////////////
+// Metering and exposure
+
+// The histogram's bins: eighth stops from 2^-16 to 2^16.
+BINS :: 256
+
+// The bin of a colour's luminance (those beyond the histogram's stops in
+// its end bins), or -1 where it isn't finite: `meter`'s, and the metering
+// pass's.
+luminance_bin :: (rgb: V3 -> i32) #pure {
+    y := Color.luminance(rgb)
+    if !Math.is_finite(y) then return -1
+
+    return i32'Math.clamp((Math.log2(Math.max(y, 0.0000152587890625)) + 16) * 8, 0, 255)
+}
+
+// Bin `index`'s part in the mean of the central range of the samples, from
+// the `start`-th to the `end`-th: its stops times how many of its `count`
+// samples (`before` counted ahead of it) fall in that range. `exposure`
+// adds them up, and the adapting pass.
+bin_part :: (index: i32, count: f32, before: f32, start: f32, end: f32 -> f32) #pure {
+    share := Math.max(0, Math.min(end, before + count) - Math.max(start, before))
+    return share * ((f32'index + 0.5) / 8 - 16)
+}
+
+// The exposure, in stops, that puts a mean of `mean_stops` at middle grey.
+middle_grey :: (mean_stops: f32 -> f32) #pure {
+    return Math.log2(f32'0.18) - mean_stops
+}
+
+meter :: (histogram: *Histogram, rgb: V3) #pure {
+    index := luminance_bin(rgb)
+    if index < 0 then return
+
+    histogram.bins[index] += 1
+    histogram.count += 1
+}
+
+exposure :: (histogram: Histogram, low: f32 = 0.05, high: f32 = 0.95 -> f32) [empty, bad_range] #pure {
+    if !(low >= 0 and high <= 1 and low < high)
+        fail: bad_range
+
+    if histogram.count == 0 then fail: empty
+
+    start := low * f32'histogram.count
+    end := high * f32'histogram.count
+    *total := f32'0
+    *before := f32'0
+    for n, i: histogram.bins {
+        total += bin_part(i32'i, f32'n, before, start, end)
+        before += f32'n
+    }
+
+    return middle_grey(total / (end - start))
+}
+
+adapt :: (current: f32, target: f32, seconds: f32, brighten: f32 = 1, darken: f32 = 3 -> f32) #pure {
+    rate := if target > current then brighten else darken
+    return Math.mix(current, target, 1 - Math.exp(-Math.max(rate, 0) * Math.max(seconds, 0)))
+}
+
+fixed_exposure :: (stops: f32 = 0 -> Exposure) #pure {
+    return ⟨stops: stops, target: stops⟩
+}
+
+////////////////////////////////
+// Metering and exposure on the GPU
+
+// The metering passes' settings: how many pixels, how many a row of
+// workgroups covers, and `Meter_Settings`' with the frame's seconds.
+Meter_Step :: struct {
+    count: u32
+    stride: u32
+    seconds: f32
+    low: f32
+    high: f32
+    brighten: f32
+    darken: f32
+    compensation: f32
+    least: f32
+    most: f32
+    every: u32
+    padding: u32
+}
+
+// The histogram emptied, a bin an invocation.
+clear_bins :: (bins: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    if i < BINS then bins[i] = 0
+}
+
+// A pixel counted in its luminance's bin, as `meter` counts it.
+meter_pixels :: (step: Shader.Uniforms(Meter_Step), source: Shader.Storage(V4), bins: *Shader.Storage(u32)) {
+    i := Shader.global_id().x + step.stride * Shader.global_id().y
+    if i >= step.count then return
+
+    index := luminance_bin(source[i * step.every].rgb)
+    if index >= 0 {
+        _ := Shader.atomic_add(bins[index], u32'1)
+    }
+}
+
+// The exposure the histogram asks for, as `exposure` works it out, and the
+// exposure adapted toward it as `adapt` adapts (taken at once the first
+// time); kept as it was where nothing was counted.
+adapt_exposure :: (step: Shader.Uniforms(Meter_Step), bins: Shader.Storage(u32), exposure_state: *Shader.Storage(Exposure)) {
+    if Shader.global_id().x != 0
+        return
+
+    *samples := f32'0
+    for i: 0 < BINS { samples += f32'bins[i] }
+    if samples <= 0 then return
+
+    start := step.low * samples
+    end := step.high * samples
+    *total := f32'0
+    *before := f32'0
+    for i: 0 < BINS {
+        n := f32'bins[i]
+        total += bin_part(i32'i, n, before, start, end)
+        before += n
+    }
+
+    *state := exposure_state[0]
+    target := Math.clamp(middle_grey(total / (end - start)) + step.compensation, step.least, step.most)
+    state.stops = if state.metered == 0 then target else adapt(state.stops, target, step.seconds, brighten: step.brighten, darken: step.darken)
+    state.target = target
+    state.metered += 1
+    state.samples = u32'samples
+    exposure_state[0] = state
+}
+
+Clear_Bins :: shader { compute: clear_bins; workgroup: ⟨64, 1, 1⟩ }
+CLEAR_BINS :: Clear_Bins(Render_Graph.TARGET)
+
+Meter_Pixels :: shader { compute: meter_pixels; workgroup: ⟨64, 1, 1⟩ }
+METER_PIXELS :: Meter_Pixels(Render_Graph.TARGET)
+
+Adapt_Exposure :: shader { compute: adapt_exposure; workgroup: ⟨1, 1, 1⟩ }
+ADAPT_EXPOSURE :: Adapt_Exposure(Render_Graph.TARGET)
+
+create_metering :: (device: *Render_Graph.Device -> pipelines: Metering) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    pipelines = ⟨⟩
+    *made := false
+    defer { if !made then destroy_metering(device, pipelines) }
+
+    if clearing := Render_Graph.create_compute_pipeline(device, CLEAR_BINS.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.clear = clearing
+
+    if counting := Render_Graph.create_compute_pipeline(device, METER_PIXELS.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.meter = counting
+
+    if adapting := Render_Graph.create_compute_pipeline(device, ADAPT_EXPOSURE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    pipelines.adapt = adapting
+
+    made = true
+}
+
+create_metering :: #with (device: *Render_Graph.Device -> pipelines: Metering) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_metering(device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    pipelines = made
+    defer destroy_metering(device, pipelines)
+}
+
+destroy_metering :: (device: *Render_Graph.Device, pipelines: *Metering) {
+    Render_Graph.destroy_pipeline(device, pipelines.clear)
+    Render_Graph.destroy_pipeline(device, pipelines.meter)
+    Render_Graph.destroy_pipeline(device, pipelines.adapt)
+}
+
+// The workgroups of 64 that cover `pixels` (no more than 1024 a row), and
+// how many pixels a row of them covers.
+pixel_groups :: (pixels: i32 -> groups: [3] i32, stride: u32) #pure {
+    columns := Math.min((pixels - 1) / 64 + 1, 1024)
+    groups = ⟦columns, (pixels - 1) / (columns * 64) + 1, 1⟧
+    stride = u32'columns * 64
+}
+
+add_metering :: (graph: *Render_Graph.Graph, pipelines: Metering, source: Render_Graph.Buffer_Handle, pixels: i32, exposure_buffer: Render_Graph.Buffer_Handle, seconds: f32, settings: Meter_Settings = ⟨⟩) [bad_size, bad_range] {
+    if pixels <= 0 then fail: bad_size
+
+    if !(settings.low >= 0 and settings.high <= 1 and settings.low < settings.high and settings.least <= settings.most)
+        fail: bad_range
+
+    every := Math.clamp(settings.every, 1, pixels)
+    counted := (pixels + every - 1) / every
+    groups, stride := pixel_groups(counted)
+    step := Meter_Step⟨
+        count: u32'counted,
+        stride: stride,
+        seconds: seconds,
+        low: settings.low,
+        high: settings.high,
+        brighten: settings.brighten,
+        darken: settings.darken,
+        compensation: settings.compensation,
+        least: settings.least,
+        most: settings.most,
+        every: u32'every,
+    ⟩
+    bins := graph.create_buffer(⟨name: "Exposure histogram", bytes: BINS * 4⟩)
+
+    clearing := graph.add_pass("Exposure clear", .COMPUTE)
+    graph.write_buffer(clearing, bins, CLEAR_BINS.bindings.bins)
+    graph.set_compute(clearing, pipelines.clear, ⟦BINS / 64, 1, 1⟧)
+
+    counting := graph.add_pass("Exposure meter", .COMPUTE)
+    graph.set_uniforms(counting, METER_PIXELS.bindings.step, step)
+    graph.read_buffer(counting, source, METER_PIXELS.bindings.source)
+    graph.read_write_buffer(counting, bins, METER_PIXELS.bindings.bins)
+    graph.set_compute(counting, pipelines.meter, groups)
+
+    adapting := graph.add_pass("Exposure adapt", .COMPUTE)
+    graph.set_uniforms(adapting, ADAPT_EXPOSURE.bindings.step, step)
+    graph.read_buffer(adapting, bins, ADAPT_EXPOSURE.bindings.bins)
+    graph.read_write_buffer(adapting, exposure_buffer, ADAPT_EXPOSURE.bindings.exposure_state)
+    graph.set_compute(adapting, pipelines.adapt, ⟦1, 1, 1⟧)
+}
+
+////////////////////////////////
+// Grading
+
+// Narkowicz's ACES filmic fit at neutral settings, lane by lane. Pivot the
+// contrast about middle grey, then adjust the toe and upper asymptote
+// separately.
+curve :: (value: V3, g: Grade -> V3) #pure {
+    slope := Math.clamp(g.slope, 0.1, 3)
+    x := 0.18 * Math.pow(Math.clamp(value, 0, 64) / 0.18, V3⟨slope, slope, slope⟩)
+    toe := Math.clamp(g.toe, 0.1, 4)
+    shoulder := Math.clamp(g.shoulder, 0.1, 4)
+    y := x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59 * shoulder) + 0.14 * toe)
+
+    return Math.clamp((y - g.black_clip) / Math.max(1 - g.black_clip - g.white_clip, 0.001), 0, 1)
+}
+
+filmic :: (rgb: V3, grade: Grade = ⟨⟩ -> V3) #pure {
+    tinted := Math.clamp(rgb * grade.gain, 0, 64)
+    y := Color.luminance(tinted)
+    mapped := curve(Math.mix(V3⟨y, y, y⟩, tinted, grade.saturation), grade)
+
+    // A bright coloured emitter tends toward white as its channels clip.
+    return Math.mix(mapped, V3⟨1, 1, 1⟩, Math.clamp((y - 1) / 12, 0, 1))
+}
+
+lookup :: (rgb: V3 -> V3) #pure {
+    c := Math.clamp(rgb, 0, 64)
+    return (Math.log2(c * 4 + 1) * (31 / Math.log2(f32'257)) + 0.5) / 32
+}
+
+bake :: (grade: Grade = ⟨⟩ -> Shader.Texture_3D(f32)) {
+    *axis: [SIDE] f32
+    for *x, i: axis { x = (Math.pow(f32'257, f32'i / 31) - 1) * 0.25 }
+    *pixels: [SIDE * SIDE * SIDE] V4 in #arena
+    for b: 0 < SIDE {
+        for g: 0 < SIDE {
+            for r: 0 < SIDE {
+                rgb := V3⟨axis[r], axis[g], axis[b]⟩
+                pixels[(b * SIDE + g) * SIDE + r] = V4⟨filmic(rgb, grade), 1⟩
+            }
+        }
+    }
+
+    return ⟨⟨format: .RGBA32F, width: SIDE, height: SIDE, depth: SIDE, bytes: [] u8''pixels[:]⟩⟩
+}
+
+// How many pixels the grading pass grades, and how many a row of its
+// workgroups covers.
+Dimensions :: struct { count: u32; stride: u32; padding: Math.Vector2(u32) }
+
+// A scene-linear colour exposed by `stops` and graded: looked up in the
+// cube.
+graded :: (rgb: V3, stops: f32, cube: Shader.Texture_3D, linear_filter: Shader.Sampler -> V3) #pure {
+    return Shader.sample_level(cube, linear_filter, lookup(rgb * Math.pow(f32'2, stops)), 0).rgb
+}
+
+// One pixel graded, its alpha kept.
+grade_pixels :: (dims: Shader.Uniforms(Dimensions), source: Shader.Storage(V4), exposure_state: Shader.Storage(Exposure), cube: Shader.Texture_3D, linear_filter: Shader.Sampler, destination: *Shader.Storage(V4)) {
+    i := Shader.global_id().x + dims.stride * Shader.global_id().y
+    if i >= dims.count then return
+
+    pixel := source[i]
+    destination[i] = V4⟨graded(pixel.rgb, exposure_state[0].stops, cube, linear_filter), pixel.a⟩
+}
+
+Grade_Pixels :: shader { compute: grade_pixels; workgroup: ⟨64, 1, 1⟩ }
+GRADE_PIXELS :: Grade_Pixels(Render_Graph.TARGET)
+
+create_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := Render_Graph.create_compute_pipeline(device, GRADE_PIXELS.code) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipeline = made
+}
+
+create_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_pipeline(device) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipeline = made
+    defer Render_Graph.destroy_pipeline(device, pipeline)
+}
+
+add_pass :: (graph: *Render_Graph.Graph, pipeline: Render_Graph.Pipeline, source: Render_Graph.Buffer_Handle, cube: Render_Graph.Texture_Handle, exposure_buffer: Render_Graph.Buffer_Handle, destination: Render_Graph.Buffer_Handle, pixels: i32) [bad_size, aliased] {
+    if pixels <= 0 then fail: bad_size
+    if source == destination then fail: aliased
+
+    groups, stride := pixel_groups(pixels)
+    pass := graph.add_pass("Filmic grade", .COMPUTE)
+    graph.read_buffer(pass, source, GRADE_PIXELS.bindings.source)
+    graph.read_buffer(pass, exposure_buffer, GRADE_PIXELS.bindings.exposure_state)
+    graph.read_texture(pass, cube, GRADE_PIXELS.bindings.cube, GRADE_PIXELS.bindings.linear_filter)
+    graph.write_buffer(pass, destination, GRADE_PIXELS.bindings.destination)
+    graph.set_uniforms(pass, GRADE_PIXELS.bindings.dims, Dimensions⟨count: u32'pixels, stride: stride⟩)
+    graph.set_compute(pass, pipeline, groups)
+}
+
+packed_srgb :: (rgb: V3 -> u32) #pure {
+    return Color.packed_argb(Color.srgb_of(Color.RGBA⟨rgb.x, rgb.y, rgb.z, 1⟩))
+}
+
+// One pixel graded as grade_pixels grades it, written packed_srgb.
+grade_srgb_pixels :: (dims: Shader.Uniforms(Dimensions), source: Shader.Storage(V4), exposure_state: Shader.Storage(Exposure), cube: Shader.Texture_3D, linear_filter: Shader.Sampler, destination: *Shader.Storage(u32)) {
+    i := Shader.global_id().x + dims.stride * Shader.global_id().y
+    if i >= dims.count then return
+
+    destination[i] = packed_srgb(graded(source[i].rgb, exposure_state[0].stops, cube, linear_filter))
+}
+
+Grade_Srgb_Pixels :: shader { compute: grade_srgb_pixels; workgroup: ⟨64, 1, 1⟩ }
+GRADE_SRGB_PIXELS :: Grade_Srgb_Pixels(Render_Graph.TARGET)
+
+create_srgb_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := Render_Graph.create_compute_pipeline(device, GRADE_SRGB_PIXELS.code) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipeline = made
+}
+
+create_srgb_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_srgb_pipeline(device) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipeline = made
+    defer Render_Graph.destroy_pipeline(device, pipeline)
+}
+
+add_srgb_pass :: (graph: *Render_Graph.Graph, pipeline: Render_Graph.Pipeline, source: Render_Graph.Buffer_Handle, cube: Render_Graph.Texture_Handle, exposure_buffer: Render_Graph.Buffer_Handle, destination: Render_Graph.Buffer_Handle, pixels: i32) [bad_size, aliased] {
+    if pixels <= 0 then fail: bad_size
+    if source == destination then fail: aliased
+
+    groups, stride := pixel_groups(pixels)
+    pass := graph.add_pass("Filmic grade, sRGB", .COMPUTE)
+    graph.read_buffer(pass, source, GRADE_SRGB_PIXELS.bindings.source)
+    graph.read_buffer(pass, exposure_buffer, GRADE_SRGB_PIXELS.bindings.exposure_state)
+    graph.read_texture(pass, cube, GRADE_SRGB_PIXELS.bindings.cube, GRADE_SRGB_PIXELS.bindings.linear_filter)
+    graph.write_buffer(pass, destination, GRADE_SRGB_PIXELS.bindings.destination)
+    graph.set_uniforms(pass, GRADE_SRGB_PIXELS.bindings.dims, Dimensions⟨count: u32'pixels, stride: stride⟩)
+    graph.set_compute(pass, pipeline, groups)
+}

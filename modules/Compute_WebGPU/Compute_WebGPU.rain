@@ -1,0 +1,199 @@
+// Compute_WebGPU: Compute's backend on a web page's GPU, through WebGPU, a
+// kernel's code its WGSL (Name(.WGSL)). Nothing here holds a WebGPU object:
+// each buffer and kernel is a number, and what's done with them commands
+// written to the page (OS_Web's gpu_send), whose loader runs them in order.
+// So a dispatch isn't waited for: only a read is, which sends what was
+// written before it, then waits for the page to copy the buffer back. In
+// Node there's no WebGPU: its `create_device` fails as unsupported.
+//
+// The declarations in its module block are the interface.
+
+
+Compute_WebGPU :: module implements Compute_Backend.Backend {
+    #import Compute_Backend
+    #import OS_Web
+    #import Shader
+
+    Code :: #alias Shader.Code
+    Compute_Error :: #alias OS_Web.Web_Error
+
+    // (the page's device: what's written is this module's, one for the
+    // program, as the page has one)
+    Device :: struct {
+        started: bool
+    }
+
+    Buffer :: struct {
+        count: i64
+        id: u32
+    }
+
+    Kernel :: struct {
+        id: u32
+        binding_count: i64
+    }
+
+    create_device :: (-> device: Device) [unsupported, os_error: Compute_Error]
+    destroy :: (device: *Device)
+    create_buffer :: (device: *Device, count: i64 -> buffer: Buffer) [os_error: Compute_Error]
+    destroy :: (device: *Device, buffer: *Buffer)
+    write :: (device: *Device, buffer: Buffer, at: i64, bytes: [] u8)
+    read :: (device: *Device, buffer: Buffer, at: i64, bytes: [] *u8) [os_error: Compute_Error]
+    create_kernel :: (device: *Device, code: Code -> kernel: Kernel) [compile_error: string, os_error: Compute_Error]
+    destroy :: (device: *Device, kernel: *Kernel)
+    dispatch :: (device: *Device, kernel: Kernel, buffers: [] Buffer, groups: [3] i32)
+}
+
+
+#import Atomics
+
+// The commands written since the last were sent, each thread's own (a thread
+// of its own may compute, a page's KataGo's: what it writes is sent apart,
+// whole, as the main thread's are), in memory of the thread's; and the next
+// number a buffer or a kernel takes, one count for every thread (taken by
+// Atomics), so no two threads' share one.
+commands: [..] u32 #thread_local
+commands_memory: Arena = ⟨message_if_rewind_prohibited: "Compute_WebGPU's commands live as long as their thread"⟩ #thread_local
+next_id: u32 = 1
+
+// What a command is: the loader's numbers.
+Command :: enum u32 {
+    BUFFER :: 8 // its number, its size in bytes
+    FREE_BUFFER :: 9 // its number
+    WRITE :: 10 // its number, where, the bytes' count, the bytes
+    KERNEL :: 11 // its number, its text's size, its bindings (each its number and whether it's written), the text
+    DISPATCH :: 12 // its kernel, its workgroups, its buffers' count and numbers (in its bindings' order)
+}
+
+// The commands kept no bigger than this before they're sent (wasm32's memory
+// is small).
+SEND_BYTES :: 4 * 1024 * 1024
+
+put :: (word: u32) {
+    `commands_memory commands.add(word)
+}
+
+// Bytes as whole words (the last padded with zeros).
+put_padded :: (bytes: [] u8) {
+    whole := bytes.count / 4
+    `commands_memory commands.append(view_from(^u32'bytes.data, whole))
+    if bytes.count % 4 != 0 {
+        *last: u32 = 0
+        for k: whole * 4 < bytes.count { last |= u32'bytes[k] << u32'(8 * (k - whole * 4)) }
+        put(last)
+    }
+}
+
+send :: () {
+    if commands.count == 0 then return
+
+    OS_Web.gpu_send([] u8''commands, false)
+    commands.clear()
+}
+
+take_id :: (-> u32) {
+    return Atomics.add(^next_id, 1)
+}
+
+create_device :: (-> device: Device) [unsupported, os_error: Compute_Error] {
+    device = ⟨⟩
+
+    // (core's: compatibility mode's workgroups and buffers are too few for a
+    // program's kernels, which the CPU runs instead)
+    if OS_Web.gpu_start(.CORE) is os_error {
+        if os_error == .ENOSYS or os_error == .ENODEV
+            fail: unsupported
+
+        fail: os_error
+    }
+
+    device.started = true
+}
+
+destroy :: (device: *Device) {
+    send()
+    device = ⟨⟩
+}
+
+create_buffer :: (device: *Device, count: i64 -> buffer: Buffer) [os_error: Compute_Error] {
+    buffer = ⟨count: count, id: take_id()⟩
+    put(u32'Command.BUFFER)
+    put(buffer.id)
+    put(u32'(count * 4))
+
+    return
+
+    unreachable os_error
+}
+
+destroy :: (device: *Device, buffer: *Buffer) {
+    if buffer.id != 0 {
+        put(u32'Command.FREE_BUFFER)
+        put(buffer.id)
+    }
+
+    buffer = ⟨⟩
+}
+
+// (a big write in parts, each sent as it's written)
+write :: (device: *Device, buffer: Buffer, at: i64, bytes: [] u8) {
+    assert(at >= 0 and bytes.count % 4 == 0 and at + bytes.count / 4 <= buffer.count, "a write's bytes are whole words, inside the buffer")
+    *from: i64 = 0
+    while from < bytes.count {
+        size := if bytes.count - from < SEND_BYTES then bytes.count - from else SEND_BYTES
+        put(u32'Command.WRITE)
+        put(buffer.id)
+        put(u32'(at * 4 + from))
+        put(u32'size)
+        put_padded(bytes[from:from + size])
+        send()
+        from += size
+    }
+}
+
+read :: (device: *Device, buffer: Buffer, at: i64, bytes: [] *u8) [os_error: Compute_Error] {
+    assert(at >= 0 and bytes.count % 4 == 0 and at + bytes.count / 4 <= buffer.count, "a read's bytes are whole words, inside the buffer")
+    send()
+    if OS_Web.gpu_read_buffer(buffer.id, at * 4, bytes) is os_error
+        fail: os_error
+}
+
+// (one that doesn't compile is told on the page's console, and its
+// dispatches do nothing)
+create_kernel :: (device: *Device, code: Code -> kernel: Kernel) [compile_error: string, os_error: Compute_Error] {
+    assert(code.compute.count != 0, "a kernel's code is a compute shader's, Name(.WGSL).code")
+    Compute_Backend.check_bindings(code.bindings[:code.binding_count])
+    kernel = ⟨id: take_id(), binding_count: code.binding_count⟩
+    put(u32'Command.KERNEL)
+    put(kernel.id)
+    put(u32'code.compute.count)
+    put(u32'code.binding_count)
+    for b: code.bindings[:code.binding_count] {
+        put(u32'b.slot)
+        written: u32 = if b.written then 1 else 0
+        put(written)
+    }
+
+    put_padded([] u8'code.compute)
+
+    return
+
+    unreachable compile_error, os_error
+}
+
+destroy :: (device: *Device, kernel: *Kernel) {
+    kernel = ⟨⟩
+}
+
+// The bindings' numbers are the kernel's: a dispatch's buffers go with its
+// code's bindings in order, as create_kernel wrote them.
+dispatch :: (device: *Device, kernel: Kernel, buffers: [] Buffer, groups: [3] i32) {
+    assert(buffers.count == kernel.binding_count, "a dispatch gives a buffer for each of its kernel's bindings")
+    put(u32'Command.DISPATCH)
+    put(kernel.id)
+    for g: groups { put(u32'g) }
+    put(u32'buffers.count)
+    for b: buffers { put(b.id) }
+
+    if commands.count * 4 >= SEND_BYTES then send()
+}

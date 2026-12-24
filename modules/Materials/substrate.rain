@@ -1,0 +1,615 @@
+// Stage 2 Substrate: generalized physical Slab BSDF, energy-conserving
+// horizontal/vertical slab composition, 12-byte fast G-buffer bit-packing,
+// variable-length multi-slab tile stream packing, and a deferred Substrate
+// lighting pass reading Scene_GPU's clustered light grid.
+
+////////////////////////////////
+// Slabs
+
+slab_from_surface :: (surface: Surface, normal: V3 = ⟨0, 0, 1⟩, tangent: V3 = ⟨1, 0, 0⟩ -> Slab) #pure {
+    return ⟨
+        diffuse_albedo: surface.base_color * (1 - surface.metallic),
+        f0: reflectance(surface),
+        f90: ⟨1, 1, 1⟩,
+        roughness: surface.roughness,
+        normal: Math.normalize(normal),
+        tangent: Math.normalize(tangent),
+        coverage: 1,
+    ⟩
+}
+
+// GGX's widths along the tangent and the bitangent: alpha (the roughness,
+// no less than 0.04, squared) stretched one way and narrowed the other by
+// the anisotropy.
+aniso_roughness :: (roughness: f32, anisotropy: f32 -> ax: f32, ay: f32) #pure {
+    r := Math.max(roughness, 0.04)
+    a := r * r
+    an := Math.clamp(anisotropy, -0.95, 0.95)
+    ax = Math.max(a * (1 + an), 0.0016)
+    ay = Math.max(a * (1 - an), 0.0016)
+}
+
+distribution_aniso :: (nh: f32, th: f32, bh: f32, ax: f32, ay: f32 -> f32) #pure {
+    if nh <= 0 then return 0
+
+    t := th / ax
+    b := bh / ay
+    d := t * t + b * b + nh * nh
+
+    return 1.0 / (Math.PI * ax * ay * d * d)
+}
+
+visibility_aniso :: (nv: f32, nl: f32, tv: f32, bv: f32, tl: f32, bl: f32, ax: f32, ay: f32 -> f32) #pure {
+    if nv <= 0 or nl <= 0
+        return 0
+
+    lv := nl * Math.sqrt(ax * ax * tv * tv + ay * ay * bv * bv + nv * nv)
+    ll := nv * Math.sqrt(ax * ax * tl * tl + ay * ay * bl * bl + nl * nl)
+    denom := lv + ll
+    if denom <= 1e-8 then return 0
+
+    return 0.5 / denom
+}
+
+// Estevez & Kulla (Sony Imageworks) Charlie sheen NDF + Ashikhmin visibility.
+charlie_sheen :: (nh: f32, nv: f32, nl: f32, roughness: f32 -> f32) #pure {
+    if nv <= 0 or nl <= 0
+        return 0
+
+    r := Math.clamp(roughness, 0.05, 1.0)
+    inv_r := 1.0 / (r * r)
+    cos2 := Math.clamp(nh * nh, 0, 1)
+    sin2 := Math.max(1.0 - cos2, 1e-6)
+    ndf := (2.0 + inv_r) * Math.pow(sin2, inv_r * 0.5) / (2.0 * Math.PI)
+    vis := 1.0 / (4.0 * (nl + nv - nl * nv) + 1e-5)
+
+    return ndf * vis
+}
+
+slab_transmittance :: (slab: Slab, cos_theta: f32 -> V3) #pure {
+    c := Math.max(cos_theta, 0.05)
+    t := Math.max(slab.thickness, 0.0)
+    if t <= 0 then return ⟨1, 1, 1⟩
+
+    // A lane with no mean free path has no medium: it divides by no 0.
+    has_medium := Math.greater_than(slab.mfp, V3⟨1e-5, 1e-5, 1e-5⟩)
+
+    return Math.select(has_medium, Math.exp(-t / (Math.max(slab.mfp, 1e-5) * c)), V3⟨1, 1, 1⟩)
+}
+
+// The slab's tangent frame: its tangent made perpendicular to the unit
+// `normal` (so anisotropy keeps its direction), or Math.tangent_basis's
+// where the tangent is along the normal.
+tangent_frame :: (normal: V3, tangent_hint: V3 -> tangent: V3, bitangent: V3) #pure {
+    projected := tangent_hint - normal * Math.dot(tangent_hint, normal)
+    if Math.dot(projected, projected) <= 1e-6 {
+        tangent, bitangent = Math.tangent_basis(normal)
+        return
+    }
+
+    tangent = Math.normalize(projected)
+    bitangent = Math.cross(normal, tangent)
+}
+
+slab_brdf :: (slab: Slab, view: V3, light: V3 -> V3) #pure {
+    n := Math.normalize(slab.normal)
+    nv := Math.dot(n, view)
+    nl := Math.dot(n, light)
+    if nv <= 0 or nl <= 0
+        return ⟨0, 0, 0⟩
+
+    h := Math.normalize(view + light)
+    nh := Math.clamp(Math.dot(n, h), 0, 1)
+    vh := Math.clamp(Math.dot(view, h), 0, 1)
+
+    t, b := tangent_frame(n, slab.tangent)
+    th := Math.dot(t, h)
+    bh := Math.dot(b, h)
+    tv := Math.dot(t, view)
+    bv := Math.dot(b, view)
+    tl := Math.dot(t, light)
+    bl := Math.dot(b, light)
+
+    ax, ay := aniso_roughness(slab.roughness, slab.anisotropy)
+    d1 := distribution_aniso(nh, th, bh, ax, ay)
+    v1 := visibility_aniso(nv, nl, tv, bv, tl, bl, ax, ay)
+    *spec_term := d1 * v1
+
+    w2 := Math.clamp(slab.second_roughness_weight, 0, 1)
+    if w2 > 0 {
+        ax2, ay2 := aniso_roughness(slab.second_roughness, slab.anisotropy)
+        d2 := distribution_aniso(nh, th, bh, ax2, ay2)
+        v2 := visibility_aniso(nv, nl, tv, bv, tl, bl, ax2, ay2)
+        spec_term = spec_term * (1.0 - w2) + (d2 * v2) * w2
+    }
+
+    spec := fresnel(slab.f0, vh, f90: slab.f90) * spec_term
+
+    // Reciprocal energy-conserving diffuse transmission across the top Fresnel
+    // interface (both incoming and outgoing directions attenuated).
+    f_v := fresnel(slab.f0, nv, f90: slab.f90)
+    f_l := fresnel(slab.f0, nl, f90: slab.f90)
+    diff := slab.diffuse_albedo * Math.max(1 - f_v, 0) * Math.max(1 - f_l, 0) / f32'Math.PI
+
+    *out := spec + diff
+
+    fuzz := Math.clamp(slab.fuzz_amount, 0, 1)
+    if fuzz > 0 {
+        sheen := charlie_sheen(nh, nv, nl, slab.fuzz_roughness)
+
+        // Energy-conserving fuzz overlay (attenuates underlying lobe by 1 -
+        // fuzz * sheen_albedo).
+        sheen_albedo := Math.clamp(0.15 + 0.35 * (1.0 - Math.min(nv, nl)), 0, 0.5)
+        base_scale := 1.0 - fuzz * sheen_albedo
+        out = out * base_scale + slab.fuzz_color * (fuzz * sheen)
+    }
+
+    return out * Math.clamp(slab.coverage, 0, 1)
+}
+
+// The cosine of 85 degrees, where the beads' fit ends.
+BEAD_GRAZING :: f32'0.0871557
+
+bead_return :: (facing: f32, toward: f32, lobe: f32 = BEAD_LOBE -> f32) #pure {
+    if facing <= 0 or toward <= 0
+        return 0
+
+    low := 1 - Math.max(facing, BEAD_GRAZING)
+
+    return (0.158 * low + 0.0415) * ((lobe + 2) / f32'Math.TAU) * Math.pow(toward, lobe) * Math.smoothstep(0, BEAD_GRAZING, facing)
+}
+
+// The most of a lamp's light the beads send back, over every way out.
+BEAD_MOST :: f32'0.07
+
+#if BEADS {
+    // What a slab's beads add to its BRDF: in the paint's own hue, only what
+    // room its own reflectance leaves, and only as much as the slab covers.
+    beads_of :: (slab: Slab, view: V3, light: V3, facing: f32 -> V3) #pure {
+        if Math.dot(slab.normal, view) <= 0
+            return ⟨0, 0, 0⟩
+
+        ink := slab.diffuse_albedo
+        most := Math.max(ink.x, Math.max(ink.y, ink.z))
+        mirrored := Math.max(slab.f0.x, Math.max(slab.f0.y, slab.f0.z))
+        room := Math.clamp((1 - most - mirrored) / BEAD_MOST, 0, 1)
+
+        return ink * (slab.beads * Math.clamp(slab.coverage, 0, 1) * room * bead_return(facing, Math.dot(view, light)) / Math.max(most, 0.001))
+    }
+}
+
+light_slab :: (slab: Slab, light: Scene_GPU.Gpu_Light, position: V3, view: V3 -> V3) #pure {
+    n := Math.normalize(slab.normal)
+    direction, _, radiance := Scene_GPU.light_at(light, position, n)
+    nl := Math.dot(n, direction)
+
+    // (most of the lights a cluster lists don't reach a given pixel of it)
+    if nl <= 0 or Math.max(radiance.x, Math.max(radiance.y, radiance.z)) <= 0
+        return ⟨0, 0, 0⟩
+
+    *reflected := slab_brdf(slab, view, direction)
+    #if BEADS {
+        if slab.beads > 0 and light.kind != .DIRECTIONAL then reflected += beads_of(slab, view, direction, nl)
+    }
+
+    return reflected * radiance * nl
+}
+
+// How far above a surface a light is, in metres, before it's one that's
+// overhead at all, and wholly.
+OVERHEAD_FROM :: f32'2
+OVERHEAD_WHOLLY :: f32'4
+
+shade_slab :: (
+    slab: Slab,
+    position: V3,
+    view: V3,
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+    indices: Shader.Storage(u32),
+    cluster: u32,
+    sun_visibility: f32 = 1,
+    local_lights: bool = true,
+    overhead_visibility: f32 = 1,
+    only_light: i32 = -1, // restrict direct light to one index, leaving emission alone
+    spot_light: i32 = -1, // index of a shadowed spotlight that bypasses overhead_visibility
+    spot_visibility: f32 = 1,
+    -> V3) #pure {
+    *light := slab.emissive * Math.clamp(slab.coverage, 0, 1)
+    header := headers[cluster]
+    for k: u32'0 < header.count {
+        which := indices[Scene_GPU.light_grid_place(header, k)]
+        if only_light >= 0 and which != u32'only_light
+            continue
+
+        if lights[which].kind == .DIRECTIONAL {
+            light += light_slab(slab, lights[which], position, view) * sun_visibility
+        }
+        else if local_lights {
+            if spot_light >= 0 and which == u32'spot_light {
+                if spot_visibility > 0 then light += light_slab(slab, lights[which], position, view) * spot_visibility
+            }
+            else {
+                above := Math.smoothstep(OVERHEAD_FROM, OVERHEAD_WHOLLY, lights[which].position_radius.y - position.y)
+                light += light_slab(slab, lights[which], position, view) * Math.mix(1, overhead_visibility, above)
+            }
+        }
+    }
+
+    return light
+}
+
+////////////////////////////////
+// Energy-conserving horizontal & vertical slab operators
+
+substrate_from_slab :: (slab: Slab -> Substrate_Material) #pure {
+    return ⟨slabs: ⟦slab, ⟨⟩, ⟨⟩, ⟨⟩⟧, slab_count: 1, topology: .SINGLE, weight: 1⟩
+}
+
+slab_is_simple :: (slab: Slab -> bool) #pure {
+    if Math.abs(slab.anisotropy) > 0.001
+        return false
+
+    if slab.second_roughness_weight > 0.001 then return false
+    if slab.fuzz_amount > 0.001 then return false
+
+    if Math.any(Math.greater_than(slab.mfp, V3⟨0.001, 0.001, 0.001⟩))
+        return false
+
+    return !Math.any(Math.greater_than(Math.abs(slab.f90 - 1), V3⟨0.01, 0.01, 0.01⟩))
+}
+
+// `slab` covering `share` of its own coverage.
+covering :: (slab: Slab, share: f32 -> Slab) #pure {
+    *covered := slab
+    covered.coverage = Math.clamp(slab.coverage, 0, 1) * share
+
+    return covered
+}
+
+mix_horizontal :: (a: Slab, b: Slab, mix_weight: f32 -> Substrate_Material) #pure {
+    w := Math.clamp(mix_weight, 0, 1)
+    return ⟨slabs: ⟦covering(a, 1 - w), covering(b, w), ⟨⟩, ⟨⟩⟧, slab_count: 2, topology: .HORIZONTAL_MIX, weight: w⟩
+}
+
+layer_vertical :: (top: Slab, bottom: Slab, top_coverage: f32 = 1.0 -> Substrate_Material) #pure {
+    covered := covering(top, Math.clamp(top_coverage, 0, 1))
+    return ⟨slabs: ⟦covered, bottom, ⟨⟩, ⟨⟩⟧, slab_count: 2, topology: .VERTICAL_LAYER, weight: covered.coverage⟩
+}
+
+substrate_brdf :: (mat: Substrate_Material, view: V3, light: V3 -> V3) #pure {
+    if mat.slab_count == 0 then return ⟨0, 0, 0⟩
+
+    if mat.topology == .SINGLE or mat.slab_count == 1
+        return slab_brdf(mat.slabs[0], view, light)
+
+    if mat.topology == .HORIZONTAL_MIX {
+        *sum := V3⟨0, 0, 0⟩
+        for i: u32'0 < mat.slab_count {
+            sum += slab_brdf(mat.slabs[i], view, light)
+        }
+
+        return sum
+    }
+
+    // Vertical layering: top slab reflects directly; light reaching the bottom
+    // slab crosses the top interface + slab medium twice (incident & exitant),
+    // blended with (1 - top_coverage) exposed bottom area.
+    top := mat.slabs[0]
+    bottom := mat.slabs[1]
+    cov := Math.clamp(mat.weight, 0, 1)
+
+    nt := Math.normalize(top.normal)
+    nv := Math.max(Math.dot(nt, view), 0.001)
+    nl := Math.max(Math.dot(nt, light), 0.001)
+    through_view := Math.max(1 - fresnel(top.f0, nv, f90: top.f90), 0) * slab_transmittance(top, nv)
+    through_light := Math.max(1 - fresnel(top.f0, nl, f90: top.f90), 0) * slab_transmittance(top, nl)
+    attenuation := (1 - cov) + through_view * through_light * cov
+
+    return slab_brdf(top, view, light) + slab_brdf(bottom, view, light) * attenuation
+}
+
+////////////////////////////////
+// 12-byte Fast G-Buffer & Variable-Length Complex Tile Bit-Packing
+
+pack_unorm8 :: (v: f32 -> u32) #pure {
+    return u32'(Math.clamp(v, 0, 1) * 255.0 + 0.5)
+}
+
+unpack_unorm8 :: (b: u32 -> f32) #pure {
+    return f32'(b & 0xFF) * (1.0 / 255.0)
+}
+
+pack_unorm12 :: (v: f32 -> u32) #pure {
+    return u32'(Math.clamp(v, 0, 1) * 4095.0 + 0.5)
+}
+
+unpack_unorm12 :: (b: u32 -> f32) #pure {
+    return f32'(b & 0xFFF) * (1.0 / 4095.0)
+}
+
+// Three unit values, 8 bits each, from the lowest byte up.
+pack_rgb8 :: (v: V3 -> u32) #pure {
+    return pack_unorm8(v.x) | (pack_unorm8(v.y) << 8) | (pack_unorm8(v.z) << 16)
+}
+
+unpack_rgb8 :: (word: u32 -> V3) #pure {
+    return ⟨unpack_unorm8(word), unpack_unorm8(word >> 8), unpack_unorm8(word >> 16)⟩
+}
+
+pack_octahedral_12 :: (normal: V3 -> u32) #pure {
+    e := Math.octahedral(Math.normalize(normal))
+    return pack_unorm12(e.x * 0.5 + 0.5) | (pack_unorm12(e.y * 0.5 + 0.5) << 12)
+}
+
+unpack_octahedral_12 :: (bits: u32 -> V3) #pure {
+    return Math.from_octahedral(V2⟨unpack_unorm12(bits), unpack_unorm12(bits >> 12)⟩ * 2 - 1)
+}
+
+// RGB9E5's largest value, 511/512 × 2^16.
+RGB9E5_MOST : f32 : 65408.0
+
+pack_rgb9e5 :: (value: V3 -> u32) #pure {
+    c := Math.clamp(value, 0, RGB9E5_MOST)
+    most := Math.max(c.x, Math.max(c.y, c.z))
+    if !(most > 0)
+        return 0
+
+    // The least power of two above the largest (no less than 2^-15), its
+    // mantissa's 9 bits below it, rounded: up a power where that rounds to
+    // 512.
+    *exponent := Math.max(Math.floor(Math.log2(most)), -16) + 1
+    *step := Math.pow(f32'2, exponent - 9)
+    if Math.floor(most / step + 0.5) >= 512 {
+        exponent += 1
+        step *= 2
+    }
+
+    m := Math.floor(c / step + 0.5)
+
+    return u32'm.x | (u32'm.y << 9) | (u32'm.z << 18) | (u32'(exponent + 15) << 27)
+}
+
+unpack_rgb9e5 :: (bits: u32 -> V3) #pure {
+    step := Math.pow(f32'2, f32'(i32'(bits >> 27) - 24))
+    return V3⟨f32'(bits & 511), f32'((bits >> 9) & 511), f32'((bits >> 18) & 511)⟩ * step
+}
+
+pack_fast_slab :: (slab: Slab -> Fast_Gbuffer) #pure {
+    w0 := pack_octahedral_12(slab.normal) | (pack_unorm8(slab.roughness) << 24)
+    w1 := pack_rgb8(slab.diffuse_albedo)
+    w2 := pack_rgb8(slab.f0) | (pack_unorm8(slab.coverage) << 24)
+
+    return ⟨words: ⟦w0, w1, w2⟧⟩
+}
+
+unpack_fast_slab :: (gb: Fast_Gbuffer -> Slab) #pure {
+    w0 := gb.words[0]
+    w2 := gb.words[2]
+
+    return ⟨
+        diffuse_albedo: unpack_rgb8(gb.words[1]),
+        f0: unpack_rgb8(w2),
+        f90: ⟨1, 1, 1⟩,
+        roughness: unpack_unorm8(w0 >> 24),
+        normal: unpack_octahedral_12(w0),
+        tangent: ⟨1, 0, 0⟩,
+        coverage: unpack_unorm8(w2 >> 24),
+    ⟩
+}
+
+pack_fast_pixel :: (slab: Slab -> Substrate_Pixel_Gbuffer) #pure {
+    gb := pack_fast_slab(slab)
+    w2 := #if BEADS { (gb.words[2] & 0xFFFFFF) | (pack_unorm8(slab.beads) << 24) } #else { gb.words[2] }
+
+    return ⟨w0: gb.words[0], w1: gb.words[1] | (pack_unorm8(slab.mirrored_emission) << 24), w2: w2, emissive: pack_rgb9e5(slab.emissive)⟩
+}
+
+unpack_fast_pixel :: (pixel: Substrate_Pixel_Gbuffer -> Slab) #pure {
+    *slab := unpack_fast_slab(⟨words: ⟦pixel.w0, pixel.w1, pixel.w2⟧⟩)
+    slab.emissive = unpack_rgb9e5(pixel.emissive)
+    slab.mirrored_emission = unpack_unorm8(pixel.w1 >> 24)
+    #if BEADS {
+        slab.beads = slab.coverage
+        slab.coverage = 1
+    }
+
+    return slab
+}
+
+// Variable-length multi-slab tile stream encoding:
+// Header word: bits [0..2]=slab_count, [3..4]=topology, [8..15]=weight8
+// Each slab occupies SUBSTRATE_SLAB_WORDS u32 words (28 bytes):
+//   +0: oct24(normal) | rough8
+//   +1: diffuse_rgb8 | aniso8 (encoded as aniso*0.5+0.5)
+//   +2: f0_rgb8 | second_rough8
+//   +3: f90_rgb8 | second_weight8
+//   +4: fuzz_rgb8 | fuzz_amount8
+//   +5: fuzz_rough8 | coverage8 | mfp8 (log-encoded, below) | thickness8 (0..2)
+//   +6: emissive (pack_rgb9e5)
+
+// A mean free path in 8 bits: 0 for none (at most MFP_LEAST / 100), and 1 to
+// 255 spaced evenly in its logarithm from MFP_LEAST to MFP_MOST.
+MFP_LEAST : f32 : 0.001
+MFP_MOST : f32 : 10.0
+
+pack_mfp8 :: (mfp: f32 -> u32) #pure {
+    if mfp <= MFP_LEAST * 0.01
+        return 0
+
+    place := Math.log(mfp / MFP_LEAST) / Math.log(MFP_MOST / MFP_LEAST)
+
+    return 1 + u32'(Math.clamp(place, 0, 1) * 254.0 + 0.5)
+}
+
+unpack_mfp8 :: (code: u32 -> f32) #pure {
+    bits := code & 0xFF
+    if bits == 0 then return 0
+
+    return MFP_LEAST * Math.exp(f32'(bits - 1) / 254.0 * Math.log(MFP_MOST / MFP_LEAST))
+}
+
+pack_slab_record :: (s: Slab, out_words: [] *u32, base: i64) #pure {
+    mfp_average := (s.mfp.x + s.mfp.y + s.mfp.z) / 3.0
+    out_words[base + 0] = pack_octahedral_12(s.normal) | (pack_unorm8(s.roughness) << 24)
+    out_words[base + 1] = pack_rgb8(s.diffuse_albedo) | (pack_unorm8(s.anisotropy * 0.5 + 0.5) << 24)
+    out_words[base + 2] = pack_rgb8(s.f0) | (pack_unorm8(s.second_roughness) << 24)
+    out_words[base + 3] = pack_rgb8(s.f90) | (pack_unorm8(s.second_roughness_weight) << 24)
+    out_words[base + 4] = pack_rgb8(s.fuzz_color) | (pack_unorm8(s.fuzz_amount) << 24)
+    out_words[base + 5] = pack_unorm8(s.fuzz_roughness) | (pack_unorm8(s.coverage) << 8) | (pack_mfp8(mfp_average) << 16) | (pack_unorm8(s.thickness * 0.5) << 24)
+    out_words[base + 6] = pack_rgb9e5(s.emissive)
+}
+
+unpack_slab_record :: (words: [] u32, base: i64 -> Slab) #pure {
+    w0 := words[base + 0]
+    w1 := words[base + 1]
+    w2 := words[base + 2]
+    w3 := words[base + 3]
+    w4 := words[base + 4]
+    w5 := words[base + 5]
+    mfp := unpack_mfp8(w5 >> 16)
+
+    return ⟨
+        diffuse_albedo: unpack_rgb8(w1),
+        f0: unpack_rgb8(w2),
+        f90: unpack_rgb8(w3),
+        roughness: unpack_unorm8(w0 >> 24),
+        anisotropy: unpack_unorm8(w1 >> 24) * 2.0 - 1.0,
+        second_roughness: unpack_unorm8(w2 >> 24),
+        second_roughness_weight: unpack_unorm8(w3 >> 24),
+        fuzz_amount: unpack_unorm8(w4 >> 24),
+        fuzz_roughness: unpack_unorm8(w5),
+        fuzz_color: unpack_rgb8(w4),
+        mfp: ⟨mfp, mfp, mfp⟩,
+        thickness: unpack_unorm8(w5 >> 24) * 2.0,
+        emissive: unpack_rgb9e5(words[base + 6]),
+        normal: unpack_octahedral_12(w0),
+        tangent: ⟨1, 0, 0⟩,
+        coverage: unpack_unorm8(w5 >> 8),
+    ⟩
+}
+
+pack_substrate_stream :: (mat: Substrate_Material, out_words: [] *u32, offset: u32 -> words_written: u32) [full] #pure {
+    count := Math.min(mat.slab_count, u32'SUBSTRATE_MAX_SLABS)
+    words_written = 1 + count * SUBSTRATE_SLAB_WORDS
+    if i64'offset + i64'words_written > out_words.count
+        fail: full
+
+    out_words[offset] = count | (u32'mat.topology << 3) | (pack_unorm8(mat.weight) << 8)
+    for i: u32'0 < count {
+        pack_slab_record(mat.slabs[i], out_words, i64'(offset + 1 + i * SUBSTRATE_SLAB_WORDS))
+    }
+}
+
+unpack_substrate_stream :: (words: [] u32, offset: u32 -> Substrate_Material) [invalid] #pure {
+    if i64'offset >= words.count
+        fail: invalid
+
+    header := words[offset]
+    count := header & 7
+    topology := (header >> 3) & 3
+    if count > SUBSTRATE_MAX_SLABS or topology > u32'Substrate_Topology.VERTICAL_LAYER
+        fail: invalid
+
+    if i64'offset + 1 + i64'(count * SUBSTRATE_SLAB_WORDS) > words.count
+        fail: invalid
+
+    *m := Substrate_Material⟨slab_count: count, topology: Substrate_Topology'topology, weight: unpack_unorm8(header >> 8)⟩
+    for i: u32'0 < count {
+        m.slabs[i] = unpack_slab_record(words, i64'(offset + 1 + i * SUBSTRATE_SLAB_WORDS))
+    }
+
+    return m
+}
+
+////////////////////////////////
+// Deferred Substrate GPU shading pass
+
+// The shading pass's push constants: the light grid's shape and the
+// G-buffer's size.
+Substrate_Shade_Params :: struct {
+    grid: Scene_GPU.Light_Grid_Params
+    width: u32
+    height: u32
+    _: [2] u32
+}
+
+substrate_shade_kernel :: (
+    pc: Shader.Push_Constants(Substrate_Shade_Params),
+    view: Shader.Uniforms(Scene_GPU.View_Uniforms),
+    gbuffer: Shader.Storage(Substrate_Pixel_Gbuffer),
+    positions: Shader.Texture_2D(f32),
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+    indices: Shader.Storage(u32),
+    out_radiance: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= pc.width or gid.y >= pc.height
+        return
+
+    coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    at := Shader.load(positions, coord, 0)
+    if at.w <= 0 {
+        Shader.store(out_radiance, coord, ⟨0, 0, 0, 0⟩)
+        return
+    }
+
+    slab := unpack_fast_pixel(gbuffer[gid.y * pc.width + gid.x])
+    eye := Math.normalize(view.camera_pos_near.xyz - at.xyz)
+    cluster := Scene_GPU.light_grid_cluster_index(gid.x, gid.y, at.w, pc.grid)
+    Shader.store(out_radiance, coord, ⟨shade_slab(slab, at.xyz, eye, lights, headers, indices, cluster), 1.0⟩)
+}
+
+
+Substrate_Shade_Shader :: shader {
+    compute: substrate_shade_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+SUBSTRATE_SHADE_CODE :: Substrate_Shade_Shader(Render_Graph.TARGET)
+
+create_substrate_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := Render_Graph.create_compute_pipeline(device, SUBSTRATE_SHADE_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    pipeline = made
+}
+
+create_substrate_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_substrate_pipeline(device) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    pipeline = made
+    defer Render_Graph.destroy_pipeline(device, pipeline)
+}
+
+add_substrate_shade_pass :: (
+    g: *Render_Graph.Graph,
+    pipeline: Render_Graph.Pipeline,
+    gbuffer: Render_Graph.Buffer_Handle,
+    positions: Render_Graph.Texture_Handle,
+    lights: Render_Graph.Buffer_Handle,
+    grid: Scene_GPU.Light_Grid,
+    view: Scene_GPU.View_Uniforms,
+    width: i32,
+    height: i32,
+    -> Render_Graph.Texture_Handle) {
+    out_tex := g.create_texture(⟨name: "substrate_lit", format: .RGBA32F, width: width, height: height⟩)
+    pass := g.add_pass("substrate_shade", .COMPUTE)
+    g.set_push_constants(pass, SUBSTRATE_SHADE_CODE.bindings.pc, ⟨grid: grid.config, width: u32'width, height: u32'height⟩)
+    g.set_uniforms(pass, SUBSTRATE_SHADE_CODE.bindings.view, view)
+    g.read_buffer(pass, gbuffer, SUBSTRATE_SHADE_CODE.bindings.gbuffer)
+
+    // The positions are loaded, never sampled: bound by the slot's numbers,
+    // with no sampler.
+    g.read_texture(pass, positions, SUBSTRATE_SHADE_CODE.bindings.positions)
+    g.read_buffer(pass, lights, SUBSTRATE_SHADE_CODE.bindings.lights)
+    g.read_buffer(pass, grid.headers, SUBSTRATE_SHADE_CODE.bindings.headers)
+    g.read_buffer(pass, grid.indices, SUBSTRATE_SHADE_CODE.bindings.indices)
+    g.write_texture(pass, out_tex, SUBSTRATE_SHADE_CODE.bindings.out_radiance)
+    g.set_compute(pass, pipeline, ⟦Scene_GPU.div_up_i32(width, 8), Scene_GPU.div_up_i32(height, 8), 1⟧)
+
+    return out_tex
+}

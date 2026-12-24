@@ -1,0 +1,800 @@
+// Render_Graph_Software: CPU backend for Render_Graph, executing compiled
+// graphs via Software_Pipeline with real transient buffer heap aliasing,
+// transient texture pool reuse, compute (direct & indirect), graphics and
+// transfer passes.
+//
+// Runs on every system with no GPU, so Layer 1 and Layer 2 rendering modules
+// can run deterministic unit tests against real `'rain` shaders. What a
+// device makes is in the arena current when it's made, kept until that
+// arena's released (destroying it only makes its handles stale), but an
+// acceleration structure's lists, in the global arena, used again as it's
+// updated and by the next made once it's destroyed.
+//
+// The declarations in its module block are the interface.
+
+
+Render_Graph_Software :: module implements Render_Graph_Backend.Backend {
+    #import Bvh
+    #import Render_Graph_Backend
+    #import Shader
+    #import Time
+
+    // The CPU's code of a shader: Name(.CPU).
+    Code :: #alias Shader.Cpu_Code
+
+    // How a device's call fails: given a pipeline, texture, buffer, mesh or
+    // acceleration structure it destroyed (or never made), or one that
+    // places a mesh destroyed or changed since; a pipeline of another kind
+    // than the pass runs; or bytes written or read past a buffer's end (or
+    // its start), or more than a texture's texels.
+    Graph_Error :: enum { DESTROYED; WRONG_PIPELINE; OUT_OF_RANGE }
+
+    // A device: what it made, each in a pool, how many threads its passes
+    // run on, how many runs it's run, and the last two runs' timings (by
+    // their numbers' parity); and the rooms of acceleration structures
+    // destroyed, for those made after to take.
+    Device :: struct {
+        memory: Arena // what's made on it, whatever arena it's called in
+        threads: i64 // 0: one a processor
+        max_buffer_bytes: i64 = 0x7FFF_FFFF // the most of a buffer a pass's shader can read or write
+        pipelines: Pool(Sw_Pipeline)
+        textures: Pool(Sw_Texture)
+        buffers: Pool(Sw_Buffer)
+        meshes: Pool(Sw_Mesh)
+        accels: Pool(Sw_Accel)
+        run_count: i64
+        busy: Time.Duration // how long every run so far took, added up
+        kept: [2] Sw_Run
+        spare_rooms: [..] Accel_Room
+    }
+
+    // A run's timings, and its number.
+    Sw_Run :: struct {
+        number: i64
+        total: Time.Duration
+        passes: [..] Time.Duration
+    }
+
+    // What a pipeline runs: a compute shader, a vertex and fragment shader's
+    // triangles, or a mesh shader's.
+    Pipeline_Kind :: enum { COMPUTE; GRAPHICS; MESH }
+
+    // A pipeline: its kind, its code, and how a draw's colour is blended.
+    Sw_Pipeline :: struct {
+        kind: Pipeline_Kind
+        code: Shader.Cpu_Code
+        blend: Render_Graph_Backend.Blend_Mode
+    }
+
+    // A texture: what it is, and its texels, level after level.
+    Sw_Texture :: struct {
+        desc: Render_Graph_Backend.Texture_Desc
+        bytes: [] *u8
+    }
+
+    // A buffer's bytes.
+    Sw_Buffer :: struct { bytes: [] *u8 }
+
+    // A mesh: its triangles (a copy) and their tree, built as it's made,
+    // and how many times it's been built. Its triangles changed are another
+    // mesh in its place (another handle, built once more), so a structure
+    // that placed it finds its handle stale.
+    Sw_Mesh :: struct {
+        mesh: Shader.Cpu_Ray_Mesh
+        builds: i64
+    }
+
+    // An acceleration structure: its instances and their tree, as the CPU
+    // traces them, each instance's mesh its place in `placed`, the meshes'
+    // handles (their Shader.Cpu_Ray_Mesh found as a run binds it); each a
+    // view of its `room`.
+    Sw_Accel :: struct {
+        instances: [] Shader.Cpu_Ray_Instance
+        tree: Bvh.Tree(f32)
+        placed: [] Handle(Sw_Mesh)
+        room: Accel_Room
+    }
+
+    // The memory a structure's lists are kept in, in the global arena (as a
+    // structure outlasts its caller's): filled again as it's updated while
+    // they fit (more made, twice what they need, where they don't), and
+    // given to the next structure made once it's destroyed.
+    Accel_Room :: struct {
+        instances: [] *Shader.Cpu_Ray_Instance
+        nodes: [] *Bvh.Node(f32)
+        items: [] *i32
+        placed: [] *Handle(Sw_Mesh)
+    }
+
+    // Render_Graph_Backend.Backend's procedures, on the CPU: each is what
+    // Render_Graph's of its name does (its comment says). A device is never
+    // unsupported.
+    create_device :: (-> device: Device) [unsupported, os_error: Graph_Error]
+    destroy :: (device: *Device)
+
+    create_compute_pipeline :: (device: *Device, code: Code -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error]
+    create_graphics_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Render_Graph_Backend.Blend_Mode = .REPLACE, depth_only: bool = false -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error]
+    create_mesh_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Render_Graph_Backend.Blend_Mode = .REPLACE -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error]
+    destroy_pipeline :: (device: *Device, pipeline: *Render_Graph_Backend.Pipeline)
+
+    create_texture :: (device: *Device, desc: Render_Graph_Backend.Texture_Desc -> texture: Render_Graph_Backend.External_Texture) [os_error: Graph_Error]
+    destroy_texture :: (device: *Device, texture: *Render_Graph_Backend.External_Texture)
+    write_texture :: (device: *Device, texture: Render_Graph_Backend.External_Texture, bytes: [] u8) [os_error: Graph_Error]
+    read_texture :: (device: *Device, texture: Render_Graph_Backend.External_Texture, out: [] *u8) [os_error: Graph_Error]
+
+    create_buffer :: (device: *Device, bytes: i64 -> buffer: Render_Graph_Backend.External_Buffer) [os_error: Graph_Error]
+    destroy_buffer :: (device: *Device, buffer: *Render_Graph_Backend.External_Buffer)
+    write_buffer :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, bytes: [] u8) [os_error: Graph_Error]
+    read_buffer :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, out: [] *u8) [os_error: Graph_Error]
+
+    // (a mesh is built as it's made, its tree in the arena current then)
+    create_ray_mesh :: (device: *Device, triangles: [] Shader.Ray_Triangle -> mesh: Render_Graph_Backend.External_Ray_Mesh) [os_error: Graph_Error]
+    update_ray_mesh :: (device: *Device, mesh: *Render_Graph_Backend.External_Ray_Mesh, triangles: [] Shader.Ray_Triangle) [os_error: Graph_Error]
+    destroy_ray_mesh :: (device: *Device, mesh: *Render_Graph_Backend.External_Ray_Mesh)
+    ray_mesh_builds :: (device: *Device, mesh: Render_Graph_Backend.External_Ray_Mesh -> i64)
+    create_acceleration_structure :: (device: *Device, instances: [] Render_Graph_Backend.Ray_Instance -> accel: Render_Graph_Backend.External_Acceleration_Structure) [os_error: Graph_Error]
+    update_acceleration_structure :: (device: *Device, accel: *Render_Graph_Backend.External_Acceleration_Structure, instances: [] Render_Graph_Backend.Ray_Instance) [os_error: Graph_Error]
+    destroy_acceleration_structure :: (device: *Device, accel: *Render_Graph_Backend.External_Acceleration_Structure)
+
+    // (a run is done as submit returns, its timings its own)
+    submit :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, bindings: Render_Graph_Backend.Execution_Bindings = ⟨⟩ -> timings: Render_Graph_Backend.Execution_Timings) [unbound: string, os_error: Graph_Error]
+    finish :: (device: *Device -> timings: Render_Graph_Backend.Execution_Timings) [os_error: Graph_Error]
+    runs_submitted :: (device: *Device -> i64)
+    run_timings :: (device: *Device, run: i64 -> timings: Render_Graph_Backend.Execution_Timings) [pending, gone]
+
+    // A window, as Window's handle is on each system (nothing's presented by
+    // this backend).
+    #if #program.os == .WINDOWS {
+        #import OS_Windows
+
+        Window_Handle :: #alias OS_Windows.Window_Handle
+    }
+    #elseif #program.os == .ANDROID {
+        #import OS_Android
+
+        Window_Handle :: #alias OS_Android.Surface
+    }
+    #elseif #program.os == .MACOS {
+        #import Cocoa
+
+        Window_Handle :: #alias Cocoa.Id
+    }
+    #elseif #program.os == .LINUX {
+        #import X11
+
+        Window_Handle :: #alias X11.Resource
+    }
+    #elseif #program.os == .WEB {
+        Window_Handle :: #alias ^void
+    }
+}
+
+
+#import LWC
+#import Math
+#import Software_Pipeline
+
+Device_Resource :: #alias Render_Graph_Backend.Device_Resource
+
+pipeline_of :: (handle: Handle(Sw_Pipeline), vertex_stride: i64 = 0 -> Render_Graph_Backend.Pipeline) {
+    return ⟨resource: Device_Resource'handle, vertex_stride: vertex_stride⟩
+}
+
+create_device :: (-> device: Device) [unsupported, os_error: Graph_Error] {
+    device = ⟨memory: arena()⟩
+
+    return
+
+    unreachable unsupported, os_error
+}
+
+destroy :: (device: *Device) {
+    *memory := device.memory // (released as this ends)
+    device = ⟨⟩
+    memory.reset()
+}
+
+create_compute_pipeline :: (device: *Device, code: Code -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error] {
+    if code.compute == null then fail: compile_error = "a compute pipeline's code has a compute stage"
+
+    pipeline = pipeline_of(`device.memory device.pipelines.add(⟨kind: .COMPUTE, code: code⟩))
+
+    return
+
+    unreachable os_error
+}
+
+create_graphics_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Render_Graph_Backend.Blend_Mode = .REPLACE, depth_only: bool = false -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error] {
+    if code.vertex == null or code.fragment == null
+        fail: compile_error = "a graphics pipeline's code has vertex and fragment stages"
+
+    pipeline = pipeline_of(`device.memory device.pipelines.add(⟨kind: .GRAPHICS, code: code, blend: blend⟩), vertex_stride: code.stride)
+
+    return
+
+    unreachable os_error
+}
+
+create_mesh_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Render_Graph_Backend.Blend_Mode = .REPLACE -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error] {
+    if code.mesh == null or code.fragment == null
+        fail: compile_error = "a mesh pipeline's code has mesh and fragment stages"
+
+    pipeline = pipeline_of(`device.memory device.pipelines.add(⟨kind: .MESH, code: code, blend: blend⟩))
+
+    return
+
+    unreachable os_error
+}
+
+destroy_pipeline :: (device: *Device, pipeline: *Render_Graph_Backend.Pipeline) {
+    device.pipelines.remove(Handle(Sw_Pipeline)'pipeline.resource)
+    pipeline = ⟨⟩
+}
+
+create_texture :: (device: *Device, desc: Render_Graph_Backend.Texture_Desc -> texture: Render_Graph_Backend.External_Texture) [os_error: Graph_Error] {
+    *bytes: [Render_Graph_Backend.texture_byte_size(desc)] u8 in device.memory
+    made := `device.memory device.textures.add(⟨desc: desc, bytes: bytes⟩)
+    texture = ⟨resource: Device_Resource'made, width: desc.width, height: desc.height, depth: desc.depth, format: desc.format⟩
+
+    return
+
+    unreachable os_error
+}
+
+destroy_texture :: (device: *Device, texture: *Render_Graph_Backend.External_Texture) {
+    device.textures.remove(Handle(Sw_Texture)'texture.resource)
+    texture = ⟨⟩
+}
+
+// The texture's texels (DESTROYED: a stale handle).
+texels_of :: (device: *Device, texture: Render_Graph_Backend.External_Texture -> [] *u8) [os_error: Graph_Error] {
+    if t: in device.textures[Handle(Sw_Texture)'texture.resource] { return t.bytes }
+    else if stale { fail: os_error = .DESTROYED }
+}
+
+write_texture :: (device: *Device, texture: Render_Graph_Backend.External_Texture, bytes: [] u8) [os_error: Graph_Error] {
+    if texels := texels_of(device, texture) is os_error
+        fail: os_error
+
+    if bytes.count > texels.count then fail: os_error = .OUT_OF_RANGE
+
+    _ := texels.overwrite(0, bytes)
+}
+
+read_texture :: (device: *Device, texture: Render_Graph_Backend.External_Texture, out: [] *u8) [os_error: Graph_Error] {
+    if texels := texels_of(device, texture) is os_error
+        fail: os_error
+
+    if out.count > texels.count then fail: os_error = .OUT_OF_RANGE
+
+    _ := out.overwrite(0, texels[:out.count])
+}
+
+create_buffer :: (device: *Device, bytes: i64 -> buffer: Render_Graph_Backend.External_Buffer) [os_error: Graph_Error] {
+    assert(bytes > 0, "a buffer holds a byte at least")
+    *memory: [bytes] u8 in device.memory
+    made := `device.memory device.buffers.add(⟨memory⟩)
+    buffer = ⟨resource: Device_Resource'made, bytes: bytes⟩
+
+    return
+
+    unreachable os_error
+}
+
+destroy_buffer :: (device: *Device, buffer: *Render_Graph_Backend.External_Buffer) {
+    device.buffers.remove(Handle(Sw_Buffer)'buffer.resource)
+    buffer = ⟨⟩
+}
+
+// The buffer's bytes (DESTROYED: a stale handle).
+bytes_of :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer -> [] *u8) [os_error: Graph_Error] {
+    if b: in device.buffers[Handle(Sw_Buffer)'buffer.resource] { return b.bytes }
+    else if stale { fail: os_error = .DESTROYED }
+}
+
+// The buffer's `count` bytes from `offset` (DESTROYED: a stale handle;
+// OUT_OF_RANGE: they aren't all in it).
+bytes_at :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, count: i64 -> [] *u8) [os_error: Graph_Error] {
+    if memory := bytes_of(device, buffer) is os_error
+        fail: os_error
+
+    if offset < 0 or count > memory.count - offset
+        fail: os_error = .OUT_OF_RANGE
+
+    return memory[offset:offset + count]
+}
+
+write_buffer :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, bytes: [] u8) [os_error: Graph_Error] {
+    if memory := bytes_at(device, buffer, offset, bytes.count) is os_error
+        fail: os_error
+
+    _ := memory.overwrite(0, bytes)
+}
+
+read_buffer :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, out: [] *u8) [os_error: Graph_Error] {
+    if memory := bytes_at(device, buffer, offset, out.count) is os_error
+        fail: os_error
+
+    _ := out.overwrite(0, memory)
+}
+
+// The triangles copied, and their tree, in the current arena.
+built_mesh :: (triangles: [] Shader.Ray_Triangle -> Shader.Cpu_Ray_Mesh) {
+    *copied: [triangles.count] Shader.Ray_Triangle in #arena
+    _ := copied.overwrite(0, triangles)
+
+    return Shader.cpu_ray_mesh(copied)
+}
+
+create_ray_mesh :: (device: *Device, triangles: [] Shader.Ray_Triangle -> mesh: Render_Graph_Backend.External_Ray_Mesh) [os_error: Graph_Error] {
+    made := `device.memory device.meshes.add(⟨`device.memory built_mesh(triangles), 1⟩)
+    mesh = ⟨resource: Device_Resource'made, triangle_count: i32'triangles.count⟩
+
+    return
+
+    unreachable os_error
+}
+
+update_ray_mesh :: (device: *Device, mesh: *Render_Graph_Backend.External_Ray_Mesh, triangles: [] Shader.Ray_Triangle) [os_error: Graph_Error] {
+    old := Handle(Sw_Mesh)'mesh.resource
+    *builds: i64 = 0
+    if m: in device.meshes[old] { builds = m.builds }
+    else if stale { fail: os_error = .DESTROYED }
+
+    device.meshes.remove(old)
+    made := `device.memory device.meshes.add(⟨`device.memory built_mesh(triangles), builds + 1⟩)
+    mesh = ⟨resource: Device_Resource'made, triangle_count: i32'triangles.count⟩
+}
+
+destroy_ray_mesh :: (device: *Device, mesh: *Render_Graph_Backend.External_Ray_Mesh) {
+    device.meshes.remove(Handle(Sw_Mesh)'mesh.resource)
+    mesh = ⟨⟩
+}
+
+ray_mesh_builds :: (device: *Device, mesh: Render_Graph_Backend.External_Ray_Mesh -> i64) {
+    if m: in device.meshes[Handle(Sw_Mesh)'mesh.resource] { return m.builds }
+    else if stale { return 0 }
+}
+
+// A mesh's box in its own space (absent: it has no triangles).
+// (Shader's to give, as Cpu_Ray_Mesh's: its cpu_ray_instances takes a box
+// whose min is above its max for none.)
+mesh_box :: (mesh: Shader.Cpu_Ray_Mesh -> LWC.Bounds(f32)) [absent] {
+    if mesh.tree.nodes.count == 0 then fail: absent
+
+    return mesh.tree.nodes[0].box
+}
+
+// The meshes the instances place, each instance's its own (DESTROYED: an
+// instance's mesh was destroyed), in scratch.
+meshes_of :: (meshes: *Pool(Sw_Mesh), placed: [] Handle(Sw_Mesh) -> [] Shader.Cpu_Ray_Mesh) [os_error: Graph_Error] {
+    *found: [placed.count] Shader.Cpu_Ray_Mesh in scratch
+    for handle, k: placed {
+        if m: in meshes[handle] { found[k] = m.mesh }
+        else if stale { fail: os_error = .DESTROYED }
+    }
+
+    return found
+}
+
+// The structure built for the instances, in its room (DESTROYED: an
+// instance's mesh was destroyed, and the structure left as it was).
+// Instances of meshes with no triangles, never hit, are left out.
+build_accel :: (meshes: *Pool(Sw_Mesh), accel: *Sw_Accel, instances: [] Render_Graph_Backend.Ray_Instance) [os_error: Graph_Error] {
+    *placed: [instances.count] Handle(Sw_Mesh) in scratch
+    *cpu: [instances.count] Shader.Cpu_Ray_Instance in scratch
+    *boxes: [instances.count] LWC.Bounds(f32) in scratch
+    *count: i64 = 0
+    for instance: instances {
+        handle := Handle(Sw_Mesh)'instance.mesh.resource
+        if m: in meshes[handle] {
+            if box := mesh_box(m.mesh) is absent
+                continue instance
+
+            boxes[count] = box
+        }
+        else if stale {
+            fail: os_error = .DESTROYED
+        }
+
+        placed[count] = handle
+        cpu[count] = ⟨mesh: i32'count, world_from_mesh: instance.world_from_mesh, id: instance.id, mask: instance.mask & 0xFF, flags: instance.flags⟩
+        count += 1
+    }
+
+    kept, tree := `scratch Shader.cpu_ray_instances(boxes[:count], cpu[:count])
+    accel.instances = kept_in(accel.room.instances, kept)
+    accel.tree = ⟨nodes: kept_in(accel.room.nodes, tree.nodes), items: kept_in(accel.room.items, tree.items), depth: tree.depth⟩
+    accel.placed = kept_in(accel.room.placed, placed[:count])
+}
+
+// The items copied into the room, made again (in the global arena, twice
+// what they need) where they don't fit.
+kept_in :: (room: *[] *$T, items: [] T -> [] T) {
+    if room.count < items.count {
+        *made: [items.count * 2] T in global
+        room = made
+    }
+
+    _ := room.overwrite(0, items)
+
+    return room[:items.count]
+}
+
+create_acceleration_structure :: (device: *Device, instances: [] Render_Graph_Backend.Ray_Instance -> accel: Render_Graph_Backend.External_Acceleration_Structure) [os_error: Graph_Error] {
+    *built: Sw_Accel
+    if device.spare_rooms.count > 0 then built.room = device.spare_rooms.pop()
+    if build_accel(device.meshes, built, instances) is os_error {
+        `global device.spare_rooms.add(built.room)
+        fail: os_error
+    }
+
+    made := `device.memory device.accels.add(built)
+    accel = ⟨resource: Device_Resource'made, instance_count: i32'instances.count⟩
+}
+
+// (built again in the old one's room, another handle in its place)
+update_acceleration_structure :: (device: *Device, accel: *Render_Graph_Backend.External_Acceleration_Structure, instances: [] Render_Graph_Backend.Ray_Instance) [os_error: Graph_Error] {
+    old := Handle(Sw_Accel)'accel.resource
+    *built: Sw_Accel
+    if a: in device.accels[old] { built.room = a.room }
+    else if stale { fail: os_error = .DESTROYED }
+
+    if build_accel(device.meshes, built, instances) is os_error
+        fail: os_error
+
+    device.accels.remove(old)
+    made := `device.memory device.accels.add(built)
+    accel = ⟨resource: Device_Resource'made, instance_count: i32'instances.count⟩
+}
+
+destroy_acceleration_structure :: (device: *Device, accel: *Render_Graph_Backend.External_Acceleration_Structure) {
+    handle := Handle(Sw_Accel)'accel.resource
+    if a: in device.accels[handle] is not stale then `global device.spare_rooms.add(a.room)
+    device.accels.remove(handle)
+    accel = ⟨⟩
+}
+
+////////////////////////////////
+// Running a graph
+
+// Where a run's passes find their resources: the compiled graph, its
+// bindings, the transient buffer heap and the transient texture pool's
+// textures.
+Run :: struct {
+    compiled: Render_Graph_Backend.Compiled_Graph
+    bindings: Render_Graph_Backend.Execution_Bindings
+    heap: [] *u8
+    pool: [] [] *u8
+}
+
+submit :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, bindings: Render_Graph_Backend.Execution_Bindings = ⟨⟩ -> timings: Render_Graph_Backend.Execution_Timings) [unbound: string, os_error: Graph_Error] {
+    if name := Render_Graph_Backend.first_unbound(compiled, bindings) is not absent
+        fail: unbound = name
+
+    start := Time.instant()
+    *passes: [compiled.execution_order.count] Time.Duration in #arena
+    *frame := arena()
+    *heap: [compiled.transient_buffer_heap_bytes] u8 in frame
+    *pool: [compiled.texture_pool.count] [] *u8 in frame
+    for *slot, i: pool {
+        *texels: [Render_Graph_Backend.texture_byte_size(compiled.texture_pool[i])] u8 in frame
+        slot = texels
+    }
+
+    run := Run⟨compiled, bindings, heap, pool⟩
+    for p, step: compiled.execution_order {
+        pass_start := Time.instant()
+        if run_pass(device, run, compiled.passes[p]) is os_error
+            fail: os_error
+
+        passes[step] = Time.since(pass_start)
+    }
+
+    timings = ⟨total: Time.since(start), passes: passes⟩
+    device.run_count += 1
+    device.busy += timings.total
+    k := device.run_count % 2
+    device.kept[k].number = device.run_count
+    device.kept[k].total = timings.total
+    `global device.kept[k].passes.clear()
+    `global device.kept[k].passes.append(passes)
+}
+
+finish :: (device: *Device -> timings: Render_Graph_Backend.Execution_Timings) [os_error: Graph_Error] {
+    timings = ⟨⟩
+    if device.run_count > 0 then timings = kept_timings(device.kept[device.run_count % 2])
+
+    return
+
+    unreachable os_error
+}
+
+runs_submitted :: (device: *Device -> i64) {
+    return device.run_count
+}
+
+// (each run's done as it's submitted)
+run_timings :: (device: *Device, run: i64 -> timings: Render_Graph_Backend.Execution_Timings) [pending, gone] {
+    timings = ⟨⟩
+    if run <= 0 or device.kept[run % 2].number != run
+        fail: gone
+
+    timings = kept_timings(device.kept[run % 2])
+
+    return
+
+    unreachable pending
+}
+
+// A run's timings, in the current arena.
+kept_timings :: (run: Sw_Run -> Render_Graph_Backend.Execution_Timings) {
+    *passes: [run.passes.count] Time.Duration in #arena
+    for p, i: run.passes { passes[i] = p }
+
+    return ⟨total: run.total, passes: passes⟩
+}
+
+// The pass run: its targets cleared, its resources bound, its work done.
+run_pass :: (device: *Device, run: Run, pass: Render_Graph_Backend.Compiled_Pass) [os_error: Graph_Error] {
+    with scratch.rewind()
+
+    *target: Software_Pipeline.Target
+    if pass.setup.kind == .GRAPHICS {
+        if made := targets_of(device, run, pass.setup) is os_error
+            fail: os_error
+
+        target = made
+    }
+
+    // (a pass that runs a pipeline: its resources bound, its code found)
+    *resources: Software_Pipeline.Resources
+    *code: Shader.Cpu_Code
+    if pipeline, kind := runs(pass.setup.work) is not absent {
+        if bind(device, run, pass, resources) is os_error
+            fail: os_error
+
+        if found := code_of(device, pipeline, kind) is os_error
+            fail: os_error
+
+        code = found
+    }
+
+    if pass.setup.work is {
+        case nothing: _
+        case buffer_copy:
+            if from := buffer_bytes(device, run, buffer_copy.from) is os_error
+                fail: os_error
+
+            if to := buffer_bytes(device, run, buffer_copy.to) is os_error
+                fail: os_error
+
+            count := if buffer_copy.bytes > 0 then buffer_copy.bytes else from.count
+            _ := to.overwrite(0, from[:count])
+        case texture_copy:
+            if from := texture_bytes(device, run, texture_copy.from) is os_error
+                fail: os_error
+
+            if to := texture_bytes(device, run, texture_copy.to) is os_error
+                fail: os_error
+
+            _ := to.overwrite(0, from[:Math.min(from.count, to.count)])
+        case dispatch:
+            if dispatch.groups[0] > 0 and dispatch.groups[1] > 0 and dispatch.groups[2] > 0 {
+                Software_Pipeline.dispatch(code, ^resources, dispatch.groups, device.threads)
+            }
+        case indirect_dispatch:
+            if arguments := buffer_bytes(device, run, indirect_dispatch.arguments) is os_error
+                fail: os_error
+
+            at := indirect_dispatch.offset
+            counts := [] u32''arguments[at:at + 12]
+            groups := [3] i32⟦i32'counts[0], i32'counts[1], i32'counts[2]⟧
+            if groups[0] > 0 and groups[1] > 0 and groups[2] > 0 {
+                Software_Pipeline.dispatch(code, ^resources, groups, device.threads)
+            }
+        case draw:
+            if vertices := buffer_bytes(device, run, draw.vertices) is os_error
+                fail: os_error
+
+            // (the builder checked they're in the buffer)
+            for r: draw.ranges {
+                from := i64'r.first * code.stride
+                drawn := vertices[from:from + i64'r.count * code.stride]
+                Software_Pipeline.draw_bytes(target, code, ^resources, drawn, code.stride, blend: blend_of(draw.blend), threads: device.threads, instances: i64'r.instances, first_vertex: i64'r.first, first_instance: i64'r.first_instance)
+            }
+        case mesh_draw:
+            Software_Pipeline.draw_mesh_tasks(target, code, ^resources, mesh_draw.groups, blend: blend_of(mesh_draw.blend), threads: device.threads)
+    }
+}
+
+// The pipeline a pass's work runs, and its kind (absent: it runs none).
+runs :: (work: Render_Graph_Backend.Pass_Work -> pipeline: Render_Graph_Backend.Pipeline, kind: Pipeline_Kind) [absent] {
+    pipeline = ⟨⟩
+    kind = .COMPUTE
+    if work is {
+        case dispatch: pipeline = dispatch.pipeline
+        case indirect_dispatch: pipeline = indirect_dispatch.pipeline
+        case draw: pipeline, kind = draw.pipeline, .GRAPHICS
+        case mesh_draw: pipeline, kind = mesh_draw.pipeline, .MESH
+        case nothing, buffer_copy, texture_copy: fail: absent
+    }
+}
+
+// A pipeline's code, of the kind the pass runs.
+code_of :: (device: *Device, pipeline: Render_Graph_Backend.Pipeline, kind: Pipeline_Kind -> Shader.Cpu_Code) [os_error: Graph_Error] {
+    if p: in device.pipelines[Handle(Sw_Pipeline)'pipeline.resource] {
+        if p.kind != kind then fail: os_error = .WRONG_PIPELINE
+
+        return p.code
+    }
+    else if stale {
+        fail: os_error = .DESTROYED
+    }
+}
+
+blend_of :: (mode: Render_Graph_Backend.Blend_Mode -> Software_Pipeline.Blend) {
+    return if mode is {
+        case .REPLACE: .REPLACE
+        case .OVER: .OVER
+    }
+}
+
+// A graph's buffer's bytes: its place in the heap, or its binding's.
+buffer_bytes :: (device: *Device, run: Run, handle: Render_Graph_Backend.Buffer_Handle -> [] *u8) [os_error: Graph_Error] {
+    desc := run.compiled.buffers[handle.id - 1]
+    if !desc.external {
+        at := run.compiled.buffer_lifetimes[handle.id - 1].alias_offset
+
+        return run.heap[at:at + desc.bytes]
+    }
+
+    if bound := Render_Graph_Backend.bound_buffer(run.bindings, handle) is absent then unreachable "submit checked every external buffer a kept pass uses is bound"
+
+    if memory := bytes_of(device, bound) is os_error
+        fail: os_error
+
+    return memory[:desc.bytes]
+}
+
+// A graph's texture's texels: its pool slot's, or its binding's.
+texture_bytes :: (device: *Device, run: Run, handle: Render_Graph_Backend.Texture_Handle -> [] *u8) [os_error: Graph_Error] {
+    desc := run.compiled.textures[handle.id - 1]
+    if !desc.external
+        return run.pool[run.compiled.texture_lifetimes[handle.id - 1].alias_slot]
+
+    if bound := Render_Graph_Backend.bound_texture(run.bindings, handle) is absent then unreachable "submit checked every external texture a kept pass uses is bound"
+
+    if texels := texels_of(device, bound) is os_error
+        fail: os_error
+
+    return texels
+}
+
+// A graphics pass's colour target (RGBA8, or RGBA8_SRGB, its colours
+// encoded as they're written and decoded as they're blended over, as a GPU's
+// sRGB target's are) and depth target (D32F, its size), cleared where the
+// pass clears them. A pass with no colour target draws depth alone (its
+// colour into scratch, thrown away). Its rows are from the top, as a GPU
+// draws rain's shaders into a texture, so a pass that reads it by its texels
+// reads the same of either.
+targets_of :: (device: *Device, run: Run, setup: Render_Graph_Backend.Pass_Setup -> target: Software_Pipeline.Target) [os_error: Graph_Error] {
+    target = ⟨⟩
+    has_colour := setup.color_target.id != 0
+    has_depth := setup.depth_target.id != 0
+    if !has_colour and !has_depth
+        return
+
+    sized := run.compiled.textures[i64'(if has_colour then setup.color_target.id else setup.depth_target.id) - 1]
+    pixels := i64'sized.width * i64'sized.height
+    target.width = sized.width
+    target.height = sized.height
+    target.upright = true
+    if has_colour {
+        assert(sized.format == .RGBA8 or sized.format == .RGBA8_SRGB, "Render_Graph_Software draws into RGBA8 colour targets, not «sized.format»")
+        if colour := texture_bytes(device, run, setup.color_target) is os_error
+            fail: os_error
+
+        target.colour = ([] *u32''colour) [: pixels]
+        target.srgb = sized.format == .RGBA8_SRGB
+        if setup.clear_color.enabled {
+            c := setup.clear_color.value
+            packed := Software_Pipeline.pack(⟨c.r, c.g, c.b, c.a⟩, srgb: target.srgb)
+            for *px: target.colour { px = packed }
+        }
+    }
+    else {
+        *thrown: [pixels] u32 in scratch
+        target.colour = thrown
+    }
+
+    if !has_depth then return
+
+    depth_desc := run.compiled.textures[setup.depth_target.id - 1]
+    assert(depth_desc.format == .D32F and depth_desc.width == sized.width and depth_desc.height == sized.height, "a depth target is a D32F texture of its pass's size, not «depth_desc.format» «depth_desc.width» x «depth_desc.height»")
+    if depth := texture_bytes(device, run, setup.depth_target) is os_error
+        fail: os_error
+
+    target.depth = ([] *f32''depth) [: pixels]
+    if setup.clear_depth.enabled {
+        for *z: target.depth { z = setup.clear_depth.value }
+    }
+}
+
+// A texture as a stage samples it, and as it reads and writes it as an
+// image.
+sampled :: (desc: Render_Graph_Backend.Texture_Desc, bytes: [] *u8 -> Shader.Cpu_Texture) {
+    return ⟨format: desc.format, width: desc.width, height: desc.height, depth: desc.depth, layers: desc.layers, levels: desc.levels, bytes: bytes⟩
+}
+
+image :: (desc: Render_Graph_Backend.Texture_Desc, bytes: [] *u8 -> Shader.Cpu_Image) {
+    return ⟨width: desc.width, height: desc.height, depth: desc.depth, layers: desc.layers, bytes: bytes⟩
+}
+
+// The pass's uniforms, push constants, buffers, textures, tables and
+// acceleration structures bound at their slots (its sets are the CPU's
+// one).
+bind :: (device: *Device, run: Run, pass: Render_Graph_Backend.Compiled_Pass, resources: *Software_Pipeline.Resources) [os_error: Graph_Error] {
+    for block: pass.uniforms {
+        if block.slot >= 0 and block.bytes.count > 0 then Software_Pipeline.set_uniforms(resources, block.slot, ^block.bytes[0])
+    }
+
+    if pass.setup.push_constants.count > 0 then Software_Pipeline.set_push_constants(resources, ^pass.setup.push_constants[0])
+
+    for u: pass.usages {
+        if u.slot < 0 then continue u
+
+        if u.resource is {
+            case buffer:
+                if memory := buffer_bytes(device, run, buffer) is os_error
+                    fail: os_error
+
+                Software_Pipeline.set_storage(resources, u.slot, memory)
+            case texture:
+                desc := run.compiled.textures[texture.id - 1]
+                if texels := texture_bytes(device, run, texture) is os_error
+                    fail: os_error
+
+                if u.access is {
+                    case .SHADER_READ:
+                        Software_Pipeline.set_texture(resources, u.slot, sampled(desc, texels))
+                        Software_Pipeline.set_sampler(resources, if u.sampler_slot >= 0 then u.sampler_slot else u.slot, u.sampler)
+                    case .SHADER_WRITE, .SHADER_READ_WRITE:
+                        Software_Pipeline.set_image(resources, u.slot, image(desc, texels))
+                    case .NONE, .TRANSFER_READ, .TRANSFER_WRITE, .COLOR_WRITE, .DEPTH_WRITE, .INDIRECT_READ: _
+                }
+        }
+    }
+
+    for table: pass.table_bindings {
+        if table.slot < 0 then continue table
+
+        *textures: [table.textures.count] Shader.Cpu_Texture in scratch
+        for handle, i: table.textures {
+            if texels := texture_bytes(device, run, handle) is os_error
+                fail: os_error
+
+            textures[i] = sampled(run.compiled.textures[handle.id - 1], texels)
+        }
+
+        Software_Pipeline.set_texture_table(resources, table.slot, textures)
+        Software_Pipeline.set_sampler(resources, if table.sampler_slot >= 0 then table.sampler_slot else table.slot, table.sampler)
+    }
+
+    for binding: pass.accel_bindings {
+        if binding.slot < 0 then continue binding
+
+        if bound := Render_Graph_Backend.bound_acceleration_structure(run.bindings, binding.handle) is absent then unreachable "submit checked every acceleration structure a kept pass uses is bound"
+
+        *accel: Sw_Accel
+        if a: in device.accels[Handle(Sw_Accel)'bound.resource] { accel = a }
+        else if stale { fail: os_error = .DESTROYED }
+
+        // (its meshes as they are: a mesh changed or destroyed since is
+        // another's handle, or none)
+        if meshes := `scratch meshes_of(device.meshes, accel.placed) is os_error
+            fail: os_error
+
+        Software_Pipeline.set_acceleration_structure(resources, binding.slot, ⟨meshes, accel.instances, accel.tree⟩)
+    }
+}

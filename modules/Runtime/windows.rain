@@ -1,0 +1,1399 @@
+// The Runtime on Windows: the Windows calls it's written with, and the
+// command line, which Windows gives as one string. Runtime.rain loads it
+// with #if #program.os == .WINDOWS (linux.rain is Linux's).
+//
+// Its Win32 declarations are checked against Microsoft's Win32 metadata by
+// windows.tests.rain beside it, which rain -run tools/win32/win32.rain
+// check writes: run it after changing one, then rain -test:Runtime. A
+// struct of a name of its own says which Win32 struct it is in a comment
+// ending its line (// MEMORY_BASIC_INFORMATION).
+
+kernel32 :: #system_library "kernel32"
+CreateThread :: (lpThreadAttributes: ^void, dwStackSize: u64, lpStartAddress: Thread_Entry, lpParameter: ^void, dwCreationFlags: u32, lpThreadId: ^u32 -> ^void) #foreign kernel32
+WaitForSingleObject :: (hHandle: ^void, dwMilliseconds: u32 -> u32) #foreign kernel32
+CloseHandle :: (hObject: ^void -> i32) #foreign kernel32
+SwitchToThread :: (-> i32) #foreign kernel32
+
+ExitProcess_system :: (uExitCode: u32) #foreign kernel32 "ExitProcess" #exits
+GetCommandLineW :: (-> ^u16) #foreign kernel32
+WideCharToMultiByte :: (CodePage: u32, dwFlags: u32, lpWideCharStr: ^u16, cchWideChar: i32, lpMultiByteStr: ^u8, cbMultiByte: i32, lpDefaultChar: ^u8, lpUsedDefaultChar: ^i32 -> i32) #foreign kernel32
+VirtualAlloc :: (lpAddress: ^void, dwSize: u64, flAllocationType: u32, flProtect: u32 -> ^void) #foreign kernel32
+VirtualFree :: (lpAddress: ^void, dwSize: u64, dwFreeType: u32 -> i32) #foreign kernel32
+VirtualQuery :: (lpAddress: ^void, lpBuffer: ^Memory_Basic_Information, dwLength: u64 -> u64) #foreign kernel32
+MultiByteToWideChar :: (CodePage: u32, dwFlags: u32, lpMultiByteStr: ^u8, cbMultiByte: i32, lpWideCharStr: ^u16, cchWideChar: i32 -> i32) #foreign kernel32
+CreateFileW :: (lpFileName: ^u16, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: ^void, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: ^void -> ^void) #foreign kernel32
+CreateFileMappingA :: (hFile: ^void, lpAttributes: ^void, flProtect: u32, dwMaximumSizeHigh: u32, dwMaximumSizeLow: u32, lpName: ^u8 -> ^void) #foreign kernel32
+MapViewOfFile :: (hFileMappingObject: ^void, dwDesiredAccess: u32, dwFileOffsetHigh: u32, dwFileOffsetLow: u32, dwNumberOfBytesToMap: u64 -> ^void) #foreign kernel32
+GetStdHandle :: (nStdHandle: u32 -> ^void) #foreign kernel32
+QueryPerformanceCounter :: (lpPerformanceCount: ^i64 -> i32) #foreign kernel32 #changes_nothing
+SetThreadStackGuarantee :: (StackSizeInBytes: ^u32 -> i32) #foreign kernel32
+AddVectoredExceptionHandler :: (First: u32, Handler: Exception_Handler -> ^void) #foreign kernel32
+WriteFile :: (hFile: ^void, lpBuffer: ^void, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: ^u32, lpOverlapped: ^void -> i32) #foreign kernel32
+
+// A channel's waiting: WaitOnAddress, in api-ms-win-core-synch-l1-2-0.dll,
+// whose import library is the SDK's Synchronization.lib.
+synchronization :: #system_library "synchronization"
+WaitOnAddress :: (Address: ^void, CompareAddress: ^void, AddressSize: u64, dwMilliseconds: u32 -> i32) #foreign synchronization
+WakeByAddressSingle :: (Address: ^void) #foreign synchronization
+WakeByAddressAll :: (Address: ^void) #foreign synchronization
+
+// Sleeps while `value`^ is `expected`, until it's woken or `milliseconds` pass
+// (-1: until it's woken). It may wake for no reason: the caller looks again.
+wait_on_address :: (value: ^i64, expected: i64, milliseconds: i64) {
+    *compare := expected
+    span: u32 = if milliseconds < 0 then WAIT_FOREVER else if milliseconds >= 0xFFFF_FFFE then 0xFFFF_FFFE else u32'milliseconds
+    _ := WaitOnAddress(^void'value, ^void'^compare, 8, span)
+}
+
+// Wakes one sleeping on `value` (or each, `all`).
+wake_address :: (value: ^i64, all: bool) {
+    if all { WakeByAddressAll(^void'value) } else { WakeByAddressSingle(^void'value) }
+}
+
+// The program's end, every way it ends (main's return, a fault's, an
+// assert's): a profile's recording is written first.
+ExitProcess :: (uExitCode: u32) {
+    if PROFILE then finish_profile()
+    if USAGE then finish_usage()
+    ExitProcess_system(uExitCode)
+}
+
+// A debug run's usage record (usage.rain's), made: its path as UTF-16.
+usage_open :: (path: string -> file: Recording_File, opened: bool) {
+    count := MultiByteToWideChar(CP_UTF8, 0, path.data, i32'path.count, null, 0)
+    *name: [i64'count + 1] u16 in scratch
+    MultiByteToWideChar(CP_UTF8, 0, path.data, i32'path.count, ^name[0], count)
+    handle := CreateFileW(^name[0], GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null)
+    file = Recording_File'handle
+    opened = handle != INVALID_HANDLE_VALUE
+}
+
+usage_close :: (file: Recording_File) {
+    CloseHandle(^void'file)
+}
+
+////////////////////////////////
+// Profiling (rain -profile, TODO 23)
+//
+// A thread of the Runtime's own that each millisecond suspends each of the
+// program's threads in turn, reads its registers and walks its stack, as
+// Windows' own unwinding does (by each procedure's unwind data: rain's
+// procedures have theirs, the system's DLLs theirs), noting whether it ran
+// since the tick before. The threads are found by listing the process's
+// every 100 ms, and sooner when thread() starts one, so a system thread's
+// are sampled too. The program's exit stops it and writes the recording
+// where RAIN_PROFILE says: a header, the modules loaded, then each sample
+// (its thread, whether it ran, and its stack, the innermost first).
+
+GetEnvironmentVariableW :: (lpName: ^u16, lpBuffer: ^u16, nSize: u32 -> u32) #foreign kernel32
+GetModuleHandleW :: (lpModuleName: ^u16 -> ^void) #foreign kernel32
+QueryPerformanceFrequency :: (lpFrequency: ^i64 -> i32) #foreign kernel32
+CreateEventW :: (lpEventAttributes: ^void, bManualReset: i32, bInitialState: i32, lpName: ^u16 -> ^void) #foreign kernel32
+SetEvent :: (hEvent: ^void -> i32) #foreign kernel32
+CreateWaitableTimerExW :: (lpTimerAttributes: ^void, lpTimerName: ^u16, dwFlags: u32, dwDesiredAccess: u32 -> ^void) #foreign kernel32
+SetWaitableTimer :: (hTimer: ^void, lpDueTime: ^i64, lPeriod: i32, pfnCompletionRoutine: ^void, lpArgToCompletionRoutine: ^void, fResume: i32 -> i32) #foreign kernel32
+WaitForMultipleObjects :: (nCount: u32, lpHandles: ^^void, bWaitAll: i32, dwMilliseconds: u32 -> u32) #foreign kernel32
+OpenThread :: (dwDesiredAccess: u32, bInheritHandle: i32, dwThreadId: u32 -> ^void) #foreign kernel32
+SuspendThread :: (hThread: ^void -> u32) #foreign kernel32
+ResumeThread :: (hThread: ^void -> u32) #foreign kernel32
+GetThreadContext :: (hThread: ^void, lpContext: ^void -> i32) #foreign kernel32
+QueryThreadCycleTime :: (hThread: ^void, CycleTime: ^u64 -> i32) #foreign kernel32
+GetCurrentProcessId :: (-> u32) #foreign kernel32
+GetCurrentThreadId :: (-> u32) #foreign kernel32
+CreateToolhelp32Snapshot :: (dwFlags: u32, th32ProcessID: u32 -> ^void) #foreign kernel32
+GetCurrentProcess :: (-> ^void) #foreign kernel32
+GetThreadId :: (Thread: ^void -> u32) #foreign kernel32
+ntdll :: #system_library "ntdll"
+// (Undocumented, but stable since Windows Vista and widely used: the
+// process's threads, each handle given for the next.)
+NtGetNextThread :: (ProcessHandle: ^void, ThreadHandle: ^void, DesiredAccess: u32, HandleAttributes: u32, Flags: u32, NewThreadHandle: ^^void -> i32) #foreign ntdll
+Module32FirstW :: (hSnapshot: ^void, lpme: ^void -> i32) #foreign kernel32
+Module32NextW :: (hSnapshot: ^void, lpme: ^void -> i32) #foreign kernel32
+ReadProcessMemory :: (hProcess: ^void, lpBaseAddress: ^void, lpBuffer: ^void, nSize: u64, lpNumberOfBytesRead: ^u64 -> i32) #foreign kernel32
+RtlVirtualUnwind :: (HandlerType: u32, ImageBase: u64, ControlPc: u64, FunctionEntry: ^void, ContextRecord: ^void, HandlerData: ^^void, EstablisherFrame: ^u64, ContextPointers: ^void -> ^void) #foreign kernel32
+
+THREAD_QUERY_LIMITED_INFORMATION : u32 : 0x0800
+TH32CS_SNAPMODULE : u32 : 0x8
+THREAD_SAMPLE_ACCESS : u32 : 0x0010_004A // SYNCHRONIZE | THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME
+CONTEXT_FULL : u32 : 0x0010_000B
+CREATE_WAITABLE_TIMER_HIGH_RESOLUTION : u32 : 0x2
+TIMER_ALL_ACCESS : u32 : 0x001F_0003
+WAIT_FOREVER : u32 : 0xFFFF_FFFF
+SUSPEND_FAILED : u32 : 0xFFFF_FFFF
+MEM_IMAGE : u32 : 0x0100_0000
+
+PROFILE_MAX_FRAMES : u64 : 64
+PROFILE_MAX_THREADS : u32 : 256
+PROFILE_RESERVE : u64 : 1024 * 1024 * 1024 // the samples' address space: about 8 minutes of 4 threads
+PROFILE_COMMIT : u64 : 1024 * 1024
+PROFILE_MODULES : u64 : 256 * 1024 // the module table's room
+PROFILE_IDLE_CYCLES : u64 : 200_000 // fewer between ticks is only the sampling's own cost: it waited
+PROFILE_UNWIND_MODULES : u32 : 256 // the modules whose unwind data is kept between listings
+
+Profile_State :: struct #c {
+    stop: ^void // an event, set as the program ends
+    sampler: ^void // the sampling thread
+    timer: ^void // its tick
+    rescan: u32 // thread() started one: list the threads again
+    thread_count: u32
+    wall: u32 // RAIN_PROFILE_WALL: a thread that waited is sampled too
+    ticks: u32
+    frequency: i64
+    start: i64
+    end: i64
+    image_base: u64
+    data: ^u8 // the samples: reserved, committed as they grow
+    size: u64
+    committed: u64
+    samples: u64
+    dropped: u64 // samples there was no room for
+    thread_ids: [256] u32
+    thread_handles: [256] ^void
+    thread_cycles: [256] u64 // each one's cycle count at the tick before
+    path: [520] u16 // RAIN_PROFILE's value: where the recording goes
+    context: [1248] u8 // a thread's CONTEXT, from its first 16-aligned byte
+    entry: [1080] u8 // a MODULEENTRY32W
+    // The modules the walk has found code in since the threads were last
+    // listed: each one's base, its end, its unwind data (its exception
+    // directory's RUNTIME_FUNCTIONs, by address), and how many it has.
+    unwind_count: u32
+    unwind_bases: [256] u64
+    unwind_ends: [256] u64
+    unwind_tables: [256] u64
+    unwind_entries: [256] u32
+    timing: Profile_Timing // the frames and timed procedures' events (timing.rain)
+}
+
+#include "recording.rain"
+
+Recording_File :: ^void // a handle
+
+recording_write :: (file: Recording_File, data: ^u8, size: u64) {
+    *written: u32 = 0
+    WriteFile(^void'file, ^void'data, u32'size, ^written, null)
+}
+
+// PROCESS_MEMORY_COUNTERS, the part of it read.
+Process_Memory_Counters :: struct #c {
+    cb: u32
+    page_fault_count: u32
+    peak_working_set_size: u64
+    working_set_size: u64
+    quota_peak_paged_pool: u64
+    quota_paged_pool: u64
+    quota_peak_non_paged_pool: u64
+    quota_non_paged_pool: u64
+    pagefile_usage: u64
+    peak_pagefile_usage: u64
+}
+
+K32GetProcessMemoryInfo :: (Process: ^void, ppsmemCounters: ^Process_Memory_Counters, cb: u32 -> i32) #foreign kernel32
+
+// The profiler's state, or null. A thread thread() starts has its creator's.
+profile_state: ^Profile_State #thread_local
+
+start_profile :: () {
+    s := ^Profile_State'VirtualAlloc(null, #size_of(Profile_State), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if s == null then return
+
+    variable := "RAIN_PROFILE"
+    *name: [16] u16
+    MultiByteToWideChar(CP_UTF8, 0, variable.data, i32'variable.count, ^name[0], 15)
+    n := GetEnvironmentVariableW(^name[0], ^s.path[0], 520)
+    if n == 0 or n >= 520 {
+        VirtualFree(^void's, 0, MEM_RELEASE)
+        return
+    }
+
+    // -profile:wall: a thread's stack while it waits too (sampling a thread
+    // that's waiting is slower: it's suspended only once it's scheduled).
+    wall := "RAIN_PROFILE_WALL"
+    *wall_name: [24] u16
+    *wall_value: [8] u16
+    MultiByteToWideChar(CP_UTF8, 0, wall.data, i32'wall.count, ^wall_name[0], 23)
+    if GetEnvironmentVariableW(^wall_name[0], ^wall_value[0], 8) > 0 then s.wall = 1
+    s.image_base = u64'GetModuleHandleW(null)
+    QueryPerformanceFrequency(^s.frequency)
+    QueryPerformanceCounter(^s.start)
+    s.data = ^u8'VirtualAlloc(null, PROFILE_RESERVE, MEM_RESERVE, PAGE_READWRITE)
+    s.stop = CreateEventW(null, 1, 0, null)
+    s.timer = CreateWaitableTimerExW(null, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
+    if s.timer == null then s.timer = CreateWaitableTimerExW(null, null, 0, TIMER_ALL_ACCESS) // (before Windows 10's 1803)
+    if s.data == null or s.stop == null or s.timer == null or !start_timing(^s.timing)
+        return
+
+    s.sampler = CreateThread(null, 0, profile_sampler, ^void's, 0, null)
+    if s.sampler != null then profile_state = s
+}
+
+profile_thread_started :: () {
+    s := profile_state
+    if s != null then s.rescan = 1
+}
+
+// The frames and timed procedures' state, or null (timing.rain's).
+profile_timing :: (-> ^Profile_Timing) {
+    s := profile_state
+    if s == null then return null
+
+    return ^s.timing
+}
+
+profile_thread_id :: (-> u32) {
+    return GetCurrentThreadId()
+}
+
+profile_sampler :: (block: ^void -> u32) #c {
+    s := ^Profile_State'block
+    *handles: [2] ^void = ⟦s.stop, s.timer⟧
+
+    // A tick each millisecond, by the performance counter: Windows' timers
+    // are late (a 1 ms wait takes about 1.5), so it waits in half
+    // milliseconds until one has passed.
+    *due: i64 = -5000 // 0.5 ms from now, in 100 ns units
+    *tick: u32 = 0
+    period := s.frequency / 1000
+    *next: i64 = 0
+    QueryPerformanceCounter(^next)
+    profile_find_threads(s)
+    loop ticking: {
+        next += period
+        *now: i64 = 0
+        loop waiting: {
+            SetWaitableTimer(s.timer, ^due, 0, null, null, 0)
+            if WaitForMultipleObjects(2, ^handles[0], 0, WAIT_FOREVER) == 0
+                break ticking // the program's ending
+
+            QueryPerformanceCounter(^now)
+            if now >= next then break waiting
+        }
+
+        if now > next + period then next = now // (fallen behind: don't hurry to catch up)
+        tick += 1
+        s.ticks = tick
+        if tick % 10 == 0 or s.rescan != 0 {
+            s.rescan = 0
+            s.unwind_count = 0 // (a module unloaded since isn't kept)
+            profile_find_threads(s)
+        }
+
+        profile_sample_threads(s)
+    }
+
+    return 0
+}
+
+// The process's threads, but this one: each new one opened, to be sampled.
+// NtGetNextThread goes through this process's alone (a Toolhelp snapshot
+// lists the whole system's, and takes far longer than a tick).
+profile_find_threads :: (s: ^Profile_State) {
+    process := GetCurrentProcess()
+    me := GetCurrentThreadId()
+    *current: ^void = null
+    loop {
+        *next: ^void = null
+        if NtGetNextThread(process, current, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, ^next) != 0
+            break
+
+        if current != null then CloseHandle(current)
+        current = next
+        id := GetThreadId(next)
+        if id != 0 and id != me then profile_add_thread(s, id)
+    }
+
+    if current != null then CloseHandle(current)
+}
+
+profile_add_thread :: (s: ^Profile_State, id: u32) {
+    for k: 0 < i64's.thread_count {
+        if s.thread_ids[k] == id then return
+    }
+
+    if s.thread_count >= PROFILE_MAX_THREADS then return
+
+    handle := OpenThread(THREAD_SAMPLE_ACCESS, 0, id)
+    if handle == null then return
+
+    k := i64's.thread_count
+    *cycles: u64 = 0
+    QueryThreadCycleTime(handle, ^cycles) // (from here: its first sample isn't all its life's)
+    s.thread_ids[k] = id
+    s.thread_handles[k] = handle
+    s.thread_cycles[k] = cycles
+    s.thread_count += 1
+}
+
+// Each thread, sampled: one that's ended is let go.
+profile_sample_threads :: (s: ^Profile_State) {
+    *k: i64 = 0
+    while k < i64's.thread_count {
+        handle := s.thread_handles[k]
+        if WaitForSingleObject(handle, 0) == 0 {
+            CloseHandle(handle)
+            last := i64's.thread_count - 1
+            s.thread_ids[k] = s.thread_ids[last]
+            s.thread_handles[k] = s.thread_handles[last]
+            s.thread_cycles[k] = s.thread_cycles[last]
+            s.thread_count -= 1
+            continue
+        }
+
+        // It ran if its cycle count grew by more than being sampled costs it
+        // (suspending a thread runs a little of the kernel's code on it).
+        *cycles: u64 = 0
+        QueryThreadCycleTime(handle, ^cycles)
+        used := cycles - s.thread_cycles[k]
+        ran := used > PROFILE_IDLE_CYCLES
+        s.thread_cycles[k] = cycles
+        if !ran and s.wall == 0 {
+            k += 1 // (CPU time: a thread that waited isn't counted, so it isn't suspended)
+            continue
+        }
+
+        if SuspendThread(handle) != SUSPEND_FAILED {
+            context := ^u8'((u64'^s.context[0] + 15) & ~u64'15)
+            (^u32'(context + 0x30))^ = CONTEXT_FULL // CONTEXT's ContextFlags
+            if GetThreadContext(handle, ^void'context) != 0 then profile_walk(s, s.thread_ids[k], ran, used, context)
+            ResumeThread(handle)
+        }
+
+        k += 1
+    }
+}
+
+// A sample: its thread, its depth, whether it ran, the cycles it ran since
+// the tick before, its time, then its stack, its innermost frame first, by each
+// procedure's unwind data (one with none is a leaf, its return address at
+// rsp). It ends at code in no module (made as the program ran, a driver's
+// shaders, say), whose unwind data, if any, only Windows' own lookup knows.
+//
+// It reads the stack only from where the thread's rsp is up to the stack's
+// end, whatever a frame says: one that would read past it ends the sample
+// there, as the sampler's reading it would crash the program. The thread may
+// have been stopped anywhere, so its first frame may be one its procedure is
+// leaving (`profile_leave`). CONTEXT's registers are from 0x78, as unwind
+// codes number them (rsp, the fifth, at 0x98), and its rip at 0xF8.
+profile_walk :: (s: ^Profile_State, id: u32, ran: bool, cycles: u64, context: ^u8) {
+    room := 24 + 8 * PROFILE_MAX_FRAMES
+    if s.size + room > s.committed {
+        if s.committed + PROFILE_COMMIT > PROFILE_RESERVE {
+            s.dropped += 1
+            return
+        }
+
+        if VirtualAlloc(^void'(s.data + s.committed), PROFILE_COMMIT, MEM_COMMIT, PAGE_READWRITE) == null {
+            s.dropped += 1
+            return
+        }
+
+        s.committed += PROFILE_COMMIT
+    }
+
+    record := s.data + s.size
+    frames := ^u64'(record + 24)
+    rip := ^u64'(context + 0xF8)
+    rsp := ^u64'(context + 0x98)
+    stack_end := profile_stack_end(rsp^)
+    *depth: u64 = 0
+    while depth < PROFILE_MAX_FRAMES and rip^ >= 0x10000 {
+        (frames ++ i64'depth)^ = rip^
+        depth += 1
+        entry, base, known := profile_function_entry(s, rip^)
+        if !known or stack_end - rsp^ < 8
+            break
+
+        if entry == null {
+            stack := ^u64'rsp^
+            rip^ = stack^
+            rsp^ += 8
+            continue
+        }
+
+        if depth == 1 {
+            leaving, there := profile_leave(context, entry, base, stack_end)
+            if leaving {
+                if !there then break
+
+                continue
+            }
+        }
+
+        if !profile_frame_is_there(context, entry, base, stack_end) then break
+
+        before := rsp^
+        *handler: ^void = null
+        *frame: u64 = 0
+        RtlVirtualUnwind(0, base, rip^, ^void'entry, ^void'context, ^handler, ^frame, null)
+        if rsp^ <= before or rsp^ > stack_end
+            break
+    }
+
+    (^u32'record)^ = id
+    (^u16'(record + 4))^ = u16'depth
+    (^u8'(record + 6))^ = if ran then 1 else 0
+    (^u8'(record + 7))^ = 0
+    (^u64'(record + 8))^ = cycles
+    *now: i64 = 0
+    QueryPerformanceCounter(^now)
+    (^i64'(record + 16))^ = now
+    s.size += 24 + 8 * depth
+    s.samples += 1
+}
+
+// Where the stack `rsp` is in ends: that of the pages it can be read to,
+// which is the stack's own end (a thread's or a fiber's), or `rsp` itself
+// if it isn't in memory that a stack could be.
+profile_stack_end :: (rsp: u64 -> u64) {
+    *info: Memory_Basic_Information
+    if VirtualQuery(^void'rsp, ^info, #size_of(Memory_Basic_Information)) == 0
+        return rsp
+
+    if info.state != MEM_COMMIT or info.protect != PAGE_READWRITE
+        return rsp
+
+    return u64'info.base_address + info.region_size
+}
+
+// A byte of code, or 0 past the function's end.
+profile_code_at :: (at: u64, end: u64 -> u8) {
+    return if at < end then (^u8'at)^ else 0
+}
+
+// Leaves a function whose thread was stopped as it was leaving it: its frame
+// given back, with registers left to pop, or none, and then its ret (or its
+// jmp to the function it ends by calling). Windows' unwinding knows that by the
+// instructions there, but not with a vzeroupper before the ret, which LLVM
+// writes in a function that uses ymm registers: it takes the frame for one
+// that's still there, and goes past it a second time. Gives whether it was
+// leaving (nothing's changed if not: no registers popped yet is the
+// function's body, to Windows too), and whether what it pops is there.
+profile_leave :: (context: ^u8, entry: ^u8, base: u64, stack_end: u64 -> leaving: bool, there: bool) {
+    leaving = false
+    there = false
+    function := ^u32'entry
+    begin := base + u64'function^
+    end := base + u64'(function ++ 1)^
+    registers := ^u64'(context + 0x78)
+    rsp := registers ++ 4
+    rip := ^u64'(context + 0xF8)
+    *at := rip^
+    *pops: u64 = 0
+    loop {
+        first := profile_code_at(at, end)
+        if first & 0xF8 == 0x58 {
+            at += 1 // pop rax to pop rdi
+        }
+        else if first == 0x41 and profile_code_at(at + 1, end) & 0xF8 == 0x58 {
+            at += 2 // pop r8 to pop r15
+        }
+        else {
+            break
+        }
+
+        pops += 1
+    }
+
+    vzeroupper := profile_code_at(at, end) == 0xC5 and profile_code_at(at + 1, end) == 0xF8 and profile_code_at(at + 2, end) == 0x77
+    if vzeroupper then at += 3
+    first := profile_code_at(at, end)
+    second := profile_code_at(at + 1, end)
+    if first == 0xC3 or first == 0xC2 or (first == 0xF3 and second == 0xC3) {
+        leaving = true
+    }
+    else if vzeroupper {
+        // (a jmp out of the function; without a vzeroupper, Windows knows it)
+        if first == 0xE9 and at + 5 <= end {
+            target := at + 5 + u64''i64'(^i32'(at + 1))^
+            leaving = target < begin or target >= end
+        }
+        else if first == 0xFF or (first == 0x48 and second == 0xFF) {
+            leaving = profile_code_at(if first == 0xFF then at + 1 else at + 2, end) & 0x38 == 0x20
+        }
+    }
+
+    if !leaving then return
+
+    if (stack_end - rsp^) / 8 < pops + 1
+        return
+
+    there = true
+    at = rip^
+    for 1 <= pops {
+        high := profile_code_at(at, end) == 0x41 // r8 to r15, by their prefix
+        if high then at += 1
+        register := i64'(profile_code_at(at, end) & 7) + (if high then 8 else 0)
+        at += 1
+        (registers ++ register)^ = (^u64'rsp^)^
+        rsp^ += 8
+    }
+
+    rip^ = (^u64'rsp^)^
+    rsp^ += 8
+}
+
+// Whether all of the stack that unwinding out of a function reads is there,
+// between its rsp and the stack's end: what its unwind codes say its
+// prologue had pushed, saved and taken, and its return address after.
+profile_frame_is_there :: (context: ^u8, entry: ^u8, base: u64, stack_end: u64 -> bool) {
+    registers := ^u64'(context + 0x78)
+    rsp := (registers ++ 4)^
+    function := ^u32'entry
+    offset := (^u64'(context + 0xF8))^ - base - u64'function^
+    *unwind := (function ++ 2)^
+    *at := rsp // where the next pop would be
+    for chain: 0 < 32 {
+        // UNWIND_INFO: its version (3 bits) and flags, its prologue's size,
+        // its count of codes, its frame register (4 bits) and that's offset.
+        info := ^u8'(base + u64'unwind)
+        if info^ & 7 > 2
+            return false // (a form not known here, so what it reads isn't)
+
+        prologue := u64'(info + 1)^
+        count := i64'(info + 2)^
+        frame_register := (registers ++ i64'((info + 3)^ & 15))^
+        frame_offset := u64'((info + 3)^ >> 4) * 16
+        has_frame_register := (info + 3)^ & 15 != 0
+        codes := info + 4
+        if has_frame_register and (chain > 0 or offset >= prologue) and (frame_register < rsp + frame_offset or frame_register > stack_end)
+            return false
+
+        // (what its saved registers' places are from: as its prologue runs,
+        // the frame register is where rsp was)
+        frame := if has_frame_register and (chain > 0 or offset >= prologue) then frame_register - frame_offset else at
+        *k: i64 = 0
+        while codes_left: k < count {
+            code := codes + 2 * k
+            op := (code + 1)^ & 15
+            operand := u64'((code + 1)^ >> 4)
+            near := u64'(^u16'(code + 2))^
+            far := u64'(^u32'(code + 2))^
+            slots: i64 = if op is {
+                case 1: if operand == 0 then 2 else 3
+                case 4, 6, 8: 2
+                case 5, 7, 9: 3
+                case: 1
+            }
+
+            k += slots
+
+            // (in the frame's own function, only what had been done of it)
+            if chain == 0 and offset < prologue and u64'code^ > offset
+                continue codes_left
+
+            *reach := at // the end of what this reads
+            if op is {
+                case 0: // PUSH_NONVOL
+                    at += 8
+                    reach = at
+                case 1: // ALLOC_LARGE
+                    taken := if operand == 0 then near * 8 else far
+                    at += taken
+                    reach = at
+                case 2: // ALLOC_SMALL
+                    at += operand * 8 + 8
+                    reach = at
+                case 3: // SET_FPREG
+                    if !has_frame_register or frame_register < rsp + frame_offset or frame_register > stack_end
+                        return false
+
+                    at = frame_register - frame_offset
+                    reach = at
+                case 4, 5: // SAVE_NONVOL, SAVE_NONVOL_FAR
+                    reach = frame + (if op == 4 then near * 8 else far) + 8
+                case 8, 9: // SAVE_XMM128, SAVE_XMM128_FAR
+                    reach = frame + (if op == 8 then near * 16 else far) + 16
+                case 10: // PUSH_MACHFRAME, whose rsp and rip are the frame it goes on from
+                    return stack_end - at >= 40 + operand * 8
+                case: _
+            }
+
+            if at > stack_end or reach > stack_end
+                return false
+        }
+
+        if info^ >> 3 & 4 == 0
+            return stack_end - at >= 8
+
+        // (its flags say it's a part of a function whose unwind data is
+        // another's: a RUNTIME_FUNCTION after its codes, an even number of
+        // them)
+        unwind = (^u32'(codes + 2 * ((count + 1) & ~1) + 8))^
+    }
+
+    return false
+}
+
+// A code address's unwind data (its RUNTIME_FUNCTION), found without a
+// lock. Windows' own lookup, RtlLookupFunctionEntry, takes ntdll's inverted
+// function table lock, which the loader holds while it loads or unloads a
+// DLL: a thread suspended then held it, so the sampler waited on it forever,
+// and the thread was never resumed. So the walk reads each module's
+// exception directory itself, finding the module by VirtualQuery and its
+// headers by ReadProcessMemory (system calls, which take no lock of the
+// process's), and keeps where it is until the threads are next listed. Gives
+// the entry, or null for a leaf (code in a module with none), and the
+// module's base; known is whether the address is in a module at all.
+profile_function_entry :: (s: ^Profile_State, address: u64 -> entry: ^u8, base: u64, known: bool) {
+    entry = null
+    base = 0
+    known = false
+    found := {
+        for k: 0 < i64's.unwind_count {
+            if address >= s.unwind_bases[k] and address < s.unwind_ends[k] then k
+        }
+
+        profile_add_module(s, address)
+    }
+
+    if found < 0 then return
+
+    known = true
+    base = s.unwind_bases[found]
+    table := s.unwind_tables[found]
+    rva := u32'(address - base)
+    *low: u64 = 0
+    *high := u64's.unwind_entries[found]
+    while low < high {
+        middle := (low + high) / 2
+        function := ^u32'(table + 12 * middle) // its BeginAddress, EndAddress and UnwindData
+        if rva < function^ {
+            high = middle
+        }
+        else if rva >= (function ++ 1)^ {
+            low = middle + 1
+        }
+        else {
+            entry = ^u8'function
+
+            // (one whose unwind data is another entry's: that one)
+            unwind := (function ++ 2)^
+            if unwind & 1 != 0 then entry = ^u8'(base + u64'(unwind - 1))
+
+            return
+        }
+    }
+}
+
+// The module an address is in, its unwind data found and kept: its index in
+// the state's, or -1 if it's in none (or there's no room, as there's always
+// room after a listing).
+profile_add_module :: (s: ^Profile_State, address: u64 -> i64) {
+    if s.unwind_count >= PROFILE_UNWIND_MODULES then return -1
+
+    *info: Memory_Basic_Information
+    if VirtualQuery(^void'address, ^info, #size_of(Memory_Basic_Information)) == 0
+        return -1
+
+    if info.type != MEM_IMAGE then return -1
+
+    module := u64'info.allocation_base
+
+    // Its headers: the DOS header's offset of the NT headers, then PE32+'s
+    // optional header, whose image size is at 56 and its directories' count
+    // at 108, the exception directory (the fourth) at 136.
+    *headers: [4096] u8
+    *bytes_read: u64 = 0
+    if ReadProcessMemory(GetCurrentProcess(), ^void'module, ^void'^headers[0], 4096, ^bytes_read) == 0
+        return -1
+
+    at := i64'(^u32'^headers[0x3C])^
+    if at < 0 or at + 24 + 144 > 4096
+        return -1
+
+    if (^u32'^headers[at])^ != 0x4550 or (^u16'^headers[at + 24])^ != 0x20B
+        return -1 // "PE\0\0", PE32+
+
+    optional := at + 24
+    k := i64's.unwind_count
+    s.unwind_bases[k] = module
+    s.unwind_ends[k] = module + u64'(^u32'^headers[optional + 56])^
+    s.unwind_tables[k] = 0
+    s.unwind_entries[k] = 0
+    if (^u32'^headers[optional + 108])^ > 3 and (^u32'^headers[optional + 136])^ != 0 {
+        s.unwind_tables[k] = module + u64'(^u32'^headers[optional + 136])^
+        s.unwind_entries[k] = (^u32'^headers[optional + 140])^ / 12
+    }
+
+    s.unwind_count += 1
+
+    return k
+}
+
+// The sampling stopped, and the recording written: the header, each module
+// loaded (where, its size, and its name), then the samples.
+finish_profile :: () {
+    s := profile_state
+    if s == null then return
+
+    *sites := sites_header_now() // (as the program ends: not the recording's own time)
+    profile_state = null
+    SetEvent(s.stop)
+    WaitForSingleObject(s.sampler, 5000)
+    QueryPerformanceCounter(^s.end)
+    modules := ^u8'VirtualAlloc(null, PROFILE_MODULES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    *modules_size: u64 = 0
+    *module_count: u32 = 0
+    snapshot := CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0)
+    if modules != null and snapshot != INVALID_HANDLE_VALUE {
+        entry := ^u8'^s.entry[0]
+        (^u32'entry)^ = 1080 // MODULEENTRY32W's size: its base at 24, its size at 32, its name at 48
+        *more := Module32FirstW(snapshot, ^void'entry) != 0
+        while more and modules_size + 16 + 520 <= PROFILE_MODULES {
+            at := modules + modules_size
+            (^u64'at)^ = (^u64'(entry + 24))^
+            (^u32'(at + 8))^ = (^u32'(entry + 32))^
+            length := WideCharToMultiByte(CP_UTF8, 0, ^u16'(entry + 48), -1, at + 16, 512, null, null)
+            name_size: u32 = if length > 0 then u32'length - 1 else 0
+            (^u32'(at + 12))^ = name_size
+            modules_size += (16 + u64'name_size + 7) & ~u64'7
+            module_count += 1
+            more = Module32NextW(snapshot, ^void'entry) != 0
+        }
+
+        CloseHandle(snapshot)
+    }
+
+    file := CreateFileW(^s.path[0], GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null)
+    if file == INVALID_HANDLE_VALUE then return
+
+    *process_counters: Process_Memory_Counters = ⟨⟩
+    process_counters.cb = u32'#size_of(Process_Memory_Counters)
+    *most_committed: u64 = 0
+    if K32GetProcessMemoryInfo(GetCurrentProcess(), ^process_counters, process_counters.cb) != 0 then most_committed = process_counters.peak_pagefile_usage
+
+    // (no rate for its samples' cycles: the report measures it)
+    write_recording(Recording_File'file, s, ^sites, s.image_base, s.frequency, most_committed, 0, modules, modules_size, module_count)
+    CloseHandle(file)
+}
+
+// rain -watch's block (watch.rain): a mapping of the paging file's, named
+// Local\rain-memory-<pid>, its handle kept open so it lasts as the process
+// does (and goes with it). Null if it can't be made.
+make_watch_block :: (size: u64 -> ^u8) {
+    *name: [64] u8
+    *digits: [64] u8
+    prefix := "Local\\rain-memory-"
+    pid := digits_of(u64'GetCurrentProcessId(), 10, digits)
+    for c, i: prefix { name[i] = c }
+    for c, i: pid { name[prefix.count + i] = c }
+    name[prefix.count + pid.count] = 0
+    mapping := CreateFileMappingA(INVALID_HANDLE_VALUE, null, PAGE_READWRITE, u32'(size >> 32), u32'(size & 0xFFFF_FFFF), ^name[0])
+    if mapping == null then return null
+
+    return ^u8'MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size)
+}
+
+watch_pid :: (-> u32) { return GetCurrentProcessId() }
+watch_image_base :: (-> u64) { return u64'GetModuleHandleW(null) }
+
+// A test's block keeps no name: nothing to do on Windows, where a mapping's
+// name goes with its process however that ends.
+forget_watch_name :: () { }
+
+// Memory by call site's callers (sites.rain): the return addresses above
+// the Runtime's own two frames (this and its caller), by the unwind data.
+capture_callers :: (callers: *[SITE_CALLERS] u64) {
+    _ := RtlCaptureStackBackTrace(2, u32'SITE_CALLERS, ^^void'(^callers[0]), null)
+}
+
+RtlCaptureStackBackTrace :: (FramesToSkip: u32, FramesToCapture: u32, BackTrace: ^^void, BackTraceHash: ^u32 -> u16) #foreign kernel32
+
+////////////////////////////////
+// Dumps (dumps.rain): dbghelp's MiniDumpWriteDump, loaded only when one's
+// written (so a program doesn't load dbghelp as it starts), on a thread of
+// its own (dbghelp's advice: the faulting thread's stack may be nearly
+// spent, and its own frames would be in the dump), the faulting thread's
+// registers as they were given as the dump's exception.
+
+LoadLibraryA :: (lpLibFileName: ^u8 -> ^void) #foreign kernel32
+GetProcAddress :: (hModule: ^void, lpProcName: ^u8 -> ^void) #foreign kernel32
+GetModuleFileNameW :: (hModule: ^void, lpFilename: ^u16, nSize: u32 -> u32) #foreign kernel32
+RtlCaptureContext :: (ContextRecord: ^void) #foreign kernel32
+RtlLookupFunctionEntry :: (ControlPc: u64, ImageBase: ^u64, HistoryTable: ^void -> ^void) #foreign kernel32
+GetCurrentThread :: (-> ^void) #foreign kernel32
+SetThreadDescription :: (hThread: ^void, lpThreadDescription: ^u16 -> i32) #foreign kernel32
+IsDebuggerPresent :: (-> i32) #foreign kernel32
+SetUnhandledExceptionFilter :: (lpTopLevelExceptionFilter: Exception_Handler -> ^void) #foreign kernel32
+GetLocalTime :: (lpSystemTime: ^System_Time) #foreign kernel32
+FindFirstFileW :: (lpFileName: ^u16, lpFindFileData: ^void -> ^void) #foreign kernel32
+FindNextFileW :: (hFindFile: ^void, lpFindFileData: ^void -> i32) #foreign kernel32
+FindClose :: (hFindFile: ^void -> i32) #foreign kernel32
+DeleteFileW :: (lpFileName: ^u16 -> i32) #foreign kernel32
+Sleep :: (dwMilliseconds: u32) #foreign kernel32
+
+// dbghelp's, through GetProcAddress.
+Mini_Dump_Write_Dump :: #signature (hProcess: ^void, ProcessId: u32, hFile: ^void, DumpType: u32, ExceptionParam: ^void, UserStreamParam: ^void, CallbackParam: ^void -> i32) #c
+
+Mini_Dump_Exception_Information :: struct #c(pack: 4) { // MINIDUMP_EXCEPTION_INFORMATION
+    thread_id: u32
+    exception_pointers: ^Exception_Pointers
+    client_pointers: i32
+}
+
+Mini_Dump_User_Stream :: struct #c(pack: 4) { // MINIDUMP_USER_STREAM
+    type: u32
+    size: u32
+    buffer: ^void
+}
+
+Mini_Dump_User_Stream_Information :: struct #c(pack: 4) { // MINIDUMP_USER_STREAM_INFORMATION
+    count: u32
+    streams: ^Mini_Dump_User_Stream
+}
+
+COMMENT_STREAM_W : u32 : 11 // CommentStreamW: the dump's comment, UTF-16
+DUMP_WRITER :: "rain's dump writer" // its thread's name, which rain -dump knows
+
+Dump_Exception_Record :: struct #c { // EXCEPTION_RECORD
+    code: u32
+    flags: u32
+    record: ^void
+    address: ^void
+    parameter_count: u32
+    parameters: [15] u64
+}
+
+System_Time :: struct #c { // SYSTEMTIME
+    year: u16
+    month: u16
+    day_of_week: u16
+    day: u16
+    hour: u16
+    minute: u16
+    second: u16
+    milliseconds: u16
+}
+
+// MiniDumpWithDataSegs | MiniDumpWithHandleData | MiniDumpWithUnloadedModules |
+// MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithProcessThreadData |
+// MiniDumpWithThreadInfo
+DUMP_SMALL : u32 : 0x1165
+// MiniDumpWithFullMemory | MiniDumpWithHandleData | MiniDumpWithUnloadedModules
+// | MiniDumpWithProcessThreadData | MiniDumpWithFullMemoryInfo |
+// MiniDumpWithThreadInfo
+DUMP_FULL : u32 : 0x1926
+RAIN_FAULT_CODE : u32 : 0xE052_4149 // the dump's exception: a fault rain's checks found (not one Windows raised)
+DUMP_NAME_END :: 20 // -20261127-153012.dmp
+FIND_DATA_NAME :: 44 // WIN32_FIND_DATAW's cFileName
+
+// One dump at a time: what its thread is given.
+Dump_Request :: struct #c {
+    flags: u32
+    thread_id: u32
+    has_exception: u32
+    written: u32
+    pointers: Exception_Pointers
+    stem: u32 // the path's length before its -date-time.dmp
+    folder: u32 // ...and before its file's name
+    path: [520] u16
+}
+
+dump_request: Dump_Request
+dump_record: Dump_Exception_Record
+dump_context: [1248] u8 // a CONTEXT, from its first 16-aligned byte
+dump_find: [592] u8 // a WIN32_FIND_DATAW
+dump_lock: i64
+dump_comment: [DUMP_TEXT_SIZE + 1] u16 // the fault's text (dumps.rain's), for the comment stream
+dump_stream: Mini_Dump_User_Stream
+dump_streams: Mini_Dump_User_Stream_Information
+
+// The fault's place (dumps.rain's fault_entered): its caller's registers, a
+// CONTEXT from its first 16-aligned byte, for the thread `fault_place_thread`
+// (0: none kept). One thread's at a time, the first to fault.
+fault_place: [1248] u8
+fault_place_thread: u32
+fault_place_lock: i64
+
+// The registers where a fault's entry was called: captured here, then
+// unwound out of each frame up to and through the entry's own (`entry`, its
+// unwind data's start: through it whether or not this was inlined into it).
+// Only where a dump could be written.
+keep_fault_place :: (entry: ^void) {
+    if dump_kind() == .NONE
+        return
+
+    if compare_exchange(^fault_place_lock, 0, 1) != 0
+        return
+
+    context := ^u8'((u64'^fault_place[0] + 15) & ~u64'15)
+    RtlCaptureContext(^void'context)
+    rip := ^u64'(context + 0xF8)
+    for 1 <= 4 {
+        *base: u64 = 0
+        function := RtlLookupFunctionEntry(rip^, ^base, null)
+        if function == null then break // (a leaf, where no entry is)
+
+        begin := base + u64'(^u32'function)^
+        *handler: ^void = null
+        *frame: u64 = 0
+        RtlVirtualUnwind(0, base, rip^, function, ^void'context, ^handler, ^frame, null)
+        if begin == u64'entry {
+            fault_place_thread = GetCurrentThreadId()
+            return
+        }
+    }
+
+    _ := exchange(^fault_place_lock, 0)
+}
+
+forget_fault_place :: () {
+    if fault_place_thread != GetCurrentThreadId()
+        return
+
+    fault_place_thread = 0
+    _ := exchange(^fault_place_lock, 0)
+}
+
+// A dump, of the faulting thread's state (`given`, a crash's; or, for a
+// fault, its registers here) or, for a hang, of every thread as it is; then
+// the line saying where it is.
+write_dump :: (kind: Dump_Kind, hang: bool, given: ^Exception_Pointers) {
+    if kind == .NONE or debugger_attached()
+        return
+
+    if compare_exchange(^dump_lock, 0, 1) != 0
+        return // (another thread's is being written)
+
+    defer _ := exchange(^dump_lock, 0)
+    r := ^dump_request
+    if !dump_path(r) then return
+
+    prune_dumps(r)
+    r.flags = if kind == .FULL then DUMP_FULL else DUMP_SMALL
+    r.thread_id = GetCurrentThreadId()
+    r.has_exception = 0
+    r.written = 0
+    if given != null {
+        r.pointers = given^
+        r.has_exception = 1
+    }
+    else if !hang {
+        // (the fault's own place, where its entry kept it; else here)
+        context := if fault_place_thread == r.thread_id {
+            ^u8'((u64'^fault_place[0] + 15) & ~u64'15)
+        }
+        else {
+            here := ^u8'((u64'^dump_context[0] + 15) & ~u64'15)
+            RtlCaptureContext(^void'here)
+            here
+        }
+
+        dump_record = ⟨⟩
+        dump_record.code = RAIN_FAULT_CODE
+        dump_record.flags = 1 // EXCEPTION_NONCONTINUABLE
+        dump_record.address = ^void'(^u64'(context + 0xF8))^ // its Rip
+        r.pointers.record = ^Exception_Record'^dump_record
+        r.pointers.context = ^void'context
+        r.has_exception = 1
+    }
+
+    // The fault's text as the dump's comment (as it was written, UTF-16).
+    collecting_dump_text = false
+    dump_streams = ⟨⟩
+    if dump_text_count > 0 {
+        n := MultiByteToWideChar(CP_UTF8, 0, ^dump_text[0], i32'dump_text_count, ^dump_comment[0], i32'DUMP_TEXT_SIZE)
+        if n > 0 {
+            dump_comment[n] = 0
+            dump_stream = ⟨COMMENT_STREAM_W, u32'((n + 1) * 2), ^void'^dump_comment[0]⟩
+            dump_streams = ⟨1, ^dump_stream⟩
+        }
+    }
+
+    thread := CreateThread(null, 256 * 1024, dump_thread, ^void'r, 0, null)
+    if thread == null then return
+
+    _ := WaitForSingleObject(thread, 120_000)
+    CloseHandle(thread)
+    if r.written == 0 then return
+
+    *text: [1600] u8
+    n := WideCharToMultiByte(CP_UTF8, 0, ^r.path[0], -1, ^text[0], 1599, null, null)
+    if n <= 1 then return
+
+    write_error("dump: ")
+    write_error(string'text[:i64'n - 1])
+    write_error(" (WinDbg, raddbg or Visual Studio opens it, with the program's .pdb beside it)\n")
+
+    // (what a module keeps beside it: Record's last seconds of play)
+    tell_dump_hooks(string'text[:i64'n - 1])
+}
+
+// The Runtime's own thread named, so a dump says which it is (rain -dump
+// leaves the dump writer's stack out: dbghelp can't capture its caller's).
+name_thread :: (name: string) {
+    *wide: [64] u16
+    n := if name.count < 63 then name.count else 63
+    for i: 0 < n { wide[i] = u16'name[i] }
+    wide[n] = 0
+    _ := SetThreadDescription(GetCurrentThread(), ^wide[0])
+}
+
+dump_thread :: (block: ^void -> u32) #c {
+    name_thread(DUMP_WRITER)
+    r := ^Dump_Request'block
+    library := "dbghelp.dll\0"
+    dbghelp := LoadLibraryA(library.data)
+    if dbghelp == null then return 1
+
+    name := "MiniDumpWriteDump\0"
+    *address := GetProcAddress(dbghelp, name.data)
+    if address == null then return 1
+
+    write := (^Mini_Dump_Write_Dump'^address)^ // (the address as a procedure value, read through its place)
+    file := CreateFileW(^r.path[0], GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null)
+    if file == INVALID_HANDLE_VALUE then return 1
+
+    *info: Mini_Dump_Exception_Information = ⟨r.thread_id, ^r.pointers, 0⟩
+    exception: ^void = if r.has_exception != 0 then ^void'^info else null
+    streams: ^void = if dump_streams.count > 0 then ^void'^dump_streams else null
+    ok := write(GetCurrentProcess(), GetCurrentProcessId(), file, r.flags, exception, streams, null)
+    CloseHandle(file)
+    if ok == 0 {
+        _ := DeleteFileW(^r.path[0])
+        return 1
+    }
+
+    r.written = 1
+
+    return 0
+}
+
+// The dump's path: the program's own, its .exe made -YYYYMMDD-HHMMSS.dmp
+// (so it's beside the program and its .pdb). False if it's too long.
+dump_path :: (r: ^Dump_Request -> bool) {
+    n := i64'GetModuleFileNameW(null, ^r.path[0], 520)
+    if n == 0 or n + DUMP_NAME_END + 1 >= 520
+        return false
+
+    *folder: i64 = 0
+    *stem := n
+    for i: 0 < n {
+        if r.path[i] == 0x5C then folder = i + 1 // \
+    }
+
+    for i: folder < n {
+        if r.path[i] == 0x2E then stem = i // the last .
+    }
+
+    r.folder = u32'folder
+    r.stem = u32'stem
+    *time: System_Time
+    GetLocalTime(^time)
+    *at := stem
+    r.path[at] = 0x2D // -
+    at += 1
+    at = put_wide_digits(r, at, u64'time.year, 4)
+    at = put_wide_digits(r, at, u64'time.month, 2)
+    at = put_wide_digits(r, at, u64'time.day, 2)
+    r.path[at] = 0x2D
+    at += 1
+    at = put_wide_digits(r, at, u64'time.hour, 2)
+    at = put_wide_digits(r, at, u64'time.minute, 2)
+    at = put_wide_digits(r, at, u64'time.second, 2)
+    for c: ".dmp" {
+        r.path[at] = u16'c
+        at += 1
+    }
+
+    r.path[at] = 0
+
+    return true
+}
+
+put_wide_digits :: (r: ^Dump_Request, at: i64, value: u64, width: i64 -> i64) {
+    *v := value
+    for k: 0 < width {
+        r.path[at + width - 1 - k] = u16'(0x30 + v % 10)
+        v /= 10
+    }
+
+    return at + width
+}
+
+// The older dumps beside the program deleted, the oldest first, so with
+// the one about to be written there are `DUMPS_KEPT` (its name's date and time
+// sort them).
+prune_dumps :: (r: ^Dump_Request) {
+    *pattern: [530] u16
+    stem := i64'r.stem
+    for i: 0 < stem { pattern[i] = r.path[i] }
+    for c, i: "-*.dmp" { pattern[stem + i] = u16'c }
+    pattern[stem + 6] = 0
+    name_size := stem - i64'r.folder + DUMP_NAME_END
+    for 1 <= 64 {
+        *count := 0
+        *oldest: [260] u16
+        oldest[0] = 0
+        find := FindFirstFileW(^pattern[0], ^void'^dump_find[0])
+        if find == INVALID_HANDLE_VALUE then return
+
+        *more := true
+        while more {
+            name := ^u16'(^dump_find[0] + FIND_DATA_NAME)
+            *size := 0
+            while size < 260 and (name ++ size)^ != 0 { size += 1 }
+            if size == name_size {
+                count += 1
+                if oldest[0] == 0 or wide_before(name, ^oldest[0]) {
+                    for i: 0 <= size { oldest[i] = (name ++ i)^ }
+                }
+            }
+
+            more = FindNextFileW(find, ^void'^dump_find[0]) != 0
+        }
+
+        _ := FindClose(find)
+        if count < DUMPS_KEPT or oldest[0] == 0
+            return
+
+        *doomed: [530] u16
+        folder := i64'r.folder
+        for i: 0 < folder { doomed[i] = r.path[i] }
+        for i: 0 <= name_size { doomed[folder + i] = oldest[i] }
+        if DeleteFileW(^doomed[0]) == 0
+            return
+    }
+}
+
+wide_before :: (a: ^u16, b: ^u16 -> bool) {
+    *i := 0
+    loop {
+        x := (a ++ i)^
+        y := (b ++ i)^
+        if x != y
+            return x < y
+
+        if x == 0 then return false
+
+        i += 1
+    }
+}
+
+// An environment variable's value, its first 8 bytes (ASCII) into `value`:
+// how long it is (-1: it isn't set).
+environment_value :: (name: string, value: *[8] u8 -> i64) {
+    *wide_name: [64] u16
+    *wide: [16] u16
+    if name.count >= 63 then return -1
+
+    for c, i: name { wide_name[i] = u16'c }
+    wide_name[name.count] = 0
+    n := i64'GetEnvironmentVariableW(^wide_name[0], ^wide[0], 16)
+    if n == 0 then return -1
+
+    shown := if n < 8 then n else 8
+    for i: 0 < shown { value[i] = u8'(wide[i] & 0x7F) }
+
+    return n
+}
+
+// A crash the Runtime doesn't check (an access violation, an exception no
+// one handles): dumped as Windows would end it, which it then does.
+catch_crashes :: () {
+    _ := SetUnhandledExceptionFilter(on_crash)
+}
+
+on_crash :: (info: ^Exception_Pointers -> i32) #c {
+    if testing or dumps_turned_off()
+        return EXCEPTION_CONTINUE_SEARCH
+
+    *digits: [64] u8
+    begin_dump_text()
+    write_error("fatal: the program crashed: exception 0x")
+    write_error(digits_in(u64'info.record.code, 16, "0123456789ABCDEF", digits))
+    write_error(" at 0x")
+    write_error(digits_in(u64'info.record.address, 16, "0123456789ABCDEF", digits))
+    write_error("\n")
+    write_dump(dump_kind(), false, info)
+
+    return EXCEPTION_CONTINUE_SEARCH
+}
+
+WATCHDOG_STACK : u64 : 64 * 1024
+
+sleep_a_second :: () { Sleep(1000) }
+debugger_attached :: (-> bool) { return IsDebuggerPresent() != 0 }
+
+#include "watchdog.rain"
+
+// A [..] array's address space on Windows: reserved, committed as it
+// grows. (Runtime.rain's shared pieces say why most are pieces of larger
+// reservations.)
+reserve_space :: (size: u64 -> ^void) {
+    return VirtualAlloc(null, size, MEM_RESERVE, PAGE_READWRITE)
+}
+
+// A shared piece given back: its pages decommitted (about half what
+// releasing a reservation of its own costs), so using them again is an
+// access violation until the next array commits them. Only what it
+// committed (an array commits from its start up): decommitting its whole
+// size costs more for the pages it never had.
+empty_piece :: (base: ^void, size: u64) {
+    committed, known := piece_committed(^u8'base, size)
+    bytes := if known then committed else size
+    if bytes > 0 then VirtualFree(base, bytes, MEM_DECOMMIT)
+}
+
+// How many bytes from a [..] array's piece's start are committed (it
+// commits from its start up), for keeping it to reuse: known on Windows.
+piece_committed :: (base: ^u8, size: u64 -> committed: u64, known: bool) {
+    committed = 0
+    known = false
+    *info: Memory_Basic_Information
+    if VirtualQuery(base, ^info, #size_of(Memory_Basic_Information)) == 0
+        return
+
+    known = true
+    if info.state == MEM_COMMIT {
+        committed = if info.region_size > size then size else info.region_size
+    }
+}
+
+Memory_Basic_Information :: struct #c { // MEMORY_BASIC_INFORMATION
+    base_address: ^void
+    allocation_base: ^void
+    allocation_protect: u32
+    partition_id: u16
+    region_size: u64
+    state: u32
+    protect: u32
+    type: u32
+}
+
+#assert(#size_of(Memory_Basic_Information) == 48, "Memory_Basic_Information isn't Windows' MEMORY_BASIC_INFORMATION's 48 bytes")
+
+// -coverage's file, made (or emptied) and mapped: null if it can't be. The
+// path goes to CreateFileW as UTF-16 (CreateFileA would read it in the ANSI
+// code page), with a zero after it.
+map_coverage_file :: (path: string, size: u64 -> ^u8) {
+    count := MultiByteToWideChar(CP_UTF8, 0, path.data, i32'path.count, null, 0)
+    *name: [i64'count + 1] u16 in arguments
+    MultiByteToWideChar(CP_UTF8, 0, path.data, i32'path.count, ^name[0], count)
+    file := CreateFileW(^name[0], GENERIC_READ | GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null)
+    if file == INVALID_HANDLE_VALUE then return null
+
+    mapping := CreateFileMappingA(file, null, PAGE_READWRITE, 0, u32'size, null)
+    if mapping == null then return null
+
+    return ^u8'MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size)
+}
+
+GENERIC_READ : u32 : 0x8000_0000
+GENERIC_WRITE : u32 : 0x4000_0000
+CREATE_ALWAYS : u32 : 2
+FILE_ATTRIBUTE_NORMAL : u32 : 0x80
+FILE_MAP_WRITE : u32 : 0x0002
+INVALID_HANDLE_VALUE :: ^void'0xFFFF_FFFF_FFFF_FFFF
+
+// Windows gives the command line as one string, which the program splits
+// as Microsoft's C runtime does.
+split_command_line :: (-> args: [] string) {
+    args = ⟨⟩
+    line := GetCommandLineW()
+    size := WideCharToMultiByte(CP_UTF8, 0, line, -1, null, 0, null, null) // with the zero after it
+    if size <= 0 then return
+
+    n := i64'size
+    *utf8: [n] u8 in arguments
+    WideCharToMultiByte(CP_UTF8, 0, line, -1, ^utf8[0], size, null, null)
+    text := string'utf8[:# - 1]
+
+    // The arguments' bytes, each with a zero after it (no more than twice
+    // the line), and their strings (at most one per two bytes, and one more).
+    *bytes: [2 * n] u8 in arguments
+    *strings: [n / 2 + 1] string in arguments
+    *out := 0 // where the next byte goes in bytes
+    *at := 0 // the next byte of text
+    *count := 0
+
+    // - the program
+    if text.count > 0 and text[0] == "\"" {
+        at += 1
+        while at < text.count and text[at] != "\"" {
+            put(bytes, out, text[at])
+            at += 1
+        }
+
+        if at < text.count then at += 1
+    }
+    else {
+        while at < text.count and text[at] != " " and text[at] != "\t" {
+            put(bytes, out, text[at])
+            at += 1
+        }
+    }
+
+    strings[count] = finish(bytes, out, 0)
+    count += 1
+
+    // - the rest
+    loop {
+        while at < text.count and (text[at] == " " or text[at] == "\t") {
+            at += 1
+        }
+
+        if at >= text.count then break
+
+        start := out
+        *quoted := false
+        while argument: at < text.count {
+            c := text[at]
+            if (c == " " or c == "\t") and !quoted
+                break argument
+
+            if c == "\\" {
+                *slashes := 0
+                while at < text.count and text[at] == "\\" {
+                    slashes += 1
+                    at += 1
+                }
+
+                before_quote := at < text.count and text[at] == "\""
+                keep := if before_quote then slashes / 2 else slashes
+                for 1 <= keep {
+                    put(bytes, out, "\\")
+                }
+
+                if before_quote and slashes % 2 == 1 {
+                    put(bytes, out, "\"") // an escaped quote
+                    at += 1
+                }
+
+                continue argument
+            }
+
+            if c == "\"" {
+                at += 1
+                if quoted and at < text.count and text[at] == "\"" {
+                    put(bytes, out, "\"") // "" inside quotes
+                    at += 1
+                }
+                else {
+                    quoted = !quoted
+                }
+
+                continue argument
+            }
+
+            put(bytes, out, c)
+            at += 1
+        }
+
+        strings[count] = finish(bytes, out, start)
+        count += 1
+    }
+
+    args = strings[:count]
+}
+
+put :: (bytes: [] *u8, out: *i64, c: u8) {
+    bytes[out] = c
+    out += 1
+}
+
+// Ends an argument, bytes[start:out]: a zero after it (for C), and its string.
+finish :: (bytes: [] *u8, out: *i64, start: i64 -> argument: string) {
+    argument = string'bytes[start:out]
+    bytes[out] = 0
+    out += 1
+}

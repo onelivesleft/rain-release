@@ -1,0 +1,347 @@
+// Analytic projected contact footprints: ground/deck/slope-aligned ellipses
+// (vehicle tyres and underbody) binned into 64x64 screen tiles on the GPU,
+// evaluated into a compact RGBA8 contact mask (x = total_occ, y = wheel_occ),
+// and read in the lighting pass to attenuate indirect diffuse only.
+
+CONTACT_TILE : u32 : 64
+MAX_TILE_CONTACTS : u32 : 32
+
+// A contact footprint as the GPU passes read it: frame-relative centre and
+// plane-band height, unit support normal and peak occlusion, unit forward and
+// inverse half-length, unit right and inverse half-width, projected pixel rect,
+// and outer softness + kind (0 = wheel, 1 = body).
+Gpu_Contact :: struct {
+    centre_band: V4
+    normal_strength: V4
+    forward_inv_len: V4
+    right_inv_wid: V4
+    screen_rect: V4
+    params: V4
+}
+
+// Uniforms for binning and evaluating contact footprints.
+Contact_Uniforms :: struct {
+    count: u32
+    tiles_across: u32
+    tiles_down: u32
+    tile_size: u32
+    width: u32
+    height: u32
+    pad_a: u32
+    pad_b: u32
+}
+
+// What add_contact_passes gives the lighting pass.
+Contact_Output :: struct {
+    image: Render_Graph.Texture_Handle
+    ran: bool
+}
+
+// Converts a world-space contact footprint into a screen-bounded Gpu_Contact.
+// Fails with `hidden` when degenerate, zero-strength, or completely outside
+// the view frustum.
+place_contact :: (fp: Contact_Footprint, view: Frame_View, width: i32, height: i32 -> out: Gpu_Contact) [hidden] #pure {
+    if !(fp.strength > 0.0005 and fp.half_width > 0.005 and fp.half_length > 0.005 and fp.band > 0.005)
+        fail: hidden
+
+    if !Math.is_finite(fp.forward) or !Math.is_finite(fp.normal) or !Math.is_finite(fp.strength + fp.half_width + fp.half_length + fp.band + fp.softness)
+        fail: hidden
+
+    n_len := Math.length(fp.normal)
+    if n_len < 0.001 then fail: hidden
+
+    n := fp.normal / n_len
+
+    // Project forward onto the support plane so forward and right are strictly
+    // orthonormal to `n`.
+    *f_proj := fp.forward - n * Math.dot(fp.forward, n)
+    *f_len := Math.length(f_proj)
+    if f_len < 0.001 {
+        fallback := if Math.abs(n.y) < 0.9 then V3⟨0, 1, 0⟩ else V3⟨1, 0, 0⟩
+        f_proj = fallback - n * Math.dot(fallback, n)
+        f_len = Math.length(f_proj)
+        if f_len < 0.001 then fail: hidden
+    }
+
+    fwd := f_proj / f_len
+    r_raw := Math.cross(n, fwd)
+    r_len := Math.length(r_raw)
+    if r_len < 0.001 then fail: hidden
+
+    right := r_raw / r_len
+
+    centre := LWC.to_relative(fp.centre, view.origin)
+    if !Math.is_finite(centre) then fail: hidden
+
+    // Project the 8 tight OBB corners to build a conservative pixel rect.
+    hw := fp.half_width
+    hl := fp.half_length
+    bd := fp.band
+    w_f := f32'width
+    h_f := f32'height
+    *min_x := f32'1e9
+    *min_y := f32'1e9
+    *max_x := f32'-1e9
+    *max_y := f32'-1e9
+    *in_front := 0
+    *behind := 0
+    for sx: -1 <= 1 {
+        if sx == 0 then continue sx
+
+        for sy: -1 <= 1 {
+            if sy == 0 then continue sy
+
+            for sz: -1 <= 1 {
+                if sz == 0 then continue sz
+
+                corner := centre + right * (f32'sx * hw) + fwd * (f32'sy * hl) + n * (f32'sz * bd)
+                clip := view.uniforms.clip_from_world * V4⟨corner, 1⟩
+                if clip.w <= 0.01 {
+                    behind += 1
+                }
+                else {
+                    in_front += 1
+                    inv_w := 1 / clip.w
+                    px := (clip.x * inv_w * 0.5 + 0.5) * w_f
+                    py := (0.5 - clip.y * inv_w * 0.5) * h_f
+                    min_x = Math.min(min_x, px)
+                    min_y = Math.min(min_y, py)
+                    max_x = Math.max(max_x, px)
+                    max_y = Math.max(max_y, py)
+                }
+            }
+        }
+    }
+
+    if in_front == 0 then fail: hidden
+
+    if behind > 0 {
+        min_x = 0
+        min_y = 0
+        max_x = w_f
+        max_y = h_f
+    }
+    else {
+        min_x -= 2
+        min_y -= 2
+        max_x += 2
+        max_y += 2
+        if max_x < 0 or max_y < 0 or min_x > w_f or min_y > h_f
+            fail: hidden
+
+        min_x = Math.clamp(min_x, 0, w_f)
+        min_y = Math.clamp(min_y, 0, h_f)
+        max_x = Math.clamp(max_x, 0, w_f)
+        max_y = Math.clamp(max_y, 0, h_f)
+    }
+
+    out = ⟨
+        centre_band: ⟨centre, bd⟩,
+        normal_strength: ⟨n, Math.clamp(fp.strength, 0, 1)⟩,
+        forward_inv_len: ⟨fwd, 1 / hl⟩,
+        right_inv_wid: ⟨right, 1 / hw⟩,
+        screen_rect: ⟨min_x, min_y, max_x, max_y⟩,
+        params: ⟨Math.clamp(fp.softness, 0.05, 0.95), f32'fp.kind, 0, 0⟩,
+    ⟩
+}
+
+// Evaluates a single Gpu_Contact at a frame-relative surface point and normal.
+// Usable on CPU (tests) and in GPU shaders.
+eval_gpu_contact :: (c: Gpu_Contact, at: V3, normal: V3 -> f32) #pure {
+    d := at - c.centre_band.xyz
+    n := c.normal_strength.xyz
+    dist_n := Math.abs(Math.dot(d, n))
+    band := c.centre_band.w
+    if dist_n >= band then return 0
+
+    align := Math.smoothstep(0.35, 0.75, Math.dot(normal, n))
+    if align <= 0 then return 0
+
+    plane_w := 1 - Math.smoothstep(band * 0.25, band, dist_n)
+    u_c := Math.dot(d, c.right_inv_wid.xyz) * c.right_inv_wid.w
+    v_c := Math.dot(d, c.forward_inv_len.xyz) * c.forward_inv_len.w
+    r := Math.sqrt(u_c * u_c + v_c * v_c)
+    if r >= 1 then return 0
+
+    inner := 1 - c.params.x
+    ellipse_w := 1 - Math.smoothstep(inner, 1, r)
+
+    return c.normal_strength.w * align * plane_w * ellipse_w
+}
+
+contacts_bin_kernel :: (
+    u: Shader.Uniforms(Contact_Uniforms),
+    contacts: Shader.Storage(Gpu_Contact),
+    lists: *Shader.Storage(u32),
+    counts: *Shader.Storage(u32),
+) {
+    gid := Shader.global_id()
+    if gid.x >= u.tiles_across or gid.y >= u.tiles_down
+        return
+
+    tx0 := f32'(gid.x * u.tile_size)
+    ty0 := f32'(gid.y * u.tile_size)
+    tx1 := tx0 + f32'u.tile_size
+    ty1 := ty0 + f32'u.tile_size
+    tile := gid.y * u.tiles_across + gid.x
+    base := tile * MAX_TILE_CONTACTS
+    *found: u32 = 0
+    for i: u32'0 < u.count {
+        rect := contacts[i32'i].screen_rect
+        if rect.z < tx0 or rect.x > tx1 or rect.w < ty0 or rect.y > ty1
+            continue i
+
+        if found < MAX_TILE_CONTACTS {
+            lists[i32'(base + found)] = i
+            found += 1
+        }
+    }
+
+    counts[i32'tile] = found
+}
+
+
+Contacts_Bin_Shader :: shader {
+    compute: contacts_bin_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+CONTACTS_BIN_CODE :: Contacts_Bin_Shader(Render_Graph.TARGET)
+
+contacts_eval_kernel :: (
+    u: Shader.Uniforms(Contact_Uniforms),
+    world_pos_tex: Shader.Texture_2D(f32),
+    normals: Shader.Texture_2D(f32),
+    contacts: Shader.Storage(Gpu_Contact),
+    lists: Shader.Storage(u32),
+    counts: Shader.Storage(u32),
+    out_mask: *Shader.Image_2D(.RGBA8),
+) {
+    gid := Shader.global_id()
+    if gid.x >= u.width or gid.y >= u.height
+        return
+
+    coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    if u.count == 0 {
+        Shader.store(out_mask, coord, ⟨0, 0, 0, 1⟩)
+        return
+    }
+
+    tx := Math.min(gid.x / u.tile_size, u.tiles_across - 1)
+    ty := Math.min(gid.y / u.tile_size, u.tiles_down - 1)
+    tile := ty * u.tiles_across + tx
+    n := Math.min(counts[i32'tile], MAX_TILE_CONTACTS)
+    if n == 0 {
+        Shader.store(out_mask, coord, ⟨0, 0, 0, 1⟩)
+        return
+    }
+
+    at := Shader.load(world_pos_tex, coord, 0)
+    if at.w <= 0 {
+        Shader.store(out_mask, coord, ⟨0, 0, 0, 1⟩)
+        return
+    }
+
+    normal := Shader.load(normals, coord, 0).xyz
+    base := tile * MAX_TILE_CONTACTS
+    *total_occ: f32 = 0
+    *wheel_occ: f32 = 0
+    for k: u32'0 < n {
+        c := contacts[i32'lists[i32'(base + k)]]
+        occ := eval_gpu_contact(c, at.xyz, normal)
+        if occ > total_occ then total_occ = occ
+        if c.params.y < 0.5 and occ > wheel_occ then wheel_occ = occ
+    }
+
+    Shader.store(out_mask, coord, ⟨total_occ, wheel_occ, 0, 1⟩)
+}
+
+
+Contacts_Eval_Shader :: shader {
+    compute: contacts_eval_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+CONTACTS_EVAL_CODE :: Contacts_Eval_Shader(Render_Graph.TARGET)
+
+create_contact_state :: (renderer: *Renderer) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if bin := Render_Graph.create_compute_pipeline(renderer.device, CONTACTS_BIN_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.contacts.bin = bin
+
+    if eval := Render_Graph.create_compute_pipeline(renderer.device, CONTACTS_EVAL_CODE.code) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+    renderer.contacts.eval = eval
+
+    if buf := Render_Graph.create_buffer(renderer.device, MAX_CONTACTS * #size_of(Gpu_Contact)) is os_error
+        fail: os_error
+
+    renderer.contacts.buffer = buf
+}
+
+destroy_contact_state :: (renderer: *Renderer) {
+    Render_Graph.destroy_pipeline(renderer.device, renderer.contacts.bin)
+    Render_Graph.destroy_pipeline(renderer.device, renderer.contacts.eval)
+    Render_Graph.destroy_buffer(renderer.device, renderer.contacts.buffer)
+}
+
+add_contact_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces -> out: Contact_Output) [os_error: Render_Graph.Graph_Error] {
+    width := inputs.config.render_width
+    height := inputs.config.render_height
+    *placed: [MAX_CONTACTS] Gpu_Contact in scratch
+    *placed_count: i64 = 0
+    for fp: inputs.contacts {
+        if placed_count >= MAX_CONTACTS then break
+
+        if gpu := place_contact(fp, view, width, height) is not hidden {
+            placed[placed_count] = gpu
+            placed_count += 1
+        }
+    }
+
+    if placed_count > 0 {
+        if Render_Graph.write_values(renderer.device, renderer.contacts.buffer, 0, placed[:placed_count]) is os_error
+            fail: os_error
+    }
+
+    // Keep the contact passes unconditionally in the frame graph so frames
+    // transitioning between zero and non-zero visible contacts never change
+    // graph topology or allocate a second transient resource pool.
+    contacts_handle := frame.bind_buffer("contacts", renderer.contacts.buffer)
+    tiles_x := Scene_GPU.div_up_i32(width, i32'CONTACT_TILE)
+    tiles_y := Scene_GPU.div_up_i32(height, i32'CONTACT_TILE)
+    tiles := i64'tiles_x * i64'tiles_y
+    lists := frame.g.create_buffer(⟨name: "contact_tile_lists", bytes: tiles * i64'MAX_TILE_CONTACTS * 4⟩)
+    counts := frame.g.create_buffer(⟨name: "contact_tile_counts", bytes: tiles * 4⟩)
+    uniforms := Contact_Uniforms⟨
+        count: u32'placed_count,
+        tiles_across: u32'tiles_x,
+        tiles_down: u32'tiles_y,
+        tile_size: CONTACT_TILE,
+        width: u32'width,
+        height: u32'height,
+    ⟩
+    b := CONTACTS_BIN_CODE.bindings
+    bin_pass := frame.g.add_pass("contacts_bin", .COMPUTE)
+    frame.g.set_uniforms(bin_pass, b.u, uniforms)
+    frame.g.read_buffer(bin_pass, contacts_handle, b.contacts)
+    frame.g.write_buffer(bin_pass, lists, b.lists)
+    frame.g.write_buffer(bin_pass, counts, b.counts, discards: true)
+    frame.g.set_compute(bin_pass, renderer.contacts.bin, ⟦Scene_GPU.div_up_i32(tiles_x, 8), Scene_GPU.div_up_i32(tiles_y, 8), 1⟧)
+
+    mask := frame.g.create_texture(⟨name: "contact_mask", format: .RGBA8, width: width, height: height⟩)
+    e := CONTACTS_EVAL_CODE.bindings
+    eval_pass := frame.g.add_pass("contacts_eval", .COMPUTE)
+    frame.g.set_uniforms(eval_pass, e.u, uniforms)
+    frame.read_texels(eval_pass, surfaces.world_pos, e.world_pos_tex)
+    frame.read_texels(eval_pass, surfaces.normal_rough, e.normals)
+    frame.g.read_buffer(eval_pass, contacts_handle, e.contacts)
+    frame.g.read_buffer(eval_pass, lists, e.lists)
+    frame.g.read_buffer(eval_pass, counts, e.counts)
+    frame.g.write_texture(eval_pass, mask, e.out_mask)
+    frame.g.set_compute(eval_pass, renderer.contacts.eval, ⟦Scene_GPU.div_up_i32(width, 8), Scene_GPU.div_up_i32(height, 8), 1⟧)
+
+    out = ⟨image: mask, ran: true⟩
+}

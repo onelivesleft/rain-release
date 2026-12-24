@@ -1,0 +1,199 @@
+// Time on Linux and macOS: the clocks (clock_gettime), and the local zone's
+// offsets, read from its zone file as a C library would: the TZif file TZ
+// names (:path, a path, or a zone's name under /usr/share/zoneinfo), or with
+// no TZ, /etc/localtime (macOS's a link to its own). A TZ that names no file
+// can be a rule itself (EST5EDT,M3.2.0,M11.1.0), and one that's empty is UTC.
+// Time.rain loads it with #if POSIX, its OS module each system's (OS_Linux's
+// and OS_MacOS's calls have one interface).
+//
+// A zone file lists the times its offset changes, and the offset from each;
+// past its last change (most list them to 2037), its footer's rule says how
+// the clock changes each year.
+
+#if LINUX_KERNEL {
+    OS :: #import OS_Linux
+}
+#elseif #program.os == .MACOS {
+    OS :: #import OS_MacOS
+}
+
+now :: (-> Timestamp) {
+    whole, part := OS.clock_time(.REALTIME)
+    return Timestamp'(whole * NANOSECONDS_PER_SECOND + part)
+}
+
+instant :: (-> Instant) {
+    whole, part := OS.clock_time(.MONOTONIC)
+    return Instant'(whole * NANOSECONDS_PER_SECOND + part)
+}
+
+// The Runtime noted the monotonic clock's nanoseconds as the program started.
+since_launch :: (-> Duration) {
+    whole, part := OS.clock_time(.MONOTONIC)
+    return Duration'(whole * NANOSECONDS_PER_SECOND + part - i64'program_start_counter)
+}
+
+local_offset_minutes :: (t: Timestamp -> i64) {
+    return zone_offset_at(unix_seconds(t)) / 60
+}
+
+////////////////////////////////
+// The zone file
+
+// The local zone, each thread's own (a thread can't read another's
+// globals), read from its file the first time that thread asks: when its
+// offset changes (Unix seconds), the offset (seconds ahead of UTC) from
+// each, and after the last, its footer's rule.
+Zone :: struct {
+    read: bool
+    first_offset: i64 // before the first change, or always with neither changes nor a rule
+    times: [] i64
+    offsets: [] i64
+    has_rule: bool
+    rule: Zone_Rule
+}
+
+local_zone: Zone #thread_local
+
+zone_offset_at :: (unix: i64 -> i64) {
+    if !local_zone.read {
+        local_zone.read = true
+        read_zone(outer_arena()^)
+    }
+
+    count := local_zone.times.count
+    if count == 0 or unix >= local_zone.times[count - 1] {
+        // past the last change: the rule, if there's one
+        if local_zone.has_rule
+            return rule_offset_at(local_zone.rule, unix)
+
+        if count == 0
+            return local_zone.first_offset
+    }
+
+    if unix < local_zone.times[0]
+        return local_zone.first_offset
+
+    // The last change at or before it.
+    *low := 0
+    *high := count - 1
+    while low < high {
+        middle := (low + high + 1) / 2
+        if local_zone.times[middle] <= unix { low = middle } else { high = middle - 1 }
+    }
+
+    return local_zone.offsets[low]
+}
+
+// The file, read in the scratch; what's kept of it goes in `outer`, the
+// thread's own outermost arena.
+read_zone :: (outer: *Arena) {
+    with scratch.rewind()
+
+    `scratch {
+        if tz := OS.starting_environment("TZ") {
+            read_named_zone(tz, outer)
+        }
+        else if absent {
+            if data := OS.read_whole_file("/etc/localtime") is not os_error then read_tzif(data, outer)
+        }
+    }
+}
+
+// The zone TZ says: nothing for UTC, a file's path or a zone's name, or (but
+// after a :) a rule.
+read_named_zone :: (tz: string, outer: *Arena) {
+    with scratch.rewind()
+
+    name := if tz.count > 0 and tz[0] == ":" then tz[1:] else tz
+    if name.count == 0 then return
+
+    path := if name[0] == "/" then name else "/usr/share/zoneinfo/«name»"
+    if data := `scratch OS.read_whole_file(path) {
+        read_tzif(data, outer)
+    }
+    else if os_error {
+        if tz[0] != ":" {
+            if rule := parse_zone_rule(name) is not invalid {
+                local_zone.rule = rule
+                local_zone.has_rule = true
+            }
+        }
+    }
+}
+
+// A TZif file: a header and data with 32-bit times, then (version 2 and
+// later) the same with 64-bit times, which are what's read when they're
+// there, and a footer, a POSIX TZ rule between newlines, for the times after
+// the last change.
+read_tzif :: (d: string, outer: *Arena) {
+    if d.count < 44 or d[:4] != "TZif"
+        return
+
+    wide := d[4] >= "2"
+    at := if wide then 44 + tzif_data_size(d, 0, 4) else 0
+    if wide and (d.count < at + 44 or d[at:at + 4] != "TZif")
+        return
+
+    size := if wide then 8 else 4
+    times := big_endian(d, at + 32, 4)
+    types := big_endian(d, at + 36, 4)
+    data_end := at + 44 + tzif_data_size(d, at, size)
+    if data_end > d.count or types == 0
+        return
+
+    times_at := at + 44
+    indices_at := times_at + times * size
+    infos_at := indices_at + times
+
+    // Before the first change: the first type's offset.
+    local_zone.first_offset = signed_32(big_endian(d, infos_at, 4))
+    *when_changes: [times] i64 in outer
+    *offsets_from: [times] i64 in outer
+    for i: 0 < times {
+        bits := big_endian(d, times_at + i * size, size)
+        index := i64'd[indices_at + i]
+        if index >= types then return
+
+        when_changes[i] = if size == 4 then signed_32(bits) else bits
+        offsets_from[i] = signed_32(big_endian(d, infos_at + index * 6, 4))
+    }
+
+    local_zone.times = when_changes
+    local_zone.offsets = offsets_from
+
+    // the footer
+    if wide and data_end < d.count and d[data_end] == "\n" {
+        *end := data_end + 1
+        while end < d.count and d[end] != "\n" { end += 1 }
+        if rule := parse_zone_rule(d[data_end + 1:end]) is not invalid {
+            local_zone.rule = rule
+            local_zone.has_rule = true
+        }
+    }
+}
+
+// The bytes a TZif block's data takes after its header at `at`, with times
+// of `size` bytes.
+tzif_data_size :: (d: string, at: i64, size: i64 -> i64) {
+    is_ut := big_endian(d, at + 20, 4)
+    is_std := big_endian(d, at + 24, 4)
+    leaps := big_endian(d, at + 28, 4)
+    times := big_endian(d, at + 32, 4)
+    types := big_endian(d, at + 36, 4)
+    characters := big_endian(d, at + 40, 4)
+
+    return times * size + times + types * 6 + characters + leaps * (size + 4) + is_std + is_ut
+}
+
+// `count` bytes at `at`, most significant first (an i64's bits, for 8).
+big_endian :: (d: string, at: i64, count: i64 -> i64) {
+    *value: u64 = 0
+    for i: 0 < count { value = (value << 8) | u64'd[at + i] }
+
+    return i64''value
+}
+
+signed_32 :: (bits: i64 -> i64) {
+    return i64'i32''u32'bits
+}

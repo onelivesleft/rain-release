@@ -1,0 +1,156 @@
+// Weighing, drawing and shading lights, and the guide's arithmetic, for
+// Stochastic_Lighting.
+
+pixel_seed :: (x: u32, y: u32, frame: u32 -> u32) {
+    return Patterns.hash3(x, y, frame)
+}
+
+random_at :: (seed: u32, index: u32 -> f32) {
+    return Patterns.unit_of(Patterns.hash_u32(seed ~ Patterns.hash_u32(index)))
+}
+
+// The share of the light arriving that a light's weighed by at least, as if
+// the surface were a grey Lambertian one: so one whose reflection misses the
+// view (a mirror's, off its highlight) is still drawn now and then, and a
+// light with a size isn't weighed by its middle alone.
+WEIGHT_FLOOR : f32 : 0.02
+
+light_importance_weight :: (light: Scene_GPU.Gpu_Light, surface: Materials.Surface, pos: V3, normal: V3, view: V3, guide_weight: f32 = 1.0 -> f32) {
+    // (a rectangle's reflection is of the point of it that the view's
+    // mirrored in)
+    is_rect := light.kind == .RECT
+    *toward := normal
+    if is_rect then toward = normal * (2 * Math.dot(normal, view)) - view
+    direction, _, radiance := Scene_GPU.light_at(light, pos, toward)
+    n_dot_l := Math.max(Math.dot(normal, direction), 0)
+    arriving := if is_rect then rect_bound(light, pos, normal) else Color.luminance(radiance) * n_dot_l
+    if arriving <= 0.000001 then return 0
+
+    reflected := if n_dot_l > 0 then Color.luminance(Materials.brdf(surface, normal, view, direction)) else f32'0
+
+    return arriving * (reflected + WEIGHT_FLOOR) * Math.clamp(guide_weight, GUIDE_MIN_WEIGHT, 1)
+}
+
+// What a rectangle light gives the surface at `pos`, facing `normal`, from
+// any of its points, at most: its light at its nearest point (its intensity
+// × the falloff there, which no farther point's passes), where the surface
+// is before its face and any corner of it above the surface's horizon (N·L
+// is greatest at a corner); 0 where neither holds, as then no point lights
+// it.
+rect_bound :: (light: Scene_GPU.Gpu_Light, pos: V3, normal: V3 -> f32) {
+    centre := light.position_radius.xyz
+    axis := Math.normalize(light.direction)
+    if Math.dot(pos - centre, axis) <= 0
+        return 0
+
+    right := Math.normalize(light.right_and_source.xyz)
+    up := Math.cross(axis, right)
+    half := light.spot_and_rect.zw
+    *above := false
+    for corner: 0 < u32'4 {
+        across: f32 = if (corner & 1) == 0 then -1 else 1
+        along: f32 = if (corner & 2) == 0 then -1 else 1
+        at := centre + right * (across * half.x) + up * (along * half.y)
+        if Math.dot(at - pos, normal) > 0 then above = true
+    }
+
+    if !above then return 0
+
+    // (the falloff at the nearest point: light_at's of a point light there)
+    local := pos - centre
+    nearest := centre + right * Math.clamp(Math.dot(local, right), -half.x, half.x) + up * Math.clamp(Math.dot(local, up), -half.y, half.y)
+    there := Scene_GPU.Gpu_Light⟨
+        position_radius: ⟨nearest, light.position_radius.w⟩,
+        direction: axis,
+        kind: .POINT,
+        color_intensity: light.color_intensity,
+    ⟩
+    _, _, radiance := Scene_GPU.light_at(there, pos, normal)
+
+    return Color.luminance(radiance)
+}
+
+sample_light_target :: (light: Scene_GPU.Gpu_Light, pos: V3, jitter: V2 -> ldir: V3, dist: f32) {
+    centre := light.position_radius.xyz
+    axis := Math.normalize(light.direction)
+    angle := f32'Math.TAU * jitter.x
+    spread := Math.sqrt(Math.clamp(jitter.y, 0, 1))
+    *point := centre
+    if light.kind is {
+        case .DIRECTIONAL:
+            toward := -axis
+            tangent, bitangent := Math.tangent_basis(toward)
+            reach := spread * Math.clamp(light.right_and_source.w, 0, 0.25)
+            ldir = Math.normalize(toward + tangent * (Math.cos(angle) * reach) + bitangent * (Math.sin(angle) * reach))
+            dist = Scene_GPU.DIRECTIONAL_DISTANCE
+
+            return
+        case .POINT, .SPOT:
+            radius := light.right_and_source.w
+            if radius > 0.0001 {
+                tangent, bitangent := Math.tangent_basis(Math.normalize(centre - pos))
+                point = centre + (tangent * Math.cos(angle) + bitangent * Math.sin(angle)) * (spread * radius)
+            }
+        case .RECT:
+            // Uniform over the rectangle's area, as light_at lays it out:
+            // its half sizes along right and along direction × right.
+            right := Math.normalize(light.right_and_source.xyz)
+            up := Math.cross(axis, right)
+            across := (jitter * 2 - 1) * light.spot_and_rect.zw
+            point = centre + right * across.x + up * across.y
+    }
+
+    offset := point - pos
+    length := Math.length(offset)
+    ldir = if length > 0.0001 then offset / length else V3⟨0, 1, 0⟩
+    dist = length
+}
+
+shade_sample :: (
+    light: Scene_GPU.Gpu_Light,
+    surface: Materials.Surface,
+    pos: V3,
+    normal: V3,
+    view: V3,
+    jitter: V2,
+    -> radiance: V3, direction: V3, distance: f32) {
+    toward_point, to_point := sample_light_target(light, pos, jitter)
+    direction = toward_point
+    distance = to_point
+
+    // A rectangle is lit from the point drawn (light_at's representative
+    // point along a ray that meets the rectangle is that point).
+    toward := if light.kind == .RECT then toward_point else normal
+
+    lit_from, _, arriving := Scene_GPU.light_at(light, pos, toward)
+    n_dot_l := Math.max(Math.dot(normal, lit_from), 0)
+    radiance = ⟨0, 0, 0⟩
+    if n_dot_l <= 0 or Math.dot(normal, direction) <= 0
+        return
+
+    radiance = Materials.brdf(surface, normal, view, lit_from) * arriving * n_dot_l
+}
+
+update_guide_ema :: (prev_ema: f32, visible_hits: u32, traced_rays: u32, blend: f32 = 0.25 -> f32) {
+    if traced_rays == 0
+        return Math.clamp(prev_ema, GUIDE_MIN_WEIGHT, 1)
+
+    seen := f32'visible_hits / f32'traced_rays
+    a := Math.clamp(blend, 0.02, 1)
+
+    return Math.clamp(Math.mix(prev_ema, seen, a), GUIDE_MIN_WEIGHT, 1)
+}
+
+guide_tiles :: (width: u32, height: u32 -> Math.Vector2(u32)) {
+    return ⟨(width + GUIDE_TILE_SIZE - 1) / GUIDE_TILE_SIZE, (height + GUIDE_TILE_SIZE - 1) / GUIDE_TILE_SIZE⟩
+}
+
+guide_buffer_cell_count :: (width: i32, height: i32 -> i64) {
+    tiles := guide_tiles(u32'width, u32'height)
+
+    return i64'tiles.x * i64'tiles.y * GUIDE_SLOTS_PER_TILE
+}
+
+init_guide_cells :: (out: [] *Gpu_Guide_Cell) {
+    for *c: out { c = ⟨vis_ema: 1⟩ }
+}

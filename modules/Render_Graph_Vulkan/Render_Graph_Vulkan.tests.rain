@@ -1,0 +1,705 @@
+// Render_Graph_Vulkan's own tests, on this machine's GPU: each does nothing
+// where there's no Vulkan 1.3 device.
+#import Render_Graph
+#import String
+
+// A screen's pace is found from the gaps between its pictures, whatever the
+// first were, and one slower than any known is never slept through.
+finds_a_screens_pace :: () #test {
+    for refresh: [3] Time.Duration⟦Time.microseconds(6944), Time.microseconds(16_667), Time.microseconds(33_333)⟧ {
+        // (a picture's never seen sooner than the sleep before it lets it be)
+        *pace: Time.Duration = 0
+        for 1 <= 400 { pace = next_pace(pace, Math.max(refresh * 3, pace - EARLY)) }
+        for 1 <= 400 { pace = next_pace(pace, Math.max(refresh, pace - EARLY)) }
+        assert(pace == Math.min(refresh, SLOWEST_PACE), "a screen of «refresh» has a pace of «pace»")
+    }
+}
+
+spin_kernel :: (dst: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    *x := i % 65521
+    *k: u32 = 0
+    while k < 2048 {
+        x = (x * 13 + 7) % 65521
+        k += 1
+    }
+
+    dst[i] = x
+}
+
+Spin :: shader { compute: spin_kernel; workgroup: ⟨64, 1, 1⟩ }
+SPIN :: Spin(.SPIRV)
+
+// What spin_kernel gives element `i`, worked out on the CPU.
+spun :: (i: u32 -> u32) {
+    *x := i % 65521
+    for 1 <= 2048 { x = (x * 13 + 7) % 65521 }
+
+    return x
+}
+
+fill_kernel :: (dst: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    dst[i] = i * 3 + 1
+}
+
+Fill :: shader { compute: fill_kernel; workgroup: ⟨64, 1, 1⟩ }
+FILL :: Fill(.SPIRV)
+
+double_kernel :: (src: Shader.Storage(u32), dst: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    dst[i] = src[i] * 2
+}
+
+Double :: shader { compute: double_kernel; workgroup: ⟨64, 1, 1⟩ }
+DOUBLE :: Double(.SPIRV)
+
+add_kernel :: (first: Shader.Storage(u32), second: Shader.Storage(u32), dst: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    dst[i] = first[i] + second[i]
+}
+
+Add :: shader { compute: add_kernel; workgroup: ⟨64, 1, 1⟩ }
+ADD :: Add(.SPIRV)
+
+sample_kernel :: (picture: Shader.Texture_2D, filter: Shader.Sampler, dst: *Shader.Storage(f32)) {
+    colour := Shader.sample_level(picture, filter, ⟨0.5, 0.5⟩, 0)
+    dst[Shader.global_id().x] = colour.x
+}
+
+Sample :: shader { compute: sample_kernel; workgroup: ⟨64, 1, 1⟩ }
+SAMPLE :: Sample(.SPIRV)
+
+// The elements of the mixed graph's buffers.
+ELEMENTS :: 16384
+
+// A device, with a staging buffer of `staging_bytes` and the async queue
+// `async_compute` asks for (unsupported: there's no Vulkan 1.3 GPU).
+test_device :: (staging_bytes: i64, async_compute: Vulkan.Async_Queue = .ANY -> device: Device) [unsupported] {
+    device = ⟨⟩
+    if open_device(device, staging_bytes, async_compute) is unsupported {
+        fail: unsupported
+    }
+    else if os_error {
+        assert(false, "open_device: «os_error»")
+        fail: unsupported
+    }
+}
+
+// Each pass's time is the GPU's, from timestamps around it: a pass of many
+// workgroups takes longer than one of a single workgroup, and the passes'
+// times add up to the run's.
+passes_are_timed_by_the_gpu :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    if pipeline := create_compute_pipeline(device, SPIN.code) is compile_error {
+        assert(false, compile_error)
+        return
+    }
+    else if os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    LANES :: 65536
+    if out := create_buffer(device, LANES * 4) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    *g: Render_Graph.Graph
+    h := `scratch g.import_buffer(⟨name: "out", bytes: LANES * 4⟩)
+    light := `scratch g.add_pass("light", .COMPUTE, side_effect: true)
+    `scratch g.write_buffer(light, h, slot: SPIN.bindings.dst)
+    `scratch g.set_compute(light, pipeline, ⟦1, 1, 1⟧)
+    heavy := `scratch g.add_pass("heavy", .COMPUTE, side_effect: true)
+    `scratch g.write_buffer(heavy, h, slot: SPIN.bindings.dst)
+    `scratch g.set_compute(heavy, pipeline, ⟦LANES / 64, 1, 1⟧)
+    if compiled := `scratch g.compile() is cycle {
+        assert(false, "a cycle")
+        return
+    }
+
+    if _ := `scratch submit(device, compiled, ⟨buffers: ⟦⟨h, out⟩⟧⟩) is unbound {
+        assert(false, unbound)
+        return
+    }
+    else if os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    // (queued: its times are back once it's run)
+    if timings := `scratch finish(device) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    assert(timings.passes.count == 2)
+    if device.timer.tick == 0 then return
+
+    light_time := i64'timings.passes[0]
+    heavy_time := i64'timings.passes[1]
+    assert(heavy_time > light_time, "the heavy pass took «heavy_time» ns, the light one «light_time»")
+    difference := light_time + heavy_time - i64'timings.total
+    assert(difference >= -2 and difference <= 2, "the passes took «light_time + heavy_time» ns, the run «i64'timings.total»")
+
+    // What's written for a run is timed apart from it: every other one here
+    // is given something, over more runs than there are places for.
+    assert(i64'timings.uploads == 0, "nothing had been written")
+    *values: [LANES] u32 in scratch
+    for turn: 0 < UPLOAD_MARKS * 2 + 1 {
+        with scratch.rewind()
+
+        given := turn % 2 == 0
+        if given {
+            for 1 <= 4 { if write_buffer(device, out, 0, [] u8''values) is os_error then assert(false, "«os_error»") }
+        }
+
+        if _ := `scratch submit(device, compiled, ⟨buffers: ⟦⟨h, out⟩⟧⟩) is unbound or os_error then assert(false, "it didn't run")
+        run := runs_submitted(device)
+        if _ := `scratch finish(device) is os_error then assert(false, "«os_error»")
+        if after := `scratch run_timings(device, run) is pending or gone {
+            assert(false, "its timings are kept")
+        }
+        else {
+            took := i64'after.uploads
+            assert(if given then took > 0 and took < i64'Time.SECOND else took == 0, "run «run» was given «given»: its uploads took «took» ns")
+        }
+    }
+
+    // (one that fails gives its place back)
+    if write_buffer(device, out, LANES * 4, [] u8''values) is os_error { assert(!device.timer.upload_marked) }
+    else { assert(false, "it's past the buffer's end") }
+}
+
+// A run's transient heap and pooled textures are an earlier run's where its
+// graph's fit, though another graph's run between, and made where they don't;
+// what's drawn into a pooled
+// texture (a clear, with no pipeline) and copied out is there.
+transient_memory_is_kept_between_runs :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    *first: Vulkan.Image = null
+    for size, turn: [3] i32⟦8, 16, 8⟧ {
+        with scratch.rewind()
+
+        desc := Render_Graph_Backend.Texture_Desc⟨name: "out", format: .RGBA8, width: size, height: size⟩
+        if out := create_texture(device, desc) is os_error {
+            assert(false, "«os_error»")
+            return
+        }
+
+        if source := create_buffer(device, 256) is os_error {
+            assert(false, "«os_error»")
+            return
+        }
+
+        if copied := create_buffer(device, 256) is os_error {
+            assert(false, "«os_error»")
+            return
+        }
+
+        *numbers: [64] u32
+        for *n, i: numbers { n = u32'(i * 3) }
+        if write_buffer(device, source, 0, [] u8''numbers) is os_error then assert(false)
+
+        *g: Render_Graph.Graph
+        t := `scratch g.create_texture(⟨name: "t", format: .RGBA8, width: size, height: size⟩)
+        o := `scratch g.import_texture(desc)
+        b := `scratch g.create_buffer(⟨name: "b", bytes: 256⟩)
+        hs := `scratch g.import_buffer(⟨name: "source", bytes: 256⟩)
+        hc := `scratch g.import_buffer(⟨name: "copied", bytes: 256⟩)
+        clear := `scratch g.add_pass("clear", .GRAPHICS)
+        `scratch g.color_target(clear, t, clear: true, color: ⟨1, 0, 0, 1⟩)
+        copy := `scratch g.add_pass("copy", .TRANSFER)
+        `scratch g.set_copy_texture(copy, t, o)
+        into := `scratch g.add_pass("into", .TRANSFER)
+        `scratch g.set_copy_buffer(into, hs, b, 256)
+        out_of := `scratch g.add_pass("out_of", .TRANSFER)
+        `scratch g.set_copy_buffer(out_of, b, hc, 256)
+        if compiled := `scratch g.compile() is cycle {
+            assert(false, "a cycle")
+            return
+        }
+
+        bindings := Render_Graph_Backend.Execution_Bindings⟨textures: ⟦⟨o, out⟩⟧, buffers: ⟦⟨hs, source⟩, ⟨hc, copied⟩⟧⟩
+        if _ := `scratch submit(device, compiled, bindings) is unbound or os_error then assert(false, "the first run")
+        pool := device.transient.current
+        assert(device.transient.pools[pool].textures.count == 1 and device.transient.pools[pool].textures[0].desc.width == size)
+        image := device.transient.pools[pool].textures[0].image
+        if turn == 0 then first = image
+        assert((image == first) == (size == 8), "the third graph's textures are the first's, kept while the second's run")
+        heap := device.transient.heap.buffer
+        if _ := `scratch submit(device, compiled, bindings) is unbound or os_error then assert(false, "the second run")
+        assert(device.transient.pools[pool].textures[0].image == image and device.transient.heap.buffer == heap, "the second run's transient memory is the first's")
+
+        *pixels: [size * size * 4] u8 in scratch
+        if read_texture(device, out, pixels) is os_error then assert(false)
+        for p, i: pixels {
+            wanted: u8 = if i % 4 == 0 or i % 4 == 3 then 255 else 0
+            assert(p == wanted, "byte «i»: «p»")
+        }
+
+        *back: [64] u32
+        if read_buffer(device, copied, 0, [] *u8''back) is os_error then assert(false)
+        for n, i: back { assert(n == u32'(i * 3)) }
+    }
+}
+
+// What's written and read through a staging buffer far smaller than it goes
+// a piece at a time (rows of a level, here), every level of a texture's.
+texels_go_through_staging_in_pieces :: () #test {
+    if *device := test_device(256) is unsupported
+        return
+
+    defer destroy(device)
+    *bytes: [1000] u8
+    for *b, i: bytes { b = u8'(i % 253) }
+    if buffer := create_buffer(device, 1000) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    if write_buffer(device, buffer, 0, bytes) is os_error then assert(false)
+    *back: [990] u8
+    if read_buffer(device, buffer, 10, back) is os_error then assert(false)
+    for b, i: back { assert(b == bytes[i + 10], "byte «i + 10»") }
+
+    // (16 × 16 and 8 × 8: 1280 bytes, four rows a piece)
+    desc := Render_Graph_Backend.Texture_Desc⟨name: "levels", format: .RGBA8, width: 16, height: 16, levels: 2⟩
+    if texture := create_texture(device, desc) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    *texels: [1280] u8
+    for *t, i: texels { t = u8'(i * 7 % 251) }
+    if write_texture(device, texture, texels) is os_error then assert(false)
+    *read: [1280] u8
+    if read_texture(device, texture, read) is os_error then assert(false)
+    for t, i: read { assert(t == texels[i], "texel byte «i»: «t», written «texels[i]»") }
+
+    if made: in device.textures[Handle(Vk_Texture)'texture.resource] {
+        assert(made.layouts[0] == .TRANSFER_SRC_OPTIMAL and made.layouts[1] == .TRANSFER_SRC_OPTIMAL, "both levels' layouts are recorded")
+    }
+    else if stale {
+        assert(false)
+    }
+}
+
+// A cube's image is CUBE_COMPATIBLE (its view a cube's), and its six faces
+// are written and read.
+cubes_are_cube_compatible :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    desc := Render_Graph_Backend.Texture_Desc⟨name: "cube", format: .RGBA8, width: 4, height: 4, layers: 6, shape: .CUBE⟩
+    if cube := create_texture(device, desc) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    *texels: [6 * 4 * 4 * 4] u8
+    for *t, i: texels { t = u8'(i % 256) }
+    if write_texture(device, cube, texels) is os_error then assert(false)
+    *read: [6 * 4 * 4 * 4] u8
+    if read_texture(device, cube, read) is os_error then assert(false)
+    for t, i: read { assert(t == texels[i], "byte «i»") }
+}
+
+// A destroyed buffer is stale: writing it fails, and a run it's bound to is
+// unbound, naming it.
+destroyed_resources_are_stale :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    if made := create_buffer(device, 16) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    *gone := made
+    destroy_buffer(device, gone)
+    bytes := [16] u8⟦⟧
+    if write_buffer(device, made, 0, bytes) is not os_error then assert(false, "a destroyed buffer is written")
+
+    *g: Render_Graph.Graph
+    h := `scratch g.import_buffer(⟨name: "kept", bytes: 16⟩)
+    hs := `scratch g.create_buffer(⟨name: "temporary", bytes: 16⟩)
+    copy := `scratch g.add_pass("copy", .TRANSFER, side_effect: true)
+    `scratch g.set_copy_buffer(copy, hs, h, 16)
+    if compiled := `scratch g.compile() is cycle {
+        assert(false, "a cycle")
+        return
+    }
+
+    if _ := `scratch submit(device, compiled, ⟨buffers: ⟦⟨h, made⟩⟧⟩) is {
+        case unbound: assert(unbound.contains("kept"), unbound)
+        case os_error: assert(false, "«os_error»")
+    }
+    else {
+        assert(false, "a run of a destroyed buffer")
+    }
+}
+
+// Each sampler a run uses is made once, as its description says.
+samplers_are_made_once_each :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    nearest := Shader.Sampler⟨mag_filter: .NEAREST, min_filter: .NEAREST, wrap_v: .REPEAT⟩
+    if first := sampler_of(device, nearest) is vk_error {
+        assert(false, "«vk_error»")
+        return
+    }
+
+    if again := sampler_of(device, nearest) is vk_error {
+        assert(false, "«vk_error»")
+        return
+    }
+
+    assert(first == again and device.samplers.count == 1)
+    if other := sampler_of(device, ⟨max_level: 2⟩) is vk_error {
+        assert(false, "«vk_error»")
+        return
+    }
+
+    assert(other != first and device.samplers.count == 2)
+}
+
+// What an acceleration structure placed is kept in a table the device takes
+// back as the structure's destroyed, and gives the next made.
+placed_tables_are_reused :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    if !device.has_ray_query then return
+
+    triangle := [1] Shader.Ray_Triangle⟦⟨⟨0, 0, 0⟩, ⟨1, 0, 0⟩, ⟨0, 1, 0⟩⟩⟧
+    if *mesh := create_ray_mesh(device, triangle) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    placing := Math.translation(Math.Vector3(f32)⟨0, 0, -5⟩)
+    instances := [2] Render_Graph_Backend.Ray_Instance⟦⟨mesh: mesh, world_from_mesh: placing, id: 1⟩, ⟨mesh: mesh, world_from_mesh: placing, id: 2⟩⟧
+    for 1 <= 3 {
+        if *accel := create_acceleration_structure(device, instances) is os_error {
+            assert(false, "«os_error»")
+            return
+        }
+
+        destroy_acceleration_structure(device, accel)
+        assert(device.spare_placed.count == 1, "the one table, given back: «device.spare_placed.count»")
+    }
+
+    destroy_ray_mesh(device, mesh)
+}
+
+// A pipeline of the compute code (none, after an assert, where it can't be
+// made).
+must_compute :: (device: *Device, code: Shader.Code -> Render_Graph_Backend.Pipeline) {
+    if pipeline := create_compute_pipeline(device, code) is compile_error {
+        assert(false, compile_error)
+        return ⟨⟩
+    }
+    else if os_error {
+        assert(false, "«os_error»")
+        return ⟨⟩
+    }
+
+    return pipeline
+}
+
+// A buffer of the device's (none, after an assert, where it can't be made).
+must_buffer :: (device: *Device, bytes: i64 -> Render_Graph_Backend.External_Buffer) {
+    if buffer := create_buffer(device, bytes) is os_error {
+        assert(false, "«os_error»")
+        return ⟨⟩
+    }
+
+    return buffer
+}
+
+// What a run of the mixed graph found: its plan's forks, joins, async passes
+// and queue transfers, its passes' times, and the async ones' added.
+Mixed_Run :: struct {
+    forks: i64
+    joins: i64
+    async_passes: i32
+    transfers: i32
+    passes: i64
+    async_time: Time.Duration
+}
+
+// The mixed graph, compiled with or without `async_compute`, run three times
+// (so each run slot's command buffers are used again), and its outputs read
+// into `out` and `sampled`. On the graphics queue: fill writes a, spin
+// (beside double, sharing nothing with it) c, a pass clears a texture, and
+// add writes b + c to out; on the async queue: double reads a (written on
+// the graphics queue) into b (read on it), and sample reads the cleared
+// texture into sampled, external (held over from a run before, so released
+// at the run's start, and handed back at its end).
+run_mixed :: (device: *Device, async_compute: bool, out: [] *u32, sampled: [] *f32 -> found: Mixed_Run) {
+    with scratch.rewind()
+
+    found = ⟨⟩
+    fill := must_compute(device, FILL.code)
+    double := must_compute(device, DOUBLE.code)
+    spin := must_compute(device, SPIN.code)
+    add := must_compute(device, ADD.code)
+    sample := must_compute(device, SAMPLE.code)
+    gpu_out := must_buffer(device, ELEMENTS * 4)
+    gpu_sampled := must_buffer(device, 64 * 4)
+    *g: Render_Graph.Graph
+    a := `scratch g.create_buffer(⟨name: "a", bytes: ELEMENTS * 4⟩)
+    b := `scratch g.create_buffer(⟨name: "b", bytes: ELEMENTS * 4⟩)
+    c := `scratch g.create_buffer(⟨name: "c", bytes: ELEMENTS * 4⟩)
+    picture := `scratch g.create_texture(⟨name: "picture", format: .RGBA8, width: 4, height: 4⟩)
+    out_handle := `scratch g.import_buffer(⟨name: "out", bytes: ELEMENTS * 4⟩)
+    sampled_handle := `scratch g.import_buffer(⟨name: "sampled", bytes: 64 * 4⟩)
+    filling := `scratch g.add_pass("fill", .COMPUTE)
+    `scratch g.write_buffer(filling, a, FILL.bindings.dst)
+    `scratch g.set_compute(filling, fill, ⟦ELEMENTS / 64, 1, 1⟧)
+    doubling := `scratch g.add_pass("double", .ASYNC_COMPUTE)
+    `scratch g.read_buffer(doubling, a, DOUBLE.bindings.src)
+    `scratch g.write_buffer(doubling, b, DOUBLE.bindings.dst)
+    `scratch g.set_compute(doubling, double, ⟦ELEMENTS / 64, 1, 1⟧)
+    spinning := `scratch g.add_pass("spin", .COMPUTE)
+    `scratch g.write_buffer(spinning, c, SPIN.bindings.dst)
+    `scratch g.set_compute(spinning, spin, ⟦ELEMENTS / 64, 1, 1⟧)
+    clearing := `scratch g.add_pass("clear", .GRAPHICS)
+    `scratch g.color_target(clearing, picture, clear: true, color: ⟨0.25, 0.5, 0.75, 1⟩)
+    sampling := `scratch g.add_pass("sample", .ASYNC_COMPUTE)
+    `scratch g.read_texture(sampling, picture, SAMPLE.bindings.picture, SAMPLE.bindings.filter)
+    `scratch g.write_buffer(sampling, sampled_handle, SAMPLE.bindings.dst)
+    `scratch g.set_compute(sampling, sample, ⟦1, 1, 1⟧)
+    adding := `scratch g.add_pass("add", .COMPUTE)
+    `scratch g.read_buffer(adding, b, ADD.bindings.first)
+    `scratch g.read_buffer(adding, c, ADD.bindings.second)
+    `scratch g.write_buffer(adding, out_handle, ADD.bindings.dst)
+    `scratch g.set_compute(adding, add, ⟦ELEMENTS / 64, 1, 1⟧)
+    if compiled := `scratch g.compile(async_compute: async_compute) is cycle {
+        assert(false, "a cycle")
+        return
+    }
+
+    bindings := Render_Graph_Backend.Execution_Bindings⟨buffers: ⟦⟨out_handle, gpu_out⟩, ⟨sampled_handle, gpu_sampled⟩⟧⟩
+    for 1 <= 3 {
+        if _ := `scratch submit(device, compiled, bindings) is unbound {
+            assert(false, unbound)
+            return
+        }
+        else if os_error {
+            assert(false, "«os_error»")
+            return
+        }
+    }
+
+    if timings := `scratch finish(device) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    found = ⟨forks: compiled.forks.count, joins: compiled.joins.count, async_passes: compiled.stats.async_passes, transfers: compiled.stats.queue_transfers, passes: timings.passes.count⟩
+    for took, step: timings.passes {
+        if compiled.step_queues[step] == .ASYNC_COMPUTE then found.async_time += took
+    }
+
+    if read_buffer(device, gpu_out, 0, [] *u8''out) is os_error then assert(false, "out read")
+    if read_buffer(device, gpu_sampled, 0, [] *u8''sampled) is os_error then assert(false, "sampled read")
+}
+
+// The mixed graph's outputs as the GPU should leave them: out's first
+// elements (spin's worked out on the CPU), and every sampled one the
+// cleared texture's red.
+check_mixed :: (out: [] u32, sampled: [] f32, what: string) {
+    for i: 0 < 64 {
+        n := u32'i
+        assert(out[i] == (n * 3 + 1) * 2 + spun(n), "«what»: out[«i»] is «out[i]»")
+    }
+
+    for s, i: sampled { assert(s > 0.24 and s < 0.26, "«what»: sampled[«i»] is «s»") }
+}
+
+// A graph with async passes gives the same bytes on the async queue as on
+// one queue, the async queue's work forked from and joined to the graphics
+// queue's (two forks, the second after the clear the sample waits for; two
+// joins, the add's and the run's end), buffers and a texture handed between
+// them; and where the async queue writes timestamps, its passes are timed.
+async_compute_gives_what_one_queue_does :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    *alone: [ELEMENTS] u32 in scratch
+    *alone_sampled: [64] f32
+    one := run_mixed(device, false, alone, alone_sampled)
+    assert(one.forks == 0 and one.joins == 0 and one.passes == 6)
+    check_mixed(alone, alone_sampled, "one queue")
+
+    *split: [ELEMENTS] u32 in scratch
+    *split_sampled: [64] f32
+    two := run_mixed(device, true, split, split_sampled)
+    assert(two.forks == 2 and two.joins == 2 and two.async_passes == 2 and two.passes == 6, "forks «two.forks», joins «two.joins»")
+    assert(two.transfers == 5, "a, b, the picture, and sampled at the start and at the end: «two.transfers»")
+    check_mixed(split, split_sampled, "two queues")
+    for n, i: split { assert(n == alone[i], "out[«i»]: «n» on two queues, «alone[i]» on one") }
+
+    if device.has_async_compute and device.timer.async_mask != 0 then assert(i64'two.async_time > 0, "the async passes are timed")
+}
+
+// A device asked for a second queue of the graphics queue's family has one
+// where the family has two (so what moves between them needs no ownership
+// transfer), and gives the same bytes.
+async_compute_on_the_graphics_family :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES, .SAME_FAMILY) is unsupported
+        return
+
+    defer destroy(device)
+    assert(!device.async_apart, "a second queue of the graphics family")
+    *out: [ELEMENTS] u32 in scratch
+    *sampled: [64] f32
+    run := run_mixed(device, true, out, sampled)
+    assert(run.forks == 2 and run.joins == 2)
+    check_mixed(out, sampled, "the graphics family's second queue")
+}
+
+// A device with no async queue runs async passes on the graphics queue, in
+// order, the plan's forks, joins and releases passed over.
+async_compute_without_a_queue_runs_in_order :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES, .NONE) is unsupported
+        return
+
+    defer destroy(device)
+    assert(!device.has_async_compute and !device.async_apart)
+    *out: [ELEMENTS] u32 in scratch
+    *sampled: [64] f32
+    run := run_mixed(device, true, out, sampled)
+    assert(run.forks == 2 and run.passes == 6)
+    check_mixed(out, sampled, "no async queue")
+}
+
+// Async work that shares nothing with the graphics queue's runs beside all
+// of it: forked from the run's start, joined at its end, what it writes
+// right, and the graphics queue's picture too.
+independent_async_and_graphics_work :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    spin := must_compute(device, SPIN.code)
+    gpu_spun := must_buffer(device, ELEMENTS * 4)
+    desc := Render_Graph_Backend.Texture_Desc⟨name: "shown", format: .RGBA8, width: 8, height: 8⟩
+    if shown := create_texture(device, desc) is os_error {
+        assert(false, "«os_error»")
+        return
+    }
+
+    *g: Render_Graph.Graph
+    spun_handle := `scratch g.import_buffer(⟨name: "spun", bytes: ELEMENTS * 4⟩)
+    canvas := `scratch g.create_texture(⟨name: "canvas", format: .RGBA8, width: 8, height: 8⟩)
+    shown_handle := `scratch g.import_texture(desc)
+    spinning := `scratch g.add_pass("spin", .ASYNC_COMPUTE)
+    `scratch g.write_buffer(spinning, spun_handle, SPIN.bindings.dst, discards: true)
+    `scratch g.set_compute(spinning, spin, ⟦ELEMENTS / 64, 1, 1⟧)
+    clearing := `scratch g.add_pass("clear", .GRAPHICS)
+    `scratch g.color_target(clearing, canvas, clear: true, color: ⟨0, 1, 0, 1⟩)
+    copying := `scratch g.add_pass("copy", .TRANSFER)
+    `scratch g.set_copy_texture(copying, canvas, shown_handle)
+    if compiled := `scratch g.compile() is cycle {
+        assert(false, "a cycle")
+        return
+    }
+
+    assert(compiled.forks.count == 1 and compiled.forks[0] == ⟨graphics_step: -1, async_step: 0⟩)
+    assert(compiled.joins.count == 1 and compiled.joins[0] == ⟨async_step: 0, graphics_step: 3⟩)
+    bindings := Render_Graph_Backend.Execution_Bindings⟨buffers: ⟦⟨spun_handle, gpu_spun⟩⟧, textures: ⟦⟨shown_handle, shown⟩⟧⟩
+    for 1 <= 2 {
+        if _ := `scratch submit(device, compiled, bindings) is unbound or os_error then assert(false, "a run")
+    }
+
+    *values: [ELEMENTS] u32 in scratch
+    if read_buffer(device, gpu_spun, 0, [] *u8''values) is os_error then assert(false)
+    for i: 0 < 64 { assert(values[i] == spun(u32'i), "spun[«i»] is «values[i]»") }
+
+    *pixels: [8 * 8 * 4] u8
+    if read_texture(device, shown, pixels) is os_error then assert(false)
+    for p, i: pixels {
+        wanted: u8 = if i % 4 == 1 or i % 4 == 3 then 255 else 0
+        assert(p == wanted, "byte «i»: «p»")
+    }
+}
+
+// Ownership moves only between two families: where a run's split between
+// them, a release is the transfer's release (this queue's family to the
+// other's) and an acquire its acquire, the other side of each nothing; on
+// one family, or one queue, a release is nothing and an acquire an ordinary
+// barrier. A release at the run's start waits for all that went before.
+ownership_moves_only_between_families :: () #test {
+    release := Render_Graph_Backend.Barrier⟨pass_step: 2, resource: .buffer(⟨id: 1⟩), before: .SHADER_WRITE, after: .SHADER_READ, transfer: .RELEASE⟩
+    *acquire := release
+    acquire.transfer = .ACQUIRE
+    if released := sides_of(release, true, 0, 2) is skipped {
+        assert(false, "a release between families")
+        return
+    }
+
+    assert(released.src_family == 0 and released.dst_family == 2 and released.before == sync_of(.SHADER_WRITE) and released.after == ⟨⟩)
+    if acquired := sides_of(acquire, true, 2, 0) is skipped {
+        assert(false, "an acquire")
+        return
+    }
+
+    assert(acquired.src_family == 0 and acquired.dst_family == 2 and acquired.before == ⟨⟩ and acquired.after == sync_of(.SHADER_READ))
+    if _ := sides_of(release, false, 0, 0) is not skipped then assert(false, "a release within a family is nothing")
+
+    if plain := sides_of(acquire, false, 0, 0) is skipped {
+        assert(false, "an acquire within a family")
+        return
+    }
+
+    assert(plain.src_family == Vulkan.QUEUE_FAMILY_IGNORED and plain.dst_family == Vulkan.QUEUE_FAMILY_IGNORED)
+    assert(plain.before == sync_of(.SHADER_WRITE) and plain.after == sync_of(.SHADER_READ))
+    *at_start := release
+    at_start.before = .NONE
+    if first := sides_of(at_start, true, 0, 2) is skipped {
+        assert(false, "a release at the start")
+        return
+    }
+
+    assert(first.before == EVERYTHING)
+}
+
+// The device has samplerAnisotropy enabled where the GPU has it, and an
+// anisotropic sampler is made anisotropic to the device's limit there (and
+// plain where it hasn't).
+anisotropic_samplers_are_made :: () #test {
+    if *device := test_device(Vulkan.STAGING_BYTES) is unsupported
+        return
+
+    defer destroy(device)
+    *had: Vulkan.Physical_Device_Features2
+    device.vk.instance_api.get_physical_device_features2(device.vk.physical, had)
+    assert(device.has_anisotropy == bool'had.features.sampler_anisotropy, "the feature's enabled where the GPU has it")
+
+    info := sampler_info(device, ⟨max_anisotropy: 64⟩)
+    limit := device.vk.properties.limits.max_sampler_anisotropy
+    if device.has_anisotropy {
+        assert(bool'info.anisotropy_enable and info.max_anisotropy == Math.min(64, limit), "anisotropy «info.max_anisotropy», the limit «limit»")
+    }
+    else {
+        assert(!info.anisotropy_enable)
+    }
+
+    if _ := sampler_of(device, ⟨max_anisotropy: 64⟩) is vk_error then assert(false, "«vk_error»")
+}

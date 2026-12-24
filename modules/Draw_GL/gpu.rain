@@ -1,0 +1,399 @@
+// The GPU's side: Draw_GL's context, its textures, the batch drawn, and the
+// window it's shown in (what Draw_Batch's renderer.rain asks of a renderer).
+
+TARGET :: Shader.Target.GLSL_330
+MAX_DRAWS :: 0x7FFF_FFFF // (a batch takes as many as come)
+ATLAS :: 2048
+
+////////////////////////////////
+// The context and the programs
+
+context: GL.Context
+
+// A shader's program, its vertex array over the batch's vertices, and its
+// uniforms' buffer.
+Pipeline :: struct {
+    program: GL.Program
+    vertex_array: GL.Vertex_Array
+    uniforms: GL.Buffer
+}
+
+batch_pipeline: Pipeline
+grid_pipeline: Pipeline
+patterned_pipeline: Pipeline // made the first time a patterned gradient's drawn
+patterned_made: bool
+vertex_buffer: GL.Buffer
+nearest: GL.Sampler // a canvas's and the atlas's texels as they are
+linear: GL.Sampler // an image's, and turned text's, sampled bilinearly, clamped at its edges
+edges_texture: GL.Texture // the polygons' edges, an RGBA32F texel each (GL 3.3 has no storage buffers)
+cells_texture: GL.Texture // the grids' cells, two u32s each
+
+// The shaders (Draw_Batch's: GLSL made from them while compiling, compiled as
+// the context is made).
+BATCH :: Shaders.Batch(.GLSL_330)
+BATCH_PATTERNED :: Shaders.Batch.patterned(.GLSL_330)
+GRID :: Shaders.Grid(.GLSL_330)
+
+// The context, the programs and the atlas, made the first time anything is:
+// it fails with GL's error, or `UNSUPPORTED` without a GL 3.3 driver. On
+// Windows, given the `window` the first canvas is for, the context is made on
+// it: the driver then sets up that window once, rather than a hidden one of
+// GL's and then the program's at the first present (its first draw, which
+// took 50 ms or more). Not on a layered window, one seen through
+// (set_opacity's): a context made there presents to the program's other
+// windows only now and then (a full-screen black window's frames, the hud's
+// screensaver's, mostly never reached the screen, though a screenshot showed
+// them), so then it's GL's hidden one, as with no window given. On Linux it's
+// offscreen either way (a context on a window there means the window made
+// again with GL's visual). On macOS it's on the window, if one's given.
+start :: (window: Window_Handle = ⟨⟩) [os_error: Draw_Error] {
+    if started then return
+
+    on_window := #if #program.os == .WINDOWS { window != null and !OS_Windows.window_ex_style(window).LAYERED } #elseif #program.os == .MACOS { window != null } #else { false }
+    if on_window {
+        if made := GL.create_context(window, vsync: false) is os_error {
+            fail: os_error
+        }
+        else if unsupported {
+            fail: os_error = UNSUPPORTED
+        }
+
+        context = made
+    }
+    else if made := GL.create_offscreen_context(vsync: false) {
+        context = made
+    }
+    else if os_error {
+        fail: os_error
+    }
+    else if unsupported {
+        fail: os_error = UNSUPPORTED
+    }
+
+    #assert(#size_of(Shaders.Batch_Vertex) == FLOATS * 4, "a Batch_Vertex is the batch's FLOATS floats")
+    vertex_buffer = GL.gen_buffer()
+    batch_pipeline = program_of(BATCH.code)
+    grid_pipeline = program_of(GRID.code)
+    cells_texture = unfiltered_texture()
+
+    // (one row of edges to start, so it's complete before any polygon)
+    edges_texture = unfiltered_texture()
+    *no_edges: [Shaders.TEXTURE_WIDTH] V4
+    GL.tex_image_2d(.TEXTURE_2D, 0, .RGBA32F, Shaders.TEXTURE_WIDTH, 1, 0, .RGBA, .FLOAT, no_edges[:])
+
+    // Premultiplied colour over the canvas, its alpha (1) left alone.
+    GL.enable(.BLEND)
+    GL.blend_func_separate(.ONE, .ONE_MINUS_SRC_ALPHA, .ZERO, .ONE)
+    GL.pixel_storei(.UNPACK_ALIGNMENT, 1)
+    *none: [] u8
+    atlas = texture_of(⟨ATLAS, ATLAS⟩, .COVERAGE, none)
+    nearest = sampler_of(GL.NEAREST)
+    linear = sampler_of(GL.LINEAR)
+
+    // (the GPU's work timed where its timestamps have bits)
+    if GL.get_queryiv(GL.Query_Target'GL.TIMESTAMP, .QUERY_COUNTER_BITS) > 0 {
+        GL.gen_queries(stamps)
+        timed = true
+    }
+
+    started = true
+}
+
+program_of :: (code: Shader.Code -> Pipeline) {
+    return ⟨GL.create_program(code), GL.vertex_array_for(code, vertex_buffer), GL.gen_buffer()⟩
+}
+
+pipeline_of :: (code: Shader.Code -> made: Pipeline) [failed: string] {
+    made = program_of(code)
+    return
+
+    unreachable failed // (one that doesn't compile is an assert, GL's)
+}
+
+// A sampler of a filter, clamped at its texture's edges, whatever the texture's
+// own are.
+sampler_of :: (filter: GL.GLint -> GL.Sampler) {
+    sampler := GL.gen_sampler()
+    GL.sampler_parameteri(sampler, .TEXTURE_MIN_FILTER, filter)
+    GL.sampler_parameteri(sampler, .TEXTURE_MAG_FILTER, filter)
+    GL.sampler_parameteri(sampler, .TEXTURE_WRAP_S, GL.CLAMP_TO_EDGE)
+    GL.sampler_parameteri(sampler, .TEXTURE_WRAP_T, GL.CLAMP_TO_EDGE)
+
+    return sampler
+}
+
+////////////////////////////////
+// Textures
+
+operator? :: (t: Gpu_Texture -> bool) { return t.texture != 0 }
+operator== :: (a: Gpu_Texture, b: Gpu_Texture -> bool) { return a.texture == b.texture }
+
+// A texture made and bound, of one level (its own filter needing no more: what
+// samples it has a sampler's).
+unfiltered_texture :: (-> GL.Texture) {
+    texture := GL.gen_texture()
+    GL.bind_texture(.TEXTURE_2D, texture)
+    GL.tex_parameteri(.TEXTURE_2D, .TEXTURE_MIN_FILTER, GL.NEAREST)
+    GL.tex_parameteri(.TEXTURE_2D, .TEXTURE_MAG_FILTER, GL.NEAREST)
+
+    return texture
+}
+
+// A texture of pixels (or a mask's bytes; none given, clear), for the shader to
+// read.
+texture_of :: (size: Wide.i32x2, texels: Texels, bytes: [] u8 -> Gpu_Texture) {
+    texture := unfiltered_texture()
+    if texels is {
+        case .PIXELS: GL.tex_image_2d(.TEXTURE_2D, 0, .RGBA8, size[0], size[1], 0, .BGRA, .UNSIGNED_BYTE, bytes)
+        case .COVERAGE: GL.tex_image_2d(.TEXTURE_2D, 0, .R8, size[0], size[1], 0, .RED, .UNSIGNED_BYTE, bytes)
+    }
+
+    return ⟨texture: texture, size: size⟩
+}
+
+// A canvas's texture, drawn into and sampled, and black.
+make_canvas_texture :: (size: Wide.i32x2 -> Gpu_Texture) {
+    texture := unfiltered_texture()
+    *none: [] u8
+    GL.tex_image_2d(.TEXTURE_2D, 0, .RGBA8, size[0], size[1], 0, .RGBA, .UNSIGNED_BYTE, none)
+    framebuffer := GL.gen_framebuffer()
+    GL.bind_framebuffer(.FRAMEBUFFER, framebuffer)
+    GL.framebuffer_texture_2d(.FRAMEBUFFER, .COLOR_ATTACHMENT0, .TEXTURE_2D, texture, 0)
+    GL.disable(.SCISSOR_TEST)
+    GL.viewport(0, 0, size[0], size[1])
+    GL.clear_color(0, 0, 0, 1)
+    GL.clear(.COLOR_BUFFER_BIT)
+
+    return ⟨texture, framebuffer, size⟩
+}
+
+free_texture :: (t: *Gpu_Texture) {
+    if t.framebuffer != 0 then GL.delete_framebuffer(t.framebuffer)
+    if t.texture != 0 then GL.delete_texture(t.texture)
+    t = ⟨⟩
+}
+
+// An image's pixels, changed for the draws after it.
+update_texture :: (t: Gpu_Texture, bytes: [] u8) {
+    GL.bind_texture(.TEXTURE_2D, t.texture)
+    GL.tex_sub_image_2d(.TEXTURE_2D, 0, 0, 0, t.size[0], t.size[1], .BGRA, .UNSIGNED_BYTE, bytes)
+}
+
+// A glyph's mask (its bytes) put in the atlas, for the draws after it.
+write_atlas :: (at: Wide.i32x2, size: Wide.i32x2, coverage: [] u8) {
+    GL.bind_texture(.TEXTURE_2D, atlas.texture)
+    GL.tex_sub_image_2d(.TEXTURE_2D, 0, at[0], at[1], size[0], size[1], .RED, .UNSIGNED_BYTE, coverage)
+}
+
+// A glyph's in colour (its pixels) put in `pictures`, likewise.
+write_pictures :: (at: Wide.i32x2, size: Wide.i32x2, pixels: [] u32) {
+    GL.bind_texture(.TEXTURE_2D, pictures.texture)
+    GL.tex_sub_image_2d(.TEXTURE_2D, 0, at[0], at[1], size[0], size[1], .BGRA, .UNSIGNED_BYTE, pixels)
+}
+
+// A canvas's texture's `pixels` (0xAARRGGBB, its top row first), read back, in
+// the current arena.
+read_texture :: (texture: Gpu_Texture -> pixels: [] u32) [os_error: Draw_Error] {
+    *read: [i64'texture.size[0] * i64'texture.size[1]] u32 in #arena
+    GL.bind_framebuffer(.FRAMEBUFFER, texture.framebuffer)
+    GL.read_pixels(0, 0, texture.size[0], texture.size[1], .BGRA, .UNSIGNED_BYTE, read)
+    pixels = read
+
+    return
+
+    unreachable os_error // (glReadPixels says nothing of failing: Vulkan's and Direct3D's readbacks can)
+}
+
+////////////////////////////////
+// The batch, drawn
+
+// What's waiting, drawn: its vertices, edges and cells sent once, then each
+// draw in order.
+draw_batch :: () {
+    if batch.count == 0 then return
+
+    // the polygons' edges, a texture's width a row (the last row's rest unused)
+    WIDTH :: Shaders.TEXTURE_WIDTH
+    if polygon_edges.count > 0 {
+        rows := (polygon_edges.count + WIDTH - 1) / WIDTH
+        `global { while polygon_edges.count < rows * WIDTH { polygon_edges.add(⟨0, 0, 0, 0⟩) } }
+        GL.bind_texture(.TEXTURE_2D, edges_texture)
+        GL.tex_image_2d(.TEXTURE_2D, 0, .RGBA32F, WIDTH, GL.GLsizei'rows, 0, .RGBA, .FLOAT, polygon_edges[:])
+    }
+
+    GL.bind_buffer(.ARRAY_BUFFER, vertex_buffer)
+    GL.buffer_data(.ARRAY_BUFFER, batch[:], .STREAM_DRAW)
+
+    // the grids' cells, likewise
+    if grid_cells.count > 0 {
+        rows := (grid_cells.count + WIDTH - 1) / WIDTH
+        `global { while grid_cells.count < rows * WIDTH { grid_cells.add(⟨NO_TILE, 0⟩) } }
+        GL.bind_texture(.TEXTURE_2D, cells_texture)
+        GL.tex_image_2d(.TEXTURE_2D, 0, .RG32UI, WIDTH, GL.GLsizei'rows, 0, .RG_INTEGER, .UNSIGNED_INT, grid_cells[:])
+    }
+
+    GL.enable(.SCISSOR_TEST)
+    *open: GL.Framebuffer = 0
+    for d, i: draws {
+        end := end_of(i)
+        if end <= d.first then continue
+
+        if Frame_Capture.API then Frame_Capture.batch_sending(i)
+        if d.target.framebuffer != open {
+            if open != 0 then time_mark(.DRAWS, "", ⟨0, 0⟩, true)
+            time_mark(.DRAWS, d.label, d.size, false)
+            open = d.target.framebuffer
+        }
+
+        GL.bind_framebuffer(.FRAMEBUFFER, d.target.framebuffer)
+        GL.viewport(0, 0, d.size[0], d.size[1])
+        GL.scissor(d.clip_at[0], d.clip_at[1], d.clip_size[0], d.clip_size[1])
+
+        // (its source's texture unit, if a sampler's bound to it: the unit's
+        // own filtering again after it, for what follows)
+        *unit: i32 = -1
+        if d.program >= 0 {
+            // its params and its sampled texture, if it takes them
+            p := programs[d.program].made
+            use_pipeline(p)
+            if d.texture_slot >= 0 {
+                unit = d.texture_slot
+                bind_source(unit, d.source)
+            }
+
+            if d.params_size > 0 {
+                GL.bind_buffer(.UNIFORM_BUFFER, p.uniforms)
+                GL.buffer_data(.UNIFORM_BUFFER, program_params[d.params_at:d.params_at + d.params_size], .DYNAMIC_DRAW)
+                GL.bind_buffer_base(.UNIFORM_BUFFER, GL.GLuint'd.params_slot, p.uniforms)
+            }
+        }
+        else if d.grid {
+            // its frame, the atlas's tiles and the cells
+            use_pipeline(grid_pipeline)
+            GL.set_uniforms(grid_pipeline.uniforms, GRID.bindings.frame, d.grid_frame)
+            bind_unit(GRID.bindings.tiles.slot, atlas.texture)
+            bind_unit(GRID.bindings.cells.slot, cells_texture)
+            bind_unit(GRID.bindings.pictures.slot, pictures_or_atlas().texture)
+        }
+        else {
+            // its frame, what it samples and how, and the polygons' edges
+            if d.patterned and !patterned_made {
+                patterned_pipeline = program_of(BATCH_PATTERNED.code)
+                patterned_made = true
+            }
+
+            chosen := if d.patterned then patterned_pipeline else batch_pipeline
+            use_pipeline(chosen)
+            GL.set_uniforms(chosen.uniforms, BATCH.bindings.frame, Batch_Frame⟨⟨f32'd.size[0], f32'd.size[1]⟩⟩)
+            bind_unit(BATCH.bindings.edges.slot, edges_texture)
+            unit = BATCH.bindings.canvas_texture.slot
+            bind_source(unit, sampled(d))
+        }
+
+        if d.program >= 0 then time_mark(.SHADER, programs[d.program].name, d.clip_size, false)
+        GL.draw_arrays(.TRIANGLES, GL.GLint'd.first, GL.GLsizei'(end - d.first))
+        if d.program >= 0 then time_mark(.SHADER, "", ⟨0, 0⟩, true)
+        if unit >= 0 then GL.bind_sampler(GL.GLuint'unit, GL.Sampler'0)
+    }
+
+    if Frame_Capture.API then Frame_Capture.batch_sending(-1)
+    if open != 0 then time_mark(.DRAWS, "", ⟨0, 0⟩, true)
+    GL.active_texture(.TEXTURE0)
+}
+
+use_pipeline :: (p: Pipeline) {
+    GL.bind_vertex_array(p.vertex_array)
+    GL.use_program(p.program)
+}
+
+// A texture on the unit a shader's texture binding is (create_program gives
+// each its slot's).
+bind_unit :: (slot: i32, texture: GL.Texture) {
+    GL.active_texture(GL.Texture_Unit'(u32'GL.Texture_Unit.TEXTURE0 + u32'slot))
+    GL.bind_texture(.TEXTURE_2D, texture)
+}
+
+// ...and what a draw samples, as it samples it.
+bind_source :: (slot: i32, source: Source) {
+    bind_unit(slot, source.texture.texture)
+    GL.bind_sampler(GL.GLuint'slot, if source.linear then linear else nearest)
+}
+
+////////////////////////////////
+// The window
+
+// What's drawn, copied into the window and its buffers swapped: a window that
+// can't be drawn in isn't.
+present_canvas :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2, size: Wide.i32x2, vsync: bool) {
+    if _ := context.use_window(window) is os_error
+        return
+
+    // The swap waits for the refresh, or not, as asked: the interval's the
+    // drawable's, so it's set for the window each time.
+    context.set_vsync(vsync)
+    width, height := context.drawable_size()
+
+    // The canvas's top row is its texture's first, and the window's is its
+    // last: the copy's turned over.
+    GL.disable(.SCISSOR_TEST)
+    time_mark(.PRESENT, canvas.label, ⟨width, height⟩, false)
+    GL.bind_framebuffer(.READ_FRAMEBUFFER, canvas.native.texture.framebuffer)
+    GL.bind_framebuffer(.DRAW_FRAMEBUFFER, 0)
+    GL.blit_framebuffer(0, 0, size[0], size[1], at[0], height - at[1], at[0] + size[0], height - at[1] - size[1], .COLOR_BUFFER_BIT, .NEAREST)
+    time_mark(.PRESENT, "", ⟨0, 0⟩, true)
+    context.swap_buffers()
+    end_timed_frame()
+}
+
+////////////////////////////////
+// Timing the GPU's work (Draw's gpu_frame)
+
+timing: Draw_Renderer.Gpu_Timing
+timed: bool // the context's timestamps have bits: `stamps` made
+stamps: [Draw_Renderer.GPU_FRAMES * Draw_Renderer.GPU_MARKS] GL.Query // a timestamp query a mark, Draw_Renderer.GPU_MARKS a frame
+
+// A span's start (or its end) marked: a timestamp written as the GPU
+// finishes what's before it.
+time_mark :: (work: Draw_Renderer.Gpu_Work, label: string, size: Wide.i32x2, ends: bool) {
+    if !timed then return
+
+    k := Draw_Renderer.gpu_mark(timing, ⟨work, label, size, ends⟩)
+    if k >= 0 then GL.query_counter(stamps[k], .TIMESTAMP)
+}
+
+// The frame presented: the next begun, and those the GPU's finished read
+// back, the oldest first, with no wait (one not finished yet is read at a
+// later present). A frame's last timestamp there means all of them are.
+end_timed_frame :: () {
+    with scratch.rewind()
+
+    if !timed then return
+
+    _ := Draw_Renderer.gpu_end_frame(timing)
+    loop {
+        if frame := Draw_Renderer.gpu_oldest_waiting(timing) is absent
+            return
+
+        count := timing.counts[frame]
+        first := frame * Draw_Renderer.GPU_MARKS
+        if GL.get_query_objectuiv(stamps[first + count - 1], .QUERY_RESULT_AVAILABLE) == 0
+            return
+
+        *times: [count] i64 in scratch
+        began := GL.get_query_objectui64v(stamps[first], .QUERY_RESULT)
+        for k: 0 < count {
+            at := GL.get_query_objectui64v(stamps[first + k], .QUERY_RESULT)
+            times[k] = if at > began then i64'(at - began) else 0
+        }
+
+        Draw_Renderer.gpu_finished(timing, frame, times)
+    }
+}
+
+gpu_frame :: (-> frame: Draw_Renderer.Gpu_Frame) {
+    frame = Draw_Renderer.gpu_last_frame(timing)
+}
+
+gpu_frames :: (-> frames: [] Draw_Renderer.Gpu_Frame) {
+    frames = Draw_Renderer.gpu_frames(timing)
+}

@@ -1,0 +1,421 @@
+// The batch the GPU renderers share (renderer.rain's comment says how): the
+// vertices waiting to be drawn and the draws they're for, filled here and
+// drawn by each renderer's `draw_batch`.
+
+// The batch's vertices and their shaders' types (Draw_Batch's, as the renderer
+// imports it).
+FLOATS :: Shaders.FLOATS
+LIGHT :: Shaders.LIGHT
+NO_TILE :: Shaders.NO_TILE
+PICTURE_TILE :: Shaders.PICTURE_TILE
+Kind :: #alias Shaders.Kind
+Batch_Frame :: #alias Shaders.Batch_Frame
+Grid_Frame :: #alias Shaders.Grid_Frame
+Grid_Cell :: #alias Shaders.Grid_Cell
+
+// The vertices waiting to be drawn, and the draws they're for, in order:
+// each its canvas, its clip, what it samples, and where its vertices start
+// (each draw's run until the next's start). A change of texture or canvas
+// starts another draw rather than drawing what's waiting, so a frame's
+// vertices go to the GPU once, when they're flushed (a present, a read, a
+// texture destroyed), each draw in it then made in order.
+batch: [..] f32 = ⟨max_count: WAITING_BYTES / #size_of(f32)⟩
+
+// The most of a frame's vertices, or of its grids' cells, that wait (0: what a
+// [..] holds without saying). A page's says, 32 MB, as its program's preset may
+// have a [..] reserve far less (nephos's has 4 MB), which a big window's frame
+// is past.
+WAITING_BYTES :: #if #program.os == .WEB { 32 * 1024 * 1024 } #else { 0 }
+
+// `read_pixels`' copy of a canvas, read back whole the first time it's asked
+// after anything's drawn, so a scan over a box of pixels (a test's inked,
+// by Draw's pixel_at) reads the GPU once, not once a pixel (a readback a pixel
+// took a minute over an 80 by 80 canvas). `drawn_generation` goes up as
+// anything's drawn, or a canvas made or destroyed (a new one may reuse a
+// gone one's name).
+drawn_generation: i64
+read_generation: i64 = -1
+read_copy: [..] u32
+read_from: Gpu_Texture
+
+// What a texture's texels are, as `texture_of` is given them.
+Texels :: enum {
+    PIXELS // u32s, 0xAARRGGBB, premultiplied
+    COVERAGE // a byte each
+}
+
+// What a draw samples, and how: bilinearly and clamped at its edges (an
+// image's, turned text's), or its texels as they are (a canvas's, upright
+// text's).
+Source :: struct {
+    texture: Gpu_Texture
+    linear: bool
+}
+
+Batch_Draw :: struct {
+    target: Gpu_Texture // the canvas it draws into
+    size: Wide.i32x2
+    source: Source // what it samples (none yet, as a shape's: `sampled`)
+    clip_at: Wide.i32x2
+    clip_size: Wide.i32x2
+    first: i64 // its first vertex
+    grid: bool // a grid of text (`draw_cells`'), drawn by the grid's shader with its frame
+    grid_frame: Grid_Frame
+    program: i64 = -1 // a program's shader (`draw_shader`'s): its pipeline in `programs`...
+    params_at: i64 // ...its params' bytes in `program_params`, from here...
+    params_size: i64 // ...this many...
+    params_slot: i32 // ...at this binding
+    texture_slot: i32 = -1
+    sampler_slot: i32 = -1
+    patterned: bool // a polygon's gradient with a pattern among its shapes: the batch's patterned shader's
+    label: string // the canvas's (its spans' in `gpu_frame`)
+}
+
+draws: [..] Batch_Draw
+
+// The programs' shaders, each made the first time it's drawn, known by its
+// code's stages' text; and the params of the draws waiting.
+Program_Pipeline :: struct {
+    vertex: ^u8
+    fragment: ^u8
+    made: Pipeline
+    name: string // the shader's (its draws' spans' in `gpu_frame`)
+}
+
+programs: [..] Program_Pipeline
+program_params: [..] u8
+grid_cells: [..] Grid_Cell = ⟨max_count: WAITING_BYTES / #size_of(Grid_Cell)⟩ // the grids' cells, each grid's from its frame's first
+polygon_edges: [..] V4 // the polygons' edges (each from xy to zw), each polygon's from its vertices' uv.x
+
+// A draw of the canvas's, in its clip, from the next vertex: the last in
+// `draws`. (One more than a flush takes flushes those before it.)
+new_draw :: (canvas: *Canvas, source: Source) {
+    if draws.count >= MAX_DRAWS then flush()
+    `global draws.add(⟨target: canvas.native.texture, size: canvas.size, source: source, clip_at: canvas.native.clip_at, clip_size: canvas.native.clip_size, first: batch.count / FLOATS, label: canvas.label⟩)
+}
+
+// What's drawn next is the canvas's, sampling the `source` (none: any, as a
+// shape samples none), in the canvas's clip: the last draw's, if it's the
+// same, or a new one.
+use_batch :: (canvas: *Canvas, source: Source) {
+    why := if Frame_Capture.API then why_new(canvas, source) else ""
+    if !#inline joins_last(canvas, source) then canvas.new_draw(source)
+    if Frame_Capture.API then Frame_Capture.batch_used(draws.count - 1, why)
+}
+
+// Whether what's next can go in the last draw waiting (which samples the
+// `source` after it, if it sampled nothing).
+joins_last :: (canvas: *Canvas, source: Source -> bool) {
+    if draws.count > 0 {
+        // (looked at where it is, not copied: this is asked of every quad)
+        last := ^draws[# - 1]
+        same := !last.grid and last.program < 0 and last.clip_at == canvas.native.clip_at and last.clip_size == canvas.native.clip_size and last.target == canvas.native.texture
+        if same {
+            if !source.texture or (source.texture == last.source.texture and source.linear == last.source.linear)
+                return true
+
+            if !last.source.texture {
+                last.source = source
+                return true
+            }
+        }
+    }
+
+    return false
+}
+
+// ...and why it can't, for a capture of the API's calls (Frame_Capture's).
+why_new :: (canvas: *Canvas, source: Source -> string) {
+    if draws.count == 0 then return "nothing was waiting"
+
+    last := ^draws[# - 1]
+    if last.target != canvas.native.texture then return "it's another canvas's"
+    if last.grid then return "the one before is a grid of text"
+    if last.program >= 0 then return "the one before is a shader's"
+
+    if last.clip_at != canvas.native.clip_at or last.clip_size != canvas.native.clip_size
+        return "the clip changed"
+
+    return if source.texture != last.source.texture then "the texture changed" else "how the texture's sampled changed"
+}
+
+// What a draw of the batch's samples: its source, or the atlas if it has none.
+sampled :: (d: Batch_Draw -> Source) {
+    return if d.source.texture then d.source else ⟨texture: atlas⟩
+}
+
+// Where a draw's vertices end: at the next's first, or the batch's end.
+end_of :: (i: i64 -> i64) {
+    return if i + 1 < draws.count then draws[i + 1].first else batch.count / FLOATS
+}
+
+// What's waiting, drawn: the vertices, edges and cells sent once, then each
+// draw in order.
+flush :: () {
+    if batch.count > 0 then drawn_generation += 1 // (`read_copy` is old now)
+    if started then draw_batch()
+    if Frame_Capture.API then Frame_Capture.batch_sent(draws.count)
+    batch.clear()
+    draws.clear()
+    program_params.clear()
+    grid_cells.clear()
+    polygon_edges.clear()
+}
+
+// A quad, two triangles, from `low` to `high`, its texture from `uv0` to `uv1`.
+push_quad :: (low: V2, high: V2, uv0: V2, uv1: V2, color: RGBA, rect: V4, kind: Kind, radius: f32) {
+    corners := [6] V2⟦low, ⟨high.x, low.y⟩, high, low, high, ⟨low.x, high.y⟩⟧
+    uvs := [6] V2⟦uv0, ⟨uv1.x, uv0.y⟩, uv1, uv0, uv1, ⟨uv0.x, uv1.y⟩⟧
+
+    // (the quad's floats made here, then added at once)
+    *floats: [6 * FLOATS] f32
+    for p, i: corners {
+        at := i * FLOATS
+        floats[at] = p.x
+        floats[at + 1] = p.y
+        floats[at + 2] = uvs[i].x
+        floats[at + 3] = uvs[i].y
+        floats[at + 4] = color.r
+        floats[at + 5] = color.g
+        floats[at + 6] = color.b
+        floats[at + 7] = color.a
+        floats[at + 8] = rect.x
+        floats[at + 9] = rect.y
+        floats[at + 10] = rect.z
+        floats[at + 11] = rect.w
+        floats[at + 12] = f32'i32'kind
+        floats[at + 13] = radius
+    }
+
+    `global batch.append(floats[:])
+}
+
+// A shape over the pixels from `low` to `high` (and one more around, for its
+// edges' coverage).
+add_shape :: (canvas: *Canvas, kind: Kind, low: V2, high: V2, rect: V4, radius: f32, color: RGBA, uv: V2 = ⟨0, 0⟩) {
+    if !started or !canvas.native.texture
+        return
+
+    canvas.use_batch(⟨⟩)
+    canvas.push_over(low, high, uv, Color.premultiplied(color), rect, kind, radius)
+}
+
+// A quad over the pixels from `low` to `high` and one more around, its `uv` the
+// same all over, as the shader works a shape out from each pixel's own place:
+// so it's cut to the canvas, and one of something huge or far off (a picture
+// zoomed in by millions) isn't past what a driver's clipping can do.
+push_over :: (canvas: *Canvas, low: V2, high: V2, uv: V2, color: RGBA, rect: V4, kind: Kind, radius: f32) {
+    from := Math.max(Math.floor(low) - V2⟨1, 1⟩, ⟨-1, -1⟩)
+    to := Math.min(Math.ceil(high) + V2⟨1, 1⟩, ⟨f32'(canvas.size[0] + 1), f32'(canvas.size[1] + 1)⟩)
+    if to.x > from.x and to.y > from.y then push_quad(from, to, uv, uv, color, rect, kind, radius)
+}
+
+// A polygon (`MAX_SHADER_EDGES` `points` at most), its edges after the others
+// waiting, a quad over its box: the shader tests each pixel against them. (With
+// gradient `colours`, at most `MAX_GRADIENT_COLOURS`, its colour is theirs from
+// `from` to `to`, or out from `from` (`radial`), after its edges in
+// `polygon_edges`, premultiplied, and then its `pattern`'s two fours of
+// numbers.)
+add_polygon :: (canvas: *Canvas, points: [] V2, color: RGBA, from: V2 = ⟨0, 0⟩, to: V2 = ⟨0, 0⟩, colours: [] RGBA = ⟨⟩, pattern: Patterns.Pattern = ⟨⟩, radial := false) {
+    if !started or !canvas.native.texture
+        return
+
+    canvas.use_batch(⟨⟩)
+    first := polygon_edges.count
+    *low := points[0]
+    *high := points[0]
+    `global {
+        for a, i: points {
+            polygon_edges.add(⟨a, points[(i + 1) % points.count]⟩)
+            low = Math.min(low, a)
+            high = Math.max(high, a)
+        }
+
+        for c: colours { polygon_edges.add(V4'Color.premultiplied(c)) }
+        if colours.count > 0 {
+            first_four, second_four := Patterns.packed(pattern)
+            polygon_edges.add(first_four)
+            polygon_edges.add(second_four)
+        }
+    }
+
+    if colours.count > 0 and pattern.kind != .NONE then draws[# - 1].patterned = true
+
+    // (uv: its first edge and how many, the same at every corner; rect, the
+    // gradient's line; the radius, how many colours it has, negative for a
+    // radial one)
+    counts := V2⟨f32'first, f32'points.count⟩
+    colours_and_way: f32 = if radial then 0 - f32'colours.count else f32'colours.count
+    canvas.push_over(low, high, counts, Color.premultiplied(color), ⟨from.x, from.y, to.x, to.y⟩, .POLYGON, colours_and_way)
+}
+
+// A soft dot (`fill_glow`'s, or `fill_light`'s): a quad over it (as far as its
+// long `axis` reaches, every way; a light's, its `radius`), its middle,
+// `radius` and `add` in rect, its `axis` (a light's reach) in uv.
+add_glow :: (canvas: *Canvas, centre: V2, radius: f32, color: RGBA, add: f32, axis: V2, shape: i32) {
+    if radius <= 0 or !started or !canvas.native.texture
+        return
+
+    canvas.use_batch(⟨⟩)
+    reach := if shape == LIGHT then radius else radius * Math.max(Math.length(axis), 1)
+    canvas.push_over(centre - V2⟨reach, reach⟩, centre + V2⟨reach, reach⟩, axis, Color.premultiplied(color), ⟨centre.x, centre.y, radius, Math.clamp(add, 0, 1)⟩, .GLOW, f32'shape)
+}
+
+// A texture's colour (an image's, a canvas's) over low to high.
+add_texture :: (canvas: *Canvas, source: Source, low: V2, high: V2, uv0: V2, uv1: V2) {
+    if !canvas.native.texture then return
+
+    canvas.use_batch(source)
+
+    // (one zoomed in by millions is cut to the canvas, its texture's part too,
+    // as push_over cuts a shape: one a driver can clip is drawn as it is)
+    VAST :: 1_000_000
+    if low.x > -VAST and low.y > -VAST and high.x < VAST and high.y < VAST {
+        push_quad(low, high, uv0, uv1, ⟨1, 1, 1, 1⟩, ⟨0, 0, 0, 0⟩, .TEXTURE, 0)
+        return
+    }
+
+    from := Math.max(low, ⟨0, 0⟩)
+    to := Math.min(high, ⟨f32'canvas.size[0], f32'canvas.size[1]⟩)
+    if to.x <= from.x or to.y <= from.y
+        return
+
+    across := (uv1 - uv0) / (high - low)
+    push_quad(from, to, uv0 + (from - low) * across, uv0 + (to - low) * across, ⟨1, 1, 1, 1⟩, ⟨0, 0, 0, 0⟩, .TEXTURE, 0)
+}
+
+// A texture drawn over `low` to `high` as a `kind` does (BLUR's, `LIGHT`'s),
+// with its colour, `rect` and `radius`.
+add_sampled :: (canvas: *Canvas, source: Source, low: V2, high: V2, kind: Kind, color: RGBA, rect: V4, radius: f32) {
+    if !canvas.native.texture then return
+
+    canvas.use_batch(source)
+    push_quad(low, high, ⟨0, 0⟩, ⟨1, 1⟩, color, rect, kind, radius)
+}
+
+// A rectangle drawn by a program's shader (`draw_shader`'s): its pipeline,
+// made the first time, and a draw of its own (never another's), its `params`'
+// bytes kept for the flush, its vertices the batch's layout (Draw's
+// Quad_Vertex): each corner's place in clip space, its uv, and its pixel and
+// the rectangle's size in rect.
+add_program :: (canvas: *Canvas, at: V2, size: V2, code: Shader.Code, slot: i32, params: [] u8, source: Source = ⟨⟩, texture_slot: i32 = -1, sampler_slot: i32 = -1) {
+    if !started or !canvas.native.texture
+        return
+
+    *index := program_index(code)
+    if index < 0 {
+        if made := pipeline_of(code) is failed
+            return
+
+        `global programs.add(⟨code.vertex.data, code.fragment.data, made, code.name⟩)
+        index = programs.count - 1
+    }
+
+    canvas.new_draw(source)
+    if Frame_Capture.API then Frame_Capture.batch_used(draws.count - 1, "it's a shader's own")
+
+    d := ^draws[# - 1]
+    d.program = index
+    d.params_at = program_params.count
+    d.params_size = params.count
+    d.params_slot = slot
+    d.texture_slot = texture_slot
+    d.sampler_slot = sampler_slot
+    `global program_params.append(params)
+    whole := V2⟨f32'canvas.size[0], f32'canvas.size[1]⟩
+    corners := [6] V2⟦⟨0, 0⟩, ⟨1, 0⟩, ⟨1, 1⟩, ⟨0, 0⟩, ⟨1, 1⟩, ⟨0, 1⟩⟧
+    `global {
+        for uv: corners {
+            pixel := at + size * uv
+
+            // (rain's clip space: y up, the canvas's top 1, as batch_place has
+            // it)
+            place := pixel / whole * 2 - V2⟨1, 1⟩
+            for f: [14] f32⟦place.x, 0 - place.y, uv.x, uv.y, 1, 1, 1, 1, pixel.x, pixel.y, size.x, size.y, 0, 0⟧ { batch.add(f) }
+        }
+    }
+}
+
+// Where a shader's pipeline is in `programs` (-1: not made yet).
+program_index :: (code: Shader.Code -> i64) {
+    for p, i: programs {
+        if p.vertex == code.vertex.data and p.fragment == code.fragment.data
+            return i
+    }
+
+    return -1
+}
+
+// A `mask` (its at from the `pen`, the canvas's top-left unless given) drawn in
+// a colour, from a texture of its own made and freed at once; turned about the
+// `pen` (`turn`: the cosine and sine of its angle), sampled bilinearly.
+draw_mask_once :: (canvas: *Canvas, mask: Raster.Mask, color: RGBA, pen: V2 = ⟨0, 0⟩, turn: V2 = ⟨1, 0⟩) {
+    if !canvas.native.texture then return
+
+    *texture := texture_of(mask.size, .COVERAGE, mask.coverage)
+    if !texture then return
+
+    canvas.use_batch(⟨texture: texture, linear: turn.y != 0 or turn.x != 1⟩)
+    low := V2⟨f32'mask.at[0], f32'mask.at[1]⟩
+    high := V2⟨f32'(mask.at[0] + mask.size[0]), f32'(mask.at[1] + mask.size[1])⟩
+    *corners: [4] V2
+    for l, i: [4] V2⟦low, ⟨high.x, low.y⟩, high, ⟨low.x, high.y⟩⟧ { corners[i] = pen + V2⟨l.x * turn.x - l.y * turn.y, l.x * turn.y + l.y * turn.x⟩ }
+    push_corners(corners, ⟦⟨0, 0⟩, ⟨1, 0⟩, ⟨1, 1⟩, ⟨0, 1⟩⟧, Color.premultiplied(color), .COVERAGE)
+    flush()
+    free_texture(texture)
+}
+
+// A grid of text (its `cells`' tiles in the atlas already), a draw of its
+// own: one quad from `low` to `high`, its `cells` after the grids' before it.
+add_grid :: (canvas: *Canvas, frame: Grid_Frame, cells: [] Grid_Cell, low: V2, high: V2) {
+    if !canvas.native.texture then return
+
+    canvas.new_draw(⟨texture: atlas⟩)
+    if Frame_Capture.API then Frame_Capture.batch_used(draws.count - 1, "it's a grid of text's own")
+
+    d := ^draws[# - 1]
+    d.grid = true
+    d.grid_frame = frame
+    d.grid_frame.first = ⟨f32'grid_cells.count, 0, 0, 0⟩
+    d.grid_frame.size = ⟨f32'canvas.size[0], f32'canvas.size[1]⟩
+    `global grid_cells.append(cells)
+    push_quad(low, high, ⟨0, 0⟩, ⟨0, 0⟩, ⟨1, 1, 1, 1⟩, ⟨0, 0, 0, 0⟩, .COVERAGE, 0)
+}
+
+// A box's corners (its top-left at `at`, its `size`) turned `angle` radians
+// clockwise about its middle, in order round it from its top-left.
+turned_box :: (at: V2, size: V2, angle: f32 -> corners: [4] V2) #pure {
+    corners = ⟨⟩
+    middle := at + size / 2
+    c := Math.cos(angle)
+    s := Math.sin(angle)
+    for l, i: [4] V2⟦⟨-1, -1⟩, ⟨1, -1⟩, ⟨1, 1⟩, ⟨-1, 1⟩⟧ {
+        h := l * size / 2
+        corners[i] = middle + V2⟨h.x * c - h.y * s, h.x * s + h.y * c⟩
+    }
+}
+
+// A quad with its `corners` anywhere (in order round it), each its texture's
+// place: two triangles.
+push_corners :: (corners: [4] V2, uvs: [4] V2, color: RGBA, kind: Kind) {
+    *floats: [6 * FLOATS] f32
+    for c, i: [6] i64⟦0, 1, 2, 0, 2, 3⟧ {
+        at := i * FLOATS
+        floats[at] = corners[c].x
+        floats[at + 1] = corners[c].y
+        floats[at + 2] = uvs[c].x
+        floats[at + 3] = uvs[c].y
+        floats[at + 4] = color.r
+        floats[at + 5] = color.g
+        floats[at + 6] = color.b
+        floats[at + 7] = color.a
+        floats[at + 8] = 0
+        floats[at + 9] = 0
+        floats[at + 10] = 0
+        floats[at + 11] = 0
+        floats[at + 12] = f32'i32'kind
+        floats[at + 13] = 0
+    }
+
+    `global batch.append(floats[:])
+}

@@ -1,0 +1,346 @@
+// Shaping a text: its characters given fonts, its runs found, and each done by
+// its script's plan.
+
+// What a Shaper is, in an arena of its own.
+State :: struct {
+    memory: Arena
+    fonts: [..] Font = ⟨max_count: MOST_FONTS⟩
+
+    // Room for a text's code points, its runs' ends and its glyphs, grown as
+    // longer ones come.
+    points: [] *Point
+    ends: [] *i32
+    glyphs: [] *Glyph
+
+    // The run being shaped.
+    font: ^Font
+    plan: ^Plan
+    right_to_left: bool
+    whole: Item // (its list's end)
+    syllable: Item // (a syllable's, while it's on its own)
+    list: ^Item // (which of them is being worked on)
+    is_syllable: bool // (it's one, not what's between two)
+    starts_word: bool
+    items: [..] Item = ⟨max_count: MOST_ITEMS⟩
+    free: ^Item // (those taken out, to use again)
+    uids: i32
+
+    // The lookup being done.
+    table: [] u8 // (GSUB or GPOS)
+    passes: Passes
+    made: Glyph_Flags // (what a glyph it changes is marked)
+    end: ^Item // (what comes after what it was done to)
+    asking: bool
+    would: bool
+    steps_left: i64
+    around: Around
+    kept: [2 * (MOST_NESTED + 2)] ^Item // (glyphs contexts hold on to, as others come and go)
+    kept_count: i64
+    no_lookup: Lookup
+}
+
+MOST_FONTS :: 1024
+
+create_shaper :: (-> shaper: Shaper) {
+    *memory := arena()
+    *state: State in memory
+    shaper = ⟨^state⟩
+    state.memory = memory
+    memory = ⟨⟩
+}
+
+destroy :: (shaper: *Shaper) {
+    if shaper.state == null then return
+
+    *memory := shaper.state.memory // (released as this ends)
+    shaper.state.memory = ⟨⟩
+    shaper = ⟨⟩
+    memory.reset()
+}
+
+add_font :: (shaper: Shaper, bytes: [] u8, index: i32 = 0 -> font: u32) [bad_font] {
+    s := shaper.state
+    if s == null or s.fonts.count == MOST_FONTS
+        fail: bad_font
+
+    if made := `s.memory read_font(bytes, i64'index) is bad_font
+        fail: bad_font
+
+    font = u32's.fonts.count
+    `s.memory s.fonts.add(made)
+}
+
+set_variation :: (shaper: Shaper, font: u32, axis: string, value: f32) [absent] {
+    s := shaper.state
+    if s == null or i64'font >= s.fonts.count
+        fail: absent
+
+    f := ^s.fonts[font]
+    *found := false
+    for *v, k: f.axis_values {
+        if u32_at(f.fvar, axis_at(f^, k)) == tag(axis) {
+            v = value
+            found = true
+        }
+    }
+
+    if !found then fail: absent
+
+    gsub_before := variation_of(f.gsub, f.axes)
+    gpos_before := variation_of(f.gpos, f.axes)
+    normalize_axes(f^)
+
+    // (its plans are its own only as its features vary)
+    if variation_of(f.gsub, f.axes) != gsub_before or variation_of(f.gpos, f.axes) != gpos_before {
+        for *p: f.plans { p = null }
+    }
+}
+
+tag :: (name: string -> u32) #pure {
+    *value: u32 = 0
+    for k: 0 < 4 {
+        c: u32 = if k < name.count then u32'name[k] else 32 // (a short tag is padded with spaces)
+        value = (value << 8) | c
+    }
+
+    return value
+}
+
+shape :: (shaper: Shaper, text: string, right_to_left: bool = false -> glyphs: [] Glyph) {
+    glyphs = ⟨⟩
+    s := shaper.state
+    if s == null or s.fonts.count == 0 or text.count == 0
+        return
+
+    if s.points.count < text.count {
+        room := Math.max(text.count, 2 * s.points.count + 64)
+        `s.memory {
+            *points: [room] Point in #arena
+            *ends: [room] i32 in #arena
+            s.points = points
+            s.ends = ends
+        }
+    }
+
+    // Its code points: what isn't UTF-8 is U+FFFD.
+    *count := 0
+    *at := 0
+    while at < text.count {
+        *code := u32'text[at]
+        *length := 1
+        if code >= 0x80 {
+            point, bytes, valid := Unicode.decode_utf8_checked(text, at)
+            code = if valid then point else 0xFFFD
+            length = Math.max(bytes, 1)
+        }
+
+        s.points[count] = ⟨code: code, text_at: i32'at⟩
+        count += 1
+        at += length
+    }
+
+    points := s.points[:count]
+    choose_fonts(s, points)
+    mark_runs(points, right_to_left)
+    made, runs, turned := shape_runs(s, points)
+
+    // In a right-to-left paragraph, the runs go right to left, each its own
+    // glyphs left to right already.
+    *out: [made] Glyph in #arena
+    if turned {
+        *to := 0
+        for r: 0 < runs {
+            last := runs - 1 - r
+            from := if last == 0 then 0 else i64's.ends[last - 1]
+            for g: s.glyphs[from:i64's.ends[last]] {
+                out[to] = g
+                to += 1
+            }
+        }
+    }
+    else {
+        for *g, k: out { g = s.glyphs[k] }
+    }
+
+    glyphs = out
+}
+
+// Gives each grapheme the first font with all its characters, the latest added
+// first; or that one, if none has.
+choose_fonts :: (s: ^State, points: [] *Point) {
+    latest := s.fonts.count - 1
+    *state: u8 = 0
+    *break_next := true
+    *start := 0
+    for i: 0 < points.count + 1 {
+        starts := i == points.count or step_grapheme(state, break_next, points[i].code)
+        if !starts or i == 0
+            continue
+
+        *chosen := latest
+        if latest > 0 {
+            for k: 0 < s.fonts.count {
+                font := ^s.fonts[latest - k]
+                *whole := true
+                for p: points[start:i] { whole = whole and glyph_of(font^, p.code) != 0 }
+                if whole {
+                    chosen = latest - k
+                    break k
+                }
+            }
+        }
+
+        points[start].font = i32'chosen
+        start = i
+    }
+}
+
+// What a run is of.
+Run :: struct {
+    font: i32
+    script: u8
+    direction: Direction
+    paragraph: Direction
+}
+
+// Shapes each run of the points in turn, its glyphs into `s.glyphs`: how many,
+// how many runs, and whether they go right to left.
+shape_runs :: (s: ^State, points: [] *Point -> made: i64, runs: i64, turned: bool) {
+    latest := i32'(s.fonts.count - 1)
+    made = 0
+    runs = 0
+    turned = false
+    *next: Run = ⟨font: latest⟩
+    *i := 0
+    while i < points.count {
+        *run := next
+        *known := runs > 0
+        start := i
+        begin_list(s)
+        while more: i < points.count and i - start < MOST_POINTS {
+            p := ^points[i]
+            if p.turns and p.direction == .UNKNOWN then p.direction = run.paragraph
+
+            new_line := i > start and p.new_line
+            if i == start and p.new_line {
+                next = ⟨font: latest⟩
+                run = ⟨font: latest, paragraph: run.paragraph⟩
+                known = false
+            }
+
+            differs := (p.font >= 0 and p.font != run.font) or (p.script != 0 and p.script != run.script) or (p.direction != .UNKNOWN and p.direction != run.direction) or (p.paragraph != .UNKNOWN and p.paragraph != run.paragraph)
+            if differs or new_line {
+                if p.font >= 0 then next.font = p.font
+                if p.script != 0 then next.script = p.script
+                if p.direction != .UNKNOWN then next.direction = p.direction
+                if p.paragraph != .UNKNOWN then next.paragraph = p.paragraph
+                if known or new_line
+                    break more
+
+                run = next
+            }
+
+            known = true
+            s.font = ^s.fonts[run.font]
+            *item := known_item(s, p.code)
+            item.text_at = p.text_at
+            to := new_item(s, item)
+            if to != null then put_after(s.whole.prev, to)
+
+            i += 1
+        }
+
+        if i == start then continue
+
+        s.font = ^s.fonts[run.font]
+        s.steps_left = STEPS_AT_LEAST + STEPS_A_GLYPH * (i - start)
+        s.plan = plan_of(s, run.script)
+        s.right_to_left = run.direction == .RIGHT_TO_LEFT or (run.direction == .UNKNOWN and goes_left(s.plan.shaping))
+        turned = turned or run.paragraph == .RIGHT_TO_LEFT
+        do_plan(s)
+
+        // Its glyphs, kept with the text's.
+        *item := s.whole.next
+        while !item.is_end {
+            if made == s.glyphs.count then grow_glyphs(s)
+
+            s.glyphs[made] = ⟨
+                id: u32'item.id,
+                font: u32'run.font,
+                text_at: item.text_at,
+                offset_x: item.offset_x,
+                offset_y: item.offset_y,
+                advance_x: item.advance_x,
+                advance_y: item.advance_y,
+            ⟩
+            made += 1
+            item = item.next
+        }
+
+        s.ends[runs] = i32'made
+        runs += 1
+    }
+}
+
+grow_glyphs :: (s: ^State) {
+    *more: [2 * s.glyphs.count + 64] Glyph in s.memory
+    for g, k: s.glyphs { more[k] = g }
+    s.glyphs = more
+}
+
+// Nothing in the run's list, and every item free.
+begin_list :: (s: ^State) {
+    s.items.clear()
+    s.free = null
+    s.uids = 0
+    s.kept_count = 0
+    s.asking = false
+    empty_list(^s.whole)
+    s.list = ^s.whole
+}
+
+plan_of :: (s: ^State, script: u8 -> ^Plan) {
+    font := s.font
+    if font.plans[script] == null {
+        with scratch.rewind()
+
+        *room: [font.lookups.count] Gathered in scratch
+        `s.memory {
+            *plan: Plan in #arena
+
+            // (while it's made, the font's own rules are asked of a halant)
+            s.plan = ^plan
+            plan = make_plan(s, script, room)
+            font.plans[script] = ^plan
+        }
+    }
+
+    return font.plans[script]
+}
+
+do_plan :: (s: ^State) {
+    *k := 0
+    while k < s.plan.steps.count {
+        if s.plan.steps[k].op == .BEGIN_SYLLABLES {
+            k = do_syllables(s, k + 1)
+        }
+        else {
+            do_step(s, k)
+            k += 1
+        }
+    }
+}
+
+do_step :: (s: ^State, k: i64) {
+    if s.plan.steps[k].op is {
+        case .CIRCLES: put_circles(s)
+        case .NORMALIZE: normalize(s)
+        case .NORMALIZE_HANGUL: normalize_hangul(s)
+        case .JOIN_LETTERS: join_letters(s)
+        case .SUBSTITUTE, .SUBSTITUTE_LAST: do_lookups(s, s.plan.lookups[k], .GSUB)
+        case .MEASURE: measure(s)
+        case .POSITION: do_lookups(s, s.plan.lookups[k], .GPOS)
+        case .FINISH: finish(s)
+        case .BEGIN_SYLLABLES, .REORDER, .END_SYLLABLES, .STRETCH: _
+    }
+}

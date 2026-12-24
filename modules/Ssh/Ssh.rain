@@ -1,0 +1,297 @@
+// Ssh: a client of the Secure Shell (RFC 4251 to 4254), written in 'rain
+// on Network's connections and Cryptography's algorithms, with no OpenSSH
+// or libssh between: it connects to a server, checks the server is the
+// machine a known_hosts file says it is, logs in with the user's Ed25519 key
+// or a password, then runs commands there and moves files, by SFTP
+// (version 3, the one OpenSSH's server speaks).
+//
+//     if key := Ssh.read_key("C:/Users/me/.ssh/id_ed25519") is not absent or encrypted or invalid or os_error {
+//         with session := Ssh.connect("example.com", 22, "me", key) {
+//             if session.write_file("public_html/index.html", bytes) is {
+//                 case absent, denied, refused: ...
+//                 case protocol_error, os_error: ...
+//             }
+//             if exit_code, output, errors := session.run("ls -l") is not protocol_error or os_error { ... }
+//         }
+//         else if unknown_host {
+//             // Ask the user whether unknown_host's fingerprint is the
+//             // server's, then trust it: Ssh.add_known_host(...)
+//         }
+//         else if absent or changed_host or denied or unsupported or protocol_error or os_error { }
+//     }
+//
+// What it speaks, all of them OpenSSH's defaults or among them: the key
+// exchange curve25519-sha256 (RFC 8731), strict (OpenSSH's kex-strict,
+// against the Terrapin attack) where the server is; the server's host key
+// Ed25519 (RFC 8709); the cipher AES-256-GCM (aes256-gcm@openssh.com, RFC
+// 5647), or where the server hasn't it, AES-256-CTR (aes256-ctr, RFC 4344)
+// with the MAC HMAC-SHA-256 over the encrypted packet
+// (hmac-sha2-256-etm@openssh.com: a server that allows only those, as some
+// hosts' do); and the user's key Ed25519. A server with none of one of them
+// fails with unsupported; a
+// key exchange the server starts again later (rekeying, after a gigabyte or
+// an hour) is done as it comes. Not here yet: RSA and ECDSA keys (they need
+// big integers), keys with a passphrase, compression, port forwarding,
+// agents, and being a server.
+//
+// A session belongs to one thread at a time, and does one thing at a time:
+// each call sends its requests and waits for their answers before it
+// returns. Its file calls share one SFTP channel, opened by the first of
+// them; each run opens a channel of its own.
+//
+// The declarations in its module block are the interface.
+
+
+Ssh :: module {
+    #import Cryptography
+    #import Network
+    #import String
+    #import Time
+
+    ////////////////////////////////
+    // Keys
+
+    // A user's Ed25519 key: its private seed and its public key.
+    Key :: struct #sealed {
+        seed: [32] u8
+        public_key: [32] u8
+    }
+
+    // The key an OpenSSH private key file holds (`ssh-keygen -t ed25519`
+    // makes one, id_ed25519). It fails with `absent` where there's no file,
+    // `encrypted` where the key has a passphrase (which isn't read yet:
+    // `ssh-keygen -p` takes one off), and `invalid` where the file isn't an
+    // OpenSSH Ed25519 key's.
+    read_key :: (path: string -> key: Key) [absent, encrypted, invalid, os_error: System_Error]
+
+    // The same, from the file's text.
+    parse_key :: (text: string -> key: Key) [encrypted, invalid] #pure
+
+    // The key as a line of an OpenSSH public key file (id_ed25519.pub) or a
+    // server's authorized_keys: "ssh-ed25519 AAAA... comment", in the
+    // current arena.
+    public_key_line :: (key: Key, comment: string = "" -> string) #pure
+
+    ////////////////////////////////
+    // Servers' keys
+
+    // A server's host key: an Ed25519 key, the one kind this module takes
+    // ("ssh-ed25519").
+    Host_Key :: struct {
+        public_key: [32] u8
+    }
+
+    // Why a server failed: a protocol_error's detail, or the message of a
+    // file call's refused. Plain data, so it's kept anywhere: "«reason»" is
+    // its text.
+    Reason :: #alias String.Array_String(200)
+
+    // The key's fingerprint as OpenSSH shows it: "SHA256:" then the SHA-256
+    // of its bytes as SSH sends them, in Base64, without padding, in the
+    // current arena.
+    fingerprint :: (key: Host_Key -> string) #pure
+
+    // The user's own known_hosts, OpenSSH's: .ssh/known_hosts in their
+    // home folder (USERPROFILE on Windows, HOME elsewhere), in the current
+    // arena; `absent` where there's no home folder.
+    default_known_hosts :: (-> path: string) [absent]
+
+    // What a known_hosts file's text says of a key for a host at a port:
+    // KNOWN where a line lists it for the host (written there as host, or
+    // [host]:port where the port isn't 22; by name, by a pattern of * and ?,
+    // or hashed, as OpenSSH's HashKnownHosts writes them), CHANGED where
+    // lines list the host with other keys of its algorithm but not it (or it
+    // is @revoked), and UNKNOWN where none list the host.
+    Host_Status :: enum {
+        KNOWN
+        UNKNOWN
+        CHANGED
+    }
+
+    host_status :: (text: string, host: string, port: u16, key: Host_Key -> Host_Status) #pure
+
+    // Adds a line to the known_hosts file at `path` (making it, and its
+    // folder, where they aren't there), so `key` is trusted for `host` at
+    // `port` from now on: after the user has said the fingerprint is the
+    // server's.
+    add_known_host :: (path: string, host: string, port: u16, key: Host_Key) [os_error: System_Error]
+
+    ////////////////////////////////
+    // Sessions
+
+    // What a session's packets are encrypted with, each way (as the key
+    // exchange agreed).
+    Cipher :: enum {
+        AES256_GCM // aes256-gcm@openssh.com
+        AES256_CTR // aes256-ctr, with hmac-sha2-256-etm@openssh.com
+    }
+
+    // A session with a server: logged in, open until `close`.
+    Session :: struct #sealed {
+        connection: Network.Connection
+        open: bool
+        host_key: [32] u8 // the server's Ed25519 key
+
+        // The module's own.
+        memory: Arena // its arrays'
+        server_version: [..] u8 // its version line (for each key exchange's hash)
+        session_id: [32] u8
+        send_cipher: Cipher // each direction's, from its key exchange
+        receive_cipher: Cipher
+        send_key: [32] u8 // AES-256-GCM's
+        send_nonce: [12] u8
+        receive_key: [32] u8
+        receive_nonce: [12] u8
+        send_stream: Cryptography.Aes256_Ctr // AES-256-CTR's, and its MAC's keys
+        receive_stream: Cryptography.Aes256_Ctr
+        send_mac_key: [32] u8
+        receive_mac_key: [32] u8
+        sending_encrypted: bool
+        receiving_encrypted: bool
+        send_sequence: u32
+        receive_sequence: u32
+        strict: bool // the server's key exchange is strict
+        input: [..] u8 // what's been received and not taken yet, from `input_start`
+        input_start: i64
+        channels: [MAX_CHANNELS] Channel
+        next_channel: u32
+        sftp: i64 // the SFTP channel's index (-1 until the first file call)
+        sftp_request: u32 // the last SFTP request's id
+    }
+
+    // A connection to `host` at `port` (22 is SSH's), logged in as `user`
+    // with the `key` (or by `password`). The server's key is checked
+    // against the known_hosts file at `known_hosts` ("" for the user's
+    // own, default_known_hosts): a server it doesn't list fails with
+    // `unknown_host`, and one it lists with another key (or revoked) with
+    // `changed_host` (which may be an attack: never trust that key without
+    // asking whoever runs the server), each with the key the server gave.
+    // `absent` is a host whose name isn't known; `denied` the server
+    // refusing the user, key or password; `unsupported` a server with no
+    // algorithm in common with this module; `protocol_error` a server that
+    // broke SSH's rules (or a packet changed on the way), saying how; and
+    // `os_error` the connection's, a server that says nothing for a minute
+    // among them, here and in each call below (Network.is_timeout).
+    connect :: (host: string, port: u16, user: string, key: Key, known_hosts := "" -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error]
+    connect :: #with (host: string, port: u16, user: string, key: Key, known_hosts := "" -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error] // (closed as the with's block ends)
+    connect :: (host: string, port: u16, user: string, password: string, known_hosts := "" -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error]
+    connect :: #with (host: string, port: u16, user: string, password: string, known_hosts := "" -> session: Session) [absent, unknown_host: Host_Key, changed_host: Host_Key, denied, unsupported, protocol_error: Reason, os_error: System_Error]
+
+    // The session ended: its channels closed, the server told, and the
+    // connection closed.
+    close :: (session: *Session)
+
+    ////////////////////////////////
+    // Commands
+
+    // A command run on the server, by the user's shell there, with nothing
+    // on its input: its exit code (-1 where a signal ended it, or the server
+    // didn't say), and what it wrote to its output and its errors, in the
+    // current arena. A command may say nothing for as long as it runs, so
+    // it's waited for however long that is, unless `timeout` says how many
+    // milliseconds it may (os_error then, and the session's only to be
+    // closed).
+    run :: (session: *Session, command: string, timeout: i64 = 0 -> exit_code: i32, output: [] u8, errors: [] u8) [protocol_error: Reason, os_error: System_Error]
+
+    ////////////////////////////////
+    // Files, by SFTP
+    //
+    // Paths are the server's, with /; a relative one is from the user's
+    // home folder there. Each call fails with absent where the file (or a
+    // folder on its way) isn't there, denied where the user may not, and
+    // refused for anything else the server won't do, with its message
+    // (OpenSSH says only "Failure", for making a folder that's there
+    // already, say).
+
+    File_Kind :: enum {
+        FILE
+        FOLDER
+        LINK // a symbolic link (file_info follows one; folder_entries doesn't)
+        OTHER // a device, a pipe, a socket, or one the server doesn't say
+    }
+
+    File_Info :: struct {
+        kind: File_Kind
+        size: u64
+        modified: Time.Timestamp
+        permissions: u32 // Unix's mode bits: 0x1A4 is 0644, rw-r--r--
+    }
+
+    // A folder's entry: its name in the folder, and its info.
+    Entry :: struct {
+        name: string
+        info: File_Info
+    }
+
+    // The whole file, in the current arena.
+    read_file :: (session: *Session, path: string -> bytes: [] u8) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+
+    // The file made to hold exactly `bytes` (made, or replaced), with
+    // `permissions` where it's made (0x1A4, 0644, unless given; the server's
+    // umask may take some away).
+    write_file :: (session: *Session, path: string, bytes: [] u8, permissions: u32 = 0x1A4) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+
+    // A file's (or folder's) info, following a symbolic link.
+    file_info :: (session: *Session, path: string -> info: File_Info) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+
+    // A folder's entries (not . and ..), in the order the server gives
+    // them, in the current arena.
+    folder_entries :: (session: *Session, path: string -> entries: [] Entry) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+
+    // A folder made (the one at `path` alone: the folders on its way must be
+    // there), with `permissions` (0x1ED, 0755, unless given).
+    make_folder :: (session: *Session, path: string, permissions: u32 = 0x1ED) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+
+    // A file deleted; an empty folder deleted.
+    delete_file :: (session: *Session, path: string) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+    delete_folder :: (session: *Session, path: string) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+
+    // A file or folder moved to `to` (SFTP version 3's rename, which fails
+    // where `to` is there already).
+    rename :: (session: *Session, from: string, to: string) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+
+    // When a file was last written set (and when it was last read, to the
+    // same): so a copy made can say when its original was written.
+    set_modified :: (session: *Session, path: string, modified: Time.Timestamp) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error]
+
+    // os_error's detail: the system's own error, as Network's and File's are.
+    System_Error :: #alias Network.System_Error
+
+    // How long a server's given to connect, and to answer, in milliseconds.
+    TIMEOUT :: 60_000
+
+    // How many channels a session has open at once (its SFTP, and a run's).
+    MAX_CHANNELS :: 2
+
+    // A channel of a session's (the module's own).
+    Channel :: struct {
+        open: bool
+        local_id: u32
+        remote_id: u32
+        remote_window: u64 // how much more may be sent before the server adjusts it
+        remote_max_packet: u32
+        local_window: u64 // how much more the server may send before it's adjusted
+        inbox: [..] u8 // what's come and not taken yet, from `inbox_start`
+        inbox_start: i64
+        errors: [..] u8 // its extended data (a command's errors)
+        ended: bool // the server's sent EOF
+        closed: bool // the server's sent CLOSE
+        close_sent: bool // this client's sent CLOSE
+        exit_code: i32
+        reply: u8 // the server's last answer to an open or a request (0: none yet)
+    }
+}
+
+
+#import Base64
+#import Bytes
+#import File
+#import Random
+#import System
+
+#include "channels.rain"
+#include "keys.rain"
+#include "known_hosts.rain"
+#include "sftp.rain"
+#include "transport.rain"
+#include "wire.rain"

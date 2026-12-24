@@ -1,0 +1,262 @@
+// Bloom: a half-resolution pyramid. The first reduction downweights
+// isolated bright samples. Later levels use ordinary area weights to avoid
+// applying the nonlinear suppression more than once. On the way back up,
+// each level is mixed half and half into the one below it, and the lowest
+// stretched to the full size. `bloom` does it on the CPU (the reference),
+// `add_bloom` as the graph's compute passes, the same arithmetic.
+
+////////////////////////////////
+// Each pixel's arithmetic, the CPU's and the passes'
+
+// A sample's weight in a reduction's mean: the first reduction's
+// downweights a bright one.
+reduce_weight :: (rgb: V3, first: bool -> f32) #pure {
+    return if first then 1 / (1 + Math.max(Color.luminance(rgb), 0)) else 1
+}
+
+// The source pixels a level's pixel `at` (of `size` across) is stretched
+// from, of a level `source_size` across: the two it falls between, and how
+// far between them.
+stretch_taps :: (at: i32, size: i32, source_size: i32 -> low: i32, high: i32, fraction: f32) #pure {
+    u := Math.max((f32'at + 0.5) * f32'source_size / f32'size - 0.5, 0)
+    low = i32'u
+    high = Math.min(low + 1, source_size - 1)
+    fraction = u - f32'low
+}
+
+// Four source pixels mixed bilinearly: along x by `fx`, then the two rows
+// by `fy`.
+bilinear :: (top_low: V3, top_high: V3, bottom_low: V3, bottom_high: V3, fx: f32, fy: f32 -> V3) #pure {
+    return Math.mix(Math.mix(top_low, top_high, fx), Math.mix(bottom_low, bottom_high, fx), fy)
+}
+
+////////////////////////////////
+// On the CPU
+
+// One level of the pyramid: its size and its pixels.
+Level :: struct { width: i64; height: i64; pixels: [] *V3 }
+
+// The level of half the size (rounded up) of `src`, each pixel the weighted
+// mean of the two by two it covers (of those inside `src`).
+reduce :: (src: [] V3, width: i64, height: i64, first: bool -> Level) {
+    w := (width + 1) / 2
+    h := (height + 1) / 2
+    *pixels: [w * h] V3 in #arena
+    for y: 0 < h {
+        for x: 0 < w {
+            *sum := V3⟨0, 0, 0⟩
+            *total := f32'0
+            for j: 2 * y < Math.min(height, 2 * y + 2) {
+                for i: 2 * x < Math.min(width, 2 * x + 2) {
+                    rgb := src[j * width + i]
+                    weight := reduce_weight(rgb, first)
+                    sum += rgb * weight
+                    total += weight
+                }
+            }
+
+            pixels[y * w + x] = sum / total
+        }
+    }
+
+    return ⟨w, h, pixels⟩
+}
+
+// `src` stretched bilinearly to `dst`'s size and mixed into it by `mix_in`.
+expand :: (src: Level, dst: Level, mix_in: f32) {
+    for y: 0 < dst.height {
+        y0, y1, fy := stretch_taps(i32'y, i32'dst.height, i32'src.height)
+        top := src.pixels[i64'y0 * src.width:]
+        bottom := src.pixels[i64'y1 * src.width:]
+        for x: 0 < dst.width {
+            x0, x1, fx := stretch_taps(i32'x, i32'dst.width, i32'src.width)
+            up := bilinear(top[x0], top[x1], bottom[x0], bottom[x1], fx, fy)
+            at := y * dst.width + x
+            dst.pixels[at] = Math.mix(dst.pixels[at], up, mix_in)
+        }
+    }
+}
+
+bloom :: (image: [] V3, width: i64, height: i64, levels: i64 = 5 -> [] V3) [bad_size] {
+    if width < 1 or height < 1 or levels < 1 or levels > 32 or image.count / width != height or image.count % width != 0
+        fail: bad_size
+
+    *out: [image.count] V3 in #arena
+    with scratch.rewind() {
+        *pyramid: [32] Level
+        pyramid[0] = `scratch reduce(image, width, height, true)
+        *i := 0
+        while i + 1 < levels and (pyramid[i].width > 1 or pyramid[i].height > 1) {
+            prev := pyramid[i]
+            pyramid[i + 1] = `scratch reduce(prev.pixels, prev.width, prev.height, false)
+            i += 1
+        }
+
+        while i > 0 {
+            expand(pyramid[i], pyramid[i - 1], 0.5)
+            i -= 1
+        }
+
+        expand(pyramid[0], ⟨width, height, out⟩, 1)
+    }
+
+    return out
+}
+
+////////////////////////////////
+// On the graph
+
+// What a step of the pyramid reads (the level `source_width` by
+// `source_height`) and writes (`width` by `height`): a reduction, the first
+// downweighting bright samples where `first` isn't 0, or an expansion, mixed
+// in by `mix_in` (1: the destination written, not read).
+Bloom_Step :: struct {
+    source_width: i32
+    source_height: i32
+    width: i32
+    height: i32
+    mix_in: f32
+    first: u32
+    padding: Math.Vector2(u32)
+}
+
+// One pixel of the level below `source`, as `reduce` makes it.
+reduce_level :: (step: Shader.Uniforms(Bloom_Step), source: Shader.Storage(V4), destination: *Shader.Storage(V4)) {
+    x := i32'Shader.global_id().x
+    y := i32'Shader.global_id().y
+    if x >= step.width or y >= step.height
+        return
+
+    *sum := V3⟨0, 0, 0⟩
+    *total := f32'0
+    for j: 0 < 2 {
+        for i: 0 < 2 {
+            sx := 2 * x + i32'i
+            sy := 2 * y + i32'j
+            if sx < step.source_width and sy < step.source_height {
+                rgb := source[sy * step.source_width + sx].rgb
+                weight := reduce_weight(rgb, step.first != 0)
+                sum = sum + rgb * weight
+                total = total + weight
+            }
+        }
+    }
+
+    destination[y * step.width + x] = V4⟨sum / total, 1⟩
+}
+
+// One pixel of the level above `source`, as `expand` makes it.
+expand_level :: (step: Shader.Uniforms(Bloom_Step), source: Shader.Storage(V4), destination: *Shader.Storage(V4)) {
+    x := i32'Shader.global_id().x
+    y := i32'Shader.global_id().y
+    if x >= step.width or y >= step.height
+        return
+
+    y0, y1, fy := stretch_taps(y, step.height, step.source_height)
+    x0, x1, fx := stretch_taps(x, step.width, step.source_width)
+    top := y0 * step.source_width
+    bottom := y1 * step.source_width
+    up := bilinear(source[top + x0].rgb, source[top + x1].rgb, source[bottom + x0].rgb, source[bottom + x1].rgb, fx, fy)
+    at := y * step.width + x
+    if step.mix_in >= 1 {
+        destination[at] = V4⟨up, 1⟩
+    }
+    else {
+        destination[at] = V4⟨Math.mix(destination[at].rgb, up, step.mix_in), 1⟩
+    }
+}
+
+Reduce_Level :: shader { compute: reduce_level; workgroup: ⟨8, 8, 1⟩ }
+REDUCE_LEVEL :: Reduce_Level(Render_Graph.TARGET)
+Expand_Level :: shader { compute: expand_level; workgroup: ⟨8, 8, 1⟩ }
+EXPAND_LEVEL :: Expand_Level(Render_Graph.TARGET)
+
+create_bloom :: (device: *Render_Graph.Device -> pipelines: Bloom) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if *reducing := Render_Graph.create_compute_pipeline(device, REDUCE_LEVEL.code) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    if expanding := Render_Graph.create_compute_pipeline(device, EXPAND_LEVEL.code) is compile_error {
+        Render_Graph.destroy_pipeline(device, reducing)
+        fail: compile_error
+    }
+    else if os_error {
+        Render_Graph.destroy_pipeline(device, reducing)
+        fail: os_error
+    }
+
+    pipelines = ⟨reducing, expanding⟩
+}
+
+create_bloom :: #with (device: *Render_Graph.Device -> pipelines: Bloom) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_bloom(device) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    pipelines = made
+    defer destroy_bloom(device, pipelines)
+}
+
+destroy_bloom :: (device: *Render_Graph.Device, pipelines: *Bloom) {
+    Render_Graph.destroy_pipeline(device, pipelines.reduce)
+    Render_Graph.destroy_pipeline(device, pipelines.expand)
+}
+
+// The groups of 8 by 8 that cover a level.
+groups_for :: (width: i32, height: i32 -> [3] i32) #pure {
+    return ⟦(width + 7) / 8, (height + 7) / 8, 1⟧
+}
+
+add_bloom :: (graph: *Render_Graph.Graph, pipelines: Bloom, source: Render_Graph.Buffer_Handle, destination: Render_Graph.Buffer_Handle, width: i32, height: i32, levels: i32 = 5) [bad_size, aliased] {
+    if width < 1 or height < 1 or levels < 1 or levels > 32
+        fail: bad_size
+
+    if source == destination then fail: aliased
+
+    // The levels' sizes and buffers, as `bloom` makes them.
+    *sizes: [32] Math.Vector2(i32)
+    *buffers: [32] Render_Graph.Buffer_Handle
+    sizes[0] = ⟨(width + 1) / 2, (height + 1) / 2⟩
+    *count := 1
+    while count < i64'levels and (sizes[count - 1].x > 1 or sizes[count - 1].y > 1) {
+        sizes[count] = (sizes[count - 1] + 1) / 2
+        count += 1
+    }
+
+    for size, i: sizes[:count] {
+        buffers[i] = graph.create_buffer(⟨name: "Bloom level", bytes: i64'size.x * i64'size.y * 16⟩)
+    }
+
+    for size, i: sizes[:count] {
+        from := if i == 0 then Math.Vector2(i32)⟨width, height⟩ else sizes[i - 1]
+        pass := graph.add_pass("Bloom reduce", .COMPUTE)
+        graph.read_buffer(pass, if i == 0 then source else buffers[i - 1], REDUCE_LEVEL.bindings.source)
+        graph.write_buffer(pass, buffers[i], REDUCE_LEVEL.bindings.destination)
+        graph.set_uniforms(pass, REDUCE_LEVEL.bindings.step, Bloom_Step⟨from.x, from.y, size.x, size.y, 0, if i == 0 then 1 else 0, ⟨⟩⟩)
+        graph.set_compute(pass, pipelines.reduce, groups_for(size.x, size.y))
+    }
+
+    *i := count - 1
+    while i > 0 {
+        from := sizes[i]
+        to := sizes[i - 1]
+        pass := graph.add_pass("Bloom expand", .COMPUTE)
+        graph.read_buffer(pass, buffers[i], EXPAND_LEVEL.bindings.source)
+        graph.read_write_buffer(pass, buffers[i - 1], EXPAND_LEVEL.bindings.destination)
+        graph.set_uniforms(pass, EXPAND_LEVEL.bindings.step, Bloom_Step⟨from.x, from.y, to.x, to.y, 0.5, 0, ⟨⟩⟩)
+        graph.set_compute(pass, pipelines.expand, groups_for(to.x, to.y))
+        i -= 1
+    }
+
+    pass := graph.add_pass("Bloom expand", .COMPUTE)
+    graph.read_buffer(pass, buffers[0], EXPAND_LEVEL.bindings.source)
+    graph.write_buffer(pass, destination, EXPAND_LEVEL.bindings.destination)
+    graph.set_uniforms(pass, EXPAND_LEVEL.bindings.step, Bloom_Step⟨sizes[0].x, sizes[0].y, width, height, 1, 0, ⟨⟩⟩)
+    graph.set_compute(pass, pipelines.expand, groups_for(width, height))
+}

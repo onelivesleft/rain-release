@@ -1,0 +1,1618 @@
+// Rain_Lang: 'rain source as the compiler lexes and parses it, token for
+// token, node for node and error for error (src/rain_lexer.c and
+// src/rain_parser.c), for tools that read 'rain: formatters, highlighters,
+// linters, outlines, the error catalog.
+//
+//     lexed := lex(source)
+//     for error: lexed.errors { echo("«path»:«error.line»:«error.column»: error: «error.message»") }
+//     for token: lexed.tokens {
+//         if token.kind == .IDENTIFIER { ... }
+//     }
+//
+// A Token's text is what the compiler's is: a view of the source for most
+// kinds, the contents for a string (between its quotes, escapes and «…» as
+// written), a raw string (between its quotes, with hashes saying how many #s
+// each side) and a here-string (the lines between its opening and closing
+// ones), "\n" for a newline and "" for the end. Lines and columns count from
+// 1, columns in code points, as errors give them; start and end are byte
+// offsets into the source, end just past the token.
+//
+// Consecutive newlines are one NEWLINE token, a block comment that spans lines
+// is one too, and the tokens always end with a NEWLINE and then an EOF. A
+// source that isn't UTF-8, or holds a CR, is that error alone, and an EOF.
+//
+// What the compiler reports while lexing is in errors, in order, each with
+// the fix the compiler gives it if there is one. The compiler then checks a
+// fix by checking the program with it made (to print "fix:" or "likely
+// fix:"); that needs the compiler, so here a fix is only what it would edit.
+//
+// `write_tokens` writes the tokens as rain -tokens prints them, so what this
+// module gives can be compared with what the compiler does (as
+// tools/lexer_check does).
+//
+// parse gives the syntax tree as the compiler's parser makes it
+// (src/rain_parser.c, ported in parser.rain function for function), node
+// for node and error for error, and `write_ast` writes it as rain -ast
+// prints it (tools/parser_check compares the two).
+//
+// The declarations in its module block are the interface.
+
+
+Rain_Lang :: module {
+    #import String
+
+    Token_Kind :: enum u8 {
+        EOF
+        NEWLINE
+        IDENTIFIER
+        KEYWORD
+        INTEGER
+        FLOAT
+        STRING // "...": text is between the quotes, as written
+        HERE_STRING // #"END ... END"#: text is the lines between
+        RAW_STRING // #"..."#, ##"..."##: text is between the quotes; hashes, how many #s each side
+        DIRECTIVE // #name: text includes the #
+        SYMBOL // operators and punctuation, ⟨ ⟩ ⟦ ⟧ ⌈ ⌋ and ·= among them
+    }
+
+    Token :: struct {
+        kind: Token_Kind
+        text: string
+        line: i64
+        column: i64
+        hashes: i64 // a raw string's #s on each side
+        start: i64 // the byte offset in the source where it starts
+        end: i64 // and just past where it ends
+    }
+
+    // An edit that fixes an error: at `line` and `column`, replace `removed`
+    // (the source's text there) with `insert`.
+    Lex_Fix :: struct {
+        line: i64
+        column: i64
+        removed: string
+        insert: string
+    }
+
+    // An error the compiler reports while lexing, with its message as the
+    // compiler gives it, and the fix it gives with it, if `has_fix`.
+    Lex_Error :: struct {
+        line: i64
+        column: i64
+        message: string
+        has_fix: bool
+        fix: Lex_Fix
+    }
+
+    Lexed :: struct {
+        tokens: [] Token
+        errors: [] Lex_Error
+    }
+
+    // The words that are keywords, not names.
+    KEYWORDS :: [] string⟦"if", "else", "then", "while", "for", "loop", "break", "continue", "return", "yield", "fail", "defer", "is", "in", "not", "and", "or", "case", "struct", "enum", "union", "null", "true", "false"⟧
+
+    // The directives the compiler takes (src/rain_parser.c's
+    // rain_directive_names, and its built-ins'): any other #name is an error
+    // (#load, #through, #library and #string only give their own).
+    DIRECTIVES :: [] string⟦"#alias", "#align", "#any_thread", "#arena", "#assert", "#base_operators", "#benchmark", "#bits", "#c", "#caller_location", "#can_be_kept_anywhere", "#centroid", "#changes_nothing", "#constant", "#cpu", "#crlf", "#data", "#element_of", "#else", "#elseif", "#exact", "#exits", "#extensible", "#fields_of", "#flat", "#for", "#foreign", "#global", "#has", "#has_ids", "#has_note", "#if", "#import", "#include", "#init", "#inline", "#intrinsic", "#into", "#is_constant", "#is_plain_data", "#is_stable", "#kept", "#libc", "#narrows", "#no_perspective", "#notice", "#optional", "#overlay", "#partial", "#program", "#pure", "#reference", "#remove", "#retired", "#sample", "#sealed", "#shared_library", "#signature", "#signature_of", "#signed", "#size_of", "#stable", "#static_library", "#swizzles", "#system_library", "#test", "#thread_local", "#type_kind", "#type_of", "#undeclared", "#unroll", "#unsigned", "#values_of", "#variants_of", "#width", "#with", "#withheld"⟧
+
+    // Whether a directive token's text (with its #) is one of `DIRECTIVES`.
+    is_directive :: (text: string -> bool) #pure
+
+    // The number a struct's field's id is (#2, a directive token's text, or its
+    // header's #13), or 0 if it isn't one from 1 to 999999999 written plainly
+    // (#0, #07, #1a, #pure).
+    id_value :: (text: string -> value: i64) #pure
+
+    // The ASCII symbols, longest first, so the first that matches is the
+    // longest. ==, && and || aren't 'rain, but are lexed so the parser can say
+    // what to write instead.
+    SYMBOLS :: [] string⟦"<<<=", ">>>=", "<<<", ">>>", "<<=", ">>=", "++=", "--=", "%%=", "%%", "..", "::", ":=", "->", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "~=", "<<", ">>", "<=", ">=", "!=", "''", "==", "&&", "||", "(", ")", "[", "]", "{", "}", ",", ";", ":", ".", "+", "-", "*", "/", "%", "&", "|", "~", "^", "!", "=", "<", ">", "'", "$", "`"⟧
+
+    // A whole source file's tokens and errors, as the compiler's lex_file gives
+    // them: its encoding checked first, and a UTF-8 byte order mark skipped. In
+    // the current arena; the tokens' texts are views of the source. Spaces at
+    // a line's end are an error, as they are to the compiler, unless `warn`
+    // (as its -human, which makes them warnings): then they're left out, for
+    // code being typed, where a check of its own says so more gently.
+    lex :: (source: string, warn := false -> lexed: Lexed) #pure
+
+    // The tokens of source[from:to], which starts at `line` and `column` of the
+    // source, as the compiler's lex_range gives them (it lexes the code in a
+    // string's «…» this way): the encoding isn't checked, and places, a fix's
+    // among them, are the whole source's.
+    lex_range :: (source: string, from: i64, to: i64, line: i64, column: i64 -> lexed: Lexed) #pure
+
+    // A kind's name as the compiler gives it in -tokens: "identifier",
+    // "here-string", "raw string", ...
+    kind_name :: (kind: Token_Kind -> string) #pure
+
+    // Whether a word is one of `KEYWORDS`.
+    is_keyword :: (word: string -> bool) #pure
+
+    // Adds the tokens to `out` as rain -tokens prints them, a line each: the
+    // line right-aligned in 4, a colon, the column left-aligned in 3, then the
+    // kind, and (but for a newline or the end) the kind padded to 11 and the
+    // text, or a here-string's size, "(12 bytes)".
+    write_tokens :: (out: *String.Builder, tokens: [] Token) #pure
+
+    // The same, as a string in the current arena.
+    tokens_text :: (tokens: [] Token -> text: string) #pure
+
+    ////////////////////////////////
+    // Parsing: the compiler's syntax tree (src/rain_parser.c)
+    //
+    //     parsed := parse(source)
+    //     for error: parsed.errors { echo("«path»:«error.line»:«error.column»: error: «error.message»") }
+    //     for child: children(parsed, parsed.root) {
+    //         node := parsed.nodes[child]
+    //         if node.kind == .DECLARATION { echo("«node.string» at line «parsed.tokens[node.token].line»") }
+    //     }
+
+    // What a node is: the compiler's AstKind, by its names (in UPPER_SNAKE:
+    // AstKind_MultiDeclaration is MULTI_DECLARATION) and in its order.
+    // Some are only ever made by the checker (`UNROLL`, `THREAD_START`,
+    // `REWIND`, `UNION_VALUE`, `LET`, `DEFAULT`, ...), and are here so the two
+    // agree.
+    Ast_Kind :: enum u8 #partial {
+        NULL
+        FILE; BLOCK
+        DECLARATION; MULTI_DECLARATION; PARAM; RETURN; YIELD; FAIL_STATEMENT
+        EXPR_STATEMENT; ASSIGN; IF; FAIL_CHECK; SWITCH; CASE; WHILE; FOR; LOOP; BREAK; CONTINUE
+        REMOVE; UNROLL; THREAD_START; SLOT_PLACE; DEFER; UNREACHABLE; IN; IMPORT; LOAD
+        MODULE; PROGRAM; INTERFACE; SHADER; PRESET; WITH; STATIC_ASSERT; MODULE_PARAMETERS; STATIC_IF
+        IDENTIFIER; INT_LITERAL; FLOAT_LITERAL; STRING_LITERAL; STRING_PART; INTERPOLATION
+        BOOL_LITERAL; NULL_LITERAL; CALLER_LOCATION; FILE_DATA; PROGRAM_CONSTANT; CPU_TEST; UNDECLARED; WITHHELD
+        REWIND; CURRENT_ARENA; UNION_VALUE; NARROWS; LET; VALUE; ENUM_VALUE; UNARY; BINARY; DEREF; CAST
+        CALL; ARG; INDEX; SLICE; INDEX_COUNT; MEMBER; STRUCT_LITERAL; DEFAULT; ARRAY_LITERAL
+        POINTER_TYPE; ARRAY_TYPE; POLY_TYPE; PROCEDURE; RETURN_LIST; FAIL_LIST
+        SIGNATURE; SIGNATURE_OF; UNSIGNED_OF; ALIAS; STRUCT; STRUCT_PARAMS; ENUM; UNION; LIBRARY
+    }
+
+    // A node's flags: the compiler's AstFlags, by its names (in UPPER_SNAKE)
+    // and at its bits.
+    // The parser sets `CONSTANT` to `C_ABI`, `POLY`, `INTERPOLATED`, `GROUPED`,
+    // `PARENTHESIZED`, `VARIADIC`, `SPREAD` and `PURE`; the rest are the
+    // checker's.
+    Ast_Flags :: enum flags u32 {
+        CONSTANT // :: declaration
+        MUTABLE // * on a declaration, parameter or loop variable ([] *T: a view that writes)
+        THREAD_LOCAL // #thread_local
+        NOT // is not
+        EXHAUSTIVE // a switch the checker found names every value
+        NOTHING // a case whose body is _: it does nothing, and says so
+        REVERSE // for <
+        UNCHECKED // T''x
+        VIEW // [] T
+        DYNAMIC // [..] T
+        FLAGS // enum flags
+        SYSTEM // #system_library
+        HERE // a here-string
+        C_ABI // #c
+        POLY // $T: a parameter that takes a type
+        CHECKED
+        PARTIAL // on an enum or a union: #partial
+        INTERPOLATED // a string literal with «...» in it
+        TO_VIEW
+        STRING_CONSTANT
+        FOLDED
+        ASSERT
+        FAIL_CALL
+        FAIL_BRANCH
+        REGION_REPORTED
+        OVERLOAD_PICKED
+        GROUPED // a declaration from x, y: T
+        FAIL_TEST
+        PARENTHESIZED // written in parentheses
+        VARIADIC // a parameter written .. name: T
+        SPREAD // an argument written list..
+        PURE // #pure
+    }
+
+    // A node of the syntax tree, as the compiler's Ast is. Nodes are kept in
+    // one array (`Parsed.nodes`) and refer to each other by their index in it,
+    // 0 for none (nodes[0] is a Null node that nothing uses). What each kind
+    // keeps in `a`, `b`, `c`, `d`, its children and its strings is as
+    // src/rain_parser.h says beside AstKind. A node can be in two places
+    // (the declarations x, y: T makes share their type), and some are in
+    // none (what a try at a cast made before it gave up, or the If that a
+    // switch replaced, whose names its `b` holds), so walk the tree from root.
+    Ast :: struct {
+        kind: Ast_Kind
+        flags: Ast_Flags
+        token: i64 // where it starts: an index into `Parsed.tokens`
+        a: i64
+        b: i64
+        c: i64
+        d: i64
+        first: i64 // its children: the first, linked by their `next`, and the last
+        last: i64
+        next: i64 // the one after it among its parent's children (or a struct's bases, from its `c`)
+        child_count: i64
+        extra: i64 // what only some nodes have, an index into `Parsed.extras` (`extra_of`), 0 for none
+        string: string // a name, an operator, a literal's digits, a string part's text as written ...
+        string2: string // a for's index name, a #foreign's C name, a parameter's #into target
+        interpolation: u8 // a field written #flat (1), #no_perspective (2), #centroid (4), #sample (8)
+        is_intrinsic: bool // a Procedure written #intrinsic
+        is_test: bool // a Procedure written #test (or #benchmark, built as a test is)
+        is_benchmark: bool // a Procedure written #benchmark
+        is_for: bool // a Procedure written #for
+        is_with: bool // a Procedure written #with
+        inline_call: bool // a Call written #inline f(x)
+        is_extensible: bool // a Procedure written #extensible
+        is_unroll: bool // a For written #unroll for
+        is_unbound: bool // a For written with no binding, for 2 <= 4 (its string the parser's _): an integer's a count, an error (written for 1 <= n)
+        is_raw: bool // a StringLiteral written #"..."#
+        is_reflect: bool // a Member written value.$name
+        is_optional: bool // an interface's member written #optional
+        is_builtin: bool // an Identifier written #size_of (or another of BUILTIN_NAMES): the compiler's
+        is_kept: bool // a Param written #kept
+        is_reference_mark: bool // a Param written #reference (the caller's own, never copied)
+        is_auto_bake: bool // a Param written $$name
+        is_any_thread: bool // a Procedure written #any_thread
+        changes_nothing: bool // a Procedure written #changes_nothing
+        never_returns: bool // a Procedure written #exits
+        is_exact: bool // a Procedure written #exact (its float arithmetic kept as written in a shader's stage)
+        is_sealed: bool // a Struct written #sealed
+        is_swizzles: bool // a Struct written #swizzles, or a distinct array's Declaration
+        is_init: bool // a field written #init
+        is_constant_field: bool // a field written #constant
+        is_global: bool // a Declaration written Name :: #global ...
+        is_libc: bool // a Declaration written Name :: #libc module { ... } (or program)
+        is_inline_procedure: bool // a Procedure written (a, b) { ... } at a call's argument: its parameters' types are the checker's
+        is_bool_test: bool // an If made from x is name as a bool (if x is name then true else false), outside an if's own condition (TODO 139)
+        is_list: bool // a StructLiteral written ⟦...⟧: an array's or a view's elements (⟨...⟩ is a struct's, a vector's, or a default)
+    }
+
+    // What only some nodes have, as the compiler's AstExtra (what the parser
+    // sets of it): nodes, 0 for none.
+    Ast_Extra :: struct {
+        test_fault: i64 // a Procedure's #test(.KIND): the fault it expects
+        overlay: i64 // a field written #overlay(target): the target, an Identifier
+        cpu: i64 // a Procedure's #cpu(...): a Block of the features named
+        notice: i64 // a Declaration, Procedure or Module written #notice X: X
+        bits: i64 // a Struct written #bits(T): T
+        pack: i64 // a Struct written #c(pack: N): N
+        align: i64 // a field written #align(N): N
+        width: i64 // a field written #width(n): n
+        inline_at: i64 = -1 // a Call written #inline f(x): the #inline token, an index into `Parsed.tokens`
+        base_operators: u32 // a distinct type's Declaration written #base_operators(+, -): the operators it keeps, a bit each (the parser's
+        // BASE_OPERATOR_NAMES's places), with bit 31 for it written at all
+        stable: i64 = -1 // an Enum or Union written #stable after its }: the #stable token, an index into `Parsed.tokens`
+        stable_hash: i64 // ...and its hash, the expression in its parentheses (0 for #stable alone)
+        retired: i64 // a Struct written #retired(4, 7): a Block of the ids (Args)
+        id: i64 = -1 // a field written level: i64 #2, or a Struct whose header has #13: the token, an index into `Parsed.tokens`
+        has_ids: bool // a Struct with a field that has an id, or a header with #13 or #retired(...)
+    }
+
+    // A source's syntax tree, its tokens, and what the compiler reports of it.
+    // The tokens are the file's, ending with its EOF, then those of the code in
+    // each string's «…» (each ending with an EOF of its own), which the parser
+    // lexes as it reaches them. The compiler parses nothing that didn't lex:
+    // when `lexing_failed`, `errors` are lexing's alone (the tree is what the
+    // tokens parse as all the same, which rain -ast doesn't print). Otherwise
+    // they're the parser's, in order, each with the fix the compiler gives it;
+    // a fix it gives with no error of its own just before it (the error was
+    // left out, as one already reported there) is an entry whose message is
+    // empty.
+    Parsed :: struct {
+        nodes: [] Ast
+        extras: [] Ast_Extra // extras[0] is none's, all zeros (and -1s)
+        root: i64 // the File
+        tokens: [] Token
+        errors: [] Lex_Error
+        lexing_failed: bool
+    }
+
+    // A whole source file's syntax tree, as the compiler's parse_file makes
+    // it, from the tokens lex gives: node for node, with its errors and
+    // fixes, messages word for word. In the current arena; strings are
+    // views of the source where the compiler's are. An expression nested
+    // deeper than `MAX_NESTING` (its operators, parentheses or calls, each in
+    // the next) is the error the compiler gives when its stack runs short.
+    // Spaces at a line's end are a lexing error (so there's no parse's), as
+    // they are to the compiler, unless `warn`, as `lex` says.
+    parse :: (source: string, warn := false -> parsed: Parsed) #pure
+
+    // How deep an expression may nest (`parse_unary` within `parse_unary`)
+    // before it's an error, so a parse can't run out of stack: a program's
+    // thread has 1 MB (on Windows), where a debug build's parse reaches about
+    // 450. The compiler's is its stack's own (a third of 1 GB), so it nests
+    // far deeper: here only, past 300, is that error.
+    MAX_NESTING :: 300
+
+    // A kind's name as rain -ast prints it: the compiler's, or "?" for
+    // those it has none for (Unreachable, Slice, IndexCount, ...).
+    kind_name :: (kind: Ast_Kind -> string) #pure
+
+    // What only some nodes have (as the compiler's ast_get): the node's, or
+    // all zeros (and -1s) if it has none.
+    extra_of :: (parsed: Parsed, node: i64 -> Ast_Extra) #pure
+
+    // A node's children, in order.
+    children :: #for (parsed: Parsed, node: i64 -> child: i64) #pure
+
+    // Adds the tree to `out` as rain -ast prints it, a line a node: indented
+    // two spaces a level, a:, b:, c: or d: for what's in those slots, then
+    // its kind, its strings quoted, its flags ([constant] to [c]) and
+    // "  @line:column". (rain -ast prints nothing when lexing fails.)
+    write_ast :: (out: *String.Builder, parsed: Parsed) #pure
+
+    // The same, as a string in the current arena.
+    ast_text :: (parsed: Parsed -> text: string) #pure
+
+    ////////////////////////////////
+    // Formatting: source laid out in a style (format.rain)
+    //
+    //     layout := layout_of(source)                          // as the canonical style reads it
+    //     shown := text_of(layout, ⟨indent_width: 2, braces: .NEXT_LINE⟩)
+    //     ... shown edited ...
+    //     saved := reformat(shown, ⟨indent_width: 2, braces: .NEXT_LINE⟩, ⟨⟩)
+    //
+    // A layout is a source's structure: its tokens and comments (pieces), and
+    // the line breaks before each. Where a line's pieces go, and its indent,
+    // are a style's, but for where the text was laid out otherwise (spaced
+    // out to look like a table, a comment set in a column, a line aligned
+    // under the one before), which the layout keeps as deviations and writes
+    // in any style: so a text read in one style and written in another loses
+    // nothing, and written in its own is the text again.
+
+    // A block's {: at the end of its header's line, or on a line of its own;
+    // or hidden, as Python has it: a block that ends its header's line is
+    // that line ending with a :, and the lines indented under it (its }
+    // hidden too, the block ending where the lines come back to the header's
+    // indent). One-line blocks keep their braces.
+    Brace_Style :: enum u8 {
+        SAME_LINE
+        NEXT_LINE
+        INDENTATION
+    }
+
+    // How source is laid out. ⟨⟩ is 'rain's canonical style, as STYLE.md
+    // has it.
+    Style :: struct {
+        indent_width: i64 = 4 // the columns of an indent's level
+        tabs: bool = false // a line's levels indented with tabs (its alignment past them with spaces)
+        braces: Brace_Style = .SAME_LINE
+        else_on_new_line: bool = true // an else on the line after the } before it; false: `} else {`
+        spaces_in_parentheses: bool = false // ( a, b )
+        spaces_in_brackets: bool = false // a[ i ], [ 4 ] u8
+        spaces_in_literals: bool = false // ⟨ 1, 2 ⟩
+    }
+
+    // A token or a comment, as written, and where it goes: the line breaks
+    // before it (0: on the line of the piece before; 2: after a blank line),
+    // and where it was laid out otherwise than the style read it.
+    Piece :: struct {
+        comment: bool
+        kind: Token_Kind // a token's
+        text: string // as written: a string with its quotes, a comment with its // or /* */
+        breaks: i64
+        extra: i64 // on a line, the spaces past the style's (or short of them); starting a line and indented, its columns from the indent of the line before
+        indented: bool // starting a line, not at a level's indent but under a piece of the line before, or at extra columns from the line before's indent
+        under: i64 = -1 // indented, the place in the line before (0 its first) of the piece it's under
+        levels: i64 // starting a line, the levels it's indented past its level (or short of it)
+        align: i64 = -1 // the column it's aligned in, on lines together: pads[align]
+        at: i64 = -1 // where it starts in the text it was read from (a byte)
+    }
+
+    Layout :: struct {
+        pieces: [] Piece
+        pads: [] i64 // each column's: the spaces past the furthest the code before it on its lines reaches
+        end_breaks: i64 // the line breaks after the last piece
+        held: bool // it couldn't be lexed, so it's held as its text, source
+        source: string
+    }
+
+    // A source's layout, read as written in a style. In the current arena,
+    // with a copy of the source (its pieces' texts are views of that). A
+    // source that doesn't lex is held as it is.
+    layout_of :: (source: string, style: Style = ⟨⟩ -> layout: Layout) #pure
+
+    // A layout written in a style (in the current arena):
+    // `text_of(layout_of(s, style), style)` is s.
+    text_of :: (layout: Layout, style: Style = ⟨⟩ -> text: string) #pure
+
+    // A source written in one style, written in another (in the current arena).
+    reformat :: (source: string, from: Style, to: Style -> text: string) #pure
+
+    // A source in the canonical layout, STYLE.md's, which the compiler holds
+    // code to (in the current arena): where its lines break is its author's,
+    // but for a statement split partway; the rest is the layout's
+    // (canonical.rain says what). A source that doesn't lex is given back as
+    // it is.
+    canonical :: (source: string -> text: string) #pure
+
+    ////////////////////////////////
+    // Checking: every name in a program, what it is, where it's declared and
+    // its type, as the compiler's checker has them (checker.rain), without
+    // the compiler: `rain -query:catalog` gives the same, and is what it's
+    // tested against (tools/catalog_check).
+    //
+    //     names := catalog("C:/game/game.rain", ⟨module_folders: ⟨"C:/rain/modules"⟩, read: read_source⟩)
+    //     for n: names.names { echo("«names.files[n.file]»:«n.line»:«n.column» «n.name» «n.type»") }
+
+    // What a name names, as -query:catalog says it.
+    Name_Kind :: enum u8 {
+        PROCEDURE
+        LIBRARY
+        MODULE
+        TYPE
+        SHADER
+        CONSTANT
+        GLOBAL
+        PARAMETER
+        LOCAL
+        FAIL_STATE
+        FIELD
+        ENUM_VALUE
+        VARIANT
+        TYPE_PARAMETER
+        WITHHELD // a name kept back on purpose (sort :: #withheld(...)): a use of it is an error
+    }
+
+    // A kind as -query:catalog writes it: "procedure", "type_parameter", ...
+    name_kind_text :: (kind: Name_Kind -> string) #pure
+
+    // A file's text, as the checker reads it: absent if there's no such
+    // file. Any thread may check, so any may read.
+    Read_Source :: #signature (path: string -> text: string) [absent] #any_thread
+
+    // The folders in a folder, by name (absent if there's no such folder):
+    // for the modules there that the program doesn't load.
+    List_Folders :: #signature (folder: string -> names: [] string) [absent] #any_thread
+
+    // A file's size in bytes (absent if there's no such file): a #data's type
+    // is an [N] u8 of it, found without reading the file.
+    File_Size :: #signature (path: string -> size: i64) [absent] #any_thread
+
+    // A file's text as an editor has it, unsaved: read in place of the file's.
+    Source_Text :: struct {
+        path: string
+        text: string
+    }
+
+    // What a check needs besides the program: where #import looks after the
+    // modules/ folder beside the main file (the compiler's install's
+    // modules/, as the compiler finds them), how files are read (and the
+    // texts read in their files' place), how a folder's folders are listed
+    // (null: they aren't, and an unknown name's error doesn't say which
+    // module that isn't imported has it), and what the program's built as
+    // (#program.os); and whether it's checked as the compiler's -human checks
+    // (code being typed: STYLE.md's rules the compiler holds code to are
+    // said only without it, but for those the language itself needs).
+    Check_Settings :: struct {
+        module_folders: [] string
+        read: Read_Source
+        list: List_Folders
+        size: File_Size // (null: a #data's file is read for its size)
+        texts: [] Source_Text
+        linux: bool
+        human: bool
+    }
+
+    // A place in a file: its index in `Catalog.files` (-1: nowhere), line and
+    // column (from 1, the column in code points), and its byte offset.
+    Named_At :: struct {
+        file: i64 = -1
+        line: i64
+        column: i64
+        start: i64
+    }
+
+    // A name, where it's written: what it is, where what it names is declared,
+    // and its type as the compiler writes it ("" if it has none, or it isn't
+    // known).
+    Catalog_Name :: struct {
+        file: i64
+        line: i64
+        column: i64
+        start: i64 // its byte offset in its file's text
+        length: i64 // in bytes
+        name: string
+        kind: Name_Kind
+        declaration: bool // it's where the name is declared
+        declared: Named_At // where the compiler says it's declared (a *name's at its *)
+        target: Named_At // ...and the declaration's name itself, there
+        type: string
+        copy_of: string // the polymorphic procedure's copy it's named in: its type's text ("" outside one), which orders the copies named at a place
+    }
+
+    // An error the check found, as the compiler reports it (its message is
+    // the compiler's, ERRORS.md's): where (its file an index in
+    // `Catalog.files`; line and column from 1, the column in code points),
+    // and the fix it gives, if it gives one. The checks ported so far are
+    // `PORTED_CHECKS`'; the compiler's others aren't found here yet.
+    Check_Error :: struct {
+        file: i64
+        line: i64
+        column: i64
+        message: string
+        fix: Check_Fix
+    }
+
+    // An error's fix, as the compiler's: at line and column, `removed` replaced
+    // by `insert`; likely unless certain (which only the compiler, checking
+    // the program again with it made, can say: Rain_Lang's are likely).
+    Check_Fix :: struct {
+        given: bool
+        line: i64
+        column: i64
+        removed: string
+        insert: string
+    }
+
+    // The compiler's errors this checker finds too, a word each, as
+    // tools/catalog_check's -errors compares them: an error of one of these
+    // the compiler reports, Rain_Lang reports, the same.
+    PORTED_CHECKS :: [] string⟦"unknown names", "immutability", "fail states", "switches' cases", "unreachable code", "type mismatches", "overloads", "loops' names", "for's bindings", "while true", "eaches over integers", "rain: first", "swizzled fields", "compared literals", "optional arguments", "backticks on calls", "modules' imports", "switches for ifs", "failures' ifs"⟧
+
+    // A program's names: each file it reads (its own, its modules'), and
+    // every name in them, by file, line and column; and the errors found.
+    Catalog :: struct {
+        files: [] string
+        names: [] Catalog_Name
+        errors: [] Check_Error
+    }
+
+    // The program whose main file this is, checked: its names and errors (in
+    // the current arena).
+    catalog :: (main_path: string, settings: Check_Settings -> names: Catalog)
+}
+
+
+#import Array
+#import Math
+#import Table
+#import Unicode
+
+#include "canonical.rain"
+#include "checker.rain"
+#include "checker_expr.rain"
+#include "checker_generics.rain"
+#include "checker_types.rain"
+#include "format.rain"
+#include "hints.rain"
+#include "parser.rain"
+#include "style.rain"
+
+// Where the lexer is: in `data`, a part of `file` (all of it but a byte order
+// mark, or a range), which begins `offset` bytes into it.
+Lexer :: struct {
+    file: string
+    data: string
+    offset: i64
+    at: i64
+    line: i64
+    column: i64
+    square_depth: i64 // the [s open: inside one, a # not before a name is the count of what's indexed
+    warn: bool // as the compiler's -human: spaces at a line's end aren't errors (they're left out)
+    tokens: [..] Token
+    errors: [..] Lex_Error
+}
+
+lex :: (source: string, warn := false -> lexed: Lexed) {
+    // (lexed in an arena of its own, its tokens room for as many as such a
+    // source could have, then copied out, as many as it has: on the web,
+    // what's reserved is spent)
+    *work := arena()
+    made := `work lexed_whole(source, warn)
+    lexed = ⟨packed_tokens(made.tokens, source), packed_errors(made.errors)⟩
+}
+
+lexed_whole :: (source: string, warn: bool -> lexed: Lexed) {
+    *l: Lexer = ⟨tokens: ⟨max_count: most_tokens(source.count)⟩⟩
+    l.file = source
+    l.warn = warn
+    if check_encoding(l) {
+        from := if source.count >= 3 and source[0] == 0xEF and source[1] == 0xBB and source[2] == 0xBF then 3 else 0
+        lex_into(l, from, source.count, 1, 1, whole_file: true)
+    }
+    else {
+        l.tokens.add(⟨kind: .EOF, line: 1, column: 1⟩)
+    }
+
+    lexed.tokens = l.tokens
+    lexed.errors = l.errors
+}
+
+lex_range :: (source: string, from: i64, to: i64, line: i64, column: i64 -> lexed: Lexed) {
+    *l: Lexer = ⟨tokens: ⟨max_count: most_tokens(to - from)⟩⟩
+    l.file = source
+    lex_into(l, from, to, line, column)
+    lexed.tokens = l.tokens
+    lexed.errors = l.errors
+}
+
+// The most tokens so many bytes lex to: each token takes a byte or more of
+// them but the newline and the end of the file put after them. (A [..]'s own
+// count: a big file's are more than the 64-byte tokens a [..] holds without
+// one, as few as 65,536 in scratch on the web.)
+most_tokens :: (bytes: i64 -> i64) #pure {
+    return Math.max(bytes, 0) + 3
+}
+
+// Tokens copied into the current arena, as many as there are: each text the
+// source's own where it's the source's text there, else a copy.
+packed_tokens :: (tokens: [] Token, source: string -> packed: [] Token) {
+    *kept: [tokens.count] Token in #arena
+    for *t, k: kept {
+        from := ^tokens[k]
+        t = from^
+        t.text = ""
+        if from.text.count == 0 then continue
+
+        if from.start >= 0 and from.end <= source.count and from.end - from.start == from.text.count and source[from.start:from.end] == from.text {
+            t.text = source[from.start:from.end]
+        }
+        else {
+            t.text = String.copy(from.text)
+        }
+    }
+
+    packed = kept
+}
+
+// Errors copied into the current arena, their texts too.
+packed_errors :: (errors: [] Lex_Error -> packed: [] Lex_Error) {
+    *kept: [errors.count] Lex_Error in #arena
+    for *e, k: kept {
+        from := ^errors[k]
+        e = from^
+        e.message = String.copy(from.message)
+        e.fix.removed = String.copy(from.fix.removed)
+        e.fix.insert = String.copy(from.fix.insert)
+    }
+
+    packed = kept
+}
+
+is_directive :: (text: string -> bool) #pure {
+    for d: DIRECTIVES { if text == d then return true }
+    return false
+}
+
+kind_name :: (kind: Token_Kind -> string) {
+    if kind is {
+        case .EOF: return "eof"
+        case .NEWLINE: return "newline"
+        case .IDENTIFIER: return "identifier"
+        case .KEYWORD: return "keyword"
+        case .INTEGER: return "integer"
+        case .FLOAT: return "float"
+        case .STRING: return "string"
+        case .HERE_STRING: return "here-string"
+        case .RAW_STRING: return "raw string"
+        case .DIRECTIVE: return "directive"
+        case .SYMBOL: return "symbol"
+    }
+}
+
+is_keyword :: (word: string -> bool) {
+    for keyword: KEYWORDS {
+        if word == keyword then return true
+    }
+
+    return false
+}
+
+tokens_text :: (tokens: [] Token -> text: string) {
+    *out: String.Builder
+    write_tokens(out, tokens)
+    text = out.build_and_reset()
+}
+
+write_tokens :: (out: *String.Builder, tokens: [] Token) {
+    for token: tokens {
+        name := kind_name(token.kind)
+        if token.kind is {
+            case .NEWLINE, .EOF:
+                out.add("«token.line, ⟨width: 4⟩»:«token.column, ⟨width: -3⟩» «name»\n")
+            case .HERE_STRING:
+                out.add("«token.line, ⟨width: 4⟩»:«token.column, ⟨width: -3⟩» «name, ⟨width: -11⟩» («token.text.count» bytes)\n")
+            case .IDENTIFIER, .KEYWORD, .INTEGER, .FLOAT, .STRING, .RAW_STRING, .DIRECTIVE, .SYMBOL:
+                out.add("«token.line, ⟨width: 4⟩»:«token.column, ⟨width: -3⟩» «name, ⟨width: -11⟩» «token.text»\n")
+        }
+    }
+}
+
+////////////////////////////////
+// Errors and fixes
+
+report :: (l: *Lexer, line: i64, column: i64, message: string) {
+    l.errors.add(⟨line: line, column: column, message: message⟩)
+}
+
+// A fix for the error just reported: at line and column, replace remove
+// bytes with insert.
+fix :: (l: *Lexer, line: i64, column: i64, remove: i64, insert: string) {
+    last := l.errors.count - 1
+    l.errors[last].has_fix = true
+    l.errors[last].fix = ⟨line, column, text_span(l.file, line, column, remove), insert⟩
+}
+
+// The size bytes from a line and column of the file (fewer at its end), found
+// as the compiler finds them: counting lines and then code points from the
+// file's start, a byte order mark among them.
+text_span :: (file: string, line: i64, column: i64, size: i64 -> string) {
+    *at := 0
+    *current_line := 1
+    while current_line < line and at < file.count {
+        if file[at] == "\n" then current_line += 1
+        at += 1
+    }
+
+    *current_column := 1
+    while current_column < column and at < file.count and file[at] != "\n" {
+        at += 1
+        while at < file.count and file[at] & 0xC0 == 0x80 { at += 1 }
+        current_column += 1
+    }
+
+    end := if at + size > file.count then file.count else at + size
+
+    return file[at:end]
+}
+
+// Whether the file is UTF-8 with no CR, reporting the first place it isn't.
+// An overlong encoding, a surrogate or a code point past U+10FFFF isn't.
+check_encoding :: (l: *Lexer -> bool) {
+    data := l.file
+    *line := 1
+    *column := 1
+    *i := 0
+    while i < data.count {
+        c := data[i]
+        *length := 0
+        *code_point: u32 = 0
+        if c < 0x80 {
+            if c == "\r" {
+                report(l, line, column, "carriage return (CR) is not allowed: rain source files use LF line endings only")
+                return false
+            }
+
+            length = 1
+        }
+        else if c & 0xE0 == 0xC0 {
+            length = 2
+            code_point = u32'(c & 0x1F)
+        }
+        else if c & 0xF0 == 0xE0 {
+            length = 3
+            code_point = u32'(c & 0x0F)
+        }
+        else if c & 0xF8 == 0xF0 {
+            length = 4
+            code_point = u32'(c & 0x07)
+        }
+
+        *valid := length != 0 and i + length <= data.count
+        *k := 1
+        while valid and k < length {
+            b := data[i + k]
+            if b & 0xC0 != 0x80 then valid = false
+            code_point = (code_point << 6) | u32'(b & 0x3F)
+            k += 1
+        }
+
+        if valid and length > 1 {
+            least: u32 = if length is { case 2: 0x80; case 3: 0x800; case: 0x1_0000 }
+            if code_point < least or code_point > 0x10_FFFF or (code_point >= 0xD800 and code_point <= 0xDFFF) then valid = false
+        }
+
+        if !valid {
+            report(l, line, column, "invalid UTF-8: rain source files must be UTF-8")
+            return false
+        }
+
+        if c == "\n" {
+            line += 1
+            column = 1
+        }
+        else {
+            column += 1
+        }
+
+        i += length
+    }
+
+    return true
+}
+
+////////////////////////////////
+// Moving through the source
+
+is_identifier_start :: (c: u8 -> bool) {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+}
+
+is_identifier_continue :: (c: u8 -> bool) {
+    return is_identifier_start(c) or (c >= "0" and c <= "9")
+}
+
+is_digit :: (c: u8, base: i64 -> bool) {
+    if c >= "0" and c <= "9"
+        return i64'(c - "0") < base
+
+    if (c >= "a" and c <= "f") or (c >= "A" and c <= "F")
+        return base == 16
+
+    return false
+}
+
+// The byte offset bytes on, or 0 past the end.
+peek :: (l: *Lexer, offset: i64 -> u8) {
+    if l.at + offset < l.data.count
+        return l.data[l.at + offset]
+
+    return 0
+}
+
+// Moves on count bytes (fewer at the end), keeping the line and column: a
+// column is a code point, so a UTF-8 continuation byte doesn't move it.
+advance :: (l: *Lexer, count: i64) {
+    for 1 <= count {
+        if l.at >= l.data.count then return
+
+        c := l.data[l.at]
+        l.at += 1
+        if c == "\n" {
+            l.line += 1
+            l.column = 1
+        }
+        else if c & 0xC0 != 0x80 {
+            l.column += 1
+        }
+    }
+}
+
+// A token from data[start] to where the lexer is, its text the source's
+// (a [ or ] among them counted, for # inside an index).
+push :: (l: *Lexer, kind: Token_Kind, start: i64, line: i64, column: i64) {
+    text := l.data[start:l.at]
+    push_text(l, kind, text, start, line, column)
+    if kind == .SYMBOL and text == "[" {
+        l.square_depth += 1
+    }
+    else if kind == .SYMBOL and text == "]" and l.square_depth > 0 {
+        l.square_depth -= 1
+    }
+}
+
+push_text :: (l: *Lexer, kind: Token_Kind, text: string, start: i64, line: i64, column: i64) {
+    l.tokens.add(⟨kind: kind, text: text, line: line, column: column, start: l.offset + start, end: l.offset + l.at⟩)
+}
+
+last_is_newline :: (l: *Lexer -> bool) {
+    return l.tokens.count > 0 and l.tokens[# - 1].kind == .NEWLINE
+}
+
+// Spaces or tabs just before the newline at `l.at` (at `line` and
+// `column`), reported with the fix that removes them. (A string's newlines
+// are its own: a string that spans lines keeps what it holds.)
+lex_trailing_space :: (l: *Lexer, line: i64, column: i64) {
+    if l.warn then return
+
+    *count := 0
+    while count < l.at and (l.data[l.at - count - 1] == " " or l.data[l.at - count - 1] == "\t") { count += 1 }
+    if count == 0 then return
+
+    from := column - count
+    report(l, line, from, "spaces at the end of line «line»: a line can't end in spaces or tabs, so remove them")
+    fix(l, line, from, count, "")
+}
+
+////////////////////////////////
+// Lexing
+
+// Lexes file[from:to], which starts at `start_line` and `start_column`
+// (`whole_file`: all of it, as lex_file's, whose last line may end with no
+// newline).
+lex_into :: (l: *Lexer, from: i64, to: i64, start_line: i64, start_column: i64, whole_file := false) {
+    l.data = l.file[from:to]
+    l.offset = from
+    l.at = 0
+    l.line = start_line
+    l.column = start_column
+    while lexing: l.at < l.data.count {
+        c := peek(l, 0)
+        start := l.at
+        line := l.line
+        column := l.column
+
+        if c == " " or c == "\t" {
+            advance(l, 1)
+            continue
+        }
+
+        // Consecutive newlines are one token.
+        if c == "\n" {
+            lex_trailing_space(l, line, column)
+            advance(l, 1)
+            if !last_is_newline(l) then push_text(l, .NEWLINE, "\n", start, line, column)
+            continue
+        }
+
+        if c == "/" and peek(l, 1) == "/" {
+            while l.at < l.data.count and peek(l, 0) != "\n" { advance(l, 1) }
+            continue
+        }
+
+        // Block comments nest. One that spans lines counts as a newline.
+        if c == "/" and peek(l, 1) == "*" {
+            comment_line := l.line
+            *depth := 0
+            loop nesting: {
+                if l.at >= l.data.count {
+                    report(l, line, column, "unterminated block comment: this /* has no */ to close it")
+                    break nesting
+                }
+
+                if peek(l, 0) == "/" and peek(l, 1) == "*" {
+                    depth += 1
+                    advance(l, 2)
+                    continue nesting
+                }
+
+                if peek(l, 0) == "*" and peek(l, 1) == "/" {
+                    depth -= 1
+                    advance(l, 2)
+                    if depth == 0 then break nesting
+
+                    continue nesting
+                }
+
+                if peek(l, 0) == "\n" then lex_trailing_space(l, l.line, l.column)
+                advance(l, 1)
+            }
+
+            if l.line != comment_line and !last_is_newline(l) then push_text(l, .NEWLINE, "\n", start, line, column)
+            continue
+        }
+
+        if is_identifier_start(c) {
+            while is_identifier_continue(peek(l, 0)) { advance(l, 1) }
+
+            // operator«» (how a type is formatted) is one name, as is
+            // operator? (whether a value of a type is true, as a condition).
+            if l.data[start:l.at] == "operator" and peek(l, 0) == 0xC2 and peek(l, 1) == 0xAB and peek(l, 2) == 0xC2 and peek(l, 3) == 0xBB {
+                advance(l, 4)
+            }
+            else if l.data[start:l.at] == "operator" and peek(l, 0) == "?" {
+                advance(l, 1)
+            }
+
+            kind := if is_keyword(l.data[start:l.at]) then Token_Kind.KEYWORD else .IDENTIFIER
+            push(l, kind, start, line, column)
+            continue
+        }
+
+        if is_digit(c, 10) {
+            lex_number(l)
+            continue
+        }
+
+        if c == "\"" {
+            if lex_string(l) then push_text(l, .STRING, l.data[start + 1:l.at - 1], start, line, column)
+            continue
+        }
+
+        if c == "#" {
+            // A raw string, #"..."# or ##"..."##, or a here-string, #"END.
+            *hashes := 0
+            while peek(l, hashes) == "#" { hashes += 1 }
+            if peek(l, hashes) == "\"" {
+                here_name := if hashes == 1 then here_string_name(l) else ""
+                if here_name.count > 0 {
+                    lex_here_string(l, here_name, start, line, column)
+                    continue
+                }
+
+                if lex_raw_string(l, hashes) {
+                    push_text(l, .RAW_STRING, l.data[start + hashes + 1:l.at - hashes - 1], start, line, column)
+                    l.tokens[# - 1].hashes = hashes
+                }
+
+                continue
+            }
+
+            // The count of what's indexed: # inside [ ], not before a name
+            // (which is a directive there too, #program): a[# - 1], a[2:#].
+            if l.square_depth > 0 and !is_identifier_start(peek(l, 1)) {
+                advance(l, 1)
+                push(l, .SYMBOL, start, line, column)
+                continue
+            }
+
+            // A directive.
+            advance(l, 1)
+            while is_identifier_continue(peek(l, 0)) { advance(l, 1) }
+            directive := l.data[start:l.at]
+            if directive.count == 1 {
+                report(l, line, column, "expected a directive name after # (a # on its own is the count of what's indexed, inside an index or slice: a[# - 1])")
+                continue
+            }
+
+            if directive == "#string" {
+                lex_hash_string(l, start, line, column)
+                continue
+            }
+
+            push(l, .DIRECTIVE, start, line, column)
+            continue
+        }
+
+        // Past ASCII, ·= (the old assignment, which the parser reports), the
+        // literal brackets ⟨ ⟩, the array literal brackets ⟦ ⟧ and the note
+        // brackets ⌈ ⌋ are code.
+        if c >= 0x80 {
+            c1 := peek(l, 1)
+            c2 := peek(l, 2)
+            if c == 0xC2 and c1 == 0xB7 and c2 == "=" {
+                advance(l, 3)
+                push(l, .SYMBOL, start, line, column)
+                continue
+            }
+
+            if c == 0xE2 and c1 == 0x9F and (c2 == 0xA8 or c2 == 0xA9 or c2 == 0xA6 or c2 == 0xA7) {
+                advance(l, 3)
+                push(l, .SYMBOL, start, line, column)
+                continue
+            }
+
+            if c == 0xE2 and c1 == 0x8C and (c2 == 0x88 or c2 == 0x8B) {
+                // ⌈ U+2308 and ⌋ U+230B: a field's notes, ⌈json: "name"⌋
+                advance(l, 3)
+                push(l, .SYMBOL, start, line, column)
+                continue
+            }
+
+            code_point, length := Unicode.decode_utf8(l.data, l.at)
+            if c == 0xC2 and c1 == 0xB7 {
+                // A lone · (·= is a symbol, reported by the parser): most
+                // likely a multiplication, written as on paper.
+                report(l, line, column, "'·' isn't one of rain's operators: * multiplies (2 * 3)")
+                fix(l, line, column, 2, "*")
+            }
+            else if c == 0xC2 and (c1 == 0xAB or c1 == 0xBB) {
+                report(l, line, column, "«« and » are only valid inside strings")
+            }
+            else {
+                character := l.data[l.at:l.at + length]
+
+                // Made upper case in a buffer here (at most six digits), not
+                // a copy in the caller's arena.
+                *hex_bytes: [8] u8
+                hex_count := overwrite(hex_bytes, 0, [] u8'"«code_point, ⟨base: 16, width: 4, pad: "0"⟩»")
+                String.to_upper(hex_bytes[:hex_count])
+                hex := string'hex_bytes[:hex_count]
+                ascii := ascii_spelling(code_point)
+                if ascii.count > 0 {
+                    report(l, line, column, "unexpected character '«character»' (U+«hex»): rain writes it «ascii»")
+                    fix(l, line, column, length, ascii)
+                }
+                else {
+                    report(l, line, column, "unexpected character '«character»' (U+«hex»)")
+                }
+            }
+
+            if length > 0 {
+                advance(l, length)
+            }
+            else {
+                advance(l, 1)
+            }
+
+            continue
+        }
+
+        for symbol: SYMBOLS {
+            if l.at + symbol.count <= l.data.count and l.data[l.at:l.at + symbol.count] == symbol {
+                advance(l, symbol.count)
+                push(l, .SYMBOL, start, line, column)
+                continue lexing
+            }
+        }
+
+        report(l, line, column, "unexpected character '«l.data[l.at:l.at + 1]»'")
+        advance(l, 1)
+    }
+
+    // A whole file's last line has its end here when no newline ends it (an
+    // editor's buffer): spaces there are at a line's end too.
+    if whole_file then lex_trailing_space(l, l.line, l.column)
+
+    // The end: a newline (so the last statement is ended), then EOF.
+    if !last_is_newline(l) then push_text(l, .NEWLINE, "\n", l.at, l.line, l.column)
+    push_text(l, .EOF, "", l.at, l.line, l.column)
+}
+
+// How 'rain writes a character typed or pasted for an operator or a quote
+// (→ is ->), or "" for one it has no spelling for.
+ascii_spelling :: (code_point: u32 -> string) {
+    if code_point is {
+        case 0x2192: return "->" // →
+        case 0x2264: return "<=" // ≤
+        case 0x2265: return ">=" // ≥
+        case 0x2260: return "!=" // ≠
+        case 0x2212: return "-" // − (minus sign)
+        case 0x00D7: return "*" // ×
+        case 0x00F7: return "/" // ÷
+        case 0x201C, 0x201D: return "\"" // “ ”
+        case 0x2018, 0x2019: return "'" // ‘ ’
+    }
+
+    return ""
+}
+
+// The digits of a number in base, with _s, from the lexer on, past them:
+// whether there was a digit. An _ goes between two digits (1_000); the first
+// one a literal has that isn't is an error, with the fix that removes it
+// (reported, so a literal's mistakes are one error).
+lex_digits :: (l: *Lexer, base: i64, reported: *bool -> any: bool) {
+    any = false
+    while is_digit(peek(l, 0), base) or peek(l, 0) == "_" {
+        if peek(l, 0) != "_" {
+            any = true
+        }
+        else if !reported and !(is_digit(l.data[l.at - 1], base) and is_digit(peek(l, 1), base)) {
+            report(l, l.line, l.column, "an _ in a number goes between two of its digits, as in 1_000: remove this one")
+            fix(l, l.line, l.column, 1, "")
+            reported = true
+        }
+
+        advance(l, 1)
+    }
+}
+
+// A number literal: decimal (1_000, 2.5, 1e-3), 0x hex or 0b binary, an _
+// between two digits anywhere. The one place its digits are checked: a 0x or
+// 0b with none after it, a digit its base hasn't, an _ that isn't between
+// two, a suffix, a float too big for an f64, and another language's 0o
+// octal (whose fix writes it in hex); the checker reads its value.
+lex_number :: (l: *Lexer) {
+    start := l.at
+    line := l.line
+    column := l.column
+    *kind := Token_Kind.INTEGER
+    *reported := false
+    c0 := peek(l, 0)
+    c1 := peek(l, 1)
+    if c0 == "0" and (c1 == "x" or c1 == "X" or c1 == "b" or c1 == "B") {
+        base: i64 = if c1 == "x" or c1 == "X" then 16 else 2
+        advance(l, 2)
+        any := lex_digits(l, base, reported)
+        if !any and !reported {
+            prefix := l.data[start:start + 2]
+            if base == 16 {
+                report(l, line, column, "«prefix» has no digits after it: a hex number is «prefix» and its digits, 0xFF")
+            }
+            else {
+                report(l, line, column, "«prefix» has no digits after it: a binary number is «prefix» and its digits, 0b1010")
+            }
+
+            reported = true
+        }
+
+        if base == 2 and is_digit(peek(l, 0), 10) and !reported {
+            digit := l.data[l.at:l.at + 1]
+            report(l, l.line, l.column, "'«digit»' isn't a binary digit: a binary number (0b) has only 0s and 1s")
+            reported = true
+        }
+    }
+    else if c0 == "0" and (c1 == "o" or c1 == "O") and is_digit(peek(l, 2), 8) {
+        // Another language's octal, 0o644 (a file's mode, mostly): rain has
+        // none, so it's an error that gives the same number in hex, the fix.
+        advance(l, 2)
+        lex_digits(l, 8, reported)
+        if is_digit(peek(l, 0), 10) and !reported {
+            digit := l.data[l.at:l.at + 1]
+            report(l, l.line, l.column, "'«digit»' isn't an octal digit, and rain has no octal literals besides: write the number in hex (0x) or decimal")
+            reported = true
+        }
+        else if !is_identifier_continue(peek(l, 0)) and !reported {
+            written := l.data[start:l.at]
+            *value: u64 = 0
+            *too_big := false
+            for d: written[2:] {
+                if d == "_" then continue
+
+                if value > 0x1FFF_FFFF_FFFF_FFFF {
+                    too_big = true // (what's past 64 bits isn't said, so it isn't kept)
+                }
+                else {
+                    value = (value << 3) | u64'(d - "0")
+                }
+            }
+
+            if too_big {
+                report(l, line, column, "rain has no octal literals, and «written» is too big for 64 bits besides: write it in hex (0x) or binary (0b)")
+            }
+            else {
+                // In hex as the compiler writes it (%llX): its digits upper
+                // case.
+                *digits: [16] u8
+                digit_count := overwrite(digits, 0, [] u8'"«value, ⟨base: 16⟩»")
+                String.to_upper(digits[:digit_count])
+                hex := "0x«string'digits[:digit_count]»"
+                report(l, line, column, "rain has no octal literals: «written» is «hex» in hex («value»)")
+                fix(l, line, column, written.count, hex)
+            }
+
+            reported = true
+        }
+    }
+    else {
+        lex_digits(l, 10, reported)
+        if peek(l, 0) == "." and is_digit(peek(l, 1), 10) {
+            kind = .FLOAT
+            advance(l, 1)
+            lex_digits(l, 10, reported)
+        }
+
+        e := peek(l, 0)
+        if e == "e" or e == "E" {
+            after := peek(l, 1)
+            digit_offset := if after == "+" or after == "-" then 2 else 1
+            if is_digit(peek(l, digit_offset), 10) {
+                kind = .FLOAT
+                advance(l, digit_offset)
+                lex_digits(l, 10, reported)
+            }
+        }
+    }
+
+    if is_identifier_continue(peek(l, 0)) {
+        if !reported {
+            suffix := l.data[l.at:l.at + 1]
+            report(l, l.line, l.column, "a number has no suffix ('«suffix»' after it): give it a type where it's used, x: f32 = 1.0, or cast it, f32'1.0")
+            reported = true
+        }
+
+        while is_identifier_continue(peek(l, 0)) { advance(l, 1) }
+    }
+
+    if kind == .FLOAT and !reported {
+        // (past f64's range: infinity, which no literal means; its digits
+        // without their _s, in a buffer of its own, as one longer than that
+        // has none to take out)
+        written := l.data[start:l.at]
+        *buffer: [1024] u8
+        *count: i64 = 0
+        for d: written {
+            if d != "_" and count < buffer.count {
+                buffer[count] = d
+                count += 1
+            }
+        }
+
+        digits := if written.count <= buffer.count then string'buffer[:count] else written
+        if x := String.to_f64(digits) is invalid {
+            unreachable "the lexer took only a float's digits"
+        }
+
+        if Math.is_infinite(x) then report(l, line, column, "«written» is too big for an f64, whose largest is about 1.8e308")
+    }
+
+    push(l, kind, start, line, column)
+}
+
+////////////////////////////////
+// Strings
+
+// Lexes a "..." string from its opening quote to just past its closing one,
+// with its «…» interpolations, whose code may hold strings of its own.
+lex_string :: (l: *Lexer -> closed: bool) {
+    closed = false
+    line := l.line
+    column := l.column
+    advance(l, 1)
+    loop {
+        c := peek(l, 0)
+        if l.at >= l.data.count or c == "\n" {
+            report(l, line, column, #"unterminated string: a "..." string can't span lines (use a here-string for that)"#)
+            return
+        }
+
+        if c == "\"" {
+            advance(l, 1)
+            closed = true
+
+            return
+        }
+
+        if c == "\\" {
+            if peek(l, 1) == "\n" or l.at + 1 >= l.data.count {
+                advance(l, 1)
+            }
+            else {
+                advance(l, 2)
+            }
+
+            continue
+        }
+
+        if c == 0xC2 and peek(l, 1) == 0xAB {
+            if peek(l, 2) == 0xC2 and peek(l, 3) == 0xAB {
+                advance(l, 4) // «« is a literal «
+                continue
+            }
+
+            if !lex_interpolation(l) then return
+
+            continue
+        }
+
+        advance(l, 1)
+    }
+}
+
+// Where a string inside an interpolation's code, whose text starts at
+// text[at] (just past its quote), ends: just past its closing quote and its
+// raw string's hashes #s; -1 if it doesn't (on its line, for one_line). A
+// "..." string's escapes are skipped, a raw string has none, and either's
+// «» are interpolations of their own.
+quoted_end :: (text: string, at: i64, hashes: i64, one_line: bool -> i64) {
+    *i := at
+    while i < text.count {
+        c := text[i]
+        if c == "\n" and one_line
+            return -1
+
+        if c == "\"" {
+            *k: i64 = 0
+            while k < hashes and i + 1 + k < text.count and text[i + 1 + k] == "#" { k += 1 }
+            if k == hashes
+                return i + 1 + hashes
+
+            i += 1
+            continue
+        }
+
+        if c == "\\" and hashes == 0 {
+            escape := if i + 1 < text.count and text[i + 1] != "\n" then 2 else 1
+            i += escape
+            continue
+        }
+
+        if c == 0xC2 and i + 1 < text.count and text[i + 1] == 0xAB {
+            if i + 3 < text.count and text[i + 2] == 0xC2 and text[i + 3] == 0xAB {
+                i += 4 // («« is a literal «)
+                continue
+            }
+
+            end, _ := interpolation_end(text, i + 2, one_line)
+            if end >= text.count or text[end] != 0xC2
+                return -1
+
+            i = end + 2
+            continue
+        }
+
+        i += 1
+    }
+
+    return -1
+}
+
+// Where the interpolation whose code starts at text[at] (just past its «)
+// ends: the index of its », past the strings its code holds ("..." and
+// #"..."#, with «» of their own). The one place that's decided, for the
+// lexer and the parser. With no »: text.count, or for one_line the index of
+// the newline that ends its line; and unclosed, the index of a quote in its
+// code that opens no string that closes, where the string around it ends
+// instead ("a«b", whose » is what's missing), or -1.
+interpolation_end :: (text: string, at: i64, one_line: bool -> end: i64, unclosed: i64) {
+    unclosed = -1
+    *i := at
+    while i < text.count {
+        c := text[i]
+        if c == "\n" and one_line {
+            end = i
+            return
+        }
+
+        if c == 0xC2 and i + 1 < text.count and text[i + 1] == 0xBB {
+            end = i
+            return
+        }
+
+        *hashes: i64 = 0
+        while i + hashes < text.count and text[i + hashes] == "#" { hashes += 1 }
+        if i + hashes < text.count and text[i + hashes] == "\"" {
+            closed_at := quoted_end(text, i + hashes + 1, hashes, one_line)
+            if closed_at < 0 {
+                unclosed = i
+                *k := i
+                while one_line and k < text.count and text[k] != "\n" { k += 1 }
+                end = if one_line then k else text.count
+
+                return
+            }
+
+            i = closed_at
+            continue
+        }
+
+        i += Math.max(hashes, 1)
+    }
+
+    end = text.count
+}
+
+// Lexes a «…» interpolation from its « to just past its », which must be on
+// the same line; else it's an error, and the lexer is at the line's end.
+lex_interpolation :: (l: *Lexer -> closed: bool) {
+    closed = false
+    line := l.line
+    column := l.column
+    end, unclosed := interpolation_end(l.data, l.at + 2, true)
+    if end < l.data.count and l.data[end] == 0xC2 {
+        advance(l, end + 2 - l.at)
+        closed = true
+
+        return
+    }
+
+    if unclosed >= 0 {
+        report(l, line, column, "unterminated interpolation: «« has no matching » before the string ends (a literal «« is written ««««)")
+    }
+    else {
+        report(l, line, column, "unterminated interpolation: «« has no matching » on this line (a literal «« is written ««««)")
+    }
+
+    advance(l, end - l.at) // (the rest of the line is this string)
+}
+
+// Lexes a raw string from its first #: hashes #s, a quote, the text (no
+// escapes: a " or \ is itself), and a quote with as many #s. «…» interpolates,
+// as in any string.
+lex_raw_string :: (l: *Lexer, hashes: i64 -> closed: bool) {
+    closed = false
+    line := l.line
+    column := l.column
+    opening := l.at
+    advance(l, hashes + 1)
+    loop {
+        c := peek(l, 0)
+        if l.at >= l.data.count or c == "\n" {
+            marks := l.data[opening:opening + hashes] // its opening #s, as the source has them
+            report(l, line, column, ##"unterminated raw string: it ends at "«marks» on its line (a raw string can't span lines: a here-string, #"END at a line's end, then its lines, then END"#, can)"##)
+
+            return
+        }
+
+        if c == "\"" {
+            closes := {
+                for k: 1 <= hashes { if peek(l, k) != "#" then false }
+                true
+            }
+
+            if closes {
+                advance(l, hashes + 1)
+                closed = true
+
+                return
+            }
+
+            advance(l, 1)
+            continue
+        }
+
+        if c == 0xC2 and peek(l, 1) == 0xAB {
+            if peek(l, 2) == 0xC2 and peek(l, 3) == 0xAB {
+                advance(l, 4) // «« is a literal «
+                continue
+            }
+
+            if !lex_interpolation(l) then return
+
+            continue
+        }
+
+        advance(l, 1)
+    }
+}
+
+// The name a here-string opens with, if the #" at the lexer opens one: a
+// name, then nothing but spaces to the end of the line. "" if it's a raw
+// string.
+here_string_name :: (l: *Lexer -> string) {
+    data := l.data
+    *p := l.at + 2
+    name_start := p
+    if p >= data.count or !is_identifier_start(data[p])
+        return ""
+
+    while p < data.count and is_identifier_continue(data[p]) { p += 1 }
+    name := data[name_start:p]
+    while p < data.count and (data[p] == " " or data[p] == "\t") { p += 1 }
+    if p < data.count and data[p] != "\n"
+        return ""
+
+    return name
+}
+
+// Lexes a here-string, #"END ... END"#, from its #. Its text starts on the
+// line after the opening name, and ends before the newline ahead of the
+// closing line: one that starts (after its indentation) with the name, a
+// quote and a #, after which the line goes on as code. It has no escapes.
+lex_here_string :: (l: *Lexer, terminator: string, start: i64, line: i64, column: i64) {
+    while l.at < l.data.count and peek(l, 0) != "\n" { advance(l, 1) }
+    if l.at < l.data.count then lex_trailing_space(l, l.line, l.column) // (after its name, as at any line's end)
+    advance(l, 1)
+    data := l.data
+    contents_start := l.at
+    loop {
+        if l.at >= data.count {
+            report(l, line, column, "unterminated here-string: no line starts with «terminator»\"# (after its indentation)")
+            return
+        }
+
+        line_start := l.at
+        *p := line_start
+        while p < data.count and (data[p] == " " or data[p] == "\t") { p += 1 }
+        word_start := p
+        while p < data.count and is_identifier_continue(data[p]) { p += 1 }
+        word := data[word_start:p]
+        if word == terminator and p + 1 < data.count and data[p] == "\"" and data[p + 1] == "#" {
+            contents_end := if line_start > contents_start then line_start - 1 else contents_start
+            advance(l, p + 2 - l.at)
+            push_text(l, .HERE_STRING, data[contents_start:contents_end], start, line, column)
+
+            return
+        }
+
+        while l.at < data.count and peek(l, 0) != "\n" { advance(l, 1) }
+        advance(l, 1)
+    }
+}
+
+// `#string NAME` ... NAME, a here-string as it once was (and as Jai's
+// are), the lexer just past #string, which starts at start: an error, with
+// the fix that writes it #"NAME ... NAME"#, and lexed as a here-string so
+// nothing in it is reported too. Without a name, or a line that holds just
+// it, it's the error alone.
+lex_hash_string :: (l: *Lexer, start: i64, line: i64, column: i64) {
+    report(l, line, column, ##"rain has no #string: a here-string starts with #"END at the end of a line, and ends at a line that starts with END"#"##)
+    data := l.data
+    size := data.count
+    *p := l.at
+    while p < size and (data[p] == " " or data[p] == "\t") { p += 1 }
+    name_start := p
+    if p >= size or !is_identifier_start(data[p])
+        return
+
+    while p < size and is_identifier_continue(data[p]) { p += 1 }
+    name := data[name_start:p]
+    name_end := p
+    while p < size and (data[p] == " " or data[p] == "\t") { p += 1 }
+    if p < size and data[p] != "\n"
+        return
+
+    contents_start := p + 1
+    *line_start := contents_start
+    while line_start < size {
+        *q := line_start
+        while q < size and (data[q] == " " or data[q] == "\t") { q += 1 }
+        word_start := q
+        while q < size and is_identifier_continue(data[q]) { q += 1 }
+        word_end := q
+        while q < size and (data[q] == " " or data[q] == "\t") { q += 1 }
+        if (q >= size or data[q] == "\n") and data[word_start:word_end] == name {
+            // The opening line's end, the lines, and the closing one's
+            // indentation.
+            between := data[name_end:word_start]
+            fix(l, line, column, word_end - start, ##"#"«name»«between»«name»"#"##)
+            contents_end := if line_start > contents_start then line_start - 1 else contents_start
+            advance(l, word_end - l.at)
+            push_text(l, .HERE_STRING, data[contents_start:contents_end], start, line, column)
+
+            return
+        }
+
+        while q < size and data[q] != "\n" { q += 1 }
+        line_start = q + 1
+    }
+}

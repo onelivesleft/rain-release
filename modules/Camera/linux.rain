@@ -1,0 +1,651 @@
+// Camera on Linux: V4L2's, by system calls alone (OS_Linux's), so a program
+// stays static. The cameras are the /dev/video* nodes that capture and
+// stream (a UVC camera's metadata node isn't one). A capture's thread opens
+// its device, sets the format, size and rate nearest what was asked (of the
+// formats it can convert: FORMATS), maps the driver's buffers, then takes
+// each frame as the driver fills one, converts it to 0xAARRGGBB, sends it to
+// the main thread (capture.rain's side) and gives the buffer back.
+
+#import Image_Files
+#import OS_Linux
+
+// What an errno from opening or reading a camera means: none there (gone,
+// or never), another program's, kept from this one, or something else.
+kind_of :: (error: OS_Linux.Linux_Error -> Report_Kind) {
+    return if error is {
+        case .ENOENT, .ENXIO, .ENODEV: .ABSENT
+        case .EBUSY: .IN_USE
+        case .EACCES, .EPERM: .DENIED
+        case: .FAILED
+    }
+}
+
+// The pixel formats a frame is converted from, the quickest first (so of
+// two alike in size and rate, it's the one chosen): 32-bit BGR is copied,
+// YUV and 24-bit RGB converted, and a JPEG decoded.
+FORMATS :: [] u32⟦OS_Linux.V4L2_PIX_FMT_XBGR32, OS_Linux.V4L2_PIX_FMT_ABGR32, OS_Linux.V4L2_PIX_FMT_BGR32, OS_Linux.V4L2_PIX_FMT_YUYV, OS_Linux.V4L2_PIX_FMT_UYVY, OS_Linux.V4L2_PIX_FMT_NV12, OS_Linux.V4L2_PIX_FMT_YUV420, OS_Linux.V4L2_PIX_FMT_BGR24, OS_Linux.V4L2_PIX_FMT_RGB24, OS_Linux.V4L2_PIX_FMT_GREY, OS_Linux.V4L2_PIX_FMT_MJPEG, OS_Linux.V4L2_PIX_FMT_JPEG⟧
+
+is_convertible :: (format: u32 -> bool) {
+    for f: FORMATS { if f == format then return true }
+    return false
+}
+
+CAPTURE :: OS_Linux.V4L2_BUF_TYPE_VIDEO_CAPTURE
+
+// Text a V4L2 struct holds (to its first 0), copied into the current arena.
+fixed_text :: (bytes: [] u8 -> string) {
+    return String.copy(String.from_c(bytes))
+}
+
+////////////////////////////////
+// Devices
+
+open_device :: (path: string -> descriptor: i64) [os_error: OS_Linux.Linux_Error] {
+    descriptor = -1
+    if opened := OS_Linux.open(path, OS_Linux.O_RDWR | OS_Linux.O_NONBLOCK) is os_error
+        fail: os_error
+
+    descriptor = opened
+}
+
+// The number after "video" in a /dev entry's name, or -1 if it isn't one.
+video_number :: (name: string -> i64) #pure {
+    if !name.starts_with("video") or name.count == 5
+        return -1
+
+    *n: i64 = 0
+    for c: name[5:] {
+        if c < "0" or c > "9"
+            return -1
+
+        n = n * 10 + i64'(c - "0")
+    }
+
+    return n
+}
+
+// What sysfs says of a /dev/video node this program can't open: its name,
+// and whether it's its device's first node (a UVC camera's capture node;
+// its metadata node is the second).
+sysfs_name :: (number: i64 -> name: string, first: bool) {
+    name = ""
+    first = false
+    folder := `scratch "/sys/class/video4linux/video«number»"
+    *read := ""
+    `scratch {
+        if index := OS_Linux.read_whole_file("«folder»/index") is not os_error then first = String.trim(index) == "0"
+        if text := OS_Linux.read_whole_file("«folder»/name") is not os_error then read = String.trim(text)
+    }
+
+    name = String.copy(read)
+}
+
+devices :: (-> [] Device) [os_error: Camera_Error] {
+    *numbers: [..] i64
+    if entries := `scratch OS_Linux.folder_entries("/dev") is os_error
+        fail: os_error = Camera_Error'i64'os_error
+
+    for e: entries {
+        number := video_number(e.name)
+        if number >= 0 then `scratch numbers.add(number)
+    }
+
+    // (in their numbers' order: video2 before video10)
+    for i: 1 < numbers.count {
+        *k := i
+        while k > 0 and numbers[k - 1] > numbers[k] {
+            numbers[k], numbers[k - 1] = numbers[k - 1], numbers[k]
+            k -= 1
+        }
+    }
+
+    *out: [numbers.count] Device in #arena
+    *n: i64 = 0
+    for number: numbers {
+        path := `scratch "/dev/video«number»"
+        if descriptor := open_device(path) {
+            defer OS_Linux.close(descriptor)
+            *capability: OS_Linux.Video_Capability
+            if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_QUERYCAP, ^capability) is os_error
+                continue
+
+            caps := if capability.capabilities & u32'OS_Linux.V4L2_CAP_DEVICE_CAPS != 0 then capability.device_caps else capability.capabilities
+            if caps & u32'OS_Linux.V4L2_CAP_VIDEO_CAPTURE == 0 or caps & u32'OS_Linux.V4L2_CAP_STREAMING == 0
+                continue
+
+            name := fixed_text(capability.card)
+            bus := `scratch fixed_text(capability.bus_info)
+            out[n] = ⟨name, String.copy(path), facing_of(name, bus)⟩
+            n += 1
+        }
+        else if os_error {
+            // One this program may not open is listed (opening it is
+            // denied), if sysfs says it's its device's first node.
+            if kind_of(os_error) != .DENIED
+                continue
+
+            name, first := sysfs_name(number)
+            if !first then continue
+
+            out[n] = ⟨name, String.copy(path), facing_of(name, "")⟩
+            n += 1
+        }
+    }
+
+    return out[:n]
+}
+
+// A pixel format at a size and rate a device gives (its time between frames
+// numerator / denominator seconds; 0 / 0 where the device doesn't say).
+Candidate :: struct {
+    format: u32
+    mode: Mode
+    numerator: u32
+    denominator: u32
+}
+
+rate_of :: (numerator: u32, denominator: u32 -> f32) #pure {
+    return if numerator > 0 then f32'denominator / f32'numerator else 0
+}
+
+// The device's current format's size, or ⟨0, 0⟩ if it won't say.
+current_size :: (descriptor: i64 -> Wide.i32x2) {
+    *format := OS_Linux.Video_Format⟨type: CAPTURE⟩
+    if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_G_FMT, ^format) is os_error
+        return ⟨0, 0⟩
+
+    pix := ^OS_Linux.Video_Pixel_Format'^format.format[0]
+
+    return ⟨i32'pix.width, i32'pix.height⟩
+}
+
+// The length nearest `want` a range of them has: from `least` to `most`, a
+// whole number of `step`s up (any, where it's 0 or 1).
+nearest_in_range :: (want: i64, least: i64, most: i64, step: i64 -> i64) #pure {
+    within := Math.clamp(want, least, most)
+    if step <= 1 then return within
+
+    return Math.min(least + (within - least + step / 2) / step * step, most)
+}
+
+finds_lengths_in_a_range :: () #test {
+    assert(nearest_in_range(640, 32, 2592, 1) == 640 and nearest_in_range(640, 32, 2592, 0) == 640, "any in it")
+    assert(nearest_in_range(10, 32, 2592, 1) == 32 and nearest_in_range(9000, 32, 2592, 1) == 2592, "its ends")
+    assert(nearest_in_range(650, 32, 2592, 16) == 656 and nearest_in_range(2591, 32, 2590, 16) == 2590, "a whole number of steps, to its end")
+}
+
+// Every format the device gives that FORMATS has, at each size and rate, in
+// FORMATS' order, in the current arena. Where it gives a range of sizes, the
+// one nearest `want` is among them.
+candidates :: (descriptor: i64, want: Wide.i32x2 -> found: [] Candidate) {
+    *listed: [..] u32
+    *index: u32 = 0
+    while index < 64 {
+        *description := OS_Linux.Video_Format_Description⟨index: index, type: CAPTURE⟩
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_ENUM_FMT, ^description) is os_error
+            break
+
+        `scratch listed.add(description.pixel_format)
+        index += 1
+    }
+
+    *out: [..] Candidate
+    for format: FORMATS {
+        if !listed.contains(format) then continue
+
+        *sizes: [..] Wide.i32x2
+        *k: u32 = 0
+        while asking: k < 256 {
+            *size := OS_Linux.Video_Frame_Size⟨index: k, pixel_format: format⟩
+            if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_ENUM_FRAMESIZES, ^size) is os_error
+                break asking
+
+            if size.type == u32'OS_Linux.V4L2_FRMSIZE_TYPE_DISCRETE {
+                `scratch sizes.add(⟨i32'size.sizes[0], i32'size.sizes[1]⟩)
+            }
+            else {
+                // (a range: the one wanted, then its smallest and largest)
+                if want.x > 0 and want.y > 0 {
+                    wide := nearest_in_range(i64'want.x, i64'size.sizes[0], i64'size.sizes[1], i64'size.sizes[2])
+                    high := nearest_in_range(i64'want.y, i64'size.sizes[3], i64'size.sizes[4], i64'size.sizes[5])
+                    `scratch sizes.add(⟨i32'wide, i32'high⟩)
+                }
+
+                `scratch sizes.add(⟨i32'size.sizes[0], i32'size.sizes[3]⟩)
+                `scratch sizes.add(⟨i32'size.sizes[1], i32'size.sizes[4]⟩)
+                break asking
+            }
+
+            k += 1
+        }
+
+        if sizes.count == 0 {
+            current := current_size(descriptor)
+            if current[0] > 0 and current[1] > 0 then `scratch sizes.add(current)
+        }
+
+        for s: sizes { add_rates(descriptor, format, s, out) }
+    }
+
+    found = out
+}
+
+// Each rate the format comes at, at the size (a range's fastest and
+// slowest; none said, a rate of 0), added to out.
+add_rates :: (descriptor: i64, format: u32, size: Wide.i32x2, out: *[..] Candidate) {
+    *k: u32 = 0
+    *any := false
+    while k < 64 {
+        *interval := OS_Linux.Video_Frame_Interval⟨index: k, pixel_format: format, width: u32'size[0], height: u32'size[1]⟩
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_ENUM_FRAMEINTERVALS, ^interval) is os_error
+            break
+
+        any = true
+        f := interval.fractions
+        if interval.type == u32'OS_Linux.V4L2_FRMIVAL_TYPE_DISCRETE {
+            out.add(⟨format, ⟨size, rate_of(f[0], f[1])⟩, f[0], f[1]⟩)
+        }
+        else {
+            out.add(⟨format, ⟨size, rate_of(f[0], f[1])⟩, f[0], f[1]⟩) // (the least time between: the fastest)
+            out.add(⟨format, ⟨size, rate_of(f[2], f[3])⟩, f[2], f[3]⟩)
+            break
+        }
+
+        k += 1
+    }
+
+    if !any then out.add(⟨format, ⟨size, 0⟩, 0, 0⟩)
+}
+
+modes :: (device: Device -> [] Mode) [absent, os_error: Camera_Error] {
+    if device.id.count == 0 then fail: absent
+
+    *descriptor: i64 = -1
+    if opened := open_device(device.id) is os_error {
+        if kind_of(os_error) == .ABSENT
+            fail: absent
+
+        fail: os_error = Camera_Error'i64'os_error
+    }
+
+    descriptor = opened
+
+    defer OS_Linux.close(descriptor)
+    all := `scratch candidates(descriptor, current_size(descriptor))
+
+    return each_once(`scratch modes_of(all))
+}
+
+// The candidates' modes, in their order, in the current arena.
+modes_of :: (all: [] Candidate -> [] Mode) {
+    *out: [all.count] Mode in #arena
+    for c, i: all { out[i] = c.mode }
+
+    return out
+}
+
+////////////////////////////////
+// A capture's thread
+
+MAX_BUFFERS :: 4
+
+Mapped :: struct {
+    address: ^void
+    length: i64
+}
+
+// A device streaming: its format and layout as the driver set them, and the
+// driver's buffers mapped.
+Stream :: struct {
+    format: u32
+    mode: Mode
+    width: i64
+    height: i64
+    pitch: i64 // bytes a row (of the first plane)
+    buffers: [MAX_BUFFERS] Mapped
+    buffer_count: i64
+    streaming: bool
+}
+
+capture_loop :: (request: Request) {
+    slot := request.slot
+    path := request.id.as_string()
+    *descriptor: i64 = -1
+    if opened := open_device(path) is os_error {
+        say(slot, kind_of(os_error), code: i64'os_error)
+        return
+    }
+
+    descriptor = opened
+
+    defer OS_Linux.close(descriptor)
+    *stream: Stream
+    if start_stream(descriptor, request.want, stream) is os_error {
+        stop_stream(descriptor, stream)
+        say(slot, kind_of(os_error), code: i64'os_error)
+
+        return
+    }
+
+    defer stop_stream(descriptor, stream)
+    say(slot, .OPENED, mode: stream.mode)
+    read_frames(slot, descriptor, stream)
+}
+
+// The device set to the candidate nearest `want` (the device's current size,
+// at its fastest, for ⟨⟩), its buffers mapped and given to the driver, and
+// streaming. What was done before a failure is in stream, for stop_stream.
+start_stream :: (descriptor: i64, want: Mode, stream: *Stream) [os_error: OS_Linux.Linux_Error] {
+    with scratch.rewind()
+
+    *wanted := want
+    if wanted.size[0] <= 0 or wanted.size[1] <= 0 {
+        wanted = ⟨current_size(descriptor), 0⟩
+    }
+
+    all := `scratch candidates(descriptor, wanted.size)
+    if all.count == 0 then fail: os_error = .EINVAL // (nothing it sends can be converted)
+
+    chosen := all[nearest_mode(`scratch modes_of(all), wanted)]
+
+    // The format.
+    *format := OS_Linux.Video_Format⟨type: CAPTURE⟩
+    asked := ^OS_Linux.Video_Pixel_Format'^format.format[0]
+    asked.width = u32'chosen.mode.size[0]
+    asked.height = u32'chosen.mode.size[1]
+    asked.pixel_format = chosen.format
+    asked.field = OS_Linux.V4L2_FIELD_NONE
+    if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_S_FMT, ^format) is os_error
+        fail: os_error
+
+    set := ^OS_Linux.Video_Pixel_Format'^format.format[0]
+    if !is_convertible(set.pixel_format) or set.width == 0 or set.height == 0
+        fail: os_error = .EINVAL
+
+    stream.format = set.pixel_format
+    stream.width = i64'set.width
+    stream.height = i64'set.height
+    stream.pitch = i64'set.bytes_per_line
+    stream.mode = ⟨⟨i32'set.width, i32'set.height⟩, chosen.mode.rate⟩
+
+    // The rate, where the device takes one (and what it chose).
+    *parameters := OS_Linux.Video_Stream_Parameters⟨type: CAPTURE⟩
+    if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_G_PARM, ^parameters) is not os_error {
+        capture := ^OS_Linux.Video_Capture_Parameters'^parameters.parameters[0]
+        if capture.capability & u32'OS_Linux.V4L2_CAP_TIMEPERFRAME != 0 and chosen.numerator > 0 {
+            capture.numerator = chosen.numerator
+            capture.denominator = chosen.denominator
+            if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_S_PARM, ^parameters) is { case os_error: _ }
+        }
+
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_G_PARM, ^parameters) is not os_error {
+            got := rate_of(capture.numerator, capture.denominator)
+            if got > 0 then stream.mode.rate = got
+        }
+    }
+
+    // The buffers.
+    *buffers := OS_Linux.Video_Request_Buffers⟨count: MAX_BUFFERS, type: CAPTURE, memory: OS_Linux.V4L2_MEMORY_MMAP⟩
+    if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_REQBUFS, ^buffers) is os_error
+        fail: os_error
+
+    if buffers.count == 0 then fail: os_error = .ENOMEM
+
+    for i: 0 < Math.min(i64'buffers.count, MAX_BUFFERS) {
+        *buffer := OS_Linux.Video_Buffer⟨index: u32'i, type: CAPTURE, memory: OS_Linux.V4L2_MEMORY_MMAP⟩
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_QUERYBUF, ^buffer) is os_error
+            fail: os_error
+
+        if address := OS_Linux.map_shared(descriptor, i64'buffer.length, i64'buffer.location) is os_error
+            fail: os_error
+
+        stream.buffers[i] = ⟨address, i64'buffer.length⟩
+        stream.buffer_count = i + 1
+
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_QBUF, ^buffer) is os_error
+            fail: os_error
+    }
+
+    *type: i32 = CAPTURE
+    if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_STREAMON, ^type) is os_error
+        fail: os_error
+
+    stream.streaming = true
+}
+
+// The stream stopped and its buffers let go (as far as start_stream got).
+stop_stream :: (descriptor: i64, stream: *Stream) {
+    *type: i32 = CAPTURE
+    if stream.streaming {
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_STREAMOFF, ^type) is { case os_error: _ }
+        stream.streaming = false
+    }
+
+    for b: stream.buffers[:stream.buffer_count] { OS_Linux.free_memory(b.address, b.length) }
+    if stream.buffer_count > 0 {
+        *none := OS_Linux.Video_Request_Buffers⟨count: 0, type: CAPTURE, memory: OS_Linux.V4L2_MEMORY_MMAP⟩
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_REQBUFS, ^none) is { case os_error: _ }
+    }
+
+    stream.buffer_count = 0
+}
+
+V4L2_BUF_FLAG_ERROR :: 0x40 // (the frame came damaged: skipped)
+
+// Frames taken and sent until the main thread says stop, or the device is
+// lost (unplugged: ENODEV), waiting a tenth of a second at a time for each.
+read_frames :: (slot: i64, descriptor: i64, stream: Stream) {
+    *number: i64 = 0
+    pixel_count := stream.width * stream.height
+    loop {
+        if _, _ := stops[slot].receive() is not empty
+            return
+
+        if ready := OS_Linux.wait_readable(descriptor, 100) is os_error {
+            say(slot, .LOST, code: i64'os_error)
+            return
+        }
+
+        if !ready then continue
+
+        *buffer := OS_Linux.Video_Buffer⟨type: CAPTURE, memory: OS_Linux.V4L2_MEMORY_MMAP⟩
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_DQBUF, ^buffer) is os_error {
+            if os_error == .EAGAIN then continue
+
+            say(slot, .LOST, code: i64'os_error)
+
+            return
+        }
+
+        number += 1
+        index := i64'buffer.index
+        if index < stream.buffer_count and buffer.flags & V4L2_BUF_FLAG_ERROR == 0 {
+            mapped := stream.buffers[index]
+            used := if buffer.bytes_used > 0 then Math.min(i64'buffer.bytes_used, mapped.length) else mapped.length
+            bytes := view_from(^u8'mapped.address, used)
+            *job := arena(reserve_size: u64'(pixel_count * 4 + 65536))
+            *pixels: [pixel_count] u32 in job
+            if convert(stream.format, bytes, stream.width, stream.height, stream.pitch, pixels) {
+                message := Frame_Message⟨stream.mode.size, pixels, Time.instant(), number⟩
+                make_room(slot)
+                frames[slot].send_waiting(job, message)
+            }
+        }
+
+        if OS_Linux.io_control(descriptor, OS_Linux.VIDIOC_QBUF, ^buffer) is os_error {
+            say(slot, .LOST, code: i64'os_error)
+            return
+        }
+    }
+}
+
+////////////////////////////////
+// Converting a frame
+
+// A frame of `format` into pixels (0xFFRRGGBB, top row first), width by
+// height, its rows pitch bytes apart (0: as tight as the format packs them);
+// false if there are too few bytes for it, or a JPEG isn't one (or isn't
+// the frame's size).
+convert :: (format: u32, bytes: [] u8, width: i64, height: i64, pitch: i64, pixels: [] *u32 -> bool) {
+    if width <= 0 or height <= 0 or pixels.count < width * height
+        return false
+
+    if format is {
+        case OS_Linux.V4L2_PIX_FMT_XBGR32, OS_Linux.V4L2_PIX_FMT_ABGR32, OS_Linux.V4L2_PIX_FMT_BGR32:
+            return convert_bgrx(bytes, width, height, pitch_or(pitch, width * 4), pixels)
+        case OS_Linux.V4L2_PIX_FMT_YUYV:
+            return convert_packed_yuv(bytes, width, height, pitch_or(pitch, width * 2), 0, 1, 3, pixels)
+        case OS_Linux.V4L2_PIX_FMT_UYVY:
+            return convert_packed_yuv(bytes, width, height, pitch_or(pitch, width * 2), 1, 0, 2, pixels)
+        case OS_Linux.V4L2_PIX_FMT_NV12:
+            return convert_nv12(bytes, width, height, pitch_or(pitch, width), pixels)
+        case OS_Linux.V4L2_PIX_FMT_YUV420:
+            return convert_yuv420(bytes, width, height, pitch_or(pitch, width), pixels)
+        case OS_Linux.V4L2_PIX_FMT_RGB24:
+            return convert_rgb(bytes, width, height, pitch_or(pitch, width * 3), false, pixels)
+        case OS_Linux.V4L2_PIX_FMT_BGR24:
+            return convert_rgb(bytes, width, height, pitch_or(pitch, width * 3), true, pixels)
+        case OS_Linux.V4L2_PIX_FMT_GREY:
+            return convert_grey(bytes, width, height, pitch_or(pitch, width), pixels)
+        case OS_Linux.V4L2_PIX_FMT_MJPEG, OS_Linux.V4L2_PIX_FMT_JPEG:
+            return convert_jpeg(bytes, width, height, pixels)
+        case:
+            return false
+    }
+}
+
+// The pitch the driver gave, or the tight one where it gave none.
+pitch_or :: (pitch: i64, tight: i64 -> i64) #pure {
+    return if pitch > 0 then pitch else tight
+}
+
+// A pixel from Y, U and V, as BT.601 has them in video's range (Y from 16 to
+// 235, U and V about 128), what cameras send.
+pixel_of_yuv :: (y: u8, u: u8, v: u8 -> u32) #pure {
+    c := 298 * (i64'y - 16)
+    d := i64'u - 128
+    e := i64'v - 128
+    r := channel(c + 409 * e + 128)
+    g := channel(c - 100 * d - 208 * e + 128)
+    b := channel(c + 516 * d + 128)
+
+    return 0xFF00_0000 | r << 16 | g << 8 | b
+}
+
+convert_bgrx :: (bytes: [] u8, width: i64, height: i64, pitch: i64, pixels: [] *u32 -> bool) {
+    if bytes.count < (height - 1) * pitch + width * 4
+        return false
+
+    copy_rows(^bytes[0], pitch, width, height, pixels)
+
+    return true
+}
+
+// Two pixels in four bytes, sharing their U and V: the first Y at `y_at`
+// (the second two bytes on), U at `u_at`, V at `v_at`. YUYV is 0, 1, 3;
+// UYVY 1, 0, 2.
+convert_packed_yuv :: (bytes: [] u8, width: i64, height: i64, pitch: i64, y_at: i64, u_at: i64, v_at: i64, pixels: [] *u32 -> bool) {
+    pairs := (width + 1) / 2
+    if bytes.count < (height - 1) * pitch + pairs * 4
+        return false
+
+    for y: 0 < height {
+        row := y * pitch
+        out := y * width
+        for p: 0 < pairs {
+            at := row + p * 4
+            u := bytes[at + u_at]
+            v := bytes[at + v_at]
+            pixels[out + p * 2] = pixel_of_yuv(bytes[at + y_at], u, v)
+            if p * 2 + 1 < width then pixels[out + p * 2 + 1] = pixel_of_yuv(bytes[at + y_at + 2], u, v)
+        }
+    }
+
+    return true
+}
+
+// A plane of Y, then one of U and V interleaved, each for 2 × 2 pixels.
+convert_nv12 :: (bytes: [] u8, width: i64, height: i64, pitch: i64, pixels: [] *u32 -> bool) {
+    chroma_at := pitch * height
+    chroma_rows := (height + 1) / 2
+    if bytes.count < chroma_at + (chroma_rows - 1) * pitch + ((width + 1) / 2) * 2
+        return false
+
+    for y: 0 < height {
+        chroma := chroma_at + (y / 2) * pitch
+        for x: 0 < width {
+            at := chroma + (x / 2) * 2
+            pixels[y * width + x] = pixel_of_yuv(bytes[y * pitch + x], bytes[at], bytes[at + 1])
+        }
+    }
+
+    return true
+}
+
+// Planes of Y, U and V, U and V each for 2 × 2 pixels (their rows half the
+// Y plane's pitch).
+convert_yuv420 :: (bytes: [] u8, width: i64, height: i64, pitch: i64, pixels: [] *u32 -> bool) {
+    half_pitch := (pitch + 1) / 2
+    chroma_rows := (height + 1) / 2
+    u_at := pitch * height
+    v_at := u_at + half_pitch * chroma_rows
+    if bytes.count < v_at + half_pitch * chroma_rows
+        return false
+
+    for y: 0 < height {
+        for x: 0 < width {
+            c := (y / 2) * half_pitch + x / 2
+            pixels[y * width + x] = pixel_of_yuv(bytes[y * pitch + x], bytes[u_at + c], bytes[v_at + c])
+        }
+    }
+
+    return true
+}
+
+// Three bytes a pixel: red, green, blue (or blue first, for BGR24).
+convert_rgb :: (bytes: [] u8, width: i64, height: i64, pitch: i64, blue_first: bool, pixels: [] *u32 -> bool) {
+    if bytes.count < (height - 1) * pitch + width * 3
+        return false
+
+    first: i64 = if blue_first then 2 else 0
+    last: i64 = 2 - first
+    for y: 0 < height {
+        row := y * pitch
+        for x: 0 < width {
+            at := row + x * 3
+            pixels[y * width + x] = 0xFF00_0000 | u32'bytes[at + first] << 16 | u32'bytes[at + 1] << 8 | u32'bytes[at + last]
+        }
+    }
+
+    return true
+}
+
+convert_grey :: (bytes: [] u8, width: i64, height: i64, pitch: i64, pixels: [] *u32 -> bool) {
+    if bytes.count < (height - 1) * pitch + width
+        return false
+
+    for y: 0 < height {
+        for x: 0 < width {
+            g := u32'bytes[y * pitch + x]
+            pixels[y * width + x] = 0xFF00_0000 | g << 16 | g << 8 | g
+        }
+    }
+
+    return true
+}
+
+// Each frame a JPEG (a camera's MJPEG leaves out its Huffman tables, which
+// Image_Files supplies), decoded in scratch and copied.
+convert_jpeg :: (bytes: [] u8, width: i64, height: i64, pixels: [] *u32 -> bool) {
+    with scratch.rewind()
+
+    *done := false
+    if size, decoded := `scratch Image_Files.decode_image(bytes) is not bad_image {
+        if i64'size[0] == width and i64'size[1] == height {
+            for p, i: decoded { pixels[i] = p | 0xFF00_0000 }
+            done = true
+        }
+    }
+
+    return done
+}

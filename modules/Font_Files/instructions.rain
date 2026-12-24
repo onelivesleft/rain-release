@@ -1,0 +1,1865 @@
+// TrueType's instructions: the programs in a font that say how its glyphs are
+// fitted to pixels, run here as FreeType runs them (its interpreter, version 40
+// for `Instructed.SMOOTH` and 35 for the others), so a glyph's points end in
+// the same places to a 64th of a pixel.
+//
+// A font has a program of its own (fpgm, which makes the functions the others
+// call), one run for each size (prep, which rounds the font's measurements,
+// cvt's, to it), and one in each glyph, which moves the glyph's points. Numbers
+// are 32 bits, places are in 64ths of a pixel, and directions in 16,384ths.
+//
+// Points are in one of two zones: the glyph's (1), or the twilight zone (0),
+// whose points are only the programs' own, to measure from. Here both are in
+// one array, the twilight zone first.
+//
+// A program that's wrong is stopped where it goes wrong, and its glyph left as
+// it was by then; none can run for ever, or reach past what it's given.
+
+////////////////////////////////
+// Numbers
+
+// Rounded halfway-away from 0, as FreeType does them.
+mul_16 :: (a: i64, b: i64 -> i64) #pure {
+    whole := a * b
+    return (whole + 0x8000 + (whole >> 63)) >> 16
+}
+
+mul_14 :: (a: i64, b: i64 -> i64) #pure {
+    whole := a * b
+    return (whole + 0x2000 + (whole >> 63)) >> 14
+}
+
+dot_14 :: (ax: i64, ay: i64, bx: i64, by: i64 -> i64) #pure {
+    whole := ax * bx + ay * by
+    return (whole + 0x2000 + (whole >> 63)) >> 14
+}
+
+mul_div :: (a: i64, b: i64, c: i64 -> i64) #pure {
+    over := Math.abs(c)
+    size := if over > 0 then (Math.abs(a) * Math.abs(b) + (over >> 1)) / over else 0x7FFF_FFFF
+
+    return if ((a < 0) != (b < 0)) != (c < 0) then -size else size
+}
+
+div_16 :: (a: i64, b: i64 -> i64) #pure {
+    over := Math.abs(b)
+    size := if over > 0 then ((Math.abs(a) << 16) + (over >> 1)) / over else 0x7FFF_FFFF
+
+    return if (a < 0) != (b < 0) then -size else size
+}
+
+// One place less another, in 32 bits as FreeType's are.
+less :: (a: i32, b: i32 -> i64) #pure { return i64'i32''(i64'a - i64'b) }
+
+// To a whole pixel.
+to_grid :: (v: i64 -> i64) #pure { return (v + 32) & ~63 }
+
+// A direction of length 0x4000, or `was` for one of no length: Newton's method
+// on 32-bit numbers, whose last bits are part of the answer.
+direction_of :: (x: i64, y: i64, was: Place -> Place) #pure {
+    if x == 0 and y == 0
+        return was
+
+    if x == 0
+        return ⟨0, if y > 0 then 0x4000 else -0x4000⟩
+
+    if y == 0
+        return ⟨if x > 0 then 0x4000 else -0x4000, 0⟩
+
+    *a := Math.abs(x)
+    *b := Math.abs(y)
+    *long := if a > b then a + (b >> 1) else b + (a >> 1)
+    *shift: i64 = 31
+    while (long >> shift) == 0 { shift -= 1 }
+    shift = 31 - shift
+    shift -= 15 + (if long >= (0xAAAA_AAAA >> shift) then 1 else 0)
+    if shift > 0 {
+        a = a << shift
+        b = b << shift
+        long = if a > b then a + (b >> 1) else b + (a >> 1)
+    }
+    else {
+        a = a >> -shift
+        b = b >> -shift
+        long = long >> -shift
+    }
+
+    *over := 0x1_0000 - long
+    *u: i64 = 0
+    *v: i64 = 0
+    loop closer: {
+        u = a + ((a * over) >> 16)
+        v = b + ((b * over) >> 16)
+        *z := -i64'i32''((u * u + v * v) & 0xFFFF_FFFF) / 0x200
+        z = z * ((0x1_0000 + over) >> 8) / 0x1_0000
+        over += z
+        if z <= 0 then break closer
+    }
+
+    return ⟨i32'((if x < 0 then -u else u) / 4), i32'((if y < 0 then -v else v) / 4)⟩
+}
+
+////////////////////////////////
+// The machine that runs them
+
+// A call that's being run: where it was made, and how many times more it's to
+// be.
+Call :: struct {
+    from: Program_Kind
+    at: i64
+    times: i64
+    of: Instruction_Function
+}
+
+FUNCTIONS_DEEP :: 32
+
+// The most instructions that may be run for a size, or for one glyph with all
+// its parts.
+MOST_RUN :: 1_000_000
+
+// The most pixels to the em a PostScript font's glyphs are fitted at.
+POSTSCRIPT_MOST :: 2000
+
+TOUCHED_X : u8 : 1
+TOUCHED_Y : u8 : 2
+CURVE_ON : u8 : 4
+
+// Rounding by a program's own rule: to places a period apart from a phase, up
+// to one from as far below it as the threshold.
+Own_Rounding :: struct {
+    period: i64 = 64
+    phase: i64
+    threshold: i64
+}
+
+Machine :: struct {
+    // What it runs.
+    programs: [Program_Kind] [] u8
+    code: [] u8 // the one it's in
+    kind: Program_Kind // which that is
+    started: Program_Kind // which it began in
+    at: i64
+    op: i64
+    length: i64 // the instruction's, or 0 for one that's cut short
+    steps: bool // on to the next instruction after this one
+    failed: bool
+    calls: [FUNCTIONS_DEEP] Call
+    call_count: i64
+    functions: [] *Instruction_Function
+    function_count: i64
+    own: [] *Instruction_Function // the instructions the font has made
+    own_count: i64
+    loops: i64 // how many times round so far, and the most that's believed
+    backs: i64
+    most_loops: i64
+    left: i64 = MOST_RUN // how many more instructions it may run
+
+    // What it works on.
+    stack: [] *i32
+    top: i64
+    args: i64 // where the instruction's arguments start
+    new_top: i64
+    values: [] *i32 // cvt's
+    stored: [] *i32
+    now: [] *Place // where points are,
+    scaled: [] *Place // where they were,
+    designed: [] *Place // and where in the font's units
+    marks: [] *u8
+    base: [2] i64 // where each zone's points start, and how many it has
+    count: [2] i64
+    ends: [] i32 // the glyph's contours' last points
+
+    // How it's working.
+    state: Graphics_State
+    along: i64 // how far a point moves along the way it's measured, for its moves
+    own_rounding: Own_Rounding
+    scale: i64 // from `designed` to pixels
+    font_scale: i64 // from the font's units
+    size: i64
+    style: Instructed
+    smooth: bool // points only move up and down, and not once they're all fitted
+    fitted_x: bool // IUP has been, across, and up
+    fitted_y: bool
+    composite: bool
+    axes: [] f32 // where a varied font is
+    glyph_count: i64
+}
+
+go_to :: (m: *Machine, kind: Program_Kind, at: i64) {
+    m.kind = kind
+    m.code = m.programs[kind]
+    m.at = at
+}
+
+// How many bytes the instruction there is, or 0 if it isn't all there.
+length_at :: (code: [] u8, at: i64 -> i64) #pure {
+    if at >= code.count then return 0
+
+    op := i64'code[at]
+    *length: i64 = 1
+    if op == 0x40 or op == 0x41 {
+        if at + 1 >= code.count
+            return 0
+
+        length = 2 + i64'code[at + 1] * (op - 0x3F)
+    }
+    else if op >= 0xB0 and op < 0xC0 {
+        length = if op < 0xB8 then op - 0xB0 + 2 else 2 * (op - 0xB8) + 3
+    }
+
+    return if at + length <= code.count then length else 0
+}
+
+// What each instruction takes from the stack, and gives it back, up to 0x8F
+// (the pushes, MDRP and MIRP are after).
+TAKES :: "0000002222220005" + "1111111100101111" + "1102011201211011" + "0000111110220022" + "0021211122200001" + "2222221110221111" + "2222111111111111" + "2111111122000011" + "0220012211322120"
+GIVES :: "0000000000002200" + "0000000000000000" + "2002110000000000" + "0000000000000000" + "0001011101111000" + "1111111100111000" + "1111111111111111" + "0000000000000000" + "0000000010311000"
+
+// Runs a program from its start.
+run_program :: (m: *Machine, kind: Program_Kind) {
+    if m.programs[kind].count == 0 then return
+
+    points := m.count[1]
+    known := m.values.count
+    m.count[0] = Math.min(m.count[0], Math.max(30, 2 * (points + known)))
+    m.loops = 0
+    m.backs = 0
+    m.most_loops = if points > 0 then Math.max(50, 10 * points) + Math.max(50, known / 10) else 300 + 22 * known
+    m.most_loops = Math.min(m.most_loops, 100 * m.glyph_count)
+    m.started = kind
+    m.failed = false
+    m.call_count = 0
+    m.top = 0
+    m.fitted_x = false
+    m.fitted_y = false
+    m.state.zone = ⟦1, 1, 1⟧
+    m.state.measured = ⟨0x4000, 0⟩
+    m.state.free = ⟨0x4000, 0⟩
+    m.state.dual = ⟨0x4000, 0⟩
+    m.state.rounding = .GRID
+    m.state.loops = 1
+    turned(m)
+    go_to(m, kind, 0)
+    while running: m.at < m.code.count {
+        m.op = i64'm.code[m.at]
+        m.length = length_at(m.code, m.at)
+        m.left -= 1
+        if m.length == 0 or m.left <= 0 {
+            m.failed = true
+            return
+        }
+
+        op := m.op
+        takes := if op < TAKES_KNOWN then i64'(TAKES[op] - "0") else if op < 0xC0 then 0 else if op < 0xE0 then 1 else 2
+        gives := if op < TAKES_KNOWN then i64'(GIVES[op] - "0") else if op == 0x92 then 1 else if op >= 0xB0 and op < 0xC0 then (op & 7) + 1 else 0
+        m.args = m.top - takes
+        if m.args < 0 {
+            // (as if there had been 0s under what there is)
+            for k: 0 < takes { m.stack[k] = 0 }
+            m.args = 0
+        }
+
+        m.new_top = m.args + gives
+        if m.new_top > m.stack.count {
+            m.failed = true
+            return
+        }
+
+        m.steps = true
+        if op >= 0xE0 { move_by_value(m) }
+        else if op >= 0xC0 { move_relative(m) }
+        else if op >= 0xB0 { push_from_code(m, (op & 7) + 1, 1, op >= 0xB8) }
+        else { run_one(m) }
+
+        if m.failed then return
+
+        m.top = m.new_top
+        if m.steps then m.at += m.length
+        if m.at >= m.code.count {
+            // (a function that runs off its program's end is wrong)
+            if m.call_count > 0 then m.failed = true
+            break running
+        }
+    }
+}
+
+TAKES_KNOWN :: 0x90
+
+////////////////////////////////
+// The stack
+
+arg :: (m: Machine, k: i64 -> i64) #pure { return i64'm.stack[m.args + k] }
+
+give :: (m: *Machine, value: i64) { m.stack[m.args] = i32''value }
+
+// The next of a run of arguments (a point number, or its zone's), taken from
+// the top down: as many as the state's loops say.
+take_point :: (m: *Machine -> i64) {
+    m.args -= 1
+    return i64'm.stack[m.args] & 0xFFFF
+}
+
+// Whether there are as many as that.
+has_run :: (m: Machine -> bool) #pure { return m.top >= m.state.loops }
+
+end_run :: (m: *Machine) {
+    m.state.loops = 1
+    m.new_top = m.args
+}
+
+// So many numbers from the program onto the stack.
+push_from_code :: (m: *Machine, count: i64, after: i64, wide: bool) {
+    if count > m.stack.count - m.args {
+        m.failed = true
+        return
+    }
+
+    from := m.at + after
+    for k: 0 < count { m.stack[m.args + k] = if wide then i32'i16_at(m.code, from + 2 * k) else i32'm.code[from + k] }
+    m.new_top = m.args + count
+}
+
+////////////////////////////////
+// Points
+
+has_point :: (m: Machine, which: i64, point: i64 -> bool) #pure { return point >= 0 and point < m.count[m.state.zone[which]] }
+
+// Where a point of the zone `which` pointer's at is in the arrays.
+place_of :: (m: Machine, which: i64, point: i64 -> i64) #pure { return m.base[m.state.zone[which]] + point }
+
+// How far along the way things are measured, or were as designed.
+measure :: (m: Machine, x: i64, y: i64 -> i64) #pure { return projected(m.state.measured, x, y) }
+measure_dual :: (m: Machine, x: i64, y: i64 -> i64) #pure { return projected(m.state.dual, x, y) }
+
+projected :: (way: Place, x: i64, y: i64 -> i64) #pure {
+    if way.x == 0x4000 then return x
+    if way.y == 0x4000 then return y
+
+    return i64'i32''dot_14(x, y, i64'way.x, i64'way.y)
+}
+
+// How far one point is from another, as they are...
+apart_now :: (m: Machine, a: i64, b: i64 -> i64) #pure {
+    p := m.now[a]
+    q := m.now[b]
+
+    return measure(m, less(p.x, q.x), less(p.y, q.y))
+}
+
+// ...as they were, and in the font's units.
+apart_scaled :: (m: Machine, a: i64, b: i64 -> i64) #pure {
+    p := m.scaled[a]
+    q := m.scaled[b]
+
+    return measure_dual(m, less(p.x, q.x), less(p.y, q.y))
+}
+
+apart_designed :: (m: Machine, a: i64, b: i64 -> i64) #pure {
+    p := m.designed[a]
+    q := m.designed[b]
+
+    return measure_dual(m, less(p.x, q.x), less(p.y, q.y))
+}
+
+// The state's directions changed: what follows from them.
+turned :: (m: *Machine) {
+    s := m.state
+    m.along = if s.free.x == 0x4000 then i64's.measured.x else if s.free.y == 0x4000 then i64's.measured.y else (i64's.measured.x * i64's.free.x + i64's.measured.y * i64's.free.y) >> 14
+
+    // (nearly across each other, a point would go a very long way)
+    if Math.abs(m.along) < 0x400 then m.along = 0x4000
+}
+
+// A point moved until it's `by` further the way things are measured, the way
+// points are free to move.
+move_along :: (m: *Machine, at: i64, by: i64) {
+    x := i64'm.state.free.x
+    y := i64'm.state.free.y
+    if x != 0 {
+        if !m.smooth then m.now[at].x = i32''(i64'm.now[at].x + mul_div(by, x, m.along))
+        m.marks[at] |= TOUCHED_X
+    }
+
+    if y != 0 {
+        if !(m.smooth and m.fitted_x and m.fitted_y) then m.now[at].y = i32''(i64'm.now[at].y + mul_div(by, y, m.along))
+        m.marks[at] |= TOUCHED_Y
+    }
+}
+
+// A point moved by so much across and up, where it's free to.
+shift_by :: (m: *Machine, at: i64, dx: i64, dy: i64, touch: bool) {
+    if m.state.free.x != 0 {
+        if !m.smooth then m.now[at].x = i32''(i64'm.now[at].x + dx)
+        if touch then m.marks[at] |= TOUCHED_X
+    }
+
+    if m.state.free.y != 0 {
+        if !(m.smooth and m.fitted_x and m.fitted_y) then m.now[at].y = i32''(i64'm.now[at].y + dy)
+        if touch then m.marks[at] |= TOUCHED_Y
+    }
+}
+
+////////////////////////////////
+// Rounding
+
+round_to :: (m: Machine, rounding: Rounding, distance: i64 -> i64) #pure {
+    if rounding == .OFF then return distance
+
+    // (each the same either side of 0, and never past it)
+    size := Math.abs(distance)
+    own := m.own_rounding
+    rounded := if rounding is {
+        case .GRID: (size + 32) & ~63
+        case .HALF_GRID: (size & ~63) + 32
+        case .DOUBLE_GRID: (size + 16) & ~31
+        case .DOWN: size & ~63
+        case .UP: (size + 63) & ~63
+        case .OFF: size
+        case .OWN: least_of(((size - own.phase + own.threshold) & -own.period) + own.phase, own.phase)
+        case .OWN_DIAGONAL: least_of((size - own.phase + own.threshold) / own.period * own.period + own.phase, own.phase)
+    }
+
+    return if distance >= 0 then rounded else -rounded
+}
+
+least_of :: (rounded: i64, phase: i64 -> i64) #pure { return if rounded < 0 then phase else rounded }
+
+rounded_now :: (m: Machine, distance: i64 -> i64) #pure { return round_to(m, m.state.rounding, distance) }
+
+// SROUND's rule, from its number.
+set_own_rounding :: (m: *Machine, grid: i64, said: i64) {
+    period := if said & 0xC0 is { case 0: grid / 2; case 0x80: grid * 2; case: grid }
+    phase := if said & 0x30 is { case 0x10: period / 4; case 0x20: period / 2; case 0x30: period * 3 / 4; case: 0 }
+    threshold := if said & 15 == 0 then period - 1 else ((said & 15) - 4) * period / 8
+    m.own_rounding = ⟨Math.max(period >> 8, 1), phase >> 8, threshold >> 8⟩
+}
+
+////////////////////////////////
+// Every instruction but the pushes, MDRP and MIRP
+
+run_one :: (m: *Machine) {
+    op := m.op
+    if op is {
+        // Directions.
+        case 0x00, 0x01, 0x02, 0x03, 0x04, 0x05:
+            way: Place = if op & 1 != 0 then ⟨0x4000, 0⟩ else ⟨0, 0x4000⟩
+            if op < 4 {
+                m.state.measured = way
+                m.state.dual = way
+            }
+
+            if op & 2 == 0 then m.state.free = way
+            turned(m)
+        case 0x06, 0x07, 0x08, 0x09: turn_to_line(m)
+        case 0x0A, 0x0B:
+            way := direction_of(i64'i16''arg(m, 0), i64'i16''arg(m, 1), ⟨⟩)
+            if op == 0x0A {
+                if way != ⟨⟩ then m.state.measured = way
+                m.state.dual = m.state.measured
+            }
+            else if way != ⟨⟩ {
+                m.state.free = way
+            }
+
+            turned(m)
+        case 0x0C, 0x0D:
+            way := if op == 0x0C then m.state.measured else m.state.free
+            m.stack[m.args] = way.x
+            m.stack[m.args + 1] = way.y
+        case 0x0E:
+            m.state.free = m.state.measured
+            turned(m)
+        case 0x86, 0x87: turn_to_designed_line(m)
+
+            // What points are measured from, and which zone each is in.
+        case 0x10, 0x11, 0x12: m.state.from[op - 0x10] = arg(m, 0) & 0xFFFF
+        case 0x13, 0x14, 0x15: if arg(m, 0) == 0 or arg(m, 0) == 1 then m.state.zone[op - 0x13] = arg(m, 0)
+        case 0x16: if arg(m, 0) == 0 or arg(m, 0) == 1 then m.state.zone = ⟦arg(m, 0), arg(m, 0), arg(m, 0)⟧
+        case 0x17: if arg(m, 0) < 0 then m.failed = true else m.state.loops = Math.min(arg(m, 0), 0xFFFF)
+
+            // How things are rounded, and how near is near enough.
+        case 0x18: m.state.rounding = .GRID
+        case 0x19: m.state.rounding = .HALF_GRID
+        case 0x3D: m.state.rounding = .DOUBLE_GRID
+        case 0x7A: m.state.rounding = .OFF
+        case 0x7C: m.state.rounding = .UP
+        case 0x7D: m.state.rounding = .DOWN
+        case 0x76:
+            set_own_rounding(m, 0x4000, arg(m, 0))
+            m.state.rounding = .OWN
+        case 0x77:
+            set_own_rounding(m, 0x2D41, arg(m, 0))
+            m.state.rounding = .OWN_DIAGONAL
+        case 0x1A: m.state.least = arg(m, 0)
+        case 0x1D: m.state.cut_in = arg(m, 0)
+        case 0x1E: m.state.single_cut_in = arg(m, 0)
+        case 0x1F: m.state.single = i64'i32''mul_16(arg(m, 0), m.font_scale)
+        case 0x4D: m.state.flips = true
+        case 0x4E: m.state.flips = false
+        case 0x5E: m.state.delta_base = arg(m, 0) & 0xFFFF
+        case 0x5F: if arg(m, 0) < 0 or arg(m, 0) > 6 then m.failed = true else m.state.delta_shift = arg(m, 0)
+        case 0x8E: set_control(m)
+
+            // The stack.
+        case 0x20: m.stack[m.args + 1] = m.stack[m.args]
+        case 0x21: _
+        case 0x22: m.new_top = 0
+        case 0x23:
+            over := m.stack[m.args]
+            m.stack[m.args] = m.stack[m.args + 1]
+            m.stack[m.args + 1] = over
+        case 0x24: give(m, m.top)
+        case 0x25:
+            back := arg(m, 0)
+            give(m, if back <= 0 or back > m.args then 0 else i64'm.stack[m.args - back])
+        case 0x26:
+            back := arg(m, 0)
+            if back > 0 and back <= m.args {
+                it := m.stack[m.args - back]
+                for k: m.args - back < m.args - 1 { m.stack[k] = m.stack[k + 1] }
+                m.stack[m.args - 1] = it
+            }
+        case 0x8A:
+            a := m.stack[m.args]
+            m.stack[m.args] = m.stack[m.args + 1]
+            m.stack[m.args + 1] = m.stack[m.args + 2]
+            m.stack[m.args + 2] = a
+        case 0x40, 0x41: push_from_code(m, i64'm.code[m.at + 1], 2, op == 0x41)
+
+            // Where the program goes.
+        case 0x1B: skip_else(m)
+        case 0x1C: jump(m, arg(m, 0))
+        case 0x58: if arg(m, 0) == 0 then skip_if(m)
+        case 0x59: _
+        case 0x78: if arg(m, 1) != 0 then jump(m, arg(m, 0))
+        case 0x79: if arg(m, 1) == 0 then jump(m, arg(m, 0))
+        case 0x2A: call(m, arg(m, 1), arg(m, 0))
+        case 0x2B: call(m, arg(m, 0), 1)
+        case 0x2C: define(m, m.functions, m.function_count, 0xFFFF)
+        case 0x89: define(m, m.own, m.own_count, 0xFF)
+        case 0x2D: end_call(m)
+
+            // What's stored.
+        case 0x42:
+            at := arg(m, 0)
+            if at >= 0 and at < m.stored.count then m.stored[at] = m.stack[m.args + 1]
+        case 0x43:
+            at := arg(m, 0)
+            give(m, if at >= 0 and at < m.stored.count then i64'm.stored[at] else 0)
+        case 0x44, 0x70:
+            at := arg(m, 0)
+            if at >= 0 and at < m.values.count then m.values[at] = if op == 0x44 then m.stack[m.args + 1] else i32''mul_16(arg(m, 1), m.font_scale)
+        case 0x45:
+            at := arg(m, 0)
+            give(m, if at >= 0 and at < m.values.count then i64'm.values[at] else 0)
+
+            // Where points are.
+        case 0x46, 0x47:
+            point := arg(m, 0)
+            if has_point(m, 2, point) {
+                at := place_of(m, 2, point)
+                if op == 0x46 { give(m, measure(m, i64'm.now[at].x, i64'm.now[at].y)) } else { give(m, measure_dual(m, i64'm.scaled[at].x, i64'm.scaled[at].y)) }
+            }
+            else {
+                give(m, 0)
+            }
+        case 0x48:
+            point := arg(m, 0) & 0xFFFF
+            if has_point(m, 2, point) {
+                at := place_of(m, 2, point)
+                move_along(m, at, i64'i32''(arg(m, 1) - measure(m, i64'm.now[at].x, i64'm.now[at].y)))
+                if m.state.zone[2] == 0 then m.scaled[at] = m.now[at]
+            }
+        case 0x49, 0x4A: measure_distance(m)
+        case 0x4B: give(m, m.size)
+        case 0x4C: give(m, if m.style == .SMOOTH then m.size * 64 else m.size)
+
+            // Sums.
+        case 0x50: give(m, if arg(m, 0) < arg(m, 1) then 1 else 0)
+        case 0x51: give(m, if arg(m, 0) <= arg(m, 1) then 1 else 0)
+        case 0x52: give(m, if arg(m, 0) > arg(m, 1) then 1 else 0)
+        case 0x53: give(m, if arg(m, 0) >= arg(m, 1) then 1 else 0)
+        case 0x54: give(m, if arg(m, 0) == arg(m, 1) then 1 else 0)
+        case 0x55: give(m, if arg(m, 0) != arg(m, 1) then 1 else 0)
+        case 0x56: give(m, if rounded_now(m, arg(m, 0)) & 127 == 64 then 1 else 0)
+        case 0x57: give(m, if rounded_now(m, arg(m, 0)) & 127 == 0 then 1 else 0)
+        case 0x5A: give(m, if arg(m, 0) != 0 and arg(m, 1) != 0 then 1 else 0)
+        case 0x5B: give(m, if arg(m, 0) != 0 or arg(m, 1) != 0 then 1 else 0)
+        case 0x5C: give(m, if arg(m, 0) == 0 then 1 else 0)
+        case 0x60: give(m, arg(m, 0) + arg(m, 1))
+        case 0x61: give(m, arg(m, 0) - arg(m, 1))
+        case 0x62: if arg(m, 1) == 0 then m.failed = true else give(m, arg(m, 0) * 64 / arg(m, 1))
+        case 0x63: give(m, mul_div(arg(m, 0), arg(m, 1), 64))
+        case 0x64: give(m, Math.abs(arg(m, 0)))
+        case 0x65: give(m, -arg(m, 0))
+        case 0x66: give(m, arg(m, 0) & ~63)
+        case 0x67: give(m, (arg(m, 0) + 63) & ~63)
+        case 0x68, 0x69, 0x6A, 0x6B: give(m, rounded_now(m, arg(m, 0)))
+        case 0x6C, 0x6D, 0x6E, 0x6F: _
+        case 0x8B: give(m, Math.max(arg(m, 0), arg(m, 1)))
+        case 0x8C: give(m, Math.min(arg(m, 0), arg(m, 1)))
+
+            // Points moved.
+        case 0x0F: cross_lines(m)
+        case 0x27:
+            a := arg(m, 0) & 0xFFFF
+            b := arg(m, 1) & 0xFFFF
+            if has_point(m, 1, a) and has_point(m, 0, b) {
+                half := apart_now(m, place_of(m, 0, b), place_of(m, 1, a)) / 2
+                move_along(m, place_of(m, 1, a), half)
+                move_along(m, place_of(m, 0, b), -half)
+            }
+        case 0x29:
+            point := arg(m, 0) & 0xFFFF
+            if has_point(m, 0, point) {
+                *kept: u8 = 0xFF
+                if m.state.free.x != 0 then kept &= ~TOUCHED_X
+                if m.state.free.y != 0 then kept &= ~TOUCHED_Y
+                m.marks[place_of(m, 0, point)] &= kept
+            }
+        case 0x2E, 0x2F:
+            point := arg(m, 0) & 0xFFFF
+            if has_point(m, 0, point) {
+                at := place_of(m, 0, point)
+                now := measure(m, i64'm.now[at].x, i64'm.now[at].y)
+                move_along(m, at, if op == 0x2F then i64'i32''(rounded_now(m, now) - now) else 0)
+                m.state.from[0] = point
+                m.state.from[1] = point
+            }
+        case 0x30, 0x31: fit_between(m, op == 0x31)
+        case 0x32, 0x33: shift_points(m)
+        case 0x34, 0x35: shift_contour(m)
+        case 0x36, 0x37: shift_zone(m)
+        case 0x38: shift_by_pixels(m)
+        case 0x39: interpolate_points(m)
+        case 0x3A, 0x3B: move_to_distance(m)
+        case 0x3C: align_points(m)
+        case 0x3E, 0x3F: move_to_value(m)
+        case 0x5D, 0x71, 0x72: move_at_sizes(m)
+        case 0x73, 0x74, 0x75: change_at_sizes(m)
+        case 0x80, 0x81, 0x82: flip_points(m)
+
+            // What it's run by, and what nothing now does (scanning's,
+            // angles').
+        case 0x88: give(m, about_itself(m, arg(m, 0)))
+        case 0x7E, 0x7F, 0x85, 0x8D: _
+        case 0x4F: m.failed = true
+        case 0x91:
+            if m.axes.count == 0 {
+                run_own(m)
+            }
+            else if m.args + m.axes.count > m.stack.count {
+                m.failed = true
+            }
+            else {
+                for a, k: m.axes { m.stack[m.args + k] = i32'(a * 16384) }
+                m.new_top = m.args + m.axes.count
+            }
+        case 0x92: if m.axes.count == 0 then run_own(m) else give(m, 17)
+        case: run_own(m)
+    }
+}
+
+////////////////////////////////
+// Directions from points
+
+// SPVTL and SFVTL: along the line through two points, or across it.
+turn_to_line :: (m: *Machine) {
+    a := arg(m, 1) & 0xFFFF
+    b := arg(m, 0) & 0xFFFF
+    if !has_point(m, 2, a) or !has_point(m, 1, b)
+        return
+
+    p := m.now[place_of(m, 1, b)]
+    q := m.now[place_of(m, 2, a)]
+    way := direction_between(p, q, m.op & 1 != 0, ⟨⟩)
+    if m.op < 8 {
+        m.state.measured = way
+        m.state.dual = way
+    }
+    else {
+        m.state.free = way
+    }
+
+    turned(m)
+}
+
+direction_between :: (p: Place, q: Place, across: bool, was: Place -> Place) #pure {
+    x := less(p.x, q.x)
+    y := less(p.y, q.y)
+    if x == 0 and y == 0
+        return ⟨0x4000, 0⟩
+
+    return if across then direction_of(-y, x, was) else direction_of(x, y, was)
+}
+
+// SDPVTL: where they are, and, for what's measured as designed, where they
+// were.
+turn_to_designed_line :: (m: *Machine) {
+    a := arg(m, 1) & 0xFFFF
+    b := arg(m, 0) & 0xFFFF
+    if !has_point(m, 2, a) or !has_point(m, 1, b)
+        return
+
+    p := place_of(m, 1, b)
+    q := place_of(m, 2, a)
+
+    // (two that were in one place aren't gone across from now, either)
+    across := m.op & 1 != 0
+    m.state.dual = direction_between(m.scaled[p], m.scaled[q], across, ⟨⟩)
+    m.state.measured = direction_between(m.now[p], m.now[q], across and m.scaled[p] != m.scaled[q], ⟨⟩)
+    turned(m)
+}
+
+////////////////////////////////
+// Where a program goes
+
+// On to the next instruction, for one that's looking for another: whether
+// there's one.
+skip_on :: (m: *Machine -> bool) {
+    m.at += m.length
+    m.length = length_at(m.code, m.at)
+    if m.length == 0 {
+        m.failed = true
+        return false
+    }
+
+    m.op = i64'm.code[m.at]
+
+    return true
+}
+
+// To past an IF's ELSE, or its EIF.
+skip_if :: (m: *Machine) {
+    *deep: i64 = 1
+    while skip_on(m) {
+        if m.op == 0x58 then deep += 1
+        if m.op == 0x1B and deep == 1
+            return
+
+        if m.op == 0x59 {
+            deep -= 1
+            if deep == 0 then return
+        }
+    }
+}
+
+// Past an ELSE's EIF.
+skip_else :: (m: *Machine) {
+    *deep: i64 = 1
+    while skip_on(m) {
+        if m.op == 0x58 then deep += 1
+        if m.op == 0x59 {
+            deep -= 1
+            if deep == 0 then return
+        }
+    }
+}
+
+jump :: (m: *Machine, by: i64) {
+    to := m.at + by
+    if (by == 0 and m.args == 0) or to < 0 or (m.call_count > 0 and to > m.calls[m.call_count - 1].of.end) {
+        m.failed = true
+        return
+    }
+
+    m.at = to
+    m.steps = false
+    if by < 0 {
+        m.backs += 1
+        if m.backs > m.most_loops then m.failed = true
+    }
+}
+
+// FDEF and IDEF: what follows, to its ENDF, is a function, or an instruction.
+define :: (m: *Machine, list: [] *Instruction_Function, count: *i64, most: i64) {
+    number := arg(m, 0)
+    if m.started == .GLYPH or number < 0 or number > most {
+        m.failed = true
+        return
+    }
+
+    *k: i64 = 0
+    while k < count and i64'list[k].number != number { k += 1 }
+    if k == list.count {
+        m.failed = true
+        return
+    }
+
+    if k == count then count += 1
+    *it := Instruction_Function⟨i32'number, m.kind, m.at + 1, 0⟩
+    while skip_on(m) {
+        if m.op == 0x2C or m.op == 0x89 {
+            m.failed = true
+            return
+        }
+
+        if m.op == 0x2D {
+            it.end = m.at
+            list[k] = it
+
+            return
+        }
+    }
+}
+
+call :: (m: *Machine, number: i64, times: i64) {
+    // (they're nearly always in order)
+    *k := number
+    if number < 0 or number >= m.function_count or i64'm.functions[number].number != number {
+        k = 0
+        while k < m.function_count and i64'm.functions[k].number != number { k += 1 }
+        if k == m.function_count {
+            m.failed = true
+            return
+        }
+    }
+
+    enter(m, m.functions[k], times)
+}
+
+enter :: (m: *Machine, function: Instruction_Function, times: i64) {
+    if m.call_count >= FUNCTIONS_DEEP {
+        m.failed = true
+        return
+    }
+
+    if times <= 0 then return
+
+    m.calls[m.call_count] = ⟨m.kind, m.at + 1, times, function⟩
+    m.call_count += 1
+    go_to(m, function.kind, function.start)
+    m.steps = false
+    if m.op == 0x2A {
+        m.loops += times
+        if m.loops > m.most_loops then m.failed = true
+    }
+}
+
+end_call :: (m: *Machine) {
+    if m.call_count == 0 {
+        m.failed = true
+        return
+    }
+
+    m.steps = false
+    last := m.call_count - 1
+    m.calls[last].times -= 1
+    it := m.calls[last]
+    if it.times > 0 {
+        m.at = it.of.start
+    }
+    else {
+        m.call_count = last
+        go_to(m, it.from, it.at)
+    }
+}
+
+// An instruction that isn't one of TrueType's: the font's own, if it's made it.
+run_own :: (m: *Machine) {
+    for f: m.own[:m.own_count] {
+        if i64'f.number == m.op {
+            enter(m, f, 1)
+            return
+        }
+    }
+
+    m.failed = true
+}
+
+////////////////////////////////
+// What runs it
+
+// GETINFO: which version it is, and what it's drawn for.
+about_itself :: (m: Machine, asked: i64 -> i64) #pure {
+    *said: i64 = 0
+    smooth := m.style == .SMOOTH
+    if asked & 1 != 0 then said = if smooth then 40 else 35
+    if asked & 8 != 0 and m.axes.count > 0 then said |= 1 << 10
+    if asked & 32 != 0 and m.style == .GREY then said |= 1 << 12
+    if smooth {
+        // (drawn for ClearType's stripes, but in greys, its edges across
+        // smoothed, and its place any part of a pixel)
+        if asked & 64 != 0 then said |= 1 << 13
+        if asked & 1024 != 0 then said |= 1 << 17
+        if asked & 2048 != 0 then said |= 1 << 18
+        if asked & 4096 != 0 then said |= 1 << 19
+    }
+
+    return said
+}
+
+// INSTCTRL: whether glyphs are fitted, and how.
+set_control :: (m: *Machine) {
+    which := arg(m, 1)
+    if which < 1 or which > 3
+        return
+
+    flag := 1 << (which - 1)
+    said := arg(m, 0)
+    if said != 0 and said != flag
+        return
+
+    if m.started == .SIZE {
+        m.state.control = (m.state.control & ~flag) | said
+    }
+    else if m.started == .GLYPH and which == 3 and m.style == .SMOOTH {
+        // (a glyph made for ClearType, which moves only what it should)
+        m.smooth = said != 4
+    }
+}
+
+////////////////////////////////
+// Points measured and moved
+
+measure_distance :: (m: *Machine) {
+    a := arg(m, 0) & 0xFFFF
+    b := arg(m, 1) & 0xFFFF
+    if !has_point(m, 0, a) or !has_point(m, 1, b) {
+        give(m, 0)
+        return
+    }
+
+    p := place_of(m, 0, a)
+    q := place_of(m, 1, b)
+    if m.op == 0x49 { give(m, apart_now(m, p, q)) }
+    else if m.state.zone[0] == 0 or m.state.zone[1] == 0 { give(m, apart_scaled(m, p, q)) }
+    else { give(m, mul_16(apart_designed(m, p, q), m.scale)) }
+}
+
+// ISECT: a point put where two lines cross.
+cross_lines :: (m: *Machine) {
+    point := arg(m, 0) & 0xFFFF
+    a_from := arg(m, 1) & 0xFFFF
+    a_to := arg(m, 2) & 0xFFFF
+    b_from := arg(m, 3) & 0xFFFF
+    b_to := arg(m, 4) & 0xFFFF
+    if !has_point(m, 0, b_from) or !has_point(m, 0, b_to) or !has_point(m, 1, a_from) or !has_point(m, 1, a_to) or !has_point(m, 2, point)
+        return
+
+    a0 := m.now[place_of(m, 1, a_from)]
+    a1 := m.now[place_of(m, 1, a_to)]
+    b0 := m.now[place_of(m, 0, b_from)]
+    b1 := m.now[place_of(m, 0, b_to)]
+    bx := less(b1.x, b0.x)
+    by := less(b1.y, b0.y)
+    ax := less(a1.x, a0.x)
+    ay := less(a1.y, a0.y)
+    dx := less(b0.x, a0.x)
+    dy := less(b0.y, a0.y)
+    across := i64'i32''(mul_div(ax, -by, 64) + mul_div(ay, bx, 64))
+    together := i64'i32''(mul_div(ax, bx, 64) + mul_div(ay, by, 64))
+    at := place_of(m, 2, point)
+    if 19 * Math.abs(across) > Math.abs(together) {
+        far := i64'i32''(mul_div(dx, -by, 64) + mul_div(dy, bx, 64))
+        m.now[at] = ⟨i32''(i64'a0.x + mul_div(far, ax, across)), i32''(i64'a0.y + mul_div(far, ay, across))⟩
+    }
+    else {
+        // (they hardly cross: the middle of all four)
+        m.now[at] = ⟨i32''((i64'a0.x + i64'a1.x + i64'b0.x + i64'b1.x) / 4), i32''((i64'a0.y + i64'a1.y + i64'b0.y + i64'b1.y) / 4)⟩
+    }
+
+    m.marks[at] |= TOUCHED_X | TOUCHED_Y
+}
+
+// How far the point others are to be shifted with has moved, across and up, and
+// where it is: -1 where there's none.
+shift_of :: (m: Machine -> dx: i64, dy: i64, at: i64) {
+    which := if m.op & 1 != 0 then 0 else 1
+    point := m.state.from[if m.op & 1 != 0 then 1 else 2]
+    dx = 0
+    dy = 0
+    at = -1
+    if !has_point(m, which, point) then return
+
+    at = place_of(m, which, point)
+    moved := measure(m, less(m.now[at].x, m.scaled[at].x), less(m.now[at].y, m.scaled[at].y))
+    dx = i64'i32''mul_div(moved, i64'm.state.free.x, m.along)
+    dy = i64'i32''mul_div(moved, i64'm.state.free.y, m.along)
+}
+
+// SHP.
+shift_points :: (m: *Machine) {
+    if has_run(m) {
+        dx, dy, at := shift_of(m)
+        if at < 0 then return
+
+        for 1 <= m.state.loops {
+            point := take_point(m)
+            if has_point(m, 2, point) then shift_by(m, place_of(m, 2, point), dx, dy, true)
+        }
+    }
+
+    end_run(m)
+}
+
+// SHC: a contour, but for the point it's shifted with.
+shift_contour :: (m: *Machine) {
+    contour := i64'i16''arg(m, 0)
+    twilight := m.state.zone[2] == 0
+    if contour < 0 or contour >= (if twilight then 1 else m.ends.count)
+        return
+
+    dx, dy, with_at := shift_of(m)
+    if with_at < 0 then return
+
+    from := if contour == 0 then 0 else i64'm.ends[contour - 1] + 1
+    to := if twilight then m.count[0] else i64'm.ends[contour] + 1
+    for k: from < Math.min(to, m.count[m.state.zone[2]]) {
+        at := place_of(m, 2, k)
+        if at != with_at then shift_by(m, at, dx, dy, true)
+    }
+}
+
+// SHZ: a zone, but for the glyph's four points past its outline.
+shift_zone :: (m: *Machine) {
+    if arg(m, 0) < 0 or arg(m, 0) > 1
+        return
+
+    dx, dy, with_at := shift_of(m)
+    if with_at < 0 then return
+
+    to := if m.state.zone[2] == 0 then m.count[0] else if m.ends.count > 0 then Math.min(i64'm.ends[m.ends.count - 1] + 1, m.count[1]) else 0
+    for k: 0 < to {
+        at := place_of(m, 2, k)
+        if at != with_at then shift_by(m, at, dx, dy, false)
+    }
+}
+
+// SHPIX.
+shift_by_pixels :: (m: *Machine) {
+    if m.top >= m.state.loops + 1 {
+        dx := mul_14(arg(m, 0), i64'm.state.free.x)
+        dy := mul_14(arg(m, 0), i64'm.state.free.y)
+        z := m.state.zone
+        twilight := z[0] == 0 or z[1] == 0 or z[2] == 0
+        for k: 1 <= m.state.loops {
+            point := take_point(m)
+            if !has_point(m, 2, point) then continue k
+
+            at := place_of(m, 2, point)
+            if !m.smooth { shift_by(m, at, dx, dy, true) }
+            else if twilight or may_nudge(m, at) { shift_by(m, at, 0, dy, true) }
+        }
+    }
+
+    end_run(m)
+}
+
+// Whether, drawn smooth, a point may be moved for one size: before the points
+// between are fitted, and one that's been moved up or down already, or any of a
+// glyph made of others.
+may_nudge :: (m: Machine, at: i64 -> bool) #pure { return !(m.fitted_x and m.fitted_y) and ((m.composite and m.state.free.y != 0) or m.marks[at] & TOUCHED_Y != 0) }
+
+// MSIRP: a point put so far from another.
+move_to_distance :: (m: *Machine) {
+    point := arg(m, 0) & 0xFFFF
+    if !has_point(m, 1, point) or !has_point(m, 0, m.state.from[0])
+        return
+
+    at := place_of(m, 1, point)
+    from := place_of(m, 0, m.state.from[0])
+    if m.state.zone[1] == 0 {
+        m.scaled[at] = m.scaled[from]
+        m.scaled[at].x = i32''(i64'm.scaled[at].x + mul_div(arg(m, 1), i64'm.state.free.x, m.along))
+        m.scaled[at].y = i32''(i64'm.scaled[at].y + mul_div(arg(m, 1), i64'm.state.free.y, m.along))
+        m.now[at] = m.scaled[at]
+    }
+
+    move_along(m, at, i64'i32''(arg(m, 1) - apart_now(m, at, from)))
+    m.state.from[1] = m.state.from[0]
+    m.state.from[2] = point
+    if m.op & 1 != 0 then m.state.from[0] = point
+}
+
+// MIAP: a point put at one of the font's measurements.
+move_to_value :: (m: *Machine) {
+    point := arg(m, 0) & 0xFFFF
+    value := arg(m, 1)
+    if has_point(m, 0, point) and value >= 0 and value < m.values.count {
+        at := place_of(m, 0, point)
+        *to := i64'm.values[value]
+        if m.state.zone[0] == 0 {
+            m.scaled[at] = ⟨i32''mul_14(to, i64'm.state.free.x), i32''mul_14(to, i64'm.state.free.y)⟩
+            m.now[at] = m.scaled[at]
+        }
+
+        now := measure(m, i64'm.now[at].x, i64'm.now[at].y)
+        if m.op & 1 != 0 {
+            // (or where it is, if that's too far off)
+            if Math.abs(i64'i32''(to - now)) > m.state.cut_in then to = now
+            to = rounded_now(m, to)
+        }
+
+        move_along(m, at, i64'i32''(to - now))
+    }
+
+    m.state.from[0] = point
+    m.state.from[1] = point
+}
+
+// Not nearer than the least there may be, on the side `was` is.
+at_least :: (m: Machine, distance: i64, was: i64 -> i64) #pure { return if was >= 0 then Math.max(distance, m.state.least) else Math.min(distance, -m.state.least) }
+
+// MDRP: a point put as far from another as it was designed.
+move_relative :: (m: *Machine) {
+    point := arg(m, 0) & 0xFFFF
+    from_point := m.state.from[0]
+    if has_point(m, 1, point) and has_point(m, 0, from_point) {
+        at := place_of(m, 1, point)
+        from := place_of(m, 0, from_point)
+        *was := if m.state.zone[0] == 0 or m.state.zone[1] == 0 then apart_scaled(m, at, from) else i64'i32''mul_16(apart_designed(m, at, from), m.scale)
+
+        // (or the one width, where it's nearly that)
+        s := m.state
+        if s.single_cut_in > 0 and was < s.single + s.single_cut_in and was > s.single - s.single_cut_in then was = if was >= 0 then s.single else -s.single
+        *to := if m.op & 4 != 0 then rounded_now(m, was) else was
+        if m.op & 8 != 0 then to = at_least(m, to, was)
+        move_along(m, at, i64'i32''(to - apart_now(m, at, from)))
+    }
+
+    m.state.from[1] = m.state.from[0]
+    m.state.from[2] = point
+    if m.op & 16 != 0 then m.state.from[0] = point
+}
+
+// MIRP: a point put one of the font's measurements from another.
+move_by_value :: (m: *Machine) {
+    point := arg(m, 0) & 0xFFFF
+    value := arg(m, 1)
+    from_point := m.state.from[0]
+    if has_point(m, 1, point) and has_point(m, 0, from_point) and value >= -1 and value < m.values.count {
+        at := place_of(m, 1, point)
+        from := place_of(m, 0, from_point)
+
+        // (-1 is none, and 0)
+        *said := if value < 0 then 0 else i64'm.values[value]
+        s := m.state
+        if Math.abs(i64'i32''(said - s.single)) < s.single_cut_in then said = if said >= 0 then s.single else -s.single
+        if s.zone[1] == 0 {
+            m.scaled[at] = ⟨i32''(i64'm.scaled[from].x + mul_14(said, i64's.free.x)), i32''(i64'm.scaled[from].y + mul_14(said, i64's.free.y))⟩
+            m.now[at] = m.scaled[at]
+        }
+
+        was := apart_scaled(m, at, from)
+        now := apart_now(m, at, from)
+        if s.flips and (was < 0) != (said < 0) then said = -said
+        *to := said
+        if m.op & 4 != 0 {
+            // (as designed, if that's too far off)
+            if s.zone[0] == s.zone[1] and Math.abs(i64'i32''(said - was)) > s.cut_in then to = was
+            to = rounded_now(m, to)
+        }
+
+        if m.op & 8 != 0 then to = at_least(m, to, was)
+        move_along(m, at, i64'i32''(to - now))
+    }
+
+    m.state.from[1] = m.state.from[0]
+    if m.op & 16 != 0 then m.state.from[0] = point
+    m.state.from[2] = point
+}
+
+// ALIGNRP: points put level with another.
+align_points :: (m: *Machine) {
+    if has_run(m) and has_point(m, 0, m.state.from[0]) {
+        from := place_of(m, 0, m.state.from[0])
+        for 1 <= m.state.loops {
+            point := take_point(m)
+            if has_point(m, 1, point) {
+                at := place_of(m, 1, point)
+                move_along(m, at, -apart_now(m, at, from))
+            }
+        }
+    }
+
+    end_run(m)
+}
+
+// IP: points put between two as they were designed.
+interpolate_points :: (m: *Machine) {
+    if has_run(m) and has_point(m, 0, m.state.from[1]) {
+        z := m.state.zone
+        twilight := z[0] == 0 or z[1] == 0 or z[2] == 0
+        from := place_of(m, 0, m.state.from[1])
+        *was_range: i64 = 0
+        *range: i64 = 0
+        if has_point(m, 1, m.state.from[2]) {
+            to := place_of(m, 1, m.state.from[2])
+            was_range = if twilight then apart_scaled(m, to, from) else apart_designed(m, to, from)
+            range = apart_now(m, to, from)
+        }
+
+        for k: 1 <= m.state.loops {
+            m.args -= 1
+            point := i64'm.stack[m.args]
+            if !has_point(m, 2, point) then continue k
+
+            at := place_of(m, 2, point)
+            was := if twilight then apart_scaled(m, at, from) else apart_designed(m, at, from)
+            now := apart_now(m, at, from)
+            to := if was != 0 and was_range != 0 then i64'i32''mul_div(was, range, was_range) else was
+            move_along(m, at, i64'i32''(to - now))
+        }
+    }
+
+    end_run(m)
+}
+
+// FLIPPT, FLIPRGON and FLIPRGOFF: which points are on the curve.
+flip_points :: (m: *Machine) {
+    done := m.smooth and m.fitted_x and m.fitted_y
+    if m.op == 0x80 {
+        if !done and has_run(m) {
+            for 1 <= m.state.loops {
+                point := take_point(m)
+                if point < m.count[1] then m.marks[m.base[1] + point] = m.marks[m.base[1] + point] ~ CURVE_ON
+            }
+        }
+
+        end_run(m)
+
+        return
+    }
+
+    from := arg(m, 0) & 0xFFFF
+    to := arg(m, 1) & 0xFFFF
+    if done or from >= m.count[1] or to >= m.count[1]
+        return
+
+    for k: from <= to {
+        at := m.base[1] + k
+        m.marks[at] = if m.op == 0x81 then m.marks[at] | CURVE_ON else m.marks[at] & ~CURVE_ON
+    }
+}
+
+////////////////////////////////
+// Points moved with their neighbours
+
+// IUP: every point no instruction has moved, moved with those either side of it
+// round its contour that were.
+fit_between :: (m: *Machine, across: bool) {
+    if m.smooth {
+        if m.fitted_x and m.fitted_y
+            return
+
+        if across { m.fitted_x = true } else { m.fitted_y = true }
+    }
+
+    mark: u8 = if across then TOUCHED_X else TOUCHED_Y
+    base := m.base[1]
+    *point: i64 = 0
+    for end: m.ends {
+        first := point
+        last := Math.min(i64'end, m.count[1] - 1)
+        while point <= last and m.marks[base + point] & mark == 0 { point += 1 }
+        if point > last then continue end
+
+        first_moved := point
+        *moved := point
+        point += 1
+        while point <= last {
+            if m.marks[base + point] & mark != 0 {
+                fit_some(m, across, moved + 1, point - 1, moved, point)
+                moved = point
+            }
+
+            point += 1
+        }
+
+        if moved == first_moved {
+            // (one alone: all of it goes with that)
+            by := less(way_of(m.now[base + moved], across), way_of(m.scaled[base + moved], across))
+            if by != 0 {
+                for k: first <= last {
+                    if k == moved then continue k
+
+                    if across { m.now[base + k].x = i32''(i64'm.now[base + k].x + by) } else { m.now[base + k].y = i32''(i64'm.now[base + k].y + by) }
+                }
+            }
+        }
+        else {
+            fit_some(m, across, moved + 1, last, moved, first_moved)
+            if first_moved > 0 then fit_some(m, across, first, first_moved - 1, moved, first_moved)
+        }
+    }
+}
+
+way_of :: (p: Place, across: bool -> i32) #pure { return if across then p.x else p.y }
+
+// Points `from` to `to` moved as two others were: between them in proportion,
+// and past them with the nearer.
+fit_some :: (m: *Machine, across: bool, from: i64, to: i64, a: i64, b: i64) {
+    if from > to then return
+
+    base := m.base[1]
+    swapped := way_of(m.designed[base + a], across) > way_of(m.designed[base + b], across)
+    low := base + (if swapped then b else a)
+    high := base + (if swapped then a else b)
+    designed_low := i64'way_of(m.designed[low], across)
+    designed_high := i64'way_of(m.designed[high], across)
+    was_low := i64'way_of(m.scaled[low], across)
+    was_high := i64'way_of(m.scaled[high], across)
+    now_low := i64'way_of(m.now[low], across)
+    now_high := i64'way_of(m.now[high], across)
+    level := now_low == now_high or designed_low == designed_high
+    scale := if level then 0 else div_16(i64'i32''(now_high - now_low), i64'i32''(designed_high - designed_low))
+    for k: from <= to {
+        at := base + k
+        was := i64'way_of(m.scaled[at], across)
+        now := i32''(if was <= was_low then was + now_low - was_low else if was >= was_high then was + now_high - was_high else if level then now_low else now_low + mul_16(i64'way_of(m.designed[at], across) - designed_low, scale))
+        if across { m.now[at].x = now } else { m.now[at].y = now }
+    }
+}
+
+////////////////////////////////
+// What's done at some sizes only
+
+// How much one of DELTAP's or DELTAC's moves is, at this size: 0 for another's.
+delta_of :: (m: Machine, said: i64, sizes_on: i64 -> i64) #pure {
+    if ((said & 0xF0) >> 4) + 16 * sizes_on + m.state.delta_base != m.size
+        return 0
+
+    step := (said & 15) - 8
+
+    return (if step >= 0 then step + 1 else step) * (1 << (6 - m.state.delta_shift))
+}
+
+// The next of its pairs: whether there's one.
+take_pair :: (m: *Machine -> which: i64, said: i64, there: bool) {
+    which = 0
+    said = 0
+    there = m.args >= 2
+    if !there {
+        m.args = 0
+        return
+    }
+
+    m.args -= 2
+    which = i64'm.stack[m.args + 1]
+    said = i64'm.stack[m.args]
+}
+
+// DELTAP: points moved.
+move_at_sizes :: (m: *Machine) {
+    sizes_on := if m.op is { case 0x71: 1; case 0x72: 2; case: 0 }
+    asked := arg(m, 0) & 0xFFFF_FFFF
+    for k: 0 < asked {
+        which, said, there := take_pair(m)
+        if !there then break k
+
+        point := which & 0xFFFF
+        by := delta_of(m, said, sizes_on)
+        if by == 0 or !has_point(m, 0, point)
+            continue k
+
+        at := place_of(m, 0, point)
+        if !m.smooth or may_nudge(m, at) then move_along(m, at, by)
+    }
+
+    m.new_top = m.args
+}
+
+// DELTAC: the font's measurements changed.
+change_at_sizes :: (m: *Machine) {
+    asked := arg(m, 0) & 0xFFFF_FFFF
+    for k: 0 < asked {
+        which, said, there := take_pair(m)
+        if !there then break k
+
+        by := delta_of(m, said, m.op - 0x73)
+        if by != 0 and which >= 0 and which < m.values.count then m.values[which] = i32''(i64'm.values[which] + by)
+    }
+
+    m.new_top = m.args
+}
+
+////////////////////////////////
+// A font's instructions at a size
+
+instructions_of :: (font: Font, size: i32, style: Instructed = .SMOOTH -> instructions: Instructions) [absent] {
+    instructions = ⟨⟩
+
+    // PostScript's hints are its glyphs': there's nothing to run for a size.
+    if font.outlines == .CFF or font.outlines == .CFF2 {
+        if size < 1 or size > POSTSCRIPT_MOST
+            fail: absent
+
+        instructions = ⟨style: style, size: size, scale: div_16(64 * i64'size, i64'font.units_per_em)⟩
+
+        return
+    }
+
+    limits := font.maxp
+    if font.outlines != .GLYF or size < 1 or size > 8192 or font.fpgm.count + font.prep.count + u16_at(limits, 26) == 0
+        fail: absent
+
+    *twilight: [u16_at(limits, 16) + 4] Place in #arena
+    *twilight_scaled: [twilight.count] Place in #arena
+    *twilight_designed: [twilight.count] Place in scratch
+    *twilight_marks: [twilight.count] u8 in #arena
+    *functions: [Math.max(u16_at(limits, 20), 64)] Instruction_Function in #arena
+    *own: [u16_at(limits, 22)] Instruction_Function in #arena
+    *values: [font.cvt.count / 2] i32 in #arena
+    *stored: [u16_at(limits, 18)] i32 in #arena
+    *stack: [u16_at(limits, 24) + 32] i32 in scratch
+    *m: Machine
+    m.stack = stack
+    m.functions = functions
+    m.own = own
+    m.stored = stored
+    m.now = twilight
+    m.scaled = twilight_scaled
+    m.designed = twilight_designed
+    m.marks = twilight_marks
+    m.base = ⟦0, twilight.count⟧
+    m.style = style
+    m.glyph_count = font.glyph_count
+    if font.varied then m.axes = font.coordinates[:font.axis_count]
+    m.programs[.FONT] = font.fpgm
+    m.programs[.SIZE] = font.prep
+
+    // The font's, at no size, and then the size's.
+    run_program(m, .FONT)
+    if m.failed then fail: absent
+
+    scale := div_16(64 * i64'size, i64'font.units_per_em)
+    measurements_of(font, values)
+    for *v: values { v = i32''mul_16(i64'v, scale >> 6) }
+    m.values = values
+    m.size = i64'size
+    m.font_scale = scale
+    m.scale = scale
+    m.count = ⟦twilight.count, 0⟧
+    m.state = ⟨⟩
+    run_program(m, .SIZE)
+    if m.failed then fail: absent
+
+    // (its own program may ask that glyphs start as if it hadn't run)
+    if m.state.control & 2 != 0 then m.state = ⟨control: m.state.control & 1⟩
+    m.state.from = ⟦0, 0, 0⟧
+
+    instructions = ⟨style: style, size: size, scale: scale, functions: functions[:m.function_count], own: own[:m.own_count], values: values, stored: stored, twilight: twilight, twilight_scaled: twilight_scaled, twilight_marks: twilight_marks, state: m.state⟩
+}
+
+// The font's measurements, in 64ths of its units, where its axes are.
+measurements_of :: (font: Font, values: [] *i32) {
+    for *v, k: values { v = i32'i16_at(font.cvt, 2 * k) * 64 }
+    if !font.varied or font.cvar.count < 8
+        return
+
+    n := values.count
+    *shared: [n] i32 in scratch
+    *own: [n] i32 in scratch
+    *moves: [n] f32 in scratch
+    *changes: [n] f32 in scratch
+    said := u16_at(font.cvar, 4)
+    *at: i64 = 8
+    *from := u16_at(font.cvar, 6)
+    *shared_count: i64 = -1
+    if said & 0x8000 != 0 then shared_count = take_numbers(font.cvar, from, shared)
+    for 1 <= said & 0xFFF {
+        if at >= font.cvar.count then break
+
+        set := next_set(font, font.cvar, at, from)
+        if set.share == 0 then continue
+
+        *where: i64 = 0
+        *count := shared_count
+        *numbers := [] i32'shared[:]
+        if set.numbered {
+            count = take_numbers(set.data, where, own)
+            numbers = own[:]
+        }
+
+        taken := if count < 0 then n else count
+        take_moves(set.data, where, taken, moves)
+        for k: 0 < taken {
+            which := if count < 0 then k else i64'numbers[k]
+            if which < n then changes[which] += moves[k] * set.share
+        }
+    }
+
+    for *v, k: values { v += i32'Math.floor(changes[k] * 64 + 0.5) }
+}
+
+////////////////////////////////
+// A glyph fitted by them
+
+// A glyph as it's put together: its points in 64ths of a pixel, y up, and the
+// four past them its advance and bearings are measured by.
+Fitted :: struct {
+    points: [] *Place
+    on: [] *bool // on the curve
+    ends: [] *i32 // each contour's last point
+    count: i64
+    contours: i64
+    past: [4] Place
+    smooth: bool
+    work: i64 = 10_000 // how many more parts it may have, and instructions
+    left: i64 = MOST_RUN
+}
+
+instructed_outline :: (font: Font, glyph: u32, instructions: Instructions -> points: [] *Point, advance: f32) {
+    if font.outlines == .CFF or font.outlines == .CFF2 {
+        if instructions.size < 1 or i64'glyph >= font.glyph_count
+            return ⟨⟩, 0
+
+        scale := (instructions.scale + 32) / 64
+        *counted: Pen
+        put_postscript(font, i64'glyph, counted, scale)
+        *fitted: [counted.count] Point in #arena
+        *pen := Pen⟨points: fitted⟩
+        put_postscript(font, i64'glyph, pen, scale)
+
+        across := f32'mul_16(i64'Math.floor(advance_of(font, glyph) + 0.5), instructions.scale) / 64
+
+        return fitted, if instructions.style == .SMOOTH then across else Math.floor(across + 0.5)
+    }
+
+    // (as many points as there may be, and each could be a contour)
+    *counting: Pen
+    if instructions.size > 0 then put_glyph(font, i64'glyph, counting)
+    n := counting.count
+    *places: [n] Place in scratch
+    *on: [n] bool in scratch
+    *ends: [n] i32 in scratch
+    *f := Fitted⟨points: places, on: on, ends: ends, smooth: instructions.style == .SMOOTH and instructions.state.control & 4 == 0⟩
+    if instructions.size > 0 then fit_parts(font, i64'glyph, instructions, f, 0)
+    *placed: [f.count] Point in #arena
+    *contour: i64 = 0
+    for *p, k: placed {
+        p = ⟨⟨f32'less(places[k].x, f.past[0].x) / 64, f32'places[k].y / 64⟩, if on[k] then .ON else .QUAD, false⟩
+        while contour < f.contours and i64'ends[contour] <= k {
+            p.ends = true
+            contour += 1
+        }
+    }
+
+    if placed.count > 0 then placed[# - 1].ends = true
+    points = placed
+
+    // (whole pixels, where glyphs are moved across; and some fonts list theirs)
+    advance = f32'less(f.past[1].x, f.past[0].x) / 64
+    if instructions.style != .SMOOTH then advance = Math.floor(advance + 0.5)
+    if !f.smooth and instructions.size > 0 {
+        listed := listed_advance(font, i64'glyph, i64'instructions.size)
+        if listed >= 0 then advance = f32'listed
+    }
+}
+
+// How many pixels hdmx says a glyph moves the pen, at a size: -1 for one it
+// hasn't.
+listed_advance :: (font: Font, glyph: i64, size: i64 -> i64) #pure {
+    each := u32_at(font.hdmx, 4)
+    for k: 0 < u16_at(font.hdmx, 2) {
+        at := 8 + k * each
+        if at + 2 + glyph >= font.hdmx.count or each <= 2 + glyph
+            break
+
+        if u8_at(font.hdmx, at) == size
+            return u8_at(font.hdmx, at + 2 + glyph)
+    }
+
+    return -1
+}
+
+// The four points past a glyph's, in the font's units: its pen's start and end,
+// and those for text down a page.
+points_past :: (font: Font, glyph: i64, data: [] u8, across: bool -> [4] V2) {
+    left := f32'(i16_at(data, 2) - left_bearing(font, glyph))
+    advance := if font.varied and font.hvar.count > 0 then Math.floor(advance_of(font, u32'glyph) + 0.5) else if font.metric_count > 0 then f32'u16_at(font.hmtx, 4 * Math.min(glyph, font.metric_count - 1)) else 0
+    middle := if across then Math.floor(advance / 2) else 0
+    *top: f32 = 0
+    *down: f32 = 0
+    if font.vertical_count > 0 {
+        bearing := if glyph < font.vertical_count then i16_at(font.vmtx, 4 * glyph + 2) else i16_at(font.vmtx, 4 * font.vertical_count + 2 * (glyph - font.vertical_count))
+        top = f32'(i16_at(data, 8) + bearing)
+        down = vertical_advance_of(font, u32'glyph)
+    }
+    else {
+        ascent := if font.os2.count > 0 then i16_at(font.os2, 68) else i64'font.ascender
+        descent := if font.os2.count > 0 then i16_at(font.os2, 70) else i64'font.descender
+        top = f32'ascent
+        down = f32'(ascent - descent)
+    }
+
+    return ⟦⟨left, 0⟩, ⟨left + advance, 0⟩, ⟨middle, top⟩, ⟨middle, top - down⟩⟧
+}
+
+// A place in the font's units in pixels: a varied font's isn't at a whole one.
+scaled_to :: (at: V2, scale: i64, varied: bool -> Place) #pure {
+    one :: (v: f32 -> i32) { return i32''(if varied then (mul_16(i64'Math.floor(v * 64 + 0.5), scale) + 32) >> 6 else mul_16(i64'v, scale)) }
+
+    return ⟨one(at.x), one(at.y)⟩
+}
+
+fit_parts :: (font: Font, glyph: i64, instructions: Instructions, f: *Fitted, depth: i64) {
+    if glyph >= font.glyph_count or depth > PARTS_DEEP or f.work <= 0
+        return
+
+    f.work -= 1
+    data := glyph_data(font, glyph)
+    contours := i16_at(data, 0)
+    *past := points_past(font, glyph, data, instructions.style == .SMOOTH)
+    if contours > 0 {
+        fit_simple(font, glyph, data, contours, instructions, f, past)
+        return
+    }
+
+    // How far a variable font moves the parts, and those four.
+    n := truetype_point_count(font, glyph)
+    *moves: [n + 4] V2 in scratch
+    if font.varied {
+        *places: [n + 4] V2 in scratch
+        glyph_moves(font, glyph, places, ⟨⟩, moves)
+        if font.hvar.count > 0 {
+            moves[n].x = 0
+            moves[n + 1].x = 0
+        }
+
+        for *p, k: past { p = whole_place(p + moves[n + k]) }
+    }
+
+    for p, k: past { f.past[k] = scaled_to(p, instructions.scale, false) }
+    if contours < 0 then fit_composite(font, data, instructions, f, moves, depth)
+}
+
+whole_place :: (p: V2 -> V2) #pure { return ⟨Math.floor(p.x + 0.5), Math.floor(p.y + 0.5)⟩ }
+
+fit_simple :: (font: Font, glyph: i64, data: [] u8, contours: i64, instructions: Instructions, f: *Fitted, past: [4] V2) {
+    n := u16_at(data, 10 + 2 * (contours - 1)) + 1
+    program_size := u16_at(data, 10 + 2 * contours)
+    if 12 + 2 * contours + program_size >= data.count or f.count + n > f.points.count
+        return
+
+    *flags: [n] u8 in scratch
+    *shape: [n + 4] V2 in scratch
+    read_points(data, contours, flags, shape)
+    for p, k: past { shape[n + k] = p }
+    *ends: [contours] i32 in scratch
+    for *e, c: ends { e = i32'u16_at(data, 10 + 2 * c) }
+    if font.varied {
+        *moves: [n + 4] V2 in scratch
+        glyph_moves(font, glyph, shape, ends, moves)
+        if font.hvar.count > 0 {
+            moves[n].x = 0
+            moves[n + 1].x = 0
+        }
+
+        for *p, k: shape { p = p + moves[k] }
+    }
+
+    *designed: [n + 4] Place in scratch
+    *now: [n + 4] Place in scratch
+    *on: [n + 4] bool in scratch
+    for p, k: shape {
+        near := whole_place(p)
+        designed[k] = ⟨i32'near.x, i32'near.y⟩
+        now[k] = scaled_to(p, instructions.scale, font.varied)
+        if k < n then on[k] = flags[k] & ON_CURVE != 0
+    }
+
+    for k: 0 < 4 { f.past[k] = now[n + k] }
+    run_glyph(font, instructions, f, part(data, 12 + 2 * contours, program_size), now, designed, on, ends, false)
+    began := f.count
+    for k: 0 < n {
+        f.points[began + k] = now[k]
+        f.on[began + k] = on[k]
+    }
+
+    f.count += n
+    for e: ends {
+        if f.contours < f.ends.count {
+            f.ends[f.contours] = i32'began + e
+            f.contours += 1
+        }
+    }
+}
+
+// A glyph's program run on its points, with the four past them. What it's given
+// back is where they are after.
+run_glyph :: (font: Font, instructions: Instructions, f: *Fitted, program: [] u8, now: [] *Place, designed: [] Place, on: [] *bool, ends: [] i32, composite: bool) {
+    if instructions.state.control & 1 != 0
+        return
+
+    n := now.count
+    if program.count == 0 and composite
+        return
+
+    if program.count == 0 {
+        round_past(now[n - 4:])
+        if !f.smooth { for k: 0 < 4 { f.past[k] = now[n - 4 + k] } }
+
+        return
+    }
+
+    // The twilight zone's points as the size's program left them, and then the
+    // glyph's.
+    t := instructions.twilight.count
+    limits := font.maxp
+    *all_now: [t + n] Place in scratch
+    *all_scaled: [t + n] Place in scratch
+    *all_designed: [t + n] Place in scratch
+    *marks: [t + n] u8 in scratch
+    *values: [instructions.values.count] i32 in scratch
+    *stored: [instructions.stored.count] i32 in scratch
+    *stack: [u16_at(limits, 24) + 32] i32 in scratch
+    for p, k: instructions.twilight {
+        all_now[k] = p
+        all_scaled[k] = instructions.twilight_scaled[k]
+        marks[k] = instructions.twilight_marks[k]
+    }
+
+    for p, k: now {
+        all_now[t + k] = p
+        all_scaled[t + k] = p
+        all_designed[t + k] = designed[k]
+        marks[t + k] = if on[k] then CURVE_ON else 0
+    }
+
+    round_past(all_now[t + n - 4:])
+    for v, k: instructions.values { values[k] = v }
+    for v, k: instructions.stored { stored[k] = v }
+    *functions: [instructions.functions.count] Instruction_Function in scratch
+    for v, k: instructions.functions { functions[k] = v }
+    *own: [instructions.own.count] Instruction_Function in scratch
+    for v, k: instructions.own { own[k] = v }
+
+    *m: Machine
+    m.stack = stack
+    m.functions = functions
+    m.function_count = functions.count
+    m.own = own
+    m.own_count = own.count
+    m.values = values
+    m.stored = stored
+    m.now = all_now
+    m.scaled = all_scaled
+    m.designed = all_designed
+    m.marks = marks
+    m.base = ⟦0, t⟧
+    m.count = ⟦t, n⟧
+    m.ends = ends
+    m.style = instructions.style
+    m.smooth = f.smooth
+    m.composite = composite
+    m.glyph_count = font.glyph_count
+    if font.varied then m.axes = font.coordinates[:font.axis_count]
+    m.programs[.FONT] = font.fpgm
+    m.programs[.SIZE] = font.prep
+    m.programs[.GLYPH] = program
+    m.size = i64'instructions.size
+    m.font_scale = instructions.scale
+    m.scale = if composite then 0x1_0000 else instructions.scale
+    m.state = instructions.state
+    m.left = f.left
+    run_program(m, .GLYPH)
+    f.left = m.left
+    for *p, k: now {
+        p = all_now[t + k]
+        on[k] = marks[t + k] & CURVE_ON != 0
+    }
+
+    f.smooth = m.smooth
+    if !f.smooth { for k: 0 < 4 { f.past[k] = now[n - 4 + k] } }
+}
+
+round_past :: (past: [] *Place) {
+    past[0].x = i32''to_grid(i64'past[0].x)
+    past[1].x = i32''to_grid(i64'past[1].x)
+    past[2].y = i32''to_grid(i64'past[2].y)
+    past[3].y = i32''to_grid(i64'past[3].y)
+}
+
+GRID_MOVE :: 0x0004 // a part's move is to whole pixels
+PROGRAMMED :: 0x0100 // instructions follow the parts
+
+fit_composite :: (font: Font, data: [] u8, instructions: Instructions, f: *Fitted, moves: [] V2, depth: i64) {
+    whole := f.count
+    whole_contours := f.contours
+    *at: i64 = 10
+    *index: i64 = 0
+    *flags: i64 = 0
+    while at + 4 <= data.count and f.work > 0 {
+        flags = u16_at(data, at)
+        placed := flags & PLACED != 0
+        first, second := part_place(data, at)
+        xx, yx, xy, yy := part_matrix(data, at)
+        began := f.count
+        past := f.past
+        fit_parts(font, u16_at(data, at + 2), instructions, f, depth + 1)
+        if flags & WHOSE_METRICS == 0 then f.past = past
+        mine := f.points[began:f.count]
+        if flags & (SCALED | SCALED_BOTH | TRANSFORMED) != 0 { for *p: mine { p = ⟨i32''(mul_16(i64'p.x, xx) + mul_16(i64'p.y, xy)), i32''(mul_16(i64'p.x, yx) + mul_16(i64'p.y, yy))⟩ } }
+
+        *x: i64 = 0
+        *y: i64 = 0
+        if placed {
+            x = first
+            y = second
+            if font.varied and index < moves.count - 4 {
+                x = i64'Math.floor(f32'x + moves[index].x + 0.5)
+                y = i64'Math.floor(f32'y + moves[index].y + 0.5)
+            }
+
+            if flags & MOVE_SCALED != 0 and flags & (SCALED | SCALED_BOTH | TRANSFORMED) != 0 {
+                x = mul_16(x, length_16(xx, xy))
+                y = mul_16(y, length_16(yy, yx))
+            }
+
+            x = mul_16(x, instructions.scale)
+            y = mul_16(y, instructions.scale)
+            if flags & GRID_MOVE != 0 and instructions.state.control & 1 == 0 {
+                if instructions.style != .SMOOTH then x = to_grid(x)
+                y = to_grid(y)
+            }
+        }
+        else if whole + first < began and began + second < f.count {
+            x = less(f.points[whole + first].x, f.points[began + second].x)
+            y = less(f.points[whole + first].y, f.points[began + second].y)
+        }
+
+        for *p: mine { p = ⟨i32''(i64'p.x + x), i32''(i64'p.y + y)⟩ }
+        index += 1
+        at += part_size(flags)
+        if flags & MORE_PARTS == 0
+            break
+    }
+
+    // Its own program, on what the parts' have made of theirs.
+    n := f.count - whole
+    if flags & PROGRAMMED == 0 or n == 0
+        return
+
+    *now: [n + 4] Place in scratch
+    *on: [n + 4] bool in scratch
+    for k: 0 < n {
+        now[k] = f.points[whole + k]
+        on[k] = f.on[whole + k]
+    }
+
+    for k: 0 < 4 { now[n + k] = f.past[k] }
+    *ends: [f.contours - whole_contours] i32 in scratch
+    for *e, k: ends { e = f.ends[whole_contours + k] - i32'whole }
+    *designed: [n + 4] Place in scratch
+    for p, k: now { designed[k] = p }
+    run_glyph(font, instructions, f, part(data, at + 2, u16_at(data, at)), now, designed, on, ends, true)
+    for k: 0 < n {
+        f.points[whole + k] = now[k]
+        f.on[whole + k] = on[k]
+    }
+}
+
+length_16 :: (a: i64, b: i64 -> i64) #pure { return i64'(Math.sqrt(f64'a * f64'a + f64'b * f64'b) + 0.5) }
+
+draw_instructed :: (font: Font, glyph: u32, instructions: Instructions, transform: Transform = ⟨⟩ -> Raster.Mask) {
+    *points, _ := `scratch instructed_outline(font, glyph, instructions)
+    if !place_outline(points, f32'instructions.size, transform)
+        return ⟨⟩
+
+    if instructions.style == .ON_OFF
+        return mono_of(points)
+
+    return mask_of_outline(points, f32'instructions.size, has_overlaps(font, i64'glyph))
+}

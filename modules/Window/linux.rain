@@ -1,0 +1,3687 @@
+// Window on Linux: windows as an X11 client (X11, the module), with what a
+// window manager is asked for in the EWMH and ICCCM's properties and client
+// messages: the close button (WM_DELETE_WINDOW), no frame (_MOTIF_WM_HINTS),
+// fullscreen, staying on top and leaving the taskbar (_NET_WM_STATE),
+// dragging and resizing a frameless window (_NET_WM_MOVERESIZE); and the
+// tray, over D-Bus (DBus, the module), at the end. Window.rain loads it with
+// #if #program.os == .LINUX; what every system shares is there.
+
+#import DBus
+#import String
+#import System
+#import Wayland(USED: BACKEND == .WAYLAND)
+
+////////////////////////////////
+// The module's state
+
+// The connection to the X server, made by the first create_window.
+connection: ^X11.Connection
+
+// The atoms it uses, interned once: `ATOM_NAMES`[name] is atoms[name]'s.
+Atom_Name :: enum u8 {
+    WM_PROTOCOLS
+    WM_DELETE_WINDOW
+    WM_CHANGE_STATE
+    WM_STATE
+    UTF8_STRING
+    NET_WM_NAME
+    NET_WM_STATE
+    NET_WM_STATE_FULLSCREEN
+    NET_WM_STATE_ABOVE
+    NET_WM_STATE_SKIP_TASKBAR
+    NET_WM_STATE_SKIP_PAGER
+    NET_WM_STATE_MAXIMIZED_VERT
+    NET_WM_STATE_MAXIMIZED_HORZ
+    NET_WM_MOVERESIZE
+    NET_WM_WINDOW_OPACITY
+    NET_WORKAREA
+    MOTIF_WM_HINTS
+    CLIPBOARD
+    TARGETS
+    INCR
+    IMAGE_PNG
+    RAIN_SELECTION
+}
+
+ATOM_NAMES :: [Atom_Name] string⟦
+    WM_PROTOCOLS: "WM_PROTOCOLS",
+    WM_DELETE_WINDOW: "WM_DELETE_WINDOW",
+    WM_CHANGE_STATE: "WM_CHANGE_STATE",
+    WM_STATE: "WM_STATE",
+    UTF8_STRING: "UTF8_STRING",
+    NET_WM_NAME: "_NET_WM_NAME",
+    NET_WM_STATE: "_NET_WM_STATE",
+    NET_WM_STATE_FULLSCREEN: "_NET_WM_STATE_FULLSCREEN",
+    NET_WM_STATE_ABOVE: "_NET_WM_STATE_ABOVE",
+    NET_WM_STATE_SKIP_TASKBAR: "_NET_WM_STATE_SKIP_TASKBAR",
+    NET_WM_STATE_SKIP_PAGER: "_NET_WM_STATE_SKIP_PAGER",
+    NET_WM_STATE_MAXIMIZED_VERT: "_NET_WM_STATE_MAXIMIZED_VERT",
+    NET_WM_STATE_MAXIMIZED_HORZ: "_NET_WM_STATE_MAXIMIZED_HORZ",
+    NET_WM_MOVERESIZE: "_NET_WM_MOVERESIZE",
+    NET_WM_WINDOW_OPACITY: "_NET_WM_WINDOW_OPACITY",
+    NET_WORKAREA: "_NET_WORKAREA",
+    MOTIF_WM_HINTS: "_MOTIF_WM_HINTS",
+    CLIPBOARD: "CLIPBOARD",
+    TARGETS: "TARGETS",
+    INCR: "INCR",
+    IMAGE_PNG: "image/png",
+    RAIN_SELECTION: "RAIN_SELECTION",
+⟧
+
+atoms: [Atom_Name] X11.Atom
+
+atom :: (name: Atom_Name -> X11.Atom) { return atoms[name] }
+
+// The keyboard's mapping: each keycode's keysyms, `keysyms_per_keycode` of
+// them, from min_keycode.
+keysyms: [] u32
+keysyms_per_keycode: i64
+
+// The monitors' scale, from the X resource Xft.dpi (as GNOME sets it, one
+// for every monitor), read again when it changes. An X client has no other:
+// under a Wayland session, Xwayland gives every X window this scale, and
+// the compositor rescales each for its monitor (1111).
+screen_scale: f32 = 1
+
+// RandR's opcode and first event (0 without RandR 1.5), and the monitors
+// it lists, read again when they change: without RandR, the screen is one.
+randr_opcode: u8
+randr_event: u8
+monitors: [..] X11.Monitor
+
+// The SHAPE extension's opcode, for ROUNDED_CORNERS: 0 if the server
+// hasn't the extension.
+shape_opcode: u8
+
+// The cursors made so far (0 for one not made), by Cursor, and the cursor
+// font they're made from.
+cursors: [7] X11.Resource
+cursor_font: X11.Resource
+
+// The connection, made (with the atoms, the keyboard's mapping and the
+// scale) the first time.
+display :: (-> c: ^X11.Connection) [os_error: OS_Linux.Linux_Error] {
+    c = connection
+    if c != null then return
+
+    if made := X11.shared() is absent {
+        fail: os_error = .ENOENT
+    }
+    else if os_error {
+        fail: os_error
+    }
+    else if refused {
+        fail: os_error = .EACCES
+    }
+
+    c = made
+
+    // (the atoms interned are copied into atoms: the list is scratch's)
+    with scratch.rewind() {
+        if interned := `scratch X11.intern_atoms(c, ATOM_NAMES) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: os_error = .EIO
+        }
+
+        for a, i: interned { atoms[Atom_Name'i] = a }
+    }
+
+    connection = c
+    read_keyboard_mapping()
+    screen_scale = read_scale(c)
+    shape_opcode = read_shape_opcode(c)
+    randr_opcode, randr_event = read_randr(c)
+    if randr_opcode != 0 then X11.randr_select_input(c, randr_opcode, c.root, X11.RR_SCREEN_CHANGE_NOTIFY_MASK)
+    read_monitors()
+
+    // The root's properties' changes: RESOURCE_MANAGER's, for Xft.dpi.
+    *root_values: X11.Values
+    X11.set(root_values, X11.CW_EVENT_MASK, X11.PROPERTY_CHANGE_MASK)
+    X11.change_window_attributes(c, c.root, root_values)
+}
+
+// RandR's opcode and first event if the server has RandR 1.5 (for its
+// monitors), or 0s.
+read_randr :: (c: ^X11.Connection -> opcode: u8, first_event: u8) {
+    opcode = 0
+    first_event = 0
+    with scratch.rewind() {
+        if present, major, event := `scratch X11.query_extension(c, "RANDR") is not os_error or x_error {
+            if present {
+                if server_major, server_minor := X11.randr_query_version(c, major) is not os_error or x_error {
+                    if server_major > 1 or (server_major == 1 and server_minor >= 5) {
+                        opcode = major
+                        first_event = event
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The monitors RandR lists, or the screen as one.
+read_monitors :: () {
+    c := connection
+    with scratch.rewind() {
+        *listed: [] X11.Monitor
+        `scratch {
+            if randr_opcode != 0 {
+                if got := X11.randr_get_monitors(c, randr_opcode, c.root) is not os_error or x_error then listed = got
+            }
+        }
+
+        `global {
+            monitors.clear()
+            for m: listed { if m.size[0] > 0 and m.size[1] > 0 then monitors.add(m) }
+            if monitors.count == 0 then monitors.add(⟨primary: true, size: c.screen_size, size_mm: c.screen_size_mm⟩)
+        }
+    }
+}
+
+// The monitor create_window opens on: -1 the one the pointer's on (or the
+// nearest), 0 the primary (RandR's, or its first), then the others in
+// RandR's order (one past the last is the primary).
+choose_monitor :: (list: [] X11.Monitor, index: i32, pointer: Wide.i32x2 -> X11.Monitor) #pure {
+    if list.count == 0 then return ⟨⟩
+
+    *primary := list[0]
+    for m: list {
+        if m.primary {
+            primary = m
+            break
+        }
+    }
+
+    if index < 0 {
+        *nearest := primary
+        *best: i64 = -1
+        for m: list {
+            // How far the pointer is outside it (0 inside).
+            dx := i64'max(max(m.at[0] - pointer[0], pointer[0] - (m.at[0] + m.size[0] - 1)), 0)
+            dy := i64'max(max(m.at[1] - pointer[1], pointer[1] - (m.at[1] + m.size[1] - 1)), 0)
+            distance := dx * dx + dy * dy
+            if best < 0 or distance < best {
+                best = distance
+                nearest = m
+            }
+        }
+
+        return nearest
+    }
+
+    if index == 0 then return primary
+
+    *seen: i32 = 0
+    for m: list {
+        if m.at == primary.at and m.size == primary.size and m.name == primary.name
+            continue
+
+        seen += 1
+        if seen == index then return m
+    }
+
+    return primary
+}
+
+max :: (a: i32, b: i32 -> i32) #pure { return if a > b then a else b }
+min :: (a: i32, b: i32 -> i32) #pure { return if a < b then a else b }
+
+// The part of a monitor in the work area (the screen without the panels):
+// the monitor itself if they don't meet.
+monitor_work_area :: (m: X11.Monitor, work_at: Wide.i32x2, work_size: Wide.i32x2 -> at: Wide.i32x2, size: Wide.i32x2) #pure {
+    left := max(m.at[0], work_at[0])
+    top := max(m.at[1], work_at[1])
+    right := min(m.at[0] + m.size[0], work_at[0] + work_size[0])
+    bottom := min(m.at[1] + m.size[1], work_at[1] + work_size[1])
+    if right <= left or bottom <= top {
+        at = m.at
+        size = m.size
+
+        return
+    }
+
+    at = ⟨left, top⟩
+    size = ⟨right - left, bottom - top⟩
+}
+
+monitors_are_chosen :: () #test {
+    left := X11.Monitor⟨name: 1, at: ⟨0, 0⟩, size: ⟨1920, 1080⟩⟩
+    right := X11.Monitor⟨name: 2, primary: true, at: ⟨1920, 0⟩, size: ⟨2560, 1440⟩⟩
+    third := X11.Monitor⟨name: 3, at: ⟨-1280, 0⟩, size: ⟨1280, 1024⟩⟩
+    list := [] X11.Monitor⟦left, right, third⟧
+    assert(choose_monitor(list, 0, ⟨0, 0⟩).name == 2) // the primary
+    assert(choose_monitor(list, 1, ⟨0, 0⟩).name == 1) // then the others, in order
+    assert(choose_monitor(list, 2, ⟨0, 0⟩).name == 3)
+    assert(choose_monitor(list, 3, ⟨0, 0⟩).name == 2) // one past the last
+    assert(choose_monitor(list, -1, ⟨100, 100⟩).name == 1) // the pointer's
+    assert(choose_monitor(list, -1, ⟨3000, 500⟩).name == 2)
+    assert(choose_monitor(list, -1, ⟨-100, 1100⟩).name == 3) // nearest, off them all
+    one := [] X11.Monitor⟦left⟧
+    assert(choose_monitor(one, 0, ⟨0, 0⟩).name == 1) // no primary: the first
+
+    // The work area: the panels' part of it taken out.
+    at, size := monitor_work_area(right, ⟨0, 32⟩, ⟨4480, 1408⟩)
+    assert(at == ⟨1920, 32⟩ and size == ⟨2560, 1408⟩, "«at» «size»")
+    apart, apart_size := monitor_work_area(third, ⟨0, 32⟩, ⟨4480, 1408⟩)
+    assert(apart == third.at and apart_size == third.size) // they don't meet: all of it
+}
+
+// RRScreenChangeNotify: the screen's size now (its 25th byte on), and the
+// monitors read again.
+screen_changed :: (c: ^X11.Connection, event: X11.Event) {
+    size := Wide.i32x2⟨i32'(event.words[6] & 0xFFFF), i32'(event.words[6] >> 16)⟩
+    if size.x > 0 and size.y > 0 then c.screen_size = size
+    read_monitors()
+}
+
+// Xft.dpi changed: each window's scale, and its scale_changed.
+rescale :: () {
+    scale := read_scale(connection)
+    if scale == screen_scale then return
+
+    screen_scale = scale
+    for w: windows {
+        if w.flags.OS_SCALING or w.scale == scale
+            continue
+
+        w.scale = scale
+        if w.flags.ROUNDED_CORNERS then w.cut_corners()
+        w.add_event(.scale_changed)
+    }
+}
+
+read_shape_opcode :: (c: ^X11.Connection -> u8) {
+    with scratch.rewind()
+
+    *opcode: u8 = 0
+    if present, major, _ := `scratch X11.query_extension(c, "SHAPE") is not os_error or x_error {
+        if present then opcode = major
+    }
+
+    return opcode
+}
+
+read_keyboard_mapping :: () {
+    if got, per := `global X11.get_keyboard_mapping(connection) is not os_error or x_error {
+        keysyms = got
+        keysyms_per_keycode = per
+    }
+}
+
+// Xft.dpi in RESOURCE_MANAGER (the root's resources, one "name:\tvalue" a
+// line), over 96; 1 if it isn't there.
+read_scale :: (c: ^X11.Connection -> f32) {
+    with scratch.rewind()
+
+    *dpi: i64 = 0
+    if _, _, value := `scratch X11.get_property(c, c.root, X11.ATOM_RESOURCE_MANAGER, type: X11.ATOM_STRING) is not os_error or x_error {
+        for line: String.split(string'value, "\n") {
+            if String.starts_with(line, "Xft.dpi:") {
+                *number := String.trim(line[8:])
+                if dot := String.first_index(number, ".") is not absent then number = number[:dot]
+                if n := String.to_i64(number) is not invalid or too_big then dpi = n
+            }
+        }
+    }
+
+    if dpi <= 0 then return 1
+
+    return f32'dpi / 96
+}
+
+// The screen without the panels, as _NET_WORKAREA has it for the first
+// desktop: its top-left and size.
+work_area :: (c: ^X11.Connection -> at: Wide.i32x2, size: Wide.i32x2) {
+    at = ⟨0, 0⟩
+    size = c.screen_size
+    with scratch.rewind() {
+        if _, format, value := `scratch X11.get_property(c, c.root, atom(.NET_WORKAREA), type: X11.ATOM_CARDINAL, length: 4) is not os_error or x_error {
+            if format == 32 and value.count >= 16 {
+                at = ⟨i32'Bytes.load_u32_le(value, 0), i32'Bytes.load_u32_le(value, 4)⟩
+                size = ⟨i32'Bytes.load_u32_le(value, 8), i32'Bytes.load_u32_le(value, 12)⟩
+            }
+        }
+    }
+}
+
+window_for :: (id: X11.Resource -> ^Window) {
+    for w: windows {
+        if id == w.handle or (id != 0 and (id == w.native.frame or id == w.native.bar))
+            return w
+    }
+
+    return null
+}
+
+// The X window the window manager has: the frame round the window and its
+// menu bar where it has one, or the window itself.
+top_level :: (w: ^Window -> X11.Resource) { return if w.native.frame != 0 then w.native.frame else w.handle }
+
+////////////////////////////////
+// Keys
+//
+// An X keycode is the Linux input layer's (evdev's) code plus 8. This is
+// each Key's evdev code.
+
+Key_Code :: struct {
+    key: Key
+    code: u16
+}
+
+KEY_CODES :: [] Key_Code⟦
+    ⟨.ESCAPE, 1⟩,
+    ⟨.DIGIT_1, 2⟩,
+    ⟨.DIGIT_2, 3⟩,
+    ⟨.DIGIT_3, 4⟩,
+    ⟨.DIGIT_4, 5⟩,
+    ⟨.DIGIT_5, 6⟩,
+    ⟨.DIGIT_6, 7⟩,
+    ⟨.DIGIT_7, 8⟩,
+    ⟨.DIGIT_8, 9⟩,
+    ⟨.DIGIT_9, 10⟩,
+    ⟨.DIGIT_0, 11⟩,
+    ⟨.MINUS, 12⟩,
+    ⟨.EQUALS, 13⟩,
+    ⟨.BACKSPACE, 14⟩,
+    ⟨.TAB, 15⟩,
+    ⟨.Q, 16⟩,
+    ⟨.W, 17⟩,
+    ⟨.E, 18⟩,
+    ⟨.R, 19⟩,
+    ⟨.T, 20⟩,
+    ⟨.Y, 21⟩,
+    ⟨.U, 22⟩,
+    ⟨.I, 23⟩,
+    ⟨.O, 24⟩,
+    ⟨.P, 25⟩,
+    ⟨.LEFT_BRACKET, 26⟩,
+    ⟨.RIGHT_BRACKET, 27⟩,
+    ⟨.ENTER, 28⟩,
+    ⟨.LEFT_CONTROL, 29⟩,
+    ⟨.A, 30⟩,
+    ⟨.S, 31⟩,
+    ⟨.D, 32⟩,
+    ⟨.F, 33⟩,
+    ⟨.G, 34⟩,
+    ⟨.H, 35⟩,
+    ⟨.J, 36⟩,
+    ⟨.K, 37⟩,
+    ⟨.L, 38⟩,
+    ⟨.SEMICOLON, 39⟩,
+    ⟨.APOSTROPHE, 40⟩,
+    ⟨.GRAVE, 41⟩,
+    ⟨.LEFT_SHIFT, 42⟩,
+    ⟨.BACKSLASH, 43⟩,
+    ⟨.Z, 44⟩,
+    ⟨.X, 45⟩,
+    ⟨.C, 46⟩,
+    ⟨.V, 47⟩,
+    ⟨.B, 48⟩,
+    ⟨.N, 49⟩,
+    ⟨.M, 50⟩,
+    ⟨.COMMA, 51⟩,
+    ⟨.PERIOD, 52⟩,
+    ⟨.SLASH, 53⟩,
+    ⟨.RIGHT_SHIFT, 54⟩,
+    ⟨.NUMPAD_MULTIPLY, 55⟩,
+    ⟨.LEFT_ALT, 56⟩,
+    ⟨.SPACE, 57⟩,
+    ⟨.CAPS_LOCK, 58⟩,
+    ⟨.F1, 59⟩,
+    ⟨.F2, 60⟩,
+    ⟨.F3, 61⟩,
+    ⟨.F4, 62⟩,
+    ⟨.F5, 63⟩,
+    ⟨.F6, 64⟩,
+    ⟨.F7, 65⟩,
+    ⟨.F8, 66⟩,
+    ⟨.F9, 67⟩,
+    ⟨.F10, 68⟩,
+    ⟨.NUM_LOCK, 69⟩,
+    ⟨.SCROLL_LOCK, 70⟩,
+    ⟨.NUMPAD_7, 71⟩,
+    ⟨.NUMPAD_8, 72⟩,
+    ⟨.NUMPAD_9, 73⟩,
+    ⟨.NUMPAD_MINUS, 74⟩,
+    ⟨.NUMPAD_4, 75⟩,
+    ⟨.NUMPAD_5, 76⟩,
+    ⟨.NUMPAD_6, 77⟩,
+    ⟨.NUMPAD_PLUS, 78⟩,
+    ⟨.NUMPAD_1, 79⟩,
+    ⟨.NUMPAD_2, 80⟩,
+    ⟨.NUMPAD_3, 81⟩,
+    ⟨.NUMPAD_0, 82⟩,
+    ⟨.NUMPAD_PERIOD, 83⟩,
+    ⟨.NON_US_BACKSLASH, 86⟩,
+    ⟨.F11, 87⟩,
+    ⟨.F12, 88⟩,
+    ⟨.INTERNATIONAL_1, 89⟩,
+    ⟨.INTERNATIONAL_4, 92⟩,
+    ⟨.INTERNATIONAL_2, 93⟩,
+    ⟨.INTERNATIONAL_5, 94⟩,
+    ⟨.NUMPAD_ENTER, 96⟩,
+    ⟨.RIGHT_CONTROL, 97⟩,
+    ⟨.NUMPAD_DIVIDE, 98⟩,
+    ⟨.PRINT_SCREEN, 99⟩,
+    ⟨.RIGHT_ALT, 100⟩,
+    ⟨.HOME, 102⟩,
+    ⟨.UP, 103⟩,
+    ⟨.PAGE_UP, 104⟩,
+    ⟨.LEFT, 105⟩,
+    ⟨.RIGHT, 106⟩,
+    ⟨.END, 107⟩,
+    ⟨.DOWN, 108⟩,
+    ⟨.PAGE_DOWN, 109⟩,
+    ⟨.INSERT, 110⟩,
+    ⟨.DELETE, 111⟩,
+    ⟨.NUMPAD_EQUALS, 117⟩,
+    ⟨.PAUSE, 119⟩,
+    ⟨.INTERNATIONAL_3, 124⟩,
+    ⟨.LEFT_META, 125⟩,
+    ⟨.RIGHT_META, 126⟩,
+    ⟨.MENU, 127⟩,
+    ⟨.F13, 183⟩,
+    ⟨.F14, 184⟩,
+    ⟨.F15, 185⟩,
+    ⟨.F16, 186⟩,
+    ⟨.F17, 187⟩,
+    ⟨.F18, 188⟩,
+    ⟨.F19, 189⟩,
+    ⟨.F20, 190⟩,
+    ⟨.F21, 191⟩,
+    ⟨.F22, 192⟩,
+    ⟨.F23, 193⟩,
+    ⟨.F24, 194⟩,
+⟧
+
+key_from_keycode :: (keycode: u8 -> Key) {
+    for k: KEY_CODES {
+        if u32'k.code + 8 == u32'keycode
+            return k.key
+    }
+
+    return .UNKNOWN
+}
+
+// A Key's X keycode, or 0.
+keycode_from_key :: (key: Key -> u8) {
+    for k: KEY_CODES {
+        if k.key == key and k.code + 8 <= 255
+            return u8'(k.code + 8)
+    }
+
+    return 0
+}
+
+key_codes_round_trip :: () #test {
+    for k, i: KEY_CODES {
+        assert(k.key != .UNKNOWN, "entry «i» is «k»")
+        keycode := keycode_from_key(k.key)
+        assert(keycode != 0 and key_from_keycode(keycode) == k.key, "«k.key» is listed twice")
+    }
+
+    assert(key_from_keycode(0) == .UNKNOWN and keycode_from_key(.UNKNOWN) == 0)
+}
+
+// The keyboard layout that's active, of the two the core mapping has: 1 for
+// the second, as the last key's state said (its bits 13 and 14).
+x_layout: i64
+
+note_layout :: (state: u16) {
+    x_layout = if (state >> 13) & 3 == 1 then 1 else 0
+}
+
+// The keycode's keysym at a level of the active layout: 0 the key's own, 1
+// with Shift, 2 and 3 with AltGr. An XKB server's core mapping has the first
+// layout's at 0, 1, 4 and 5, and the second's at 2, 3, 6 and 7 (a key of one
+// layout alone, the first's again, or nothing).
+keysym_of_level :: (keycode: u8, level: i64 -> u32) {
+    at := (level / 2) * 4 + level % 2
+    if x_layout == 1 and (keysym_at(keycode, 2) != 0 or keysym_at(keycode, 3) != 0)
+        return keysym_at(keycode, at + 2)
+
+    return keysym_at(keycode, at)
+}
+
+// The keycode's keysym at an index of the core mapping, or 0.
+keysym_at :: (keycode: u8, index: i64 -> u32) {
+    c := connection
+    if c == null or keysyms_per_keycode == 0
+        return 0
+
+    if keycode < c.min_keycode or keycode > c.max_keycode or index >= keysyms_per_keycode
+        return 0
+
+    at := (i64'keycode - i64'c.min_keycode) * keysyms_per_keycode + index
+    if at >= keysyms.count then return 0
+
+    return keysyms[at]
+}
+
+// The code point a key gives without modifiers, or 0 for none (or a
+// control character).
+key_label :: (key: Key -> u32) {
+    #if Wayland.USED {
+        if seat.xkb_keymap != null
+            return xkb_key_label(key)
+    }
+
+    c := X11.keysym_to_unicode(keysym_of_level(keycode_from_key(key), 0))
+    if c < 0x20 or c == 0x7F
+        return 0
+
+    return c
+}
+
+// The keysym a key press gives, with the modifiers in state: Shift's,
+// Caps Lock's capital for a letter, AltGr's level, and Num Lock's digits on
+// the keypad; 0 with Control or Alt (it types nothing).
+typed_keysym :: (keycode: u8, state: u16 -> u32) {
+    if state & (X11.CONTROL_MASK | X11.MOD1_MASK) != 0
+        return 0
+
+    *shift := state & X11.SHIFT_MASK != 0
+    base := keysym_of_level(keycode, 0)
+    shifted := keysym_of_level(keycode, 1)
+
+    // Num Lock swaps the keypad's levels (its shifted keysyms are the digits).
+    if state & X11.MOD2_MASK != 0 and shifted >= 0xFF80 and shifted <= 0xFFBD then shift = !shift
+
+    // Caps Lock shifts a letter: a key whose shifted keysym is its capital,
+    // whatever the alphabet (a's, ł's, Cyrillic's, Greek's).
+    if state & X11.LOCK_MASK != 0 and base != shifted and shifted != 0 {
+        lower := X11.keysym_to_unicode(base)
+        if lower != 0 and Unicode.to_upper(lower) != lower and Unicode.to_upper(lower) == X11.keysym_to_unicode(shifted) then shift = !shift
+    }
+
+    if state & X11.MOD5_MASK != 0 {
+        level3 := if shift and keysym_of_level(keycode, 3) != 0 then keysym_of_level(keycode, 3) else keysym_of_level(keycode, 2)
+        if level3 != 0 then return level3
+    }
+
+    return if shift and shifted != 0 then shifted else base
+}
+
+// The keyboard's Compose sequences (X11's), read the first time a key is
+// pressed, and how far the one being typed has got.
+compose_table: X11.Compose_Table
+compose_loaded: bool
+compose_state: X11.Compose_State
+
+// What a key press types into w: a Compose sequence's text when its keysym
+// ends one, nothing while one's being typed (or broken off), and otherwise its
+// own `character` (0: none).
+type_composed :: (w: ^Window, keysym: u32, character: u32) {
+    if keysym == 0 then return
+
+    if !compose_loaded {
+        compose_loaded = true
+        `global X11.load_compose(compose_table)
+    }
+
+    result, text := X11.compose(compose_table, compose_state, keysym)
+    if result is {
+        case .COMPOSED:
+            for c: Unicode.code_points(text) { w.add_typed(c) }
+        case .UNCHANGED:
+            if character != 0 then w.add_typed(character)
+        case .PENDING, .CANCELLED: _
+    }
+}
+
+type_key :: (w: ^Window, keycode: u8, state: u16) {
+    keysym := typed_keysym(keycode, state)
+    w.type_composed(keysym, X11.keysym_to_unicode(keysym))
+}
+
+key_for_character :: (character: u32 -> key: Key) {
+    #if Wayland.USED {
+        if seat.xkb_keymap != null
+            return xkb_key_for_character(character)
+    }
+
+    if _ := display() is os_error
+        return .UNKNOWN
+
+    c := connection
+    for keycode: i64'c.min_keycode <= i64'c.max_keycode {
+        for index: [] i64⟦0, 1, 4, 5⟧ {
+            if X11.keysym_to_unicode(keysym_at(u8'keycode, index)) == character {
+                found := key_from_keycode(u8'keycode)
+                if found != .UNKNOWN then return found
+            }
+        }
+    }
+
+    return .UNKNOWN
+}
+
+////////////////////////////////
+// Creating and destroying
+
+EVENT_MASK :: X11.KEY_PRESS_MASK | X11.KEY_RELEASE_MASK | X11.BUTTON_PRESS_MASK | X11.BUTTON_RELEASE_MASK | X11.ENTER_WINDOW_MASK | X11.LEAVE_WINDOW_MASK | X11.POINTER_MOTION_MASK | X11.EXPOSURE_MASK | X11.STRUCTURE_NOTIFY_MASK | X11.FOCUS_CHANGE_MASK | X11.PROPERTY_CHANGE_MASK
+
+// WM_NORMAL_HINTS' flags: the position and size are the program's, the
+// position is the client area's (static gravity), and a window that can't
+// resize has its size as its least and most.
+US_POSITION : u32 : 0x1
+US_SIZE : u32 : 0x2
+P_MIN_SIZE : u32 : 0x10
+P_MAX_SIZE : u32 : 0x20
+P_WIN_GRAVITY : u32 : 0x200
+STATIC_GRAVITY : u32 : 10
+
+create_window :: (title: string, size: Wide.i32x2, flags: Window_Flags = .DEFAULT, monitor: i32 = -1, position: Wide.i32x2 = ⟨CENTRED, CENTRED⟩, background: u32 = 0x262633 -> window: ^Window) [os_error: Window_Error] {
+    window = null
+    #if Wayland.USED {
+        // A Wayland window, where there's a compositor and it can be one.
+        if wants_wayland(flags) {
+            if wc := Wayland.shared() is not absent or os_error {
+                if made := wayland_create_window(wc, title, size, flags, background) {
+                    window = made
+                    return
+                }
+                else if os_error {
+                    fail: os_error
+                }
+            }
+        }
+    }
+
+    if c := display() is os_error
+        fail: os_error
+
+    window = new_window(flags)
+    w := window
+    w.scale = screen_scale
+
+    // The monitor's part of the screen without its panels.
+    *pointer := Wide.i32x2⟨0, 0⟩
+    if monitor < 0 {
+        if root_at, _, _ := X11.query_pointer(c, c.root) is not os_error or x_error then pointer = root_at
+    }
+
+    chosen := choose_monitor(monitors, monitor, pointer)
+    screen_at, screen_size := work_area(c)
+    work_at, work_size := monitor_work_area(chosen, screen_at, screen_size)
+    *at: Wide.i32x2
+    for k: 0 < 2 {
+        // (`CENTRED` is i32's largest: it's tested, not added to)
+        if position[k] == CENTRED then at[k] = work_at[k] + (work_size[k] - size[k]) / 2 else at[k] = work_at[k] + position[k]
+    }
+
+    w.position = at
+    w.size = size
+    w.native.background = background
+    `global {
+        // (no title: the program's name, My_Game as My Game)
+        if title.count > 0 then w.native.title.append([] u8'title) else w.native.title.append_program_title()
+    }
+
+    window.make_x_window(c)
+
+    w.is_open = true
+    `global {
+        windows.add(window)
+    }
+
+    // A round trip, so the window is there (for another client too) once
+    // this returns, as Windows' is.
+    if X11.sync(c) is os_error
+        fail: os_error
+}
+
+// The window's X window, made as its fields say (its place and size,
+// flags, title, background and visual), with what the window manager is
+// told: its handle is the new one's.
+make_x_window :: (w: ^Window, c: ^X11.Connection) {
+    flags := w.flags
+    id := X11.new_id(c)
+    *values: X11.Values
+    X11.set(values, X11.CW_BACK_PIXEL, w.native.background & 0xFF_FFFF)
+    X11.set(values, X11.CW_BORDER_PIXEL, 0)
+    X11.set(values, X11.CW_BIT_GRAVITY, 1) // NorthWest: a resize keeps what's drawn
+
+    // Above everything: the window manager leaves it alone, and GNOME Shell
+    // keeps such windows (X's menus) above its top bar and dock.
+    if flags.ABOVE_EVERYTHING then X11.set(values, X11.CW_OVERRIDE_REDIRECT, 1)
+    X11.set(values, X11.CW_EVENT_MASK, EVENT_MASK)
+    if w.native.colormap != 0 then X11.set(values, X11.CW_COLORMAP, w.native.colormap)
+    if w.native.frame != 0 {
+        // (in its frame, below the menu bar)
+        X11.create_window(c, id, w.native.frame, ⟨0, w.native.bar_height⟩, w.size, values, depth: w.native.depth, visual: w.native.visual)
+        X11.map_window(c, id)
+    }
+    else {
+        X11.create_window(c, id, c.root, w.position, w.size, values, depth: w.native.depth, visual: w.native.visual)
+    }
+
+    w.handle = id
+    w.native.cursor_set = .ARROW // (the server's default for a new window)
+    if w.native.frame == 0 then w.write_manager_properties(c)
+}
+
+// What the window manager's told of the window, on its top level.
+write_manager_properties :: (w: ^Window, c: ^X11.Connection) {
+    flags := w.flags
+    id := w.top_level()
+    w.write_title()
+
+    // WM_CLASS, which docks group windows by, and find their .desktop file
+    // by: the program's name in lowercase (the instance), then its identifier
+    // (the class, its .desktop file's name: com.example.game), or with none,
+    // its name as it's declared: my_game, My_Game.
+    WM_CLASS_NAME :: #if #program.identifier.count > 0 { #program.identifier } #else { #program.name }
+    `scratch {
+        *class: [..] u8
+        for b: #program.name {
+            if b >= 65 and b <= 90 then class.add(b + 32) else class.add(b)
+        }
+
+        class.add(0)
+        class.append([] u8'WM_CLASS_NAME)
+        class.add(0)
+        X11.change_property(c, id, X11.ATOM_WM_CLASS, X11.ATOM_STRING, 8, class[:])
+    }
+
+    X11.change_property_32(c, id, atom(.WM_PROTOCOLS), X11.ATOM_ATOM, [] u32⟦atom(.WM_DELETE_WINDOW)⟧)
+    w.set_size_hints(w.size)
+    if flags.ROUNDED_CORNERS then w.cut_corners()
+    if !flags.DECORATIONS {
+        // _MOTIF_WM_HINTS: flags (decorations given), functions, decorations
+        // (none), input mode, status.
+        X11.change_property_32(c, id, atom(.MOTIF_WM_HINTS), atom(.MOTIF_WM_HINTS), [] u32⟦2, 0, 0, 0, 0⟧)
+    }
+
+    // WM_HINTS: flags (input, and the initial state if minimized), whether
+    // it takes the focus, the state (3 iconic, 1 normal), then what's unused.
+    hint_flags: u32 = if flags.START_MINIMIZED then 1 | 2 else 1
+    state: u32 = if flags.START_MINIMIZED then 3 else 1
+    takes_focus: u32 = if flags.NO_ACTIVATE then 0 else 1
+    X11.change_property_32(c, id, X11.ATOM_WM_HINTS, X11.ATOM_WM_HINTS, [] u32⟦hint_flags, takes_focus, state, 0, 0, 0, 0, 0, 0⟧)
+    w.write_wm_state()
+}
+
+use_visual :: (handle: Window_Handle, visual: u32, depth: u8 -> new_handle: Window_Handle) [os_error: Window_Error, absent] {
+    new_handle = handle
+    *found: ^Window = null
+    for w: windows {
+        if w.is_open and w.handle == handle then found = w
+    }
+
+    if found == null then fail: absent
+
+    w := found
+    c := connection
+    if visual == w.native.visual and depth == w.native.depth
+        return
+
+    old := w.handle
+    old_colormap := w.native.colormap
+    was_mapped := w.native.mapped
+
+    // A window of another visual than its parent's (the root's) needs a
+    // colormap of its own.
+    w.native.colormap = 0
+    if visual != c.root_visual {
+        w.native.colormap = X11.new_id(c)
+        X11.create_colormap(c, w.native.colormap, c.root, visual)
+    }
+
+    w.native.visual = visual
+    w.native.depth = depth
+    w.make_x_window(c)
+    X11.destroy_window(c, old)
+    if old_colormap != 0 then X11.free_colormap(c, old_colormap)
+    if w.native.frame == 0 {
+        w.native.mapped = false
+        if was_mapped then w.show()
+    }
+
+    // A round trip, so the new window is there for the client that asked.
+    if X11.sync(c) is os_error
+        fail: os_error
+
+    new_handle = w.handle
+}
+
+// WM_NORMAL_HINTS: where it goes and how big it is, as the program says,
+// with the client area's position (static gravity), and its size fixed if
+// it can't be resized.
+set_size_hints :: (w: ^Window, size: Wide.i32x2) {
+    *hints: [18] u32
+    hints[0] = US_POSITION | US_SIZE | P_WIN_GRAVITY
+    hints[1] = u32''w.position[0]
+    hints[2] = u32''(w.position[1] - w.native.bar_height)
+    height := u32'(size[1] + w.native.bar_height)
+    hints[3] = u32'size[0]
+    hints[4] = height
+    if !w.flags.RESIZE {
+        hints[0] |= P_MIN_SIZE | P_MAX_SIZE
+        hints[5] = u32'size[0]
+        hints[6] = height
+        hints[7] = u32'size[0]
+        hints[8] = height
+    }
+
+    hints[17] = STATIC_GRAVITY
+    X11.change_property_32(connection, w.top_level(), X11.ATOM_WM_NORMAL_HINTS, X11.ATOM_WM_SIZE_HINTS, hints)
+}
+
+destroy :: (w: ^Window) {
+    if !w.is_open then return
+
+    w.remove_tray_icon()
+    *wayland := false
+    #if Wayland.USED {
+        ww := wayland_of(w)
+        if ww != null {
+            wayland_destroy(w, ww)
+            wayland = true
+        }
+    }
+
+    if !wayland {
+        c := connection
+        X11.destroy_window(c, w.handle)
+        if w.native.frame != 0 then X11.destroy_window(c, w.native.frame) // (and the bar in it)
+        w.native.frame = 0
+        w.native.bar = 0
+        if w.native.colormap != 0 then X11.free_colormap(c, w.native.colormap)
+        w.native.colormap = 0
+        if X11.flush(c) is { case os_error: _ }
+    }
+
+    w.closed()
+}
+
+////////////////////////////////
+// Each frame
+
+EVENTS_A_FRAME :: 4096
+
+// Whether the next key press handled is its key's repeat (the release before
+// it left out).
+x_key_repeats: bool
+
+// Whether a key's release and the event after it are its repeat: the server
+// sends a release and a press, at the same time, for each.
+is_key_repeat :: (release: X11.Event, press: X11.Event -> bool) {
+    if X11.code(release) != X11.KEY_RELEASE or X11.code(press) != X11.KEY_PRESS
+        return false
+
+    a := release.input
+    b := press.input
+
+    return a.detail == b.detail and a.time == b.time and a.window == b.window
+}
+
+// Whether any of the windows open is the program's: the menus' own, kept for
+// the next menu, don't keep a main loop going.
+program_window_open :: (-> bool) {
+    for w: windows { if !is_menus(w) then return true }
+
+    return false
+}
+
+update_system_windows :: (location: ^Source_Location -> bool) {
+    heartbeat(location) // (a turn of the main loop: rain -watch and the hang watchdog count it)
+    for w: windows { w.clear_frame() }
+    #if Wayland.USED {
+        wayland_update()
+    }
+
+    c := connection
+    if c == null {
+        // (Wayland's windows alone.)
+        serve_tray()
+        open_bar_menus()
+        for w: windows { if w.show_when_updated then w.show() }
+
+        return windows.count > 0
+    }
+
+    // (the server gone: each window's asked to close, once, as there's nothing
+    // more to come)
+    if c.is_broken and !server_lost {
+        server_lost = true
+        for w: windows { if w.native.wayland == 0 then w.request_close() }
+    }
+
+    // Every event that's come, read first, so a key's release can be seen
+    // to be its repeat's.
+    with scratch.rewind() {
+        `scratch {
+            // At most `EVENTS_A_FRAME` (in scratch, a small reservation); more
+            // wait in X's queue for the next.
+            *events: [..] X11.Event
+            while events.count < EVENTS_A_FRAME {
+                if event := X11.next_event(c) is none or os_error
+                    break
+
+                events.add(event)
+            }
+
+            *i := 0
+            while i < events.count {
+                event := events[i]
+                i += 1
+                if i < events.count and is_key_repeat(event, events[i]) {
+                    x_key_repeats = true // (the press alone)
+                    continue
+                }
+
+                handle_event(c, event)
+                x_key_repeats = false
+            }
+        }
+
+        serve_tray()
+        open_bar_menus()
+        for w: windows {
+            if w.show_when_updated then w.show()
+            if w.cursor != w.native.cursor_set then w.apply_cursor()
+            w.fit_x_bar()
+            if w.native.bar_dirty then w.draw_x_bar()
+        }
+
+        if X11.flush(c) is { case os_error: _ }
+
+        return program_window_open()
+    }
+}
+
+// The X server has ended (or closed the connection), and its windows with it.
+server_lost: bool
+
+handle_event :: (c: ^X11.Connection, event: X11.Event) {
+    code := X11.code(event)
+    if code == X11.MAPPING_NOTIFY {
+        if event.mapping.request == X11.MAPPING_KEYBOARD then read_keyboard_mapping()
+        return
+    }
+
+    if randr_event != 0 and code == randr_event { // RRScreenChangeNotify: the monitors changed
+        screen_changed(c, event)
+        return
+    }
+
+    if code is {
+        case X11.PROPERTY_NOTIFY:
+            p := event.property
+            if p.window == c.root {
+                if p.atom == X11.ATOM_RESOURCE_MANAGER then rescale()
+                return
+            }
+
+            if p.state == X11.DELETED then send_next_piece(c, p.window, p.atom)
+        case X11.KEY_PRESS, X11.KEY_RELEASE, X11.BUTTON_PRESS, X11.BUTTON_RELEASE, X11.MOTION_NOTIFY, X11.ENTER_NOTIFY, X11.LEAVE_NOTIFY:
+            input := event.input
+            w := window_for(input.window)
+            if w == null then return
+
+            at := Wide.i32x2⟨i32'input.x, i32'input.y⟩
+
+            // (the mouse over the menu bar is the bar's)
+            if input.window != w.handle and code != X11.KEY_PRESS and code != X11.KEY_RELEASE {
+                if input.window == w.native.bar then w.x_bar_pointer(code, input)
+                return
+            }
+
+            if code is {
+                case X11.KEY_PRESS:
+                    key := key_from_keycode(input.detail)
+                    note_layout(input.state)
+
+                    // (one it has no Key for has no state to tell by)
+                    w.key_changed(key, key_label(key), true, key != .UNKNOWN or x_key_repeats)
+                    w.type_key(input.detail, input.state)
+                case X11.KEY_RELEASE:
+                    key := key_from_keycode(input.detail)
+                    w.key_changed(key, key_label(key), false, false)
+                case X11.BUTTON_PRESS:
+                    w.button_pressed(input, at)
+                case X11.BUTTON_RELEASE:
+                    w.button_released(input, at)
+                case X11.MOTION_NOTIFY, X11.ENTER_NOTIFY:
+                    w.move_mouse(at)
+                case:
+                    if input.same_screen == X11.NOTIFY_NORMAL {
+                        w.add_event(.mouse_left) // (same_screen's place is a crossing's mode)
+                    }
+            }
+
+            return
+        case X11.FOCUS_IN, X11.FOCUS_OUT:
+            focus := event.focus
+            w := window_for(focus.window)
+            if w == null or focus.mode == X11.NOTIFY_GRAB or focus.mode == X11.NOTIFY_UNGRAB or focus.window != w.top_level()
+                return
+
+            if w.focus_changed(code == X11.FOCUS_IN) and !w.has_focus then compose_state = ⟨⟩ // a sequence doesn't go on in another window
+
+            return
+        case X11.CONFIGURE_NOTIFY:
+            configure := event.configure
+            w := window_for(configure.window)
+            if w == null or configure.window != w.top_level()
+                return
+
+            // (below the menu bar, if it has one)
+            bar := w.native.bar_height
+            size := Wide.i32x2⟨i32'configure.width, max(i32'configure.height - bar, 1)⟩
+            if size != w.size {
+                w.size = size
+                w.place_in_frame(c)
+                if w.flags.ROUNDED_CORNERS then w.cut_corners()
+                w.add_event(.resized)
+            }
+
+            // The server's is from the frame's top-left; the window manager's
+            // own (sent) is from the root's.
+            *position := Wide.i32x2⟨i32'configure.x, i32'configure.y + bar⟩
+            if !X11.sent(event) {
+                if on_root := X11.translate_coordinates(c, w.top_level(), c.root, ⟨0, bar⟩) {
+                    position = on_root
+                }
+                else if os_error or x_error {
+                    position = w.position
+                }
+            }
+
+            if position != w.position {
+                w.position = position
+                w.add_event(.moved)
+            }
+
+            return
+        case X11.MAP_NOTIFY, X11.UNMAP_NOTIFY:
+            e := event.window
+            w := window_for(e.window)
+            if w != null and e.window == w.top_level() then w.native.mapped = code == X11.MAP_NOTIFY
+
+            return
+        case X11.REPARENT_NOTIFY:
+            // (its event, its window, then the parent)
+            window_reparented(c, event.window.window, event.words[3])
+
+            return
+        case X11.EXPOSE:
+            // (an expose's window is where the others have their `event`)
+            w := window_for(event.window.event)
+            if w != null and event.window.event == w.native.bar then w.native.bar_dirty = true
+
+            return
+        case X11.SELECTION_REQUEST:
+            serve_selection(c, event.selection_request)
+
+            return
+        case X11.SELECTION_CLEAR:
+            // (the program may have taken it back since: then it's still its)
+            e := event.selection_clear
+            if e.selection == atom(.CLIPBOARD) and e.owner == clipboard_window {
+                if owner := X11.get_selection_owner(c, e.selection) is not os_error or x_error {
+                    if owner == clipboard_window then return
+                }
+
+                clipboard_owned = false
+                clipboard_bytes.clear()
+                clipboard_change_count += 1
+            }
+
+            return
+        case X11.CLIENT_MESSAGE:
+            message := event.client_message
+            w := window_for(message.window)
+            if w == null then return
+
+            if message.type == atom(.WM_PROTOCOLS) and message.data[0] == atom(.WM_DELETE_WINDOW) then w.request_close()
+
+            return
+        case: _
+    }
+}
+
+////////////////////////////////
+// The mouse
+
+// A button's X number: 1 left, 2 middle, 3 right, 4 and 5 the wheel (up,
+// down), 6 and 7 the wheel sideways, 8 back and 9 forward.
+button_from :: (detail: u8 -> button: Mouse_Button) [absent] {
+    button = .LEFT
+    if detail is {
+        case 1: button = .LEFT
+        case 2: button = .MIDDLE
+        case 3: button = .RIGHT
+        case 8: button = .BACK
+        case 9: button = .FORWARD
+        case:
+            fail: absent
+    }
+}
+
+// How near in time (milliseconds) and place a second press is a double click.
+DOUBLE_CLICK_TIME :: 500
+DOUBLE_CLICK_DISTANCE :: 4
+
+button_pressed :: (w: ^Window, input: X11.Input_Event, at: Wide.i32x2) {
+    if input.detail == 4 or input.detail == 5 {
+        notches: f32 = if input.detail == 5 then -1 else 1
+        w.mouse.wheel += notches
+        w.add_event(.wheel(notches))
+
+        return
+    }
+
+    if input.detail == 6 or input.detail == 7 {
+        // Sideways: 6 left, 7 right, to the right positive.
+        notches: f32 = if input.detail == 6 then -1 else 1
+        w.mouse.wheel_sideways += notches
+        w.add_event(.wheel_sideways(notches))
+
+        return
+    }
+
+    if button := button_from(input.detail) is absent
+        return
+
+    // A window without DECORATIONS: the window manager moves or resizes it
+    // from the program's title bar and edges, and its buttons are the
+    // program's to draw and the module's to do.
+    if button == .LEFT and !w.flags.DECORATIONS and w.mouse_region != .CLIENT {
+        region := w.mouse_region
+        if region == .CLOSE or region == .MAXIMIZE or region == .MINIMIZE {
+            // (it does what it does as it's pressed, not as it's let go: a
+            // click to the program, down and up at once)
+            w.press_button(.LEFT, at)
+            w.release_button(.LEFT, at)
+            c := connection
+            if region is {
+                case .CLOSE:
+                    w.request_close()
+                case .MINIMIZE:
+                    // WM_CHANGE_STATE to IconicState, as ICCCM asks.
+                    X11.send_client_message(c, c.root, w.top_level(), atom(.WM_CHANGE_STATE), ⟦3, 0, 0, 0, 0⟧)
+                case .MAXIMIZE:
+                    // _NET_WM_STATE: toggle (2) both maximized states, as a
+                    // pager would.
+                    X11.send_client_message(c, c.root, w.top_level(), atom(.NET_WM_STATE), ⟦2, atom(.NET_WM_STATE_MAXIMIZED_VERT), atom(.NET_WM_STATE_MAXIMIZED_HORZ), 1, 0⟧)
+                case .CLIENT, .TITLE_BAR, .LEFT, .RIGHT, .TOP, .BOTTOM, .TOP_LEFT, .TOP_RIGHT, .BOTTOM_LEFT, .BOTTOM_RIGHT: _
+            }
+
+            return
+        }
+        else {
+            direction := move_resize_direction(region)
+            if direction < 0 or (direction != 8 and !w.flags.RESIZE)
+                return
+
+            c := connection
+            X11.ungrab_pointer(c)
+            X11.send_client_message(c, c.root, w.top_level(), atom(.NET_WM_MOVERESIZE), ⟦u32''input.root_x, u32''input.root_y, u32'direction, 1, 1⟧)
+
+            return
+        }
+    }
+
+    w.press_button_at(button, at, input.time)
+}
+
+// A button going down at a point, at the server's `time`: and a double click,
+// where it's down again soon after its last press, and near it.
+press_button_at :: (w: ^Window, button: Mouse_Button, at: Wide.i32x2, time: u32) {
+    b := u8'button
+    w.press_button(button, at)
+    previous := w.native.last_press_at[b]
+    near := abs(at[0] - previous[0]) <= DOUBLE_CLICK_DISTANCE and abs(at[1] - previous[1]) <= DOUBLE_CLICK_DISTANCE
+    if w.native.last_press_time[b] != 0 and ticks_since(time, w.native.last_press_time[b]) <= DOUBLE_CLICK_TIME and near {
+        w.add_event(.double_click(⟨button, at, w.modifiers⟩))
+        w.native.last_press_time[b] = 0 // a third is a press again
+    }
+    else {
+        w.native.last_press_time[b] = time
+        w.native.last_press_at[b] = at
+    }
+}
+
+button_released :: (w: ^Window, input: X11.Input_Event, at: Wide.i32x2) {
+    if button := button_from(input.detail) is absent
+        return
+
+    w.release_button(button, at)
+}
+
+abs :: (n: i32 -> i32) {
+    if n < 0 then return -n
+
+    return n
+}
+
+// _NET_WM_MOVERESIZE's direction for a region: 0 the top-left, round to 7
+// the left, and 8 moving it; -1 for one that's neither.
+move_resize_direction :: (region: Mouse_Region -> i64) {
+    if region is {
+        case .CLIENT, .CLOSE, .MAXIMIZE, .MINIMIZE: return -1
+        case .TOP_LEFT: return 0
+        case .TOP: return 1
+        case .TOP_RIGHT: return 2
+        case .RIGHT: return 3
+        case .BOTTOM_RIGHT: return 4
+        case .BOTTOM: return 5
+        case .BOTTOM_LEFT: return 6
+        case .LEFT: return 7
+        case .TITLE_BAR: return 8
+    }
+}
+
+// The cursor the program asked for, from the cursor font (or, hidden, one
+// made from an empty pixmap).
+apply_cursor :: (w: ^Window) {
+    if w.native.wayland != 0 then return // (wayland_update's)
+
+    c := connection
+    which := u8'w.cursor
+    if cursors[which] == 0 {
+        cursor := X11.new_id(c)
+        if w.cursor == .HIDDEN {
+            pixmap := X11.new_id(c)
+            X11.create_pixmap(c, pixmap, c.root, ⟨1, 1⟩, 1)
+            gc := X11.new_id(c)
+            *values: X11.Values
+            X11.set(values, X11.GC_FOREGROUND, 0)
+            X11.create_gc(c, gc, pixmap, values)
+            X11.fill_rectangle(c, pixmap, gc, ⟨0, 0⟩, ⟨1, 1⟩)
+            X11.create_cursor(c, cursor, pixmap, pixmap, ⟨0, 0⟩)
+            X11.free_gc(c, gc)
+            X11.free_pixmap(c, pixmap)
+        }
+        else {
+            if cursor_font == 0 {
+                cursor_font = X11.new_id(c)
+                X11.open_font(c, cursor_font, "cursor")
+            }
+
+            glyph := if w.cursor is {
+                case .HAND: X11.CURSOR_HAND
+                case .TEXT: X11.CURSOR_TEXT
+                case .SIZE_WE: X11.CURSOR_SIZE_WE
+                case .SIZE_NS: X11.CURSOR_SIZE_NS
+                case .SIZE_ALL: X11.CURSOR_SIZE_ALL
+                case .ARROW, .HIDDEN: X11.CURSOR_ARROW
+            }
+
+            X11.create_glyph_cursor(c, cursor, cursor_font, glyph)
+        }
+
+        cursors[which] = cursor
+    }
+
+    *values: X11.Values
+    X11.set(values, X11.CW_CURSOR, cursors[which])
+    X11.change_window_attributes(c, w.handle, values)
+    w.native.cursor_set = w.cursor
+}
+
+////////////////////////////////
+// Changing a window
+
+set_title :: (w: ^Window, title: string) {
+    #if Wayland.USED {
+        ww := wayland_of(w)
+        if ww != null {
+            wayland_set_title(ww, title)
+            return
+        }
+    }
+
+    w.native.title.clear()
+    `global {
+        w.native.title.append([] u8'title)
+    }
+
+    w.write_title()
+}
+
+// The title (kept, for use_visual's window) as the window's names.
+write_title :: (w: ^Window) {
+    c := connection
+    X11.change_property(c, w.top_level(), X11.ATOM_WM_NAME, X11.ATOM_STRING, 8, w.native.title[:])
+    X11.change_property(c, w.top_level(), atom(.NET_WM_NAME), atom(.UTF8_STRING), 8, w.native.title[:])
+}
+
+// The size and position change at once, as on Windows: the server's
+// ConfigureNotify that follows changes nothing more (unless the window
+// manager had its own idea).
+set_size :: (w: ^Window, size: Wide.i32x2) {
+    #if Wayland.USED {
+        ww := wayland_of(w)
+        if ww != null {
+            wayland_set_size(w, ww, size)
+            return
+        }
+    }
+
+    c := connection
+    w.size = size
+    w.set_size_hints(size)
+    *values: X11.Values
+    X11.set(values, X11.CONFIG_WIDTH, u32'size[0])
+    X11.set(values, X11.CONFIG_HEIGHT, u32'(size[1] + w.native.bar_height))
+    X11.configure_window(c, w.top_level(), values)
+    w.place_in_frame(c)
+    if w.flags.ROUNDED_CORNERS then w.cut_corners()
+    if X11.flush(c) is { case os_error: _ }
+}
+
+// ROUNDED_CORNERS: the window cut to a rounded rectangle of its size, as
+// Windows 11 rounds one, by the SHAPE extension (each pixel in or out: X
+// has no shades of an edge but a compositor's alpha). A server without
+// the extension leaves the corners square, and so does fullscreen, as on
+// Windows.
+cut_corners :: (w: ^Window) {
+    if shape_opcode == 0 or w.native.wayland != 0
+        return
+
+    radius := if w.is_fullscreen then 0 else i32'(f32'CORNER_RADIUS * w.scale + 0.5)
+    with scratch.rewind() {
+        `scratch {
+            X11.shape_rectangles(connection, shape_opcode, w.top_level(), X11.SHAPE_BOUNDING, rounded_rectangle(⟨w.size[0], w.size[1] + w.native.bar_height⟩, radius))
+        }
+    }
+}
+
+// A rounded rectangle of size, as rows: a rectangle for each row of
+// pixels through the top corners, one for the rows between, then one for
+// each row through the bottom corners. A pixel is in if its centre is
+// within the corner's circle. In the current arena.
+rounded_rectangle :: (size: Wide.i32x2, radius: i32 -> rows: [] X11.Rectangle) {
+    *r := radius
+    if r > size[0] / 2 then r = size[0] / 2
+    if r > size[1] / 2 then r = size[1] / 2
+    if r < 0 then r = 0
+    *list: [2 * r + 1] X11.Rectangle in #arena
+    for y: 0 < r {
+        // The row's first pixel in: (x + ½ - r)² + (y + ½ - r)² ≤ r², doubled
+        // to stay whole.
+        dy := 2 * y + 1 - 2 * r
+        *inset: i32 = 0
+        while inset < r and (2 * inset + 1 - 2 * r) * (2 * inset + 1 - 2 * r) + dy * dy > 4 * r * r { inset += 1 }
+        width := size[0] - 2 * inset
+        list[y] = ⟨⟨inset, y⟩, ⟨width, 1⟩⟩
+        list[2 * r - y] = ⟨⟨inset, size[1] - 1 - y⟩, ⟨width, 1⟩⟩
+    }
+
+    list[r] = ⟨⟨0, r⟩, ⟨size[0], size[1] - 2 * r⟩⟩
+    rows = list
+}
+
+rounded_rectangle_has_round_corners :: () #test {
+    with scratch.rewind()
+
+    rows := `scratch rounded_rectangle(⟨100, 40⟩, 8)
+    assert(rows.count == 17)
+
+    // The top row starts 5 pixels in: 7.5 above the circle's centre (8, 8),
+    // the circle reaches 2.8 to the left, to 5.2, so pixel 5's centre is
+    // the first in. The corner's last row starts at the edge.
+    assert(rows[0].at == ⟨5, 0⟩ and rows[0].size == ⟨90, 1⟩)
+    assert(rows[7].at == ⟨0, 7⟩ and rows[7].size == ⟨100, 1⟩)
+    assert(rows[8].at == ⟨0, 8⟩ and rows[8].size == ⟨100, 24⟩)
+    assert(rows[16].at == ⟨5, 39⟩ and rows[16].size == ⟨90, 1⟩)
+    for row, i: rows[:8] {
+        mirror := rows[16 - i]
+        assert(mirror.at[0] == row.at[0] and mirror.size == row.size, "the bottom mirrors the top")
+        if i > 0 then assert(row.at[0] <= rows[i - 1].at[0], "the corner widens down to the middle")
+    }
+}
+
+rounded_rectangle_fits_small_windows :: () #test {
+    with scratch.rewind()
+
+    square := `scratch rounded_rectangle(⟨100, 40⟩, 0)
+    assert(square.count == 1 and square[0].at == ⟨0, 0⟩ and square[0].size == ⟨100, 40⟩)
+    small := `scratch rounded_rectangle(⟨10, 6⟩, 8)
+    assert(small.count == 7, "the radius is at most half the height")
+    for row: small { assert(row.at[0] >= 0 and row.at[0] + row.size[0] <= 10 and row.at[1] >= 0 and row.at[1] + row.size[1] <= 6) }
+}
+
+set_position :: (w: ^Window, position: Wide.i32x2) {
+    if w.native.wayland != 0 then return // (a Wayland window's place is the compositor's)
+
+    c := connection
+    w.position = position
+    *values: X11.Values
+    X11.set(values, X11.CONFIG_X, u32''position[0])
+    X11.set(values, X11.CONFIG_Y, u32''(position[1] - w.native.bar_height))
+    X11.configure_window(c, w.top_level(), values)
+    if X11.flush(c) is { case os_error: _ }
+}
+
+// The window's _NET_WM_STATE, for the window manager to read as it maps
+// it: on top, off the taskbar, maximized (the first time) and fullscreen,
+// as its flags and is_fullscreen say. It's written each time the window is
+// shown, since the window manager removes it when a window is hidden (as
+// the EWMH says it should).
+write_wm_state :: (w: ^Window) {
+    c := connection
+    *net_state: [7] u32
+    *count := 0
+    if w.flags.ALWAYS_ON_TOP {
+        net_state[count] = atom(.NET_WM_STATE_ABOVE)
+        count += 1
+    }
+
+    if w.flags.HIDE_FROM_TASKBAR {
+        net_state[count] = atom(.NET_WM_STATE_SKIP_TASKBAR)
+        net_state[count + 1] = atom(.NET_WM_STATE_SKIP_PAGER)
+        count += 2
+    }
+
+    if w.flags.START_MAXIMIZED and !w.has_been_shown {
+        net_state[count] = atom(.NET_WM_STATE_MAXIMIZED_VERT)
+        net_state[count + 1] = atom(.NET_WM_STATE_MAXIMIZED_HORZ)
+        count += 2
+    }
+
+    if w.is_fullscreen {
+        net_state[count] = atom(.NET_WM_STATE_FULLSCREEN)
+        count += 1
+    }
+
+    if count > 0 {
+        X11.change_property_32(c, w.top_level(), atom(.NET_WM_STATE), X11.ATOM_ATOM, net_state[:count])
+    }
+    else {
+        X11.delete_property(c, w.top_level(), atom(.NET_WM_STATE))
+    }
+}
+
+show :: (w: ^Window) {
+    #if Wayland.USED {
+        ww := wayland_of(w)
+        if ww != null {
+            wayland_show(w, ww)
+            return
+        }
+    }
+
+    w.show_when_updated = false
+    if !w.native.mapped then w.write_wm_state()
+    w.has_been_shown = true
+    w.native.showing = true
+    X11.map_window(connection, w.top_level())
+    if w.flags.ABOVE_EVERYTHING {
+        // No window manager raises it: mapping leaves it where it was in
+        // the stack, so it's put on top itself.
+        *values: X11.Values
+        X11.set(values, X11.CONFIG_STACK_MODE, X11.STACK_ABOVE)
+        X11.configure_window(connection, w.top_level(), values)
+    }
+
+    if X11.flush(connection) is { case os_error: _ }
+}
+
+hide :: (w: ^Window) {
+    #if Wayland.USED {
+        ww := wayland_of(w)
+        if ww != null {
+            wayland_hide(w, ww)
+            return
+        }
+    }
+
+    w.show_when_updated = false
+    w.native.showing = false
+    X11.unmap_window(connection, w.top_level())
+    if X11.flush(connection) is { case os_error: _ }
+}
+
+// The window manager makes it fullscreen: _NET_WM_STATE, asked for by a
+// client message once it's mapped, or as its property before.
+set_fullscreen :: (w: ^Window, on: bool) {
+    if on == w.is_fullscreen then return
+
+    #if Wayland.USED {
+        ww := wayland_of(w)
+        if ww != null {
+            wayland_set_fullscreen(ww, on)
+            return
+        }
+    }
+
+    c := connection
+    w.is_fullscreen = on
+
+    // (on its way to being shown, the window manager may have read its property
+    // already, or not yet: told both ways)
+    if w.native.mapped or w.native.showing {
+        action: u32 = if on then 1 else 0
+        X11.send_client_message(c, c.root, w.top_level(), atom(.NET_WM_STATE), ⟦action, atom(.NET_WM_STATE_FULLSCREEN), 0, 1, 0⟧)
+    }
+
+    if !w.native.mapped and on {
+        X11.change_property_32(c, w.top_level(), atom(.NET_WM_STATE), X11.ATOM_ATOM, [] u32⟦atom(.NET_WM_STATE_FULLSCREEN)⟧, X11.PROP_MODE_APPEND)
+    }
+
+    if w.flags.ROUNDED_CORNERS then w.cut_corners()
+    if X11.flush(c) is { case os_error: _ }
+}
+
+// _NET_WM_WINDOW_OPACITY, which the compositor uses: 0xFFFF_FFFF is opaque.
+set_opacity :: (w: ^Window, opacity: f32) {
+    if w.native.wayland != 0 then return // (not on Wayland, yet)
+
+    w.native.opacity = opacity
+    c := connection
+    if opacity >= 1.0 {
+        X11.delete_property(c, w.top_level(), atom(.NET_WM_WINDOW_OPACITY))
+    }
+    else {
+        alpha := if opacity >= 0.0 then opacity else 0.0 // NaN too
+        X11.change_property_32(c, w.top_level(), atom(.NET_WM_WINDOW_OPACITY), X11.ATOM_CARDINAL, [] u32⟦u32'(f64'alpha * 4294967295.0)⟧)
+    }
+
+    if X11.flush(c) is { case os_error: _ }
+}
+
+////////////////////////////////
+// The tray, menus and waiting
+
+// The tray is D-Bus's: see "The tray, over D-Bus" below; and menus are the
+// module's own, drawn: see "Menus, drawn".
+
+notify :: (w: ^Window, title: string, message: string) {
+}
+
+wait_for_input :: (events: [] Event_Handle = ⟨⟩, milliseconds: u32 = INFINITE -> event: i64) [timed_out] {
+    with heartbeat_paused()
+
+    event = -1
+
+    // (a server that's gone has nothing to wait for: its socket's always
+    // readable, its end there to read)
+    *c := connection
+    if c != null and c.is_broken {
+        if !server_lost then return // (update_windows is to hear of it)
+
+        c = null
+    }
+
+    if c != null and X11.has_event(c)
+        return
+
+    // The tray's bus: a message a call read past is there to answer, though
+    // its socket has nothing more to say.
+    bus := serving_bus()
+    if bus != null and DBus.has_message(bus)
+        return
+
+    // The compositor's socket (events read and not yet given out are input
+    // now), and how long until a key held repeats.
+    *wayland_socket: i32 = -1
+    *repeat_wait: i64 = -1
+    #if Wayland.USED {
+        if wayland_windows.count > 0 and !compositor_lost {
+            wc := wayland_connection()
+            if wc != null {
+                if Wayland.has_events(wc) then return
+
+                if Wayland.flush(wc) is { case os_error: _ }
+                wayland_socket = wc.socket
+                repeat_wait = until_repeat()
+                if repeat_wait == 0 then return
+            }
+        }
+    }
+
+    with scratch.rewind() {
+        *ready_at: i64 = -1
+        *waited := false
+        `scratch {
+            // The X connection's socket, the compositor's and the bus's (if
+            // there are), and the events: in a place that many long, not a [..]
+            // a wait (735).
+            *first := 0
+            if c != null then first += 1
+            if wayland_socket >= 0 then first += 1
+            if bus != null then first += 1
+            *entries: [first + events.count] OS_Linux.Poll_Entry in scratch
+            *at := 0
+            if c != null {
+                entries[at] = ⟨i32'c.socket, OS_Linux.POLLIN, 0⟩
+                at += 1
+            }
+
+            if wayland_socket >= 0 {
+                entries[at] = ⟨wayland_socket, OS_Linux.POLLIN, 0⟩
+                at += 1
+            }
+
+            if bus != null then entries[at] = ⟨i32'bus.socket, OS_Linux.POLLIN, 0⟩
+            for e, i: events { entries[first + i] = ⟨i32'e, OS_Linux.POLLIN, 0⟩ }
+            *timeout := if milliseconds == INFINITE then -1 else i64'milliseconds
+            *for_repeat := false
+            if repeat_wait >= 0 and (timeout < 0 or repeat_wait < timeout) {
+                timeout = repeat_wait
+                for_repeat = true
+            }
+
+            if ready := OS_Linux.poll(entries, timeout) is not os_error {
+                waited = ready == 0 and !for_repeat
+                for i: 0 < events.count {
+                    if entries[first + i].returned & OS_Linux.POLLIN != 0 {
+                        ready_at = i
+                        break
+                    }
+                }
+            }
+        }
+
+        if waited then fail: timed_out
+
+        // What's ready is left as it is: an eventfd stays set until it's
+        // cleared (OS_Linux's clear_event), a socket readable until it's read.
+        if ready_at >= 0 then event = ready_at
+    }
+}
+
+// The frame the last present asked for (Draw presents with Present where it
+// can): when it's shown, its CompleteNotify read. Otherwise (nothing
+// presented since, no Present, or a frame that doesn't come in 50 ms), the
+// next 1/60 s on the monotonic clock.
+FRAME_NANOSECONDS :: 16_666_667
+
+wait_for_next_frame :: () {
+    #if Wayland.USED {
+        // A Wayland window's last present, once the compositor's shown it.
+        if wayland_windows.count > 0 {
+            wc := wayland_connection()
+            if wc != null {
+                if shown := Wayland.wait_for_frame(wc, 50) is not os_error {
+                    if shown then return
+                }
+            }
+        }
+    }
+
+    if connection != null {
+        if shown := X11.wait_for_presented(connection, 50) is not os_error {
+            if shown then return
+        }
+    }
+
+    seconds, nanoseconds := OS_Linux.clock_time(.MONOTONIC)
+    now := (seconds % 1_000_000) * 1_000_000_000 + nanoseconds
+    wait := FRAME_NANOSECONDS - now % FRAME_NANOSECONDS
+    OS_Linux.sleep((wait + 999_999) / 1_000_000)
+}
+
+////////////////////////////////
+// The clipboard
+//
+// X11's CLIPBOARD selection (the ICCCM's): set_clipboard_text makes an
+// unmapped window of the module's its owner, keeping the text, and
+// update_windows gives it to each client that asks (a SELECTION_REQUEST),
+// as UTF8_STRING (or STRING, if it's ASCII), with TARGETS saying so;
+// another client taking it (SELECTION_CLEAR) ends that. set_clipboard_image
+// does the same with an image's PNG, served as image/png. clipboard_text
+// (and clipboard_image) asks the owner to put it in a property of that
+// window (ConvertSelection), waits for its answer (SELECTION_NOTIFY), and
+// reads it, a piece at a time if it's sent INCR. What's more than fits a
+// request (the server's maximum, 256 KB) is served INCR too, its next piece as
+// the one before's been read (send_next_piece).
+
+// What the program holds on the clipboard while it owns it: text, or an
+// image as PNG.
+Clipboard_Kind :: enum u8 {
+    TEXT
+    IMAGE
+}
+
+// The module's window that owns the selection (0 until it's needed), and
+// what it gives: `clipboard_bytes` is the text, or the image's PNG, as
+// `clipboard_kind` says.
+clipboard_window: X11.Resource
+clipboard_owned: bool
+clipboard_kind: Clipboard_Kind
+clipboard_bytes: [..] u8
+
+// clipboard_changes's count, and the owner of CLIPBOARD it last saw (X11's).
+clipboard_change_count: u64
+clipboard_last_owner: X11.Resource
+
+// How long clipboard_text waits for the owner's answer, and for each
+// piece of an INCR one.
+CLIPBOARD_WAIT :: 1000
+
+ensure_clipboard_window :: (c: ^X11.Connection) {
+    if clipboard_window != 0 then return
+
+    clipboard_window = c.new_id()
+
+    // (its properties' changes are wanted, for an INCR answer's pieces)
+    *values: X11.Values
+    X11.set(values, X11.CW_EVENT_MASK, X11.PROPERTY_CHANGE_MASK)
+    X11.create_window(c, clipboard_window, c.root, ⟨-10, -10⟩, ⟨1, 1⟩, values)
+}
+
+// (Linux's desktops turn a display only by their own settings: nothing to
+// ask.)
+keep_orientation :: (orientation: Display_Orientation -> bool) {
+    return false
+}
+
+// (Linux's desktops don't say whether a keyboard's at hand: one's taken to be)
+keyboard_attached :: (-> bool) { return true }
+
+set_clipboard_text :: (text: string) [os_error: Window_Error] {
+    if hold_clipboard([] u8'text, .TEXT) is os_error
+        fail: os_error
+}
+
+// (not yet: a desktop's xdg-open, or its portal's OpenURI)
+open_link :: (address: string) [unsupported, os_error: Window_Error] {
+    if System.open_link(address) is {
+        case unsupported: fail: unsupported
+        case os_error: fail: os_error
+    }
+}
+
+set_clipboard_image :: (size: Wide.i32x2, pixels: [] u32) [os_error: Window_Error] {
+    with scratch.rewind()
+
+    png := `scratch Image_Files.encode_png(size, pixels)
+    if hold_clipboard(png, .IMAGE) is os_error
+        fail: os_error
+}
+
+// The clipboard given `bytes` of a kind (text, or an image's PNG), which
+// the program keeps (in the global arena) and gives to whatever asks:
+// Wayland's selection where its windows are Wayland's, else X11's
+// CLIPBOARD.
+hold_clipboard :: (bytes: [] u8, kind: Clipboard_Kind) [os_error: Window_Error] {
+    #if Wayland.USED {
+        wc := wayland_clipboard()
+        if wc != null {
+            if wayland_set_clipboard(wc, bytes, kind) is os_error
+                fail: os_error
+
+            clipboard_change_count += 1
+
+            return
+        }
+    }
+
+    *c: ^X11.Connection = null
+    if got := display() is os_error
+        fail: os_error
+
+    c = got
+    ensure_clipboard_window(c)
+    clipboard_bytes.clear()
+    `global clipboard_bytes.append(bytes)
+    clipboard_kind = kind
+    X11.set_selection_owner(c, clipboard_window, atom(.CLIPBOARD))
+    clipboard_owned = true
+
+    // (counted here, so clipboard_changes doesn't count its owner again)
+    clipboard_last_owner = clipboard_window
+    clipboard_change_count += 1
+    if X11.flush(c) is os_error
+        fail: os_error
+}
+
+clipboard_text :: (-> text: string) [absent, os_error: Window_Error] {
+    text = ""
+    if bytes := clipboard_bytes_of(.TEXT) is absent { fail: absent }
+    else if os_error { fail: os_error }
+
+    text = string'bytes
+}
+
+clipboard_image :: (-> size: Wide.i32x2, pixels: [] u32) [absent, os_error: Window_Error] {
+    size = ⟨⟩
+    pixels = ⟨⟩
+
+    // (the PNG in scratch, the pixels in the current arena)
+    *png: [] u8
+    if bytes := `scratch clipboard_bytes_of(.IMAGE) is absent { fail: absent }
+    else if os_error { fail: os_error }
+
+    png = bytes
+    if got_size, got := Image_Files.decode_image(png) is bad_image
+        fail: absent
+
+    size = got_size
+    pixels = got
+}
+
+// A count that moves as the clipboard changes. Under Wayland, each new
+// selection the compositor tells of (as the data device's events are
+// dispatched, here or in update_windows). Under X11, CLIPBOARD's owner is
+// asked (a round trip) and a change counted when it isn't the one last seen;
+// so a program that copies again while it keeps CLIPBOARD isn't seen.
+// (XFixes' selection events would see it, but aren't bound yet.) With no
+// display, the count as it is.
+clipboard_changes :: (-> u64) {
+    #if Wayland.USED {
+        wc := wayland_clipboard()
+        if wc != null {
+            if Wayland.dispatch(wc) is { case os_error: _ }
+            return clipboard_change_count
+        }
+    }
+
+    *c: ^X11.Connection = null
+    if got := display() is os_error
+        return clipboard_change_count
+
+    c = got
+    if owner := X11.get_selection_owner(c, atom(.CLIPBOARD)) is not os_error or x_error {
+        if owner != clipboard_last_owner {
+            clipboard_last_owner = owner
+            clipboard_change_count += 1
+        }
+    }
+
+    return clipboard_change_count
+}
+
+// What the clipboard holds of a kind, in the current arena: text as UTF-8,
+// an image as its PNG; `absent` if it holds none of that kind.
+clipboard_bytes_of :: (kind: Clipboard_Kind -> bytes: [] u8) [absent, os_error: Window_Error] {
+    bytes = ⟨⟩
+    #if Wayland.USED {
+        wc := wayland_clipboard()
+        if wc != null {
+            if got := wayland_clipboard_bytes(wc, kind) is absent { fail: absent }
+            else if os_error { fail: os_error }
+
+            bytes = got
+
+            return
+        }
+    }
+
+    *c: ^X11.Connection = null
+    if got := display() is os_error
+        fail: os_error
+
+    c = got
+    if clipboard_owned {
+        // (its own: there's no asking itself, as it serves only in
+        // update_windows)
+        if clipboard_kind != kind then fail: absent
+
+        *copy: [clipboard_bytes.count] u8 in #arena
+        for b, i: clipboard_bytes { copy[i] = b }
+        bytes = copy
+
+        return
+    }
+
+    target := if kind == .IMAGE then atom(.IMAGE_PNG) else atom(.UTF8_STRING)
+    if given := selection_bytes(c, atom(.CLIPBOARD), target) is absent { fail: absent }
+    else if os_error { fail: os_error }
+
+    bytes = given
+}
+
+// The most of a selection that's read, and of a property at once (in its 4
+// bytes: all of it).
+SELECTION_MOST :: 1024 * 1024 * 1024
+WHOLE_PROPERTY : u32 : 0x1000_0000
+
+// What a selection's owner, another client, gives of it as `target`, in the
+// current arena.
+selection_bytes :: (c: ^X11.Connection, selection: X11.Atom, target: X11.Atom -> bytes: [] u8) [absent, os_error: Window_Error] {
+    bytes = ⟨⟩
+    ensure_clipboard_window(c)
+    property := atom(.RAIN_SELECTION)
+    X11.delete_property(c, clipboard_window, property)
+    X11.convert_selection(c, clipboard_window, selection, target, property)
+    *answer: X11.Selection_Notify
+    if answered := X11.wait_for_selection_notify(c, clipboard_window, CLIPBOARD_WAIT) is timed_out {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    answer = answered
+
+    if answer.property == X11.NONE then fail: absent // no owner, or none of that kind
+
+    // (grown in the caller's arena, as it's the caller's; each piece read in
+    // scratch)
+    *all: [..] u8 = ⟨max_count: SELECTION_MOST⟩
+    *incremental := false
+    if value_type, _, value := `scratch X11.get_property(c, clipboard_window, property, length: WHOLE_PROPERTY) is os_error {
+        fail: os_error
+    }
+    else if x_error {
+        fail: absent
+    }
+
+    if value_type == atom(.INCR) {
+        incremental = true
+
+        // (its being put there said so too: let go of, or it would be taken for
+        // the first piece's coming)
+        loop {
+            if X11.wait_for_property(c, clipboard_window, property, X11.NEW_VALUE, 0) is timed_out or os_error
+                break
+        }
+    }
+    else {
+        if all.try_append(value) is full
+            fail: os_error = .ENOMEM
+    }
+
+    // Deleting it asks an INCR owner for the first piece; each piece read
+    // and deleted asks for the next, until an empty one.
+    X11.delete_property(c, clipboard_window, property)
+    while incremental {
+        if X11.wait_for_property(c, clipboard_window, property, X11.NEW_VALUE, CLIPBOARD_WAIT) is {
+            case timed_out: fail: absent
+            case os_error: fail: os_error
+        }
+
+        if _, _, piece := `scratch X11.get_property(c, clipboard_window, property, length: WHOLE_PROPERTY) is os_error {
+            fail: os_error
+        }
+        else if x_error {
+            fail: absent
+        }
+
+        if piece.count == 0 then incremental = false
+        if all.try_append(piece) is full
+            fail: os_error = .ENOMEM
+
+        X11.delete_property(c, clipboard_window, property)
+    }
+
+    if X11.flush(c) is os_error
+        fail: os_error
+
+    bytes = all[:]
+}
+
+// A SELECTION_REQUEST answered: the text (or the image's PNG) put in the
+// requestor's property as it asked (or what targets there are), and a
+// SELECTION_NOTIFY saying where (NONE: it can't be had so). More than fits one
+// request is sent INCR, a piece at a time.
+serve_selection :: (c: ^X11.Connection, r: X11.Selection_Request) {
+    // (a client that asked and has gone is no error of the program's)
+    with letting_errors_pass(c)
+
+    property := if r.property == X11.NONE then r.target else r.property
+    *given := X11.NONE
+    if r.selection == atom(.CLIPBOARD) and clipboard_owned and clipboard_kind == .IMAGE {
+        if r.target == atom(.TARGETS) {
+            X11.change_property_32(c, r.requestor, property, X11.ATOM_ATOM, ⟦atom(.TARGETS), atom(.IMAGE_PNG)⟧)
+            given = property
+        }
+        else if r.target == atom(.IMAGE_PNG) {
+            give_clipboard(c, r.requestor, property, r.target)
+            given = property
+        }
+    }
+    else if r.selection == atom(.CLIPBOARD) and clipboard_owned {
+        *ascii := true
+        for b: clipboard_bytes { if b >= 0x80 then ascii = false }
+        if r.target == atom(.TARGETS) {
+            if ascii {
+                X11.change_property_32(c, r.requestor, property, X11.ATOM_ATOM, ⟦atom(.TARGETS), atom(.UTF8_STRING), X11.ATOM_STRING⟧)
+            }
+            else {
+                X11.change_property_32(c, r.requestor, property, X11.ATOM_ATOM, ⟦atom(.TARGETS), atom(.UTF8_STRING)⟧)
+            }
+
+            given = property
+        }
+        else if r.target == atom(.UTF8_STRING) or (r.target == X11.ATOM_STRING and ascii) {
+            give_clipboard(c, r.requestor, property, r.target)
+            given = property
+        }
+    }
+
+    X11.send_selection_notify(c, r.requestor, r.selection, r.target, given, r.time)
+}
+
+// Errors read in its block (which ends once the server's answered all it was
+// sent in it) pass: what's done there is to another client's window, which may
+// be gone.
+letting_errors_pass :: #with (c: ^X11.Connection) {
+    handler := c.on_error
+    c.on_error = null
+    defer {
+        if X11.sync(c) is { case os_error: _ }
+        c.on_error = handler
+    }
+}
+
+// What's being sent INCR: to whom, in which property and as what, the bytes (as
+// they were when asked for), and how many have gone. An empty piece is the
+// last; `target` 0, none.
+Piecemeal :: struct {
+    requestor: X11.Resource
+    property: X11.Atom
+    target: X11.Atom
+    bytes: [..] u8
+    sent: i64
+}
+
+piecemeal: [4] Piecemeal
+next_piecemeal: i64 // the place to use where none's free (its client stopped asking)
+
+// The clipboard's bytes put in the property, or where they're more than a
+// request takes, begun INCR.
+give_clipboard :: (c: ^X11.Connection, requestor: X11.Resource, property: X11.Atom, target: X11.Atom) {
+    if clipboard_bytes.count + 64 <= c.maximum_request {
+        X11.change_property(c, requestor, property, target, 8, clipboard_bytes)
+        return
+    }
+
+    *place := next_piecemeal
+    for p, i: piecemeal {
+        if p.target == 0 or (p.requestor == requestor and p.property == property) then place = i
+    }
+
+    next_piecemeal = (place + 1) % piecemeal.count
+    *p := ^piecemeal[place]
+    p.requestor = requestor
+    p.property = property
+    p.target = target
+    p.sent = 0
+    p.bytes.clear()
+    `global p.bytes.append(clipboard_bytes)
+
+    // (its deleting the property asks for each piece)
+    *values: X11.Values
+    X11.set(values, X11.CW_EVENT_MASK, X11.PROPERTY_CHANGE_MASK)
+    X11.change_window_attributes(c, requestor, values)
+    X11.change_property_32(c, requestor, property, atom(.INCR), ⟦u32''clipboard_bytes.count⟧)
+}
+
+// A client's deleted its property: the next piece of what it's being sent, if
+// it is, or the empty one that ends it.
+send_next_piece :: (c: ^X11.Connection, window: X11.Resource, property: X11.Atom) {
+    for *p: piecemeal {
+        if p.target == 0 or p.requestor != window or p.property != property
+            continue
+
+        with letting_errors_pass(c) {
+            left := p.bytes.count - p.sent
+            most := c.maximum_request - 64
+            size := if left < most then left else most
+            X11.change_property(c, window, property, p.target, 8, p.bytes[p.sent:p.sent + size])
+            p.sent += size
+            if size == 0 {
+                p.target = 0
+                p.bytes.clear()
+                *values: X11.Values
+                X11.set(values, X11.CW_EVENT_MASK, 0)
+                X11.change_window_attributes(c, window, values)
+            }
+        }
+
+        return
+    }
+}
+
+////////////////////////////////
+// The tray, over D-Bus
+//
+// The icon is a StatusNotifierItem (KDE's specification, which GNOME's
+// AppIndicator extension shows too): the program owns a name on the
+// session's bus, tells the watcher (org.kde.StatusNotifierWatcher) of it,
+// and answers the bar's calls for its properties, and for clicks. Its menu
+// is a com.canonical.dbusmenu, which the bar draws: the layout is the
+// window's tray entries (each one's id its index + 1, the menu's own 0), and
+// an item's "clicked" a tray_menu event. update_windows answers the bus's
+// messages, and wait_for_input waits on its socket too.
+
+BUS :: "org.freedesktop.DBus"
+BUS_PATH :: "/org/freedesktop/DBus"
+PROPERTIES :: "org.freedesktop.DBus.Properties"
+WATCHER :: "org.kde.StatusNotifierWatcher"
+WATCHER_PATH :: "/StatusNotifierWatcher"
+ITEM :: "org.kde.StatusNotifierItem"
+ITEM_PATH :: "/StatusNotifierItem"
+MENU :: "com.canonical.dbusmenu"
+MENU_PATH :: "/MenuBar"
+UNKNOWN_METHOD :: "org.freedesktop.DBus.Error.UnknownMethod"
+INVALID_ARGS :: "org.freedesktop.DBus.Error.InvalidArgs"
+
+// The match that tells the program of the watcher coming and going.
+WATCHER_RULE :: "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'"
+
+// The window whose icon is in the tray (or null), the bus it's on, the name
+// it owns there, and what the bar's shown.
+tray_owner: ^Window
+tray_bus: ^DBus.Connection
+tray_name: [..] u8
+tray_tooltip: [..] u8
+tray_icon: Icon_Handle
+tray_watching: ^DBus.Connection // the connection the watcher rule was added to
+menu_revision: u32 // the menu's layout's, counted up as it changes
+
+ITEM_PROPERTIES :: [] string⟦
+    "Category",
+    "Id",
+    "Title",
+    "Status",
+    "WindowId",
+    "IconName",
+    "IconPixmap",
+    "OverlayIconName",
+    "OverlayIconPixmap",
+    "AttentionIconName",
+    "AttentionIconPixmap",
+    "AttentionMovieName",
+    "ToolTip",
+    "ItemIsMenu",
+    "Menu",
+⟧
+
+MENU_PROPERTIES :: [] string⟦"Version", "TextDirection", "Status", "IconThemePath"⟧
+
+// An item's properties that aren't always their defaults (visible, an
+// enabled "standard" item without a toggle or children).
+MENU_ITEM_PROPERTIES :: [] string⟦"type", "label", "enabled", "toggle-type", "toggle-state", "children-display"⟧
+
+create_icon :: (size: Wide.i32x2, pixels: [] u32 -> Icon_Handle) {
+    *kept: [pixels.count] u32 in global
+    for p, i: pixels { kept[i] = p }
+    *icon: Icon_Pixels in global
+    icon.size = size
+    icon.pixels = kept
+
+    return ^icon
+}
+
+// The bus the tray is on, while there's an icon there to serve; or null.
+serving_bus :: (-> ^DBus.Connection) {
+    bus := tray_bus
+    if tray_owner == null or bus == null or bus.is_broken
+        return null
+
+    return bus
+}
+
+add_tray_icon :: (w: ^Window, tooltip: string, icon: Icon_Handle = null) [os_error: Window_Error] {
+    if w == tray_owner and serving_bus() != null {
+        // It's there: the bar is told what changed, and asks again.
+        new_tip := string'tray_tooltip != tooltip
+        new_icon := icon != tray_icon
+        keep_tray_icon(tooltip, icon)
+        if new_tip {
+            signal_item("NewTitle")
+            signal_item("NewToolTip")
+        }
+
+        if new_icon then signal_item("NewIcon")
+
+        return
+    }
+
+    if tray_owner != null then tray_owner.remove_tray_icon()
+    if bus := DBus.session() is absent {
+        fail: os_error = .ENOENT
+    }
+    else if os_error {
+        fail: os_error
+    }
+    else if refused {
+        fail: os_error = .EACCES
+    }
+
+    name := "«ITEM»-«OS_Linux.current_process_id()»-1"
+    with scratch.rewind() {
+        if `scratch register_tray(bus, name) is os_error
+            fail: os_error
+
+        `global {
+            tray_name.clear()
+            tray_name.append([] u8'name)
+        }
+
+        keep_tray_icon(tooltip, icon)
+        tray_owner = w
+        tray_bus = bus
+    }
+}
+
+keep_tray_icon :: (tooltip: string, icon: Icon_Handle) {
+    `global {
+        tray_tooltip.clear()
+        tray_tooltip.append([] u8'tooltip)
+    }
+
+    tray_icon = icon
+}
+
+// The name claimed on the bus, and the watcher told of it: ENOENT if
+// there's no watcher (no tray to show it: GNOME's needs its AppIndicator
+// extension), EADDRINUSE if another program has the name. Replies are in
+// scratch (only read here).
+register_tray :: (bus: ^DBus.Connection, name: string) [os_error: OS_Linux.Linux_Error] {
+    *has := DBus.begin_call(bus, BUS, BUS_PATH, BUS, "NameHasOwner", signature: "s")
+    DBus.put_string(has, WATCHER)
+    `scratch {
+        if answer := DBus.call(has) is os_error { fail: os_error }
+        else if timed_out { fail: os_error = .ETIMEDOUT }
+        else if bus_error { fail: os_error = .EIO }
+
+        *r := DBus.reader(answer)
+        if owned := DBus.read_bool(r) is not invalid {
+            if !owned then fail: os_error = .ENOENT
+        }
+    }
+
+    *request := DBus.begin_call(bus, BUS, BUS_PATH, BUS, "RequestName", signature: "su")
+    DBus.put_string(request, name)
+    DBus.put_u32(request, 4) // not queued behind another owner
+    `scratch {
+        if claimed := DBus.call(request) is os_error { fail: os_error }
+        else if timed_out { fail: os_error = .ETIMEDOUT }
+        else if bus_error { fail: os_error = .EACCES }
+
+        *r := DBus.reader(claimed)
+
+        // 1: the program's now; 4: it already was.
+        if code := DBus.read_u32(r) is not invalid {
+            if code != 1 and code != 4
+                fail: os_error = .EADDRINUSE
+        }
+    }
+
+    // If the watcher restarts (GNOME Shell does), it's told again.
+    if tray_watching != bus {
+        *watch := DBus.begin_call(bus, BUS, BUS_PATH, BUS, "AddMatch", signature: "s")
+        DBus.put_string(watch, WATCHER_RULE)
+        if _ := `scratch DBus.call(watch) is not os_error or timed_out or bus_error then tray_watching = bus
+    }
+
+    register_item(bus, name)
+}
+
+// Tells the watcher of the item. Its answer isn't waited for: it may ask
+// for the item's properties before it gives one, and update_windows answers
+// those.
+register_item :: (bus: ^DBus.Connection, name: string) {
+    *out := DBus.begin_call(bus, WATCHER, WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem", signature: "s")
+    DBus.put_string(out, name)
+    if DBus.send(out) is { case os_error: _ }
+}
+
+remove_tray_icon :: (w: ^Window) {
+    if w == null or w != tray_owner
+        return
+
+    bus := serving_bus()
+    tray_owner = null
+    tray_bus = null
+    if bus == null then return
+
+    // With the name gone, the watcher drops the item.
+    *out := DBus.begin_call(bus, BUS, BUS_PATH, BUS, "ReleaseName", signature: "s", flags: DBus.NO_REPLY_EXPECTED)
+    DBus.put_string(out, string'tray_name)
+    if DBus.send(out) is { case os_error: _ }
+}
+
+// One of the item's signals with no arguments (NewTitle, NewIcon, ...).
+signal_item :: (member: string) {
+    bus := serving_bus()
+    if bus == null then return
+
+    *out := DBus.begin_signal(bus, ITEM_PATH, ITEM, member)
+    if DBus.send(out) is { case os_error: _ }
+}
+
+set_tray_menu :: (w: ^Window, items: [] Menu_Item) {
+    if !w.store_tray_menu(items) then return
+
+    menu_revision += 1
+    bus := serving_bus()
+    if w != tray_owner or bus == null
+        return
+
+    *out := DBus.begin_signal(bus, MENU_PATH, MENU, "LayoutUpdated", "ui")
+    DBus.put_u32(out, menu_revision)
+    DBus.put_i32(out, 0) // all of it, from the menu's own
+    if DBus.send(out) is { case os_error: _ }
+}
+
+// Every message that's come on the tray's bus, answered.
+serve_tray :: () {
+    bus := serving_bus()
+    if bus == null then return
+
+    with scratch.rewind() {
+        `scratch {
+            loop {
+                if m := DBus.next_message(bus) is none or os_error
+                    break
+
+                answer_message(bus, m)
+            }
+        }
+    }
+}
+
+// A call names its interface, or leaves it out (D-Bus allows that).
+is_call :: (m: DBus.Message, interface: string, member: string -> bool) {
+    return m.member == member and (m.interface == interface or m.interface == "")
+}
+
+answer_message :: (bus: ^DBus.Connection, m: DBus.Message) {
+    if m.type == .SIGNAL {
+        if m.member == "NameOwnerChanged" and m.sender == BUS then watcher_changed(bus, m)
+        return
+    }
+
+    if m.type != .METHOD_CALL then return // a reply not waited for (the watcher's, say)
+
+    *answered := true
+    if is_call(m, "org.freedesktop.DBus.Peer", "Ping") {
+        reply_empty(bus, m)
+    }
+    else if is_call(m, "org.freedesktop.DBus.Introspectable", "Introspect") {
+        *out := DBus.begin_reply(bus, m, "s")
+        DBus.put_string(out, introspection(m.path))
+        if DBus.send(out) is { case os_error: _ }
+    }
+    else if m.interface == PROPERTIES and (m.path == ITEM_PATH or m.path == MENU_PATH) {
+        answered = answer_properties(bus, m)
+    }
+    else if m.path == ITEM_PATH {
+        answered = answer_item(bus, m)
+    }
+    else if m.path == MENU_PATH {
+        answered = tray_owner.answer_menu(bus, m)
+    }
+    else {
+        answered = false
+    }
+
+    if !answered then reply_error(bus, m, UNKNOWN_METHOD, "there's no «m.interface».«m.member» at «m.path»")
+}
+
+reply_empty :: (bus: ^DBus.Connection, m: DBus.Message) {
+    *out := DBus.begin_reply(bus, m)
+    if DBus.send(out) is { case os_error: _ }
+}
+
+reply_error :: (bus: ^DBus.Connection, m: DBus.Message, name: string, message: string) {
+    *out := DBus.begin_error(bus, m, name, message)
+    if DBus.send(out) is { case os_error: _ }
+}
+
+// NameOwnerChanged (name, old owner, new owner): a watcher that's come
+// (again) is told of the item.
+watcher_changed :: (bus: ^DBus.Connection, m: DBus.Message) {
+    *r := DBus.reader(m)
+    if name := DBus.read_string(r) is not invalid {
+        if _ := DBus.read_string(r) is not invalid {
+            if owner := DBus.read_string(r) is not invalid {
+                if name == WATCHER and owner != "" then register_item(bus, string'tray_name)
+            }
+        }
+    }
+}
+
+// org.freedesktop.DBus.Properties, for the item or the menu: false for a
+// method it hasn't.
+answer_properties :: (bus: ^DBus.Connection, m: DBus.Message -> bool) {
+    names: [] string = if m.path == MENU_PATH then MENU_PROPERTIES else ITEM_PROPERTIES
+    if is_call(m, PROPERTIES, "Get") {
+        *r := DBus.reader(m)
+        *name := ""
+        if _ := DBus.read_string(r) is not invalid {
+            if given := DBus.read_string(r) is not invalid then name = given
+        }
+
+        if !names.contains(name) {
+            reply_error(bus, m, INVALID_ARGS, "there's no property «name» at «m.path»")
+            return true
+        }
+
+        *out := DBus.begin_reply(bus, m, "v")
+        put_property(out, m.path, name)
+        if DBus.send(out) is { case os_error: _ }
+
+        return true
+    }
+
+    if is_call(m, PROPERTIES, "GetAll") {
+        *out := DBus.begin_reply(bus, m, "a{sv}")
+        all := DBus.begin_array(out, "{sv}")
+        for n: names {
+            DBus.begin_struct(out)
+            DBus.put_string(out, n)
+            put_property(out, m.path, n)
+        }
+
+        DBus.end_array(out, all)
+        if DBus.send(out) is { case os_error: _ }
+
+        return true
+    }
+
+    if is_call(m, PROPERTIES, "Set") {
+        reply_error(bus, m, "org.freedesktop.DBus.Error.PropertyReadOnly", "the properties at «m.path» are read only")
+        return true
+    }
+
+    return false
+}
+
+// A property's value, as a variant.
+put_property :: (out: *DBus.Writer, path: string, name: string) {
+    if path == MENU_PATH {
+        if name is {
+            case "Version":
+                DBus.begin_variant(out, "u")
+                DBus.put_u32(out, 3)
+            case "IconThemePath":
+                DBus.begin_variant(out, "as")
+                none := DBus.begin_array(out, "s")
+                DBus.end_array(out, none)
+            case "TextDirection":
+                put_text(out, "ltr")
+            case:
+                put_text(out, "normal") // Status
+        }
+
+        return
+    }
+
+    tooltip := string'tray_tooltip
+    if name is {
+        case "Category":
+            put_text(out, "ApplicationStatus")
+        case "Id":
+            put_text(out, program_name())
+        case "Title":
+            put_text(out, tooltip)
+        case "Status":
+            put_text(out, "Active")
+        case "WindowId":
+            DBus.begin_variant(out, "i")
+            DBus.put_i32(out, 0)
+        case "IconName":
+            // Without the program's own, one from the desktop's theme.
+            if tray_icon == null then put_text(out, "application-x-executable") else { put_text(out, "") }
+        case "IconPixmap":
+            DBus.begin_variant(out, "a(iiay)")
+            put_pixmaps(out, tray_icon)
+        case "OverlayIconPixmap", "AttentionIconPixmap":
+            DBus.begin_variant(out, "a(iiay)")
+            put_pixmaps(out, null)
+        case "ToolTip":
+            // Its icon's name and pixmaps (none), its title and its text.
+            DBus.begin_variant(out, "(sa(iiay)ss)")
+            DBus.begin_struct(out)
+            DBus.put_string(out, "")
+            put_pixmaps(out, null)
+            DBus.put_string(out, tooltip)
+            DBus.put_string(out, "")
+        case "ItemIsMenu":
+            DBus.begin_variant(out, "b")
+            DBus.put_bool(out, false)
+        case "Menu":
+            DBus.begin_variant(out, "o")
+            DBus.put_object_path(out, MENU_PATH)
+        case:
+            put_text(out, "") // OverlayIconName, AttentionIconName, AttentionMovieName
+    }
+}
+
+put_text :: (out: *DBus.Writer, text: string) {
+    DBus.begin_variant(out, "s")
+    DBus.put_string(out, text)
+}
+
+// An icon's pixmaps, a(iiay): its width, height and pixels, each 4 bytes A,
+// R, G, B (0xAARRGGBB, written big-endian). None for null.
+put_pixmaps :: (out: *DBus.Writer, icon: Icon_Handle) {
+    pixmaps := DBus.begin_array(out, "(iiay)")
+    if icon != null {
+        DBus.begin_struct(out)
+        DBus.put_i32(out, icon.size[0])
+        DBus.put_i32(out, icon.size[1])
+        bytes := DBus.begin_array(out, "y")
+        for p: icon.pixels {
+            DBus.put_byte(out, u8''(p >> 24))
+            DBus.put_byte(out, u8''(p >> 16))
+            DBus.put_byte(out, u8''(p >> 8))
+            DBus.put_byte(out, u8''p)
+        }
+
+        DBus.end_array(out, bytes)
+    }
+
+    DBus.end_array(out, pixmaps)
+}
+
+// The program's file's name (the item's Id), in the current arena.
+program_name :: (-> string) {
+    if path := OS_Linux.executable_path() is not os_error {
+        if slash := String.last_index(path, "/") is not absent
+            return path[slash + 1:]
+
+        return path
+    }
+
+    return "rain"
+}
+
+// org.kde.StatusNotifierItem's methods: false for one it hasn't.
+answer_item :: (bus: ^DBus.Connection, m: DBus.Message -> bool) {
+    if is_call(m, ITEM, "Activate") {
+        tray_owner.add_event(.tray_click(.LEFT))
+    }
+    else if is_call(m, ITEM, "SecondaryActivate") {
+        tray_owner.add_event(.tray_click(.MIDDLE))
+    }
+    else if is_call(m, ITEM, "ContextMenu") {
+        tray_owner.add_event(.tray_click(.RIGHT))
+    }
+    else if !is_call(m, ITEM, "Scroll") {
+        return false
+    }
+
+    reply_empty(bus, m)
+
+    return true
+}
+
+// com.canonical.dbusmenu's methods: false for one it hasn't.
+answer_menu :: (w: ^Window, bus: ^DBus.Connection, m: DBus.Message -> bool) {
+    with scratch.rewind()
+
+    *r := DBus.reader(m)
+    if is_call(m, MENU, "GetLayout") {
+        // (parent, depth, property names): the names are left out, as
+        // the specification allows (every property is given).
+        *parent: i32 = 0
+        *depth: i32 = -1
+        if given_parent := DBus.read_i32(r) is not invalid then parent = given_parent
+        if given_depth := DBus.read_i32(r) is not invalid then depth = given_depth
+        if !w.is_menu_id(i64'parent) {
+            reply_error(bus, m, INVALID_ARGS, "there's no menu item «parent»")
+            return true
+        }
+
+        *out := DBus.begin_reply(bus, m, "u(ia{sv}av)")
+        DBus.put_u32(out, menu_revision)
+        w.put_menu_node(out, i64'parent, i64'depth)
+        if DBus.send(out) is { case os_error: _ }
+    }
+    else if is_call(m, MENU, "GetGroupProperties") {
+        // (ids, property names): each item's properties; no ids is all of them.
+        *out := DBus.begin_reply(bus, m, "a(ia{sv})")
+        items := DBus.begin_array(out, "(ia{sv})")
+        *given := 0
+        if end := DBus.begin_array(r, "i") is not invalid {
+            while r.at < end {
+                if id := DBus.read_i32(r) is invalid
+                    break
+
+                given += 1
+                if w.is_menu_id(i64'id) then w.put_menu_item(out, i64'id)
+            }
+        }
+
+        if given == 0 {
+            for id: 0 <= w.tray_entries.count { w.put_menu_item(out, id) }
+        }
+
+        DBus.end_array(out, items)
+        if DBus.send(out) is { case os_error: _ }
+    }
+    else if is_call(m, MENU, "GetProperty") {
+        *id: i32 = -1
+        *name := ""
+        if given_id := DBus.read_i32(r) is not invalid then id = given_id
+        if given_name := DBus.read_string(r) is not invalid then name = given_name
+        if !w.is_menu_id(i64'id) {
+            reply_error(bus, m, INVALID_ARGS, "there's no menu item «id»")
+            return true
+        }
+
+        // (A label's text is made, and copied into the reply, in scratch.)
+        `scratch {
+            kind, text, number := w.menu_property(i64'id, name)
+            if kind == 0 {
+                reply_error(bus, m, INVALID_ARGS, "menu item «id» has no property «name»")
+                return true
+            }
+
+            *out := DBus.begin_reply(bus, m, "v")
+            put_menu_value(out, kind, text, number)
+            if DBus.send(out) is { case os_error: _ }
+        }
+    }
+    else if is_call(m, MENU, "Event") {
+        // (id, event, data, time)
+        *id: i32 = -1
+        *event := ""
+        if given_id := DBus.read_i32(r) is not invalid then id = given_id
+        if given_event := DBus.read_string(r) is not invalid then event = given_event
+        w.menu_event(i64'id, event)
+        reply_empty(bus, m)
+    }
+    else if is_call(m, MENU, "EventGroup") {
+        // Events, each (id, event, data, time); it answers the ids it hasn't
+        // (none: an item that's gone is passed over).
+        if end := DBus.begin_array(r, "(isvu)") is not invalid {
+            while r.at < end {
+                if DBus.begin_struct(r) is invalid
+                    break
+
+                if id := DBus.read_i32(r) is invalid
+                    break
+
+                if event := DBus.read_string(r) is invalid
+                    break
+
+                if DBus.skip(r, "v") is invalid
+                    break
+
+                if _ := DBus.read_u32(r) is invalid
+                    break
+
+                w.menu_event(i64'id, event)
+            }
+        }
+
+        *out := DBus.begin_reply(bus, m, "ai")
+        errors := DBus.begin_array(out, "i")
+        DBus.end_array(out, errors)
+        if DBus.send(out) is { case os_error: _ }
+    }
+    else if is_call(m, MENU, "AboutToShow") {
+        // Whether the layout needs asking for again: never, as LayoutUpdated
+        // says when.
+        *out := DBus.begin_reply(bus, m, "b")
+        DBus.put_bool(out, false)
+        if DBus.send(out) is { case os_error: _ }
+    }
+    else if is_call(m, MENU, "AboutToShowGroup") {
+        // The ids needing an update, and those it hasn't: none of either.
+        *out := DBus.begin_reply(bus, m, "aiai")
+        updates := DBus.begin_array(out, "i")
+        DBus.end_array(out, updates)
+        errors := DBus.begin_array(out, "i")
+        DBus.end_array(out, errors)
+        if DBus.send(out) is { case os_error: _ }
+    }
+    else {
+        return false
+    }
+
+    return true
+}
+
+// The menu's own (0), or one of its items.
+is_menu_id :: (w: ^Window, id: i64 -> bool) {
+    return id >= 0 and id <= w.tray_entries.count
+}
+
+// The item id and what's beneath it, depth levels down (-1 all of them):
+// (id, properties, children), each child a variant of the same.
+put_menu_node :: (w: ^Window, out: *DBus.Writer, id: i64, depth: i64) {
+    DBus.begin_struct(out)
+    DBus.put_i32(out, i32'id)
+    w.put_menu_properties(out, id)
+    children := DBus.begin_array(out, "v")
+    if depth != 0 {
+        for e, i: w.tray_entries {
+            if e.parent != id - 1
+                continue
+
+            DBus.begin_variant(out, "(ia{sv}av)")
+            w.put_menu_node(out, i + 1, depth - 1)
+        }
+    }
+
+    DBus.end_array(out, children)
+}
+
+// (id, properties), as GetGroupProperties gives each item.
+put_menu_item :: (w: ^Window, out: *DBus.Writer, id: i64) {
+    DBus.begin_struct(out)
+    DBus.put_i32(out, i32'id)
+    w.put_menu_properties(out, id)
+}
+
+// An item's properties, a{sv}: those that aren't their defaults.
+put_menu_properties :: (w: ^Window, out: *DBus.Writer, id: i64) {
+    properties := DBus.begin_array(out, "{sv}")
+    for name: MENU_ITEM_PROPERTIES {
+        kind, text, number := w.menu_property(id, name)
+        if kind == 0 then continue
+
+        DBus.begin_struct(out)
+        DBus.put_string(out, name)
+        put_menu_value(out, kind, text, number)
+    }
+
+    DBus.end_array(out, properties)
+}
+
+// One of an item's properties: its type ("s", "b" or "i"; 0 for one that
+// has its default, so isn't given), and its value as text or a number.
+menu_property :: (w: ^Window, id: i64, name: string -> kind: u8, text: string, number: i64) {
+    kind = 0
+    text = ""
+    number = 0
+    if id == 0 {
+        if name == "children-display" {
+            kind = "s"
+            text = "submenu"
+        }
+
+        return
+    }
+
+    e := w.tray_entries[id - 1]
+    if e.separator {
+        if name == "type" {
+            kind = "s"
+            text = "separator"
+        }
+
+        return
+    }
+
+    toggles := e.radio or e.checked
+    if name is {
+        case "label":
+            kind = "s"
+            text = menu_label(w.tray_entry_text(e))
+        case "enabled":
+            if e.disabled then kind = "b"
+        case "toggle-type":
+            if toggles {
+                kind = "s"
+                if e.radio then text = "radio" else { text = "checkmark" }
+            }
+        case "toggle-state":
+            if toggles {
+                kind = "i"
+                if e.checked then number = 1
+            }
+        case "children-display":
+            if e.has_submenu {
+                kind = "s"
+                text = "submenu"
+            }
+        case: _
+    }
+}
+
+put_menu_value :: (out: *DBus.Writer, kind: u8, text: string, number: i64) {
+    if kind is {
+        case "s":
+            put_text(out, text)
+        case "b":
+            DBus.begin_variant(out, "b")
+            DBus.put_bool(out, number != 0)
+        case:
+            DBus.begin_variant(out, "i")
+            DBus.put_i32(out, i32'number)
+    }
+}
+
+// A label as dbusmenu takes one: an underscore marks the next letter as
+// the item's key, so one that's text is doubled. In the current arena.
+menu_label :: (text: string -> string) {
+    if _ := String.first_index(text, "_") is absent
+        return text
+
+    *out: [2 * text.count] u8 in #arena
+    *n := 0
+    for ch: text {
+        out[n] = ch
+        n += 1
+        if ch == "_" {
+            out[n] = ch
+            n += 1
+        }
+    }
+
+    return (string'out) [: n]
+}
+
+// An item chosen (its event "clicked"): a tray_menu event with its id.
+// Others ("opened", "closed", "hovered") are nothing to the program.
+menu_event :: (w: ^Window, id: i64, event: string) {
+    if event != "clicked" or id < 1 or id > w.tray_entries.count
+        return
+
+    e := w.tray_entries[id - 1]
+    if e.separator or e.has_submenu or e.disabled
+        return
+
+    w.add_event(.tray_menu(e.id))
+}
+
+// The objects' descriptions, for Introspect.
+introspection :: (path: string -> string) {
+    return if path is {
+        case ITEM_PATH: ITEM_INTROSPECTION
+        case MENU_PATH: MENU_INTROSPECTION
+        case "/": ROOT_INTROSPECTION
+        case: EMPTY_INTROSPECTION
+    }
+}
+
+// Each object's whole description, joined while compiling.
+ITEM_INTROSPECTION :: INTROSPECTION_HEAD + ITEM_INTERFACE + STANDARD_INTERFACES + "</node>\n"
+MENU_INTROSPECTION :: INTROSPECTION_HEAD + MENU_INTERFACE + STANDARD_INTERFACES + "</node>\n"
+ROOT_INTROSPECTION :: INTROSPECTION_HEAD + #"END
+  <node name="StatusNotifierItem"/>
+  <node name="MenuBar"/>
+</node>
+END"# + "\n"
+EMPTY_INTROSPECTION :: INTROSPECTION_HEAD + "</node>\n"
+
+INTROSPECTION_HEAD :: #"END
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+END"#
+
+ITEM_INTERFACE :: #"END
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="i" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionMovieName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus"><arg name="status" type="s"/></signal>
+  </interface>
+END"#
+
+MENU_INTERFACE :: #"END
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconThemePath" type="as" access="read"/>
+    <method name="GetLayout"><arg name="parentId" type="i" direction="in"/><arg name="recursionDepth" type="i" direction="in"/><arg name="propertyNames" type="as" direction="in"/><arg name="revision" type="u" direction="out"/><arg name="layout" type="(ia{sv}av)" direction="out"/></method>
+    <method name="GetGroupProperties"><arg name="ids" type="ai" direction="in"/><arg name="propertyNames" type="as" direction="in"/><arg name="properties" type="a(ia{sv})" direction="out"/></method>
+    <method name="GetProperty"><arg name="id" type="i" direction="in"/><arg name="name" type="s" direction="in"/><arg name="value" type="v" direction="out"/></method>
+    <method name="Event"><arg name="id" type="i" direction="in"/><arg name="eventId" type="s" direction="in"/><arg name="data" type="v" direction="in"/><arg name="timestamp" type="u" direction="in"/></method>
+    <method name="EventGroup"><arg name="events" type="a(isvu)" direction="in"/><arg name="idErrors" type="ai" direction="out"/></method>
+    <method name="AboutToShow"><arg name="id" type="i" direction="in"/><arg name="needUpdate" type="b" direction="out"/></method>
+    <method name="AboutToShowGroup"><arg name="ids" type="ai" direction="in"/><arg name="updatesNeeded" type="ai" direction="out"/><arg name="idErrors" type="ai" direction="out"/></method>
+    <signal name="ItemsPropertiesUpdated"><arg name="updatedProps" type="a(ia{sv})"/><arg name="removedProps" type="a(ias)"/></signal>
+    <signal name="LayoutUpdated"><arg name="revision" type="u"/><arg name="parent" type="i"/></signal>
+    <signal name="ItemActivationRequested"><arg name="id" type="i"/><arg name="timestamp" type="u"/></signal>
+  </interface>
+END"#
+
+STANDARD_INTERFACES :: #"END
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get"><arg name="interface_name" type="s" direction="in"/><arg name="property_name" type="s" direction="in"/><arg name="value" type="v" direction="out"/></method>
+    <method name="GetAll"><arg name="interface_name" type="s" direction="in"/><arg name="properties" type="a{sv}" direction="out"/></method>
+    <method name="Set"><arg name="interface_name" type="s" direction="in"/><arg name="property_name" type="s" direction="in"/><arg name="value" type="v" direction="in"/></method>
+    <signal name="PropertiesChanged"><arg name="interface_name" type="s"/><arg name="changed_properties" type="a{sv}"/><arg name="invalidated_properties" type="as"/></signal>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect"><arg name="xml_data" type="s" direction="out"/></method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+  </interface>
+END"#
+
+////////////////////////////////
+// Menus, drawn
+//
+// X11 has no menus, so show_menu draws its own (with Draw), as an X
+// toolkit does. Each level (the menu, and each submenu open) is a window the
+// window manager leaves alone (ABOVE_EVERYTHING: override-redirect, as X's
+// menus are), over a cover: a window as big as the screen and invisible
+// (opacity 0) that a click anywhere else lands on, closing the menu. Under
+// Wayland, a click on another program's window never reaches an X client,
+// so a pointer grab wouldn't see it. The keyboard is grabbed for the cover
+// while it's open: the arrows, Home and End move through the deepest
+// level's items, Right or Enter opens a submenu, Enter or Space chooses,
+// and Left or Escape closes a level (Escape at the first cancels). Under
+// Xwayland the keys come only while one of the program's windows has the
+// keyboard's focus (a menu opened from its own window's click, not from the
+// tray), so the menu is the mouse's alone otherwise. The windows are kept,
+// hidden, for the next menu.
+
+#import Draw
+
+MENU_FACE :: "Ubuntu" // or the sans Draw finds instead
+MENU_TEXT_SIZE :: 14
+MENU_BACKGROUND : u32 : 0x2D2D32
+MENU_HIGHLIGHT : u32 : 0x4A4A52
+MENU_TEXT : u32 : 0xF2F2F2
+MENU_GREYED : u32 : 0x86868C
+MENU_LINE : u32 : 0x48484E
+
+// A menu's measurements, in pixels at the screen's scale.
+Menu_Metrics :: struct {
+    row: i32 // an item's height
+    separator: i32 // a separator's
+    padding: i32 // above the first item and below the last
+    mark_room: i32 // the column for a tick or a dot: the text starts after it
+    arrow_room: i32 // the column for a submenu's arrow
+    detail_gap: i32 // between an item's text and its detail, at the right
+    min_width: i32
+    inset: i32 // the highlight's distance from the sides
+    unit: f32 // a pixel at 100%, for the marks' strokes
+}
+
+menu_metrics :: (scale: f32 -> Menu_Metrics) {
+    return ⟨row: scaled_pixels(30, scale), separator: scaled_pixels(9, scale), padding: scaled_pixels(6, scale), mark_room: scaled_pixels(30, scale), arrow_room: scaled_pixels(30, scale), detail_gap: scaled_pixels(24, scale), min_width: scaled_pixels(180, scale), inset: scaled_pixels(5, scale), unit: scale⟩
+}
+
+scaled_pixels :: (n: i32, scale: f32 -> i32) {
+    return i32'(f32'n * scale + 0.5)
+}
+
+row_height :: (item: Menu_Item, m: Menu_Metrics -> i32) {
+    if item.separator
+        return m.separator
+
+    return m.row
+}
+
+// The top of item index's row, from the menu's top.
+menu_item_top :: (items: [] Menu_Item, m: Menu_Metrics, index: i64 -> i32) {
+    *y := m.padding
+    for item, i: items {
+        if i == index then return y
+
+        y += row_height(item, m)
+    }
+
+    return y
+}
+
+// The item whose row y (from the menu's top) is in, or -1.
+menu_item_at :: (items: [] Menu_Item, m: Menu_Metrics, y: i32 -> i64) {
+    *top := m.padding
+    for item, i: items {
+        bottom := top + row_height(item, m)
+        if y >= top and y < bottom
+            return i
+
+        top = bottom
+    }
+
+    return -1
+}
+
+// A menu's size: wide enough for its longest text, with the columns for
+// marks and arrows.
+menu_size :: (items: [] Menu_Item, m: Menu_Metrics, font: Draw.Font -> Wide.i32x2) {
+    *width := m.min_width
+    *height := m.padding * 2
+    for item: items {
+        height += row_height(item, m)
+        if item.separator then continue
+
+        *needs := m.mark_room + Draw.text_width(font, item.text) + m.arrow_room
+        if item.detail != "" then needs += m.detail_gap + Draw.text_width(font, item.detail)
+        if needs > width then width = needs
+    }
+
+    return ⟨width, height⟩
+}
+
+// Where a menu of size goes on a screen of screen's size: at at, unless it
+// would leave the screen. Too far right, it ends at flip_to instead (the
+// pointer, for a menu; its parent's left edge, for a submenu, so it opens
+// to the left); too low, it's moved up; and never off the top or left.
+place_menu :: (at: Wide.i32x2, size: Wide.i32x2, screen: Wide.i32x2, flip_to: i32 -> Wide.i32x2) {
+    *x := at[0]
+    *y := at[1]
+    if x + size[0] > screen[0] then x = flip_to - size[0]
+    if x < 0 then x = screen[0] - size[0]
+    if x < 0 then x = 0
+    if y + size[1] > screen[1] then y = screen[1] - size[1]
+    if y < 0 then y = 0
+
+    return ⟨x, y⟩
+}
+
+// A level of a menu that's open: its items, where it is, the item the
+// mouse is over (or -1), and the item whose submenu is the next level (or
+// -1). Level i is drawn in menu_windows[i], from menu_canvases[i].
+Menu_Level :: struct {
+    items: [] Menu_Item
+    at: Wide.i32x2
+    size: Wide.i32x2
+    hovered: i64
+    opened: i64
+}
+
+// What an event did to a menu that's open.
+Menu_Outcome :: enum u8 {
+    OPEN // nothing it shows
+    REDRAW // what it shows
+    CHOSEN
+    CANCELLED
+}
+
+menu_cover: ^Window
+menu_windows: [..] ^Window
+menu_canvases: [..] Draw.Canvas
+menu_font: Menu_Font
+
+// The menus' font, at the size a screen's scale wants (0 pixels: none's
+// loaded).
+Menu_Font :: struct {
+    font: Draw.Font
+    pixels: i32
+}
+
+// The font loaded the first time, and again as the scale changes: false if
+// there's none (one of another size does, where the new one can't be loaded).
+load_at :: (f: *Menu_Font, scale: f32 -> bool) {
+    pixels := scaled_pixels(MENU_TEXT_SIZE, scale)
+    if f.pixels == pixels then return true
+
+    if font := Draw.load_font(MENU_FACE, pixels) is os_error
+        return f.pixels != 0
+
+    if f.pixels != 0 then Draw.destroy(f.font)
+    f = ⟨font, pixels⟩
+
+    return true
+}
+
+show_menu :: (items: [] Menu_Item -> chosen: i64) [cancelled] {
+    with heartbeat_paused()
+
+    chosen = 0
+    if items.count == 0 then fail: cancelled
+
+    #if Wayland.USED {
+        // Over a Wayland window of the program's (or from its keys): a popup
+        // of it. A tray click's menu is X's, as no popup has a parent then.
+        owner := if seat.pointer_window != null then seat.pointer_window else seat.keyboard_window
+        if owner != null and owner.window != null {
+            if picked := wayland_show_menu(owner, items) { chosen = picked; return }
+            else if cancelled { fail: cancelled }
+        }
+    }
+
+    if c := display() is os_error
+        fail: cancelled
+
+    if pointer, _, _ := X11.query_pointer(c, c.root) is os_error or x_error
+        fail: cancelled
+
+    if picked := run_x_menu(c, items, pointer, pointer[0]) is cancelled
+        fail: cancelled
+
+    chosen = picked
+}
+
+// A menu of the items at `want` (or where place_menu moves it), until one's
+// chosen or it's closed; a menu bar's, where x_bar_window is set.
+run_x_menu :: (c: ^X11.Connection, items: [] Menu_Item, want: Wide.i32x2, flip_to: i32 -> chosen: i64) [cancelled] {
+    chosen = 0
+    if !prepare_menus(c) then fail: cancelled
+
+    if pointer, _, _ := X11.query_pointer(c, c.root) is os_error or x_error
+        fail: cancelled
+
+    m := menu_metrics(screen_scale)
+    menu_pointer_at = pointer
+    *picked: i64 = 0
+    *outcome := Menu_Outcome.REDRAW
+    with scratch.rewind() {
+        `scratch {
+            *levels: [..] Menu_Level
+            if menu_cover.size != c.screen_size then menu_cover.set_size(c.screen_size)
+            menu_cover.show()
+            open_menu_level(c, levels, items, m, want, flip_to)
+            if levels.count == 0 then outcome = .CANCELLED
+
+            // (a grab fails while the cover isn't mapped yet, or another client
+            // holds one for a moment, so until it's had it's tried again every
+            // tenth of a second)
+            *grabbed := grab_menu_keyboard(c)
+            while outcome == .OPEN or outcome == .REDRAW {
+                if outcome == .REDRAW {
+                    for level, i: levels { draw_menu_level(i, level, m) }
+                }
+
+                for w: windows { if w.native.bar_dirty then w.draw_x_bar() }
+
+                outcome = .OPEN
+                if X11.flush(c) is os_error {
+                    outcome = .CANCELLED
+                    break
+                }
+
+                wait: u32 = if grabbed then INFINITE else 100
+                if _ := wait_for_input(milliseconds: wait) is { case timed_out: _ }
+                if !grabbed then grabbed = grab_menu_keyboard(c)
+                *ahead: X11.Event // (one read to see if the one before is a repeat's)
+                *has_ahead := false
+                loop pending: {
+                    *event := ahead
+                    if !has_ahead {
+                        if next := X11.next_event(c) is none {
+                            break pending
+                        }
+                        else if os_error {
+                            outcome = .CANCELLED
+                            break pending
+                        }
+
+                        event = next
+                    }
+
+                    has_ahead = false
+                    if X11.code(event) == X11.KEY_RELEASE {
+                        if after := X11.next_event(c) is not none or os_error {
+                            ahead = after
+                            has_ahead = true
+                            if is_key_repeat(event, after) then continue pending
+                        }
+                    }
+
+                    happened := menu_event(c, levels, m, event, picked)
+                    if happened is {
+                        case .CHOSEN, .CANCELLED:
+                            outcome = happened
+                            break pending
+                        case .REDRAW: outcome = .REDRAW
+                        case .OPEN: _
+                    }
+                }
+
+                serve_tray()
+            }
+
+            if grabbed then X11.ungrab_keyboard(c)
+            close_menu_levels(levels, 0)
+            menu_cover.hide()
+        }
+
+        if outcome != .CHOSEN then fail: cancelled
+
+        chosen = picked
+    }
+}
+
+// The keyboard grabbed for the menu's cover: whether it was.
+grab_menu_keyboard :: (c: ^X11.Connection -> bool) {
+    if status := X11.grab_keyboard(c, menu_cover.handle) {
+        return status == X11.GRAB_SUCCESS
+    }
+    else if os_error or x_error {
+        return false
+    }
+}
+
+load_menu_font :: (-> bool) { return menu_font.load_at(screen_scale) }
+
+// The font and the cover, made the first time: false if they can't be.
+prepare_menus :: (c: ^X11.Connection -> bool) {
+    if !load_menu_font() then return false
+
+    if menu_cover == null {
+        flags := Window_Flags.ABOVE_EVERYTHING | .NO_ACTIVATE | .HIDE_FROM_TASKBAR
+        if made := create_window("Menu", c.screen_size, flags: flags, background: 0) is os_error
+            return false
+
+        menu_cover = made
+
+        menu_cover.hide()
+        menu_cover.set_position(⟨0, 0⟩)
+        menu_cover.set_opacity(0)
+    }
+
+    return true
+}
+
+// A level shown, of items, at want (or where place_menu moves it): its
+// window and canvas made, the first time there are this many levels.
+// Nothing's added if they can't be.
+open_menu_level :: (c: ^X11.Connection, levels: *[..] Menu_Level, items: [] Menu_Item, m: Menu_Metrics, want: Wide.i32x2, flip_to: i32) {
+    index := levels.count
+    size := menu_size(items, m, menu_font.font)
+    at := place_menu(want, size, c.screen_size, flip_to)
+    if index >= menu_windows.count {
+        flags := Window_Flags.ABOVE_EVERYTHING | .NO_ACTIVATE | .HIDE_FROM_TASKBAR | .ROUNDED_CORNERS
+        if window := create_window("Menu", size, flags: flags, background: MENU_BACKGROUND) is os_error
+            return
+
+        window.hide()
+        if canvas := Draw.create_canvas(size) is os_error {
+            window.destroy()
+            return
+        }
+
+        `global {
+            menu_windows.add(window)
+            menu_canvases.add(canvas)
+        }
+    }
+
+    if Draw.resize(menu_canvases[index], size) is os_error
+        return
+
+    w := menu_windows[index]
+    w.set_size(size)
+    w.set_position(at)
+    w.show()
+    levels.add(⟨items, at, size, -1, -1⟩)
+}
+
+// The levels from from on, hidden and gone.
+close_menu_levels :: (levels: *[..] Menu_Level, from: i64) {
+    while levels.count > from {
+        menu_windows[levels.count - 1].hide()
+        _ := levels.pop()
+    }
+}
+
+draw_menu_level :: (index: i64, level: Menu_Level, m: Menu_Metrics) {
+    draw_menu(menu_canvases[index], level, m, menu_font.font)
+    Draw.present(menu_canvases[index], menu_windows[index].handle)
+}
+
+// A level drawn: each item's text, its tick or dot, a submenu's arrow, the
+// item the mouse is over (or whose submenu is open) highlighted, and
+// separators as lines.
+draw_menu :: (canvas: *Draw.Canvas, level: Menu_Level, m: Menu_Metrics, font: Draw.Font) {
+    Draw.clear(canvas, Draw.rgb(MENU_BACKGROUND))
+    width := f32'level.size[0]
+    u := m.unit
+    for item, i: level.items {
+        top := f32'menu_item_top(level.items, m, i)
+        if item.separator {
+            Draw.fill_rect(canvas, ⟨f32'(m.inset * 2), top + f32'(m.separator / 2)⟩, ⟨width - f32'(m.inset * 4), u⟩, Draw.rgb(MENU_LINE))
+            continue
+        }
+
+        if !item.disabled and (i == level.hovered or i == level.opened) {
+            Draw.fill_rounded_rect(canvas, ⟨f32'm.inset, top⟩, ⟨width - f32'(m.inset * 2), f32'm.row⟩, 6 * u, Draw.rgb(MENU_HIGHLIGHT))
+        }
+
+        color := if item.disabled then Draw.rgb(MENU_GREYED) else Draw.rgb(MENU_TEXT)
+        middle := top + f32'm.row / 2
+        Draw.draw_text(canvas, font, ⟨f32'm.mark_room, middle + f32'font.cap_height / 2⟩, item.text, color)
+        if item.detail != "" {
+            // At the right, faded, ending where a submenu's arrow is.
+            right := width - f32'm.arrow_room / 2
+            Draw.draw_text(canvas, font, ⟨right - f32'Draw.text_width(font, item.detail), middle + f32'font.cap_height / 2⟩, item.detail, Draw.rgb(MENU_GREYED))
+        }
+
+        mark := (f32'm.mark_room + f32'm.inset) / 2
+        if item.checked and item.radio {
+            Draw.fill_circle(canvas, ⟨mark, middle⟩, 3.5 * u, color)
+        }
+        else if item.checked {
+            Draw.draw_line(canvas, ⟨mark - 4.5 * u, middle⟩, ⟨mark - 1.5 * u, middle + 3 * u⟩, 1.8 * u, color)
+            Draw.draw_line(canvas, ⟨mark - 1.5 * u, middle + 3 * u⟩, ⟨mark + 4.5 * u, middle - 3.5 * u⟩, 1.8 * u, color)
+        }
+
+        if item.submenu.count > 0 {
+            arrow := width - f32'm.arrow_room / 2
+            Draw.draw_line(canvas, ⟨arrow - 2 * u, middle - 4 * u⟩, ⟨arrow + 2 * u, middle⟩, 1.6 * u, color)
+            Draw.draw_line(canvas, ⟨arrow + 2 * u, middle⟩, ⟨arrow - 2 * u, middle + 4 * u⟩, 1.6 * u, color)
+        }
+    }
+}
+
+// Whether a window's one of the menus' own.
+is_menus :: (w: ^Window -> bool) {
+    if w == menu_cover then return true
+
+    for m: menu_windows { if m == w then return true }
+
+    return false
+}
+
+// The cover or one of the levels' windows.
+is_menu_window :: (id: X11.Resource -> bool) {
+    if menu_cover != null and id == menu_cover.handle
+        return true
+
+    for w: menu_windows { if w.handle == id then return true }
+
+    return false
+}
+
+// An event while a menu's open: the menu's windows' are its own, and the
+// program's other windows' are handled as update_windows would (so they
+// see their events meanwhile, as on Windows).
+menu_event :: (c: ^X11.Connection, levels: *[..] Menu_Level, m: Menu_Metrics, event: X11.Event, picked: *i64 -> Menu_Outcome) {
+    code := X11.code(event)
+    if code == X11.EXPOSE {
+        if is_menu_window(event.window.event) then return .REDRAW
+
+        return .OPEN
+    }
+
+    if code == X11.MOTION_NOTIFY or code == X11.BUTTON_PRESS or code == X11.BUTTON_RELEASE or code == X11.ENTER_NOTIFY or code == X11.LEAVE_NOTIFY {
+        input := event.input
+        if is_menu_window(input.window)
+            return menu_pointer(c, levels, m, code, input, picked)
+    }
+
+    if code == X11.KEY_PRESS or code == X11.KEY_RELEASE {
+        input := event.input
+        if is_menu_window(input.window) {
+            if code == X11.KEY_RELEASE {
+                // (one held as the menu opened is let go of in the program's
+                // window too, which the keyboard will come back to)
+                key := key_from_keycode(input.detail)
+                for w: windows {
+                    if !is_menus(w) and w.native.wayland == 0 and w.is_held(key) then w.key_changed(key, key_label(key), false, false)
+                }
+
+                return .OPEN
+            }
+
+            return menu_key(c, levels, m, key_from_keycode(input.detail), picked)
+        }
+    }
+
+    handle_event(c, event)
+
+    return .OPEN
+}
+
+// What a key does in a menu: nothing, or closes it or its deepest level, goes
+// to the bar's menu before its own or after, lights an item, opens an item's
+// submenu, or chooses an item.
+Menu_Key_Action :: enum u8 {
+    NOTHING
+    CANCEL
+    CLOSE_LEVEL
+    BAR_BEFORE
+    BAR_AFTER
+    LIGHT
+    OPEN_SUBMENU
+    CHOOSE
+}
+
+// What `key` does on a menu's deepest level, its `first` one or a submenu, of a
+// bar's menu or not; and the item it's done to, where it is to one.
+menu_key_action :: (level: Menu_Level, key: Key, first: bool, of_bar: bool -> action: Menu_Key_Action, item: i64) #pure {
+    action = .NOTHING
+    item = level.hovered
+    items := level.items
+    hovered := level.hovered
+    if key == .ESCAPE or (key == .LEFT and !first) {
+        action = if first then .CANCEL else .CLOSE_LEVEL
+        return
+    }
+
+    // (a bar's menus are beside each other: from one's items that open nothing
+    // further, the next, and from its own, the one before)
+    if of_bar and ((key == .LEFT and first) or (key == .RIGHT and (hovered < 0 or items[hovered].submenu.count == 0))) {
+        action = if key == .LEFT then .BAR_BEFORE else .BAR_AFTER
+        return
+    }
+
+    if key == .UP or key == .DOWN or key == .HOME or key == .END {
+        up_from := if hovered < 0 then items.count else hovered
+        item = if key is {
+            case .HOME: next_selectable(items, -1, 1)
+            case .END: next_selectable(items, items.count, -1)
+            case .UP: next_selectable(items, up_from, -1)
+            case: next_selectable(items, hovered, 1)
+        }
+
+        if item >= 0 and item != hovered then action = .LIGHT
+
+        return
+    }
+
+    if (key != .RIGHT and key != .ENTER and key != .NUMPAD_ENTER and key != .SPACE) or hovered < 0
+        return
+
+    chosen := items[hovered]
+    if chosen.separator or chosen.disabled
+        return
+
+    if chosen.submenu.count > 0 {
+        if key != .SPACE then action = .OPEN_SUBMENU
+    }
+    else if key != .RIGHT {
+        action = .CHOOSE
+    }
+}
+
+menu_keys_act :: () #test {
+    inner := [] Menu_Item⟦⟨text: "One", id: 5⟩⟧
+    items := [] Menu_Item⟦⟨text: "Open", id: 1⟩, ⟨separator: true⟩, ⟨text: "More", submenu: inner⟩⟧
+
+    does :: (key: Key, hovered: i64, wanted: Menu_Key_Action, on: i64, first := true, of_bar := false) {
+        action, item := menu_key_action(⟨items: items, hovered: hovered, opened: -1⟩, key, first, of_bar)
+        assert(action == wanted and (on < 0 or item == on), "«key» with «hovered» lit: «action» «item»")
+    }
+
+    does(.ESCAPE, 0, .CANCEL, -1)
+    does(.ESCAPE, 0, .CLOSE_LEVEL, -1, first: false)
+    does(.LEFT, 0, .NOTHING, -1)
+    does(.LEFT, 0, .CLOSE_LEVEL, -1, first: false, of_bar: true)
+    does(.LEFT, 0, .BAR_BEFORE, -1, of_bar: true)
+    does(.RIGHT, 0, .BAR_AFTER, -1, of_bar: true)
+    does(.RIGHT, 2, .OPEN_SUBMENU, 2, of_bar: true)
+    does(.DOWN, 0, .LIGHT, 2)
+    does(.UP, -1, .LIGHT, 2)
+    does(.HOME, 0, .NOTHING, -1)
+    does(.ENTER, 0, .CHOOSE, 0)
+    does(.SPACE, 0, .CHOOSE, 0)
+    does(.RIGHT, 0, .NOTHING, -1)
+    does(.SPACE, 2, .NOTHING, -1)
+    does(.ENTER, 2, .OPEN_SUBMENU, 2)
+    does(.ENTER, -1, .NOTHING, -1)
+    does(.A, 0, .NOTHING, -1)
+}
+
+// A key pressed while the menu's open: it acts on the deepest level.
+menu_key :: (c: ^X11.Connection, levels: *[..] Menu_Level, m: Menu_Metrics, key: Key, picked: *i64 -> Menu_Outcome) {
+    if levels.count == 0 then return .CANCELLED
+
+    last := levels.count - 1
+    action, item := menu_key_action(levels[last], key, last == 0, x_bar_window != null)
+    if action is {
+        case .NOTHING: return .OPEN
+        case .CANCEL: return .CANCELLED
+        case .CLOSE_LEVEL:
+            close_menu_levels(levels, last)
+            levels[last - 1].opened = -1
+        case .BAR_BEFORE: switch_x_bar_menu(c, levels, m, -1)
+        case .BAR_AFTER: switch_x_bar_menu(c, levels, m, 1)
+        case .LIGHT: levels[last].hovered = item
+        case .OPEN_SUBMENU:
+            open_submenu(c, levels, m, last, item)
+            if levels.count > last + 1 then levels[last + 1].hovered = next_selectable(levels[last + 1].items, -1, 1)
+        case .CHOOSE:
+            picked = levels[last].items[item].id
+
+            return .CHOSEN
+    }
+
+    return .REDRAW
+}
+
+// Whether a click on an item chooses it: one that isn't a separator or greyed,
+// and opens nothing.
+is_choosable :: (item: Menu_Item -> bool) #pure { return !item.separator and !item.disabled and item.submenu.count == 0 }
+
+// The item whose submenu is to be open with the pointer over `item` (or -1):
+// itself, if it has one, or -1.
+submenu_under :: (items: [] Menu_Item, item: i64 -> i64) #pure {
+    return if item >= 0 and items[item].submenu.count > 0 and !items[item].disabled then item else -1
+}
+
+// The next item from from (an index, or -1 or the count, from an end) by
+// step, that can be chosen or opened, going round; -1 if none can.
+next_selectable :: (items: [] Menu_Item, from: i64, step: i64 -> i64) #pure {
+    if items.count == 0 then return -1
+
+    *at := from
+    for 1 <= items.count {
+        at += step
+        if at < 0 then at = items.count - 1
+        if at >= items.count then at = 0
+        if !items[at].separator and !items[at].disabled
+            return at
+    }
+
+    return -1
+}
+
+menu_keys_find_items :: () #test {
+    items := [] Menu_Item⟦⟨text: "Open", id: 1⟩, ⟨separator: true⟩, ⟨text: "Greyed", id: 2, disabled: true⟩, ⟨text: "Quit", id: 3⟩⟧
+    assert(next_selectable(items, -1, 1) == 0) // Home, or Down with nothing hovered
+    assert(next_selectable(items, 0, 1) == 3) // past the separator and the greyed item
+    assert(next_selectable(items, 3, 1) == 0) // round
+    assert(next_selectable(items, items.count, -1) == 3) // End
+    assert(next_selectable(items, 0, -1) == 3)
+    none := [] Menu_Item⟦⟨separator: true⟩⟧
+    assert(next_selectable(none, -1, 1) == -1)
+}
+
+// The submenu of levels[over]'s item wanted opened, as the next level:
+// beside its item, or to the left if there's no room right.
+open_submenu :: (c: ^X11.Connection, levels: *[..] Menu_Level, m: Menu_Metrics, over: i64, wanted: i64) {
+    close_menu_levels(levels, over + 1)
+    levels[over].opened = wanted
+    parent := levels[over]
+    top := parent.at[1] + menu_item_top(parent.items, m, wanted) - m.padding
+    open_menu_level(c, levels, parent.items[wanted].submenu, m, ⟨parent.at[0] + parent.size[0] - m.inset, top⟩, parent.at[0] + m.inset)
+}
+
+// Where the pointer was last, on the screen, while a menu's open.
+menu_pointer_at: Wide.i32x2
+
+// The mouse over the menu, where it is on the screen: a press outside it
+// (on the cover) closes it, and a release on an item chooses it. Moving,
+// what's under it is highlighted, and a submenu under it opens, the levels
+// past the one it's over closing.
+menu_pointer :: (c: ^X11.Connection, levels: *[..] Menu_Level, m: Menu_Metrics, code: u8, input: X11.Input_Event, picked: *i64 -> Menu_Outcome) {
+    at := Wide.i32x2⟨i32'input.root_x, i32'input.root_y⟩
+    *over: i64 = -1
+    *item: i64 = -1
+    *i := levels.count - 1
+    while i >= 0 {
+        level := levels[i]
+        if at[0] >= level.at[0] and at[0] < level.at[0] + level.size[0] and at[1] >= level.at[1] and at[1] < level.at[1] + level.size[1] {
+            over = i
+            item = menu_item_at(level.items, m, at[1] - level.at[1])
+            break
+        }
+
+        i -= 1
+    }
+
+    buttons := input.detail >= 1 and input.detail <= 3 // not the wheel
+    if code != X11.BUTTON_PRESS and code != X11.BUTTON_RELEASE {
+        // Only the pointer moving changes what's highlighted: X sends an
+        // enter or leave as the menu's windows appear under a pointer that
+        // hasn't moved, which would undo what the keys highlighted.
+        if at == menu_pointer_at then return .OPEN
+
+        menu_pointer_at = at
+    }
+
+    if code == X11.BUTTON_PRESS {
+        if over < 0 and buttons
+            return .CANCELLED
+
+        return .OPEN
+    }
+
+    if code == X11.BUTTON_RELEASE {
+        if over < 0 or item < 0 or !buttons
+            return .OPEN
+
+        under := levels[over].items[item]
+        if !is_choosable(under) then return .OPEN
+
+        picked = under.id
+
+        return .CHOSEN
+    }
+
+    // Over another of the bar's menus, that one's opened in its place.
+    if over < 0 and x_bar_window != null {
+        on := x_bar_item_at(x_bar_window, at)
+        if on >= 0 and on != x_bar_open and x_bar_window.open_x_bar_level(c, levels, m, on)
+            return .REDRAW
+    }
+
+    // Off the menu, what's highlighted stays (what the keys chose, or the
+    // pointer last): the pointer can be anywhere while the keys are used,
+    // and X moves it as the menu's cover appears (Xwayland to where the
+    // system's pointer is).
+    if over < 0 then return .OPEN
+
+    *changed := false
+    if levels[over].hovered != item {
+        levels[over].hovered = item
+        changed = true
+    }
+
+    wanted := submenu_under(levels[over].items, item)
+
+    if levels[over].opened != wanted {
+        if wanted >= 0 {
+            open_submenu(c, levels, m, over, wanted)
+        }
+        else {
+            close_menu_levels(levels, over + 1)
+            levels[over].opened = -1
+        }
+
+        changed = true
+    }
+
+    if changed then return .REDRAW
+
+    return .OPEN
+}
+
+#include "linux_bar.rain"
+#include "linux_files.rain"
+
+////////////////////////////////
+// Wayland's windows, for a program that asks for them
+
+#if Wayland.USED {
+    #include "wayland.rain"
+}

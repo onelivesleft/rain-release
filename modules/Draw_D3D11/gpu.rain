@@ -1,0 +1,703 @@
+// The GPU's side: Draw_D3D11's device, its textures, the batch drawn, and
+// each window's swap chain (what Draw_Batch's renderer.rain asks of a
+// renderer).
+//
+// Direct3D 11's immediate context runs what it's given in order, and keeps
+// what's in flight alive and unchanged itself (a buffer mapped with
+// WRITE_DISCARD is a fresh one; an update or a copy waits for the draws
+// before it), so there are no slots or fences: a batch maps its buffers,
+// then makes each draw in order. Nothing that a draw waiting in the batch
+// refers to (a texture's view) is released until it's flushed.
+
+UNSUPPORTED :: Draw_Error.NOT_SUPPORTED // no Direct3D 11 device
+BAD_FONT :: Draw_Error.INVALID_DATA
+NO_MEMORY :: Draw_Error.NOT_ENOUGH_MEMORY
+TARGET :: Shader.Target.HLSL_5_0
+MAX_DRAWS :: 0x7FFF_FFFF // (a batch takes as many as come)
+
+// (4096: a big life total's digits, turned for each player round a table,
+// filled 2048's in about 130 glyphs, and it began again over and over)
+ATLAS :: 4096
+
+////////////////////////////////
+// The device
+
+start_failed: bool
+graphics: D3D11.Graphics // the device and its immediate context, no window
+device: D3D11.Device
+context: D3D11.Device_Context
+
+// A shader's stages and its vertex's input layout.
+Pipeline :: struct {
+    vertex: D3D11.Vertex_Shader
+    pixel: D3D11.Pixel_Shader
+    layout: D3D11.Input_Layout
+}
+
+batch_pipeline: Pipeline
+grid_pipeline: Pipeline
+patterned_pipeline: Pipeline // made the first time a patterned gradient's drawn
+patterned_made: bool
+blend: D3D11.Blend_State // premultiplied colour over the canvas, its alpha (1) left alone
+raster: D3D11.Rasterizer_State // nothing culled, cut to the scissor rectangle (the clip)
+nearest: D3D11.Sampler_State // a canvas's and the atlas's texels as they are
+linear: D3D11.Sampler_State // an image's, scaled bilinearly
+
+CANVAS_FORMAT :: DXGI.Format.B8G8R8A8_UNORM // a pixel a u32 0xAARRGGBB, as the swap chain's and Image_Files' are
+
+// The shaders (Draw_Batch's: HLSL made from them while compiling, compiled as
+// the device is made).
+BATCH :: Shaders.Batch(.HLSL_5_0)
+BATCH_PATTERNED :: Shaders.Batch.patterned(.HLSL_5_0)
+GRID :: Shaders.Grid(.HLSL_5_0)
+
+// The device, the shaders and the atlas, made the first time anything is:
+// `UNSUPPORTED` without a Direct3D 11 device, not even WARP's (and every time
+// after, once it's failed). No `window` is needed: a swap chain is made at
+// its first present.
+start :: (window: Window_Handle = ⟨⟩) [os_error: Draw_Error] {
+    if started then return
+    if start_failed then fail: os_error = UNSUPPORTED
+
+    if open_device() is failed {
+        start_failed = true
+        fail: os_error = UNSUPPORTED
+    }
+
+    started = true
+}
+
+open_device :: () [failed: string] {
+    with scratch.rewind()
+
+    if made := D3D11.create_device() is com_error
+        fail: failed = "no Direct3D 11 device"
+
+    graphics = made
+    device = graphics.device
+    context = graphics.context
+    if made_batch := pipeline_of(BATCH.code) is failed
+        fail: failed
+
+    batch_pipeline = made_batch
+    if made_grid := pipeline_of(GRID.code) is failed
+        fail: failed
+
+    grid_pipeline = made_grid
+
+    // Premultiplied colour over the canvas, its alpha (1) left alone.
+    *blend_desc: D3D11.Blend_Desc
+    blend_desc.render_target[0] = ⟨blend_enable: D3D11.TRUE, src_blend: .ONE, dest_blend: .INV_SRC_ALPHA, blend_op: .ADD, src_blend_alpha: .ZERO, dest_blend_alpha: .ONE, blend_op_alpha: .ADD, render_target_write_mask: 0xF⟩
+    if made_blend := device.create_blend_state(blend_desc) is com_error
+        fail: failed = "the blend state"
+
+    blend = made_blend
+    raster_desc := D3D11.Rasterizer_Desc⟨fill_mode: .SOLID, cull_mode: .NONE, depth_clip_enable: D3D11.TRUE, scissor_enable: D3D11.TRUE⟩
+    if made_raster := device.create_rasterizer_state(raster_desc) is com_error
+        fail: failed = "the rasterizer state"
+
+    raster = made_raster
+    sampler_desc := D3D11.Sampler_Desc⟨filter: .MIN_MAG_MIP_POINT, address_u: .CLAMP, address_v: .CLAMP, address_w: .CLAMP, max_lod: 0⟩
+    if made_nearest := device.create_sampler_state(sampler_desc) is com_error
+        fail: failed = "the nearest sampler"
+
+    nearest = made_nearest
+    *linear_desc := sampler_desc
+    linear_desc.filter = .MIN_MAG_MIP_LINEAR
+    if made_linear := device.create_sampler_state(linear_desc) is com_error
+        fail: failed = "the linear sampler"
+
+    linear = made_linear
+
+    // the atlas, cleared
+    *zeros: [ATLAS * ATLAS] u8 in scratch
+    atlas = texture_of(⟨ATLAS, ATLAS⟩, .COVERAGE, zeros)
+    if !atlas then fail: failed = "the atlas"
+}
+
+// A shader's stages compiled (as the program runs, by Direct3D's compiler)
+// and made, and its input layout. One that doesn't compile is rain's
+// mistake, not the program's: an assert, with the compiler's messages.
+//
+// Compiling takes Direct3D's compiler a while (a quarter of a second for the
+// batch's and the grid's together; the batch's patterned variant, every
+// pattern's code, half a minute optimised and several seconds not, so it's
+// compiled without), so what it makes is kept between runs, as Draw_Vulkan
+// keeps its pipelines: in the user's cache folder, %LOCALAPPDATA%\<program>\
+// d3d11_shaders\, a file for each shader's text, and a run after the first
+// takes it from there (a file that isn't what the device takes is compiled
+// again).
+pipeline_of :: (code: Shader.Code, optimize := true -> made: Pipeline) [failed: string] {
+    with scratch.rewind()
+
+    made = ⟨⟩
+    `scratch {
+        path := if found := shader_cache_path(code, optimize) is absent then "" else found
+        if path != "" {
+            if kept := File.read_file(path) is not absent or os_error {
+                bytes := [] u8'kept
+                if bytes.count > 4 {
+                    split := i64'Bytes.load_u32_le(bytes, 0)
+                    if split > 0 and 4 + split < bytes.count {
+                        if vertex, pixel, layout := device.shaders_from(code, bytes[4:4 + split], bytes[4 + split:]) is not com_error {
+                            made = ⟨vertex, pixel, layout⟩
+                            return
+                        }
+                    }
+                }
+            }
+        }
+
+        if vertex_code, pixel_code := D3D11.compile_shaders(code, optimize) is compile_error {
+            assert(false, "Draw_D3D11's shader didn't compile: «compile_error»")
+            fail: failed = "a shader didn't compile"
+        }
+
+        if new_vertex, new_pixel, new_layout := device.shaders_from(code, vertex_code, pixel_code) is com_error
+            fail: failed = "a shader couldn't be made"
+
+        made = ⟨new_vertex, new_pixel, new_layout⟩
+        if path != "" {
+            // (its vertex stage's bytes' count, then its two stages' bytes)
+            *kept: [4 + vertex_code.count + pixel_code.count] u8 in scratch
+            (^u32'kept.data)^ = u32'vertex_code.count
+            for b, k: vertex_code { kept[4 + k] = b }
+            for b, k: pixel_code { kept[4 + vertex_code.count + k] = b }
+            if File.create_folder(File.folder_of(path)) is os_error
+                return
+
+            if File.write_file(path, string'kept[:]) is { case absent, os_error: _ }
+        }
+    }
+}
+
+// What the cache's files hold: changed when what compile_shaders makes
+// does, so what the last made isn't taken.
+SHADER_CACHE_VERSION :: 1
+
+// Where a shader's compiled stages are kept: by its stages' text's hashes,
+// and whether it's optimised (none where there's no cache folder).
+shader_cache_path :: (code: Shader.Code, optimize: bool -> path: string) [absent] {
+    if folder := `scratch System.cache_folder() is absent
+        fail: absent
+
+    vertex := Hash.meow([] u8'code.vertex)
+    fragment := Hash.meow([] u8'code.fragment)
+    how := if optimize then "o" else "s"
+    path = "«folder»/d3d11_shaders/«vertex, ⟨base: 16⟩»-«fragment, ⟨base: 16⟩»-«how»«SHADER_CACHE_VERSION».bin"
+}
+
+////////////////////////////////
+// Buffers and textures
+
+// A buffer the CPU writes (mapped with WRITE_DISCARD as it's flushed), and a
+// structured one's view.
+Dynamic :: struct {
+    buffer: D3D11.Buffer
+    view: D3D11.Shader_Resource_View
+    size: i64
+}
+
+free_buffer :: (b: *Dynamic) {
+    if b.view != null then b.view.release()
+    if b.buffer != null then b.buffer.release()
+    b = ⟨⟩
+}
+
+// A buffer bound as `bind` at least `size` bytes, made again (larger) if it
+// isn't: a structured one of `stride`-byte elements, with its view; a
+// constant one exactly its `size` (a multiple of 16).
+ensure :: (b: *Dynamic, bind: D3D11.Bind_Flag, size: i64, stride: i64 = 0) [failed: string] {
+    if b.buffer != null and b.size >= size
+        return
+
+    *wanted := Math.max(size, 16)
+    if !bind.CONSTANT_BUFFER then wanted = Math.max(wanted, Math.max(2 * b.size, 64 * 1024))
+    if stride > 0 then wanted = (wanted + stride - 1) / stride * stride
+    free_buffer(b)
+    misc: D3D11.Resource_Misc_Flag = if stride > 0 then .BUFFER_STRUCTURED else ⟨⟩
+    desc := D3D11.Buffer_Desc⟨byte_width: u32'wanted, usage: .DYNAMIC, bind_flags: bind, cpu_access_flags: .WRITE, misc_flags: misc, structure_byte_stride: u32'stride⟩
+    if made := device.create_buffer(desc, null) is com_error
+        fail: failed = "a buffer"
+
+    b.buffer = made
+    b.size = wanted
+    if stride > 0 {
+        *view_desc := D3D11.Shader_Resource_View_Desc⟨format: .UNKNOWN, view_dimension: .BUFFER⟩
+        view_desc.buffer = ⟨first_element: 0, num_elements: u32'(wanted / stride)⟩
+        if view := device.create_shader_resource_view(made.as_resource(), ^view_desc) is com_error {
+            free_buffer(b)
+            fail: failed = "a buffer's view"
+        }
+
+        b.view = view
+    }
+}
+
+// Bytes written into a dynamic buffer from its start (what was in it is
+// gone).
+fill :: (b: *Dynamic, bytes: [] u8) [failed: string] {
+    if mapped := context.map(b.buffer.as_resource(), 0, .WRITE_DISCARD, D3D11.Map_Flag'0) is com_error
+        fail: failed = "a buffer's map"
+
+    to := ^u64'mapped.data
+    from := ^u64'bytes.data
+
+    // (eight bytes a write, then the rest)
+    words := bytes.count / 8
+    for k: 0 < words { (to ++ k)^ = (from ++ k)^ }
+    for k: words * 8 < bytes.count { (^u8'mapped.data ++ k)^ = bytes[k] }
+    context.unmap(b.buffer.as_resource(), 0)
+}
+
+operator? :: (t: Gpu_Texture -> bool) { return t.texture != null }
+operator== :: (a: Gpu_Texture, b: Gpu_Texture -> bool) { return a.texture == b.texture }
+
+// A texture of pixels (or a mask's bytes), for the shader to read: or none if
+// it can't be made.
+texture_of :: (size: Wide.i32x2, texels: Texels, bytes: [] u8 -> made: Gpu_Texture) {
+    made = ⟨size: size⟩
+    format: DXGI.Format = if texels == .PIXELS then CANVAS_FORMAT else .R8_UNORM
+    per := if texels == .PIXELS then 4 else 1
+    *data := D3D11.Subresource_Data⟨sys_mem: ^void'bytes.data, sys_mem_pitch: u32'(i64'size[0] * per)⟩
+    desc := D3D11.Texture_2D_Desc⟨width: u32'size[0], height: u32'size[1], mip_levels: 1, array_size: 1, format: format, sample_desc: ⟨count: 1⟩, usage: .DEFAULT, bind_flags: .SHADER_RESOURCE⟩
+    if texture := device.create_texture_2d(desc, ^data) is com_error
+        return ⟨⟩
+
+    made.texture = texture
+    if view := device.create_shader_resource_view(texture.as_resource(), null) is com_error {
+        free_texture(made)
+        return ⟨⟩
+    }
+
+    made.view = view
+}
+
+// A canvas's texture, drawn into and sampled, and black: or none (a null
+// texture) if it can't be made.
+make_canvas_texture :: (size: Wide.i32x2 -> made: Gpu_Texture) {
+    made = ⟨size: size⟩
+    desc := D3D11.Texture_2D_Desc⟨width: u32'size[0], height: u32'size[1], mip_levels: 1, array_size: 1, format: CANVAS_FORMAT, sample_desc: ⟨count: 1⟩, usage: .DEFAULT, bind_flags: D3D11.Bind_Flag.RENDER_TARGET | .SHADER_RESOURCE⟩
+    if texture := device.create_texture_2d(desc, null) is com_error
+        return ⟨⟩
+
+    made.texture = texture
+    if view := device.create_shader_resource_view(texture.as_resource(), null) is com_error {
+        free_texture(made)
+        return ⟨⟩
+    }
+
+    made.view = view
+    if target := device.create_render_target_view(texture.as_resource(), null) is com_error {
+        free_texture(made)
+        return ⟨⟩
+    }
+
+    made.target = target
+    context.clear_render_target_view(target, ⟦0, 0, 0, 1⟧)
+}
+
+// (what draws from it was flushed first: a draw waiting holds its view, not
+// a reference)
+free_texture :: (t: *Gpu_Texture) {
+    if t.target != null then t.target.release()
+    if t.view != null then t.view.release()
+    if t.texture != null then t.texture.release()
+    t = ⟨⟩
+}
+
+// An image's pixels, changed for the draws after it.
+update_texture :: (t: Gpu_Texture, bytes: [] u8) {
+    context.update_subresource(t.texture.as_resource(), 0, null, ^void'bytes.data, u32'(i64't.size[0] * 4), 0)
+}
+
+// A glyph's mask (its bytes) put in the atlas, for the draws after it: what's
+// waiting doesn't use it.
+write_atlas :: (at: Wide.i32x2, size: Wide.i32x2, coverage: [] u8) {
+    *box := D3D11.Box⟨left: u32'at[0], top: u32'at[1], front: 0, right: u32'(at[0] + size[0]), bottom: u32'(at[1] + size[1]), back: 1⟩
+    context.update_subresource(atlas.texture.as_resource(), 0, ^box, ^void'coverage.data, u32'size[0], 0)
+}
+
+// A glyph's in colour (its pixels) put in `pictures`, likewise.
+write_pictures :: (at: Wide.i32x2, size: Wide.i32x2, pixels: [] u32) {
+    *box := D3D11.Box⟨left: u32'at[0], top: u32'at[1], front: 0, right: u32'(at[0] + size[0]), bottom: u32'(at[1] + size[1]), back: 1⟩
+    context.update_subresource(pictures.texture.as_resource(), 0, ^box, ^void'pixels.data, u32'size[0] * 4, 0)
+}
+
+// A canvas's texture's `pixels` (0xAARRGGBB, its top row first), read back, in
+// the current arena.
+read_texture :: (texture: Gpu_Texture -> pixels: [] u32) [os_error: Draw_Error] {
+    pixels = ⟨⟩
+    width := i64'texture.size[0]
+    height := i64'texture.size[1]
+    desc := D3D11.Texture_2D_Desc⟨width: u32'width, height: u32'height, mip_levels: 1, array_size: 1, format: CANVAS_FORMAT, sample_desc: ⟨count: 1⟩, usage: .STAGING, cpu_access_flags: .READ⟩
+    if staging := device.create_texture_2d(desc, null) is com_error
+        fail: os_error = UNSUPPORTED
+
+    defer staging.release()
+    context.copy_resource(staging.as_resource(), texture.texture.as_resource())
+    if mapped := context.map(staging.as_resource(), 0, .READ, D3D11.Map_Flag'0) is com_error
+        fail: os_error = UNSUPPORTED
+
+    *read: [width * height] u32 in #arena
+    rows := ^u8'mapped.data
+    for y: 0 < height {
+        row := ^u32'(rows ++ y * i64'mapped.row_pitch)
+        for x: 0 < width { read[y * width + x] = (row ++ x)^ }
+    }
+
+    context.unmap(staging.as_resource(), 0)
+    pixels = read
+}
+
+////////////////////////////////
+// The batch, drawn
+
+vertex_buffer: Dynamic
+frame_buffer: Dynamic // a draw's frame (or a program's params), mapped again for each
+edges_buffer: Dynamic
+cells_buffer: Dynamic
+
+// What's waiting, drawn: the vertices, edges and cells sent once, then each
+// draw in order, its frame sent as it's made. (What was waiting isn't drawn if
+// it fails.)
+draw_batch :: () {
+    if batch.count == 0 then return
+
+    if draw_waiting() is { case failed: _ }
+}
+
+draw_waiting :: () [failed: string] {
+    *largest := Math.max(#size_of(Batch_Frame), #size_of(Grid_Frame))
+    for d: draws { largest = Math.max(largest, d.params_size) }
+    `global {
+        if ensure(vertex_buffer, .VERTEX_BUFFER, batch.count * 4) is failed
+            fail: failed
+
+        if ensure(frame_buffer, .CONSTANT_BUFFER, (largest + 15) / 16 * 16) is failed
+            fail: failed
+
+        if ensure(edges_buffer, .SHADER_RESOURCE, Math.max(polygon_edges.count, 1) * #size_of(V4), #size_of(V4)) is failed
+            fail: failed
+
+        if ensure(cells_buffer, .SHADER_RESOURCE, Math.max(grid_cells.count, 1) * #size_of(Grid_Cell), #size_of(Grid_Cell)) is failed
+            fail: failed
+    }
+
+    if fill(vertex_buffer, [] u8''batch) is failed
+        fail: failed
+
+    if polygon_edges.count > 0 {
+        if fill(edges_buffer, [] u8''polygon_edges) is failed
+            fail: failed
+    }
+
+    if grid_cells.count > 0 {
+        if fill(cells_buffer, [] u8''grid_cells) is failed
+            fail: failed
+    }
+
+    context.ia_set_primitive_topology(.TRIANGLELIST)
+    context.ia_set_vertex_buffers(0, ⟦vertex_buffer.buffer⟧, ⟦u32'(FLOATS * 4)⟧, ⟦0⟧)
+    context.om_set_blend_state(blend, ⟦0, 0, 0, 0⟧, 0xFFFF_FFFF)
+    context.rs_set_state(raster)
+
+    // each draw, its canvas bound as the target while what's drawn into it
+    // goes on (what samples another canvas taken off first, so no texture's
+    // both sampled and drawn into)
+    *open: D3D11.Render_Target_View = null
+    for d, i: draws {
+        end := end_of(i)
+        if end <= d.first then continue
+
+        if Frame_Capture.API then Frame_Capture.batch_sending(i)
+        if d.target.target != open {
+            if open != null then time_mark(.DRAWS, "", ⟨0, 0⟩, true)
+            time_mark(.DRAWS, d.label, d.size, false)
+            unbind_sources()
+            context.om_set_render_targets(⟦d.target.target⟧, null)
+            context.rs_set_viewports(⟦⟨width: f32'd.size[0], height: f32'd.size[1], max_depth: 1⟩⟧)
+            open = d.target.target
+        }
+
+        context.rs_set_scissor_rects(⟦⟨d.clip_at[0], d.clip_at[1], d.clip_at[0] + d.clip_size[0], d.clip_at[1] + d.clip_size[1]⟩⟧)
+        if d.program >= 0 {
+            // its params and its sampled texture, if it takes them
+            p := programs[d.program].made
+            use_pipeline(p)
+            if d.params_size > 0 {
+                if fill(frame_buffer, program_params[d.params_at:d.params_at + d.params_size]) is failed
+                    fail: failed
+
+                slot := u32'd.params_slot
+                context.vs_set_constant_buffers(slot, ⟦frame_buffer.buffer⟧)
+                context.ps_set_constant_buffers(slot, ⟦frame_buffer.buffer⟧)
+            }
+
+            if d.texture_slot >= 0 {
+                context.ps_set_shader_resources(u32'd.texture_slot, ⟦d.source.texture.view⟧)
+                context.ps_set_samplers(u32'd.sampler_slot, ⟦linear⟧)
+            }
+        }
+        else if d.grid {
+            // its frame, the atlas's tiles and the cells
+            use_pipeline(grid_pipeline)
+            frame := d.grid_frame
+            if fill(frame_buffer, view_from(^u8'^frame, #size_of(Grid_Frame))) is failed
+                fail: failed
+
+            slot := u32'GRID.bindings.frame.slot
+            context.vs_set_constant_buffers(slot, ⟦frame_buffer.buffer⟧)
+            context.ps_set_constant_buffers(slot, ⟦frame_buffer.buffer⟧)
+            context.ps_set_shader_resources(u32'GRID.bindings.tiles.slot, ⟦atlas.view⟧)
+            context.ps_set_shader_resources(u32'GRID.bindings.cells.slot, ⟦cells_buffer.view⟧)
+            context.ps_set_shader_resources(u32'GRID.bindings.pictures.slot, ⟦pictures_or_atlas().view⟧)
+        }
+        else {
+            // its frame, what it samples (the atlas, if nothing), how, and the
+            // polygons' edges
+            if d.patterned and !patterned_made {
+                if made := pipeline_of(BATCH_PATTERNED.code, optimize: false) is failed
+                    fail: failed
+
+                patterned_pipeline = made
+                patterned_made = true
+            }
+
+            chosen := if d.patterned then patterned_pipeline else batch_pipeline
+            use_pipeline(chosen)
+            *frame := Batch_Frame⟨⟨f32'd.size[0], f32'd.size[1]⟩⟩
+            if fill(frame_buffer, view_from(^u8'^frame, #size_of(Batch_Frame))) is failed
+                fail: failed
+
+            slot := u32'BATCH.bindings.frame.slot
+            context.vs_set_constant_buffers(slot, ⟦frame_buffer.buffer⟧)
+            context.ps_set_constant_buffers(slot, ⟦frame_buffer.buffer⟧)
+            source := sampled(d)
+            sampler := if source.linear then linear else nearest
+            context.ps_set_shader_resources(u32'BATCH.bindings.canvas_texture.slot, ⟦source.texture.view⟧)
+            context.ps_set_samplers(u32'BATCH.bindings.filter.slot, ⟦sampler⟧)
+            context.ps_set_shader_resources(u32'BATCH.bindings.edges.slot, ⟦edges_buffer.view⟧)
+        }
+
+        if d.program >= 0 then time_mark(.SHADER, programs[d.program].name, d.clip_size, false)
+        context.draw(u32'(end - d.first), u32'd.first)
+        if d.program >= 0 then time_mark(.SHADER, "", ⟨0, 0⟩, true)
+    }
+
+    if Frame_Capture.API then Frame_Capture.batch_sending(-1)
+    if open != null then time_mark(.DRAWS, "", ⟨0, 0⟩, true)
+    unbind_sources()
+    context.om_set_render_targets(⟨⟩, null)
+}
+
+use_pipeline :: (p: Pipeline) {
+    context.ia_set_input_layout(p.layout)
+    context.vs_set_shader(p.vertex, ⟨⟩)
+    context.ps_set_shader(p.pixel, ⟨⟩)
+}
+
+// Every texture the pixel stage samples taken off, so none is still bound
+// for reading as it's drawn into.
+SOURCE_SLOTS :: 4
+
+unbind_sources :: () {
+    none: [SOURCE_SLOTS] D3D11.Shader_Resource_View = ⟨⟩
+    context.ps_set_shader_resources(0, none[:])
+}
+
+////////////////////////////////
+// Windows: each its swap chain (D3D11's, on the device), made at its first
+// present and resized when its size changes
+
+Window_Chain :: struct {
+    window: Window_Handle
+    chain: D3D11.Swap_Chain
+    size: Wide.i32x2 // its buffers' (0 by 0 until they're the window's)
+}
+
+chains: [..] Window_Chain
+
+// What's drawn, shown: a window that can't be presented to isn't.
+present_canvas :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2, size: Wide.i32x2, vsync: bool) {
+    if window == null then return
+
+    if show_canvas(canvas, window, at, size, vsync) is { case failed: _ }
+    end_timed_frame()
+}
+
+// The `canvas` (`size` of it, from its top-left) copied to `at` in the
+// `window`, what's around it black, and shown: its swap chain made the first
+// time, and resized if the `window`'s `size` changed. With `vsync`, present
+// waits for the screen's refresh, which paces the frames.
+show_canvas :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2, size: Wide.i32x2, vsync: bool) [failed: string] {
+    *i: i64 = -1
+    for c, k: chains {
+        if c.window == window {
+            i = k
+            break
+        }
+    }
+
+    if i < 0 {
+        if made := D3D11.create_swap_chain(graphics, window, vsync: vsync) is com_error
+            fail: failed = "the window's swap chain"
+
+        `global chains.add(⟨window, made, ⟨0, 0⟩⟩)
+        i = chains.count - 1
+    }
+
+    r := OS_Windows.client_rect(window)
+    wanted := Wide.i32x2⟨r.right - r.left, r.bottom - r.top⟩
+    if wanted[0] <= 0 or wanted[1] <= 0
+        return // (minimised)
+
+    if wanted != chains[i].size {
+        if chains[i].chain.resize() is com_error
+            fail: failed = "the swap chain's resize"
+
+        chains[i].size = wanted
+    }
+
+    chains[i].chain.set_vsync(vsync)
+    if view := chains[i].chain.back_buffer_view() is com_error
+        fail: failed = "the back buffer's view"
+
+    time_mark(.PRESENT, canvas.label, wanted, false)
+    context.clear_render_target_view(view, ⟦0, 0, 0, 1⟧)
+
+    // (the part of the canvas that's in the window: none of it left or above)
+    left := Math.max(0 - at[0], 0)
+    top := Math.max(0 - at[1], 0)
+    right := Math.min(size[0], wanted[0] - at[0])
+    bottom := Math.min(size[1], wanted[1] - at[1])
+    if right > left and bottom > top {
+        if buffer := chains[i].chain.swap_chain.get_buffer(0, D3D11.Texture_2D) is com_error
+            fail: failed = "the back buffer"
+
+        *box := D3D11.Box⟨left: u32'left, top: u32'top, front: 0, right: u32'right, bottom: u32'bottom, back: 1⟩
+        context.copy_subresource_region(buffer.as_resource(), 0, u32'(at[0] + left), u32'(at[1] + top), 0, canvas.native.texture.texture.as_resource(), 0, ^box)
+        buffer.release()
+    }
+
+    time_mark(.PRESENT, "", ⟨0, 0⟩, true)
+    if _ := chains[i].chain.present() is com_error
+        fail: failed = "present"
+}
+
+////////////////////////////////
+// Timing the GPU's work (Draw's gpu_frame)
+
+timing: Draw_Renderer.Gpu_Timing
+timed: bool // the queries made (as the first mark's written)...
+timing_failed: bool // ...or not, as they couldn't be
+stamps: [..] D3D11.Query // a timestamp query a mark, Draw_Renderer.GPU_MARKS a frame
+disjoint: [Draw_Renderer.GPU_FRAMES] D3D11.Query // a frame's: its ticks' frequency, and whether they can be trusted
+
+// D3D11_QUERY_DATA_TIMESTAMP_DISJOINT.
+Disjoint_Data :: struct #c {
+    frequency: u64
+    disjoint: i32
+}
+
+DO_NOT_FLUSH :: 1 // D3D11_ASYNC_GETDATA_DONOTFLUSH: the present flushes
+
+// The queries, made the first time a mark's written.
+make_queries :: () [failed: string] {
+    for 1 <= Draw_Renderer.GPU_FRAMES * Draw_Renderer.GPU_MARKS {
+        if q := device.create_query(⟨query: .TIMESTAMP⟩) is com_error
+            fail: failed = "a timestamp query"
+
+        `global stamps.add(q)
+    }
+
+    for *d: disjoint {
+        if q := device.create_query(⟨query: .TIMESTAMP_DISJOINT⟩) is com_error
+            fail: failed = "a disjoint query"
+
+        d = q
+    }
+}
+
+// A span's start (or its end) marked: a timestamp written as the GPU
+// reaches it. A frame's first mark begins its disjoint query (the
+// timing's `timing.needs_reset` saying it hasn't begun).
+time_mark :: (work: Draw_Renderer.Gpu_Work, label: string, size: Wide.i32x2, ends: bool) {
+    if !started or timing_failed
+        return
+
+    if !timed {
+        if make_queries() is failed {
+            timing_failed = true
+            return
+        }
+
+        timed = true
+    }
+
+    if timing.needs_reset {
+        context.begin(disjoint[timing.recording % Draw_Renderer.GPU_FRAMES].as_asynchronous())
+        timing.needs_reset = false
+    }
+
+    k := Draw_Renderer.gpu_mark(timing, ⟨work, label, size, ends⟩)
+    if k >= 0 then context.end(stamps[k].as_asynchronous())
+}
+
+// The frame presented: its disjoint query ended, the next begun, and those
+// the GPU's finished read back, the oldest first, with no wait (one not
+// finished yet is read at a later present; one whose ticks can't be
+// trusted, a clock that changed speed, is let go).
+end_timed_frame :: () {
+    with scratch.rewind()
+
+    if !timed then return
+
+    if !timing.needs_reset then context.end(disjoint[timing.recording % Draw_Renderer.GPU_FRAMES].as_asynchronous())
+    _ := Draw_Renderer.gpu_end_frame(timing)
+    loop {
+        if frame := Draw_Renderer.gpu_oldest_waiting(timing) is absent
+            return
+
+        *d: Disjoint_Data
+        *lost := false
+        if status := context.get_data(disjoint[frame].as_asynchronous(), view_from(^u8'^d, #size_of(Disjoint_Data)), DO_NOT_FLUSH) {
+            if status == OS_Windows.S_FALSE then return
+        }
+        else if com_error {
+            lost = true
+        }
+
+        count := timing.counts[frame]
+        *ticks: [count] u64 in scratch
+        if !lost and (d.disjoint != 0 or d.frequency == 0) then lost = true
+        for k: 0 < count {
+            if lost then break k
+
+            if stamp_status := context.get_data(stamps[frame * Draw_Renderer.GPU_MARKS + k].as_asynchronous(), view_from(^u8'^ticks[k], 8), DO_NOT_FLUSH) {
+                if stamp_status == OS_Windows.S_FALSE then return
+            }
+            else if com_error {
+                lost = true
+            }
+        }
+
+        if lost {
+            Draw_Renderer.gpu_finished(timing, frame, ⟨⟩) // (let go)
+            continue
+        }
+
+        *times: [count] i64 in scratch
+        nanoseconds := 1e9 / f64'd.frequency
+        for k: 0 < count { times[k] = if ticks[k] > ticks[0] then i64'(f64'(ticks[k] - ticks[0]) * nanoseconds) else 0 }
+        Draw_Renderer.gpu_finished(timing, frame, times)
+    }
+}
+
+gpu_frame :: (-> frame: Draw_Renderer.Gpu_Frame) {
+    frame = Draw_Renderer.gpu_last_frame(timing)
+}
+
+gpu_frames :: (-> frames: [] Draw_Renderer.Gpu_Frame) {
+    frames = Draw_Renderer.gpu_frames(timing)
+}

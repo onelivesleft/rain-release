@@ -1,0 +1,189 @@
+// A position evaluated: the network's outputs made probabilities and
+// scores from white's view, KataGo's nneval.cpp (its post-processing).
+
+evaluate :: (network: Network, b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options = ⟨⟩, x_size: i64 = 0, y_size: i64 = 0, metadata: Metadata = ⟨⟩ -> output: Output) {
+    *inputs := `scratch fill_inputs(network, b, h, player, options: options, x_size: x_size, y_size: y_size)
+    if network.metadata_inputs > 0 {
+        *row: [network.metadata_inputs] f32 in scratch
+        fill_metadata(metadata, player, b.x_size * b.y_size, row)
+        inputs.metadata = row
+    }
+
+    raw := `scratch evaluate_raw(network, inputs, symmetry: options.symmetry, optimism: f32'options.policy_optimism)
+    output = finish_output(network, b, h, player, options, inputs.x_size, inputs.y_size, raw)
+}
+
+finish_output :: (network: Network, b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options, x_size: i64, y_size: i64, raw: Raw_Output -> output: Output) #pure {
+    area := x_size * y_size
+    assert(raw.policy.count == area + 1 and raw.ownership.count == area)
+    *policy: [area + 1] f32 in #arena
+    *ownership: [area] f32 in #arena
+    output = ⟨policy: policy, white_ownership: ownership, x_size: x_size, y_size: y_size, policy_optimism: f32'options.policy_optimism⟩
+    white := player == .WHITE
+
+    // the policy: each legal move's logit over the temperature, softmax'd
+    // (in f32, as KataGo's), -1 where a move's illegal
+    scaling := f32'(1.0 / options.policy_temperature)
+    *legal: [area + 1] bool in scratch
+    *legal_count := 0
+    *max_policy: f32 = -1e25
+
+    // whether the move at a place of the grid (pass, past them) is legal
+    is_legal :: (i: i64 -> bool) {
+        if i == area
+            return h.is_legal_move(b, Go.PASS, player)
+
+        if place := board_place_of(i, b, x_size) is absent
+            return false
+
+        return h.is_legal_move(b, place, player)
+    }
+
+    for *p, i: policy {
+        legal[i] = is_legal(i)
+        p = if legal[i] then raw.policy[i] * scaling else -1e30
+        if legal[i] then legal_count += 1
+        if p > max_policy then max_policy = p
+    }
+
+    assert(legal_count > 0, "a position with no legal move, not even a pass")
+    *sum: f32 = 0
+    for *p: policy[:area] {
+        p = Math.exp(p - max_policy)
+        sum += p
+    }
+
+    pass := Math.exp(policy[area] - max_policy)
+
+    // passing's prior at most 95% (19 times every other move's)
+    policy[area] = if options.passing_hacks then Math.max(1e-20, Math.min(pass, sum * 19)) else pass
+    sum += policy[area]
+    assert(Math.is_finite(sum), "a policy whose sum isn't finite")
+    if sum <= 0 {
+        // every legal move rounded to 0
+        uniform := 1 / f32'legal_count
+        for *p, i: policy { p = if legal[i] then uniform else -1 }
+    }
+    else {
+        for *p, i: policy { p = if legal[i] then p / sum else -1 }
+    }
+
+    // the value and score, the network's from the view of the player to
+    // move, made white's
+    value := raw.value
+    side: f64 = if white then 1 else -1
+
+    // no result can't happen but under simple ko or territory scoring
+    // (version 4 on)
+    no_result_impossible := network.version >= 4 and h.rules.ko != .SIMPLE and h.rules.scoring != .TERRITORY
+    win, loss, no_result := softmax(value[0], value[1], value[2], no_result_impossible)
+    white_win := if white then win else loss
+    white_loss := if white then loss else win
+    output.white_win = f32'white_win
+    output.white_loss = f32'white_loss
+    output.white_no_result = f32'no_result
+    if network.version == 3 {
+        // a version 3 network gives the score value, before its arctan
+        score_value := Math.atan(f64'raw.score[0]) * (2 / Math.PI)
+        assert(Math.is_finite(score_value), "a score that isn't finite")
+        mean := white_score_of_score_value(score_value, 2, Math.sqrt(f64'(b.x_size * b.y_size)))
+        output.white_score_mean = f32'(mean * side)
+        output.white_score_mean_square = output.white_score_mean * output.white_score_mean
+        output.white_lead = output.white_score_mean
+        output.variance_time_left = -1
+        output.short_term_win_loss_error = -1
+        output.short_term_score_error = -1
+    }
+    else {
+        post := network.post_process
+        score := raw.score
+        has_result := 1 - no_result
+        unscaled_mean := f64'score[0] * post.score_mean
+        stdev := soft_plus(f64'score[1]) * post.score_stdev
+        mean_square := (unscaled_mean * unscaled_mean + stdev * stdev) * has_result
+        mean := unscaled_mean * has_result
+        lead := f64'score[2] * post.lead * has_result
+        output.white_score_mean = f32'(mean * side)
+        output.white_score_mean_square = f32'mean_square
+        output.white_lead = f32'(lead * side)
+        if network.version >= 9 {
+            output.variance_time_left = f32'(soft_plus(f64'score[3]) * post.variance_time)
+            output.short_term_win_loss_error = f32'short_term_error(network.version, f64'score[4], post.short_term_value_error, 1)
+            output.short_term_score_error = f32'short_term_error(network.version, f64'score[5], post.short_term_score_error, 10)
+        }
+        else {
+            output.variance_time_left = -1
+            output.short_term_win_loss_error = -1
+            output.short_term_score_error = -1
+        }
+    }
+
+    for *o, i: ownership {
+        x := i % x_size
+        y := i / x_size
+        t := tanh(f64'raw.ownership[i])
+        o = if x >= b.x_size or y >= b.y_size then 0 else f32'(t * side)
+    }
+}
+
+tanh :: (x: f64 -> f64) {
+    if x > 20 then return 1
+    if x < -20 then return -1
+
+    e := Math.exp(2 * x)
+
+    return (e - 1) / (e + 1)
+}
+
+// The board's place at a grid's index: absent off the board.
+board_place_of :: (index: i64, b: Go.Board, x_size: i64 -> Go.Place) [absent] {
+    x := index % x_size
+    y := index / x_size
+    if x >= b.x_size or y >= b.y_size
+        fail: absent
+
+    return Go.place_of(x, y, b.x_size)
+}
+
+// Win, loss and no result's probabilities from their logits, in f64 (no
+// result's 0 where it can't happen).
+softmax :: (win_logit: f32, loss_logit: f32, no_result_logit: f32, no_result_impossible: bool -> win: f64, loss: f64, no_result: f64) {
+    no_result_logits := if no_result_impossible then f64'no_result_logit - 100000 else f64'no_result_logit
+    most := Math.max(Math.max(f64'win_logit, f64'loss_logit), no_result_logits)
+    win = Math.exp(f64'win_logit - most)
+    loss = Math.exp(f64'loss_logit - most)
+    no_result = if no_result_impossible then 0 else Math.exp(no_result_logits - most)
+    sum := win + loss + no_result
+    assert(Math.is_finite(sum), "a value whose sum isn't finite")
+    win /= sum
+    loss /= sum
+    no_result /= sum
+}
+
+soft_plus :: (x: f64 -> f64) {
+    return if x > 40 then x else Math.log(1 + Math.exp(x))
+}
+
+// A short-term error from its output before its softplus: by a version 14
+// network's form, version 10's, or an older one's (`older` times it).
+short_term_error :: (version: i64, x: f64, multiplier: f64, older: f64 -> f64) {
+    if version >= 14 {
+        s := soft_plus(x * 0.5)
+        return Math.sqrt(s * s * multiplier)
+    }
+
+    if version >= 10
+        return Math.sqrt(soft_plus(x) * multiplier)
+
+    return soft_plus(x) * older
+}
+
+// White's score for a score value (KataGo's
+// approxWhiteScoreOfScoreValueSmooth, its centre 0).
+white_score_of_score_value :: (score_value: f64, scale: f64, sqrt_area: f64 -> f64) {
+    assert(score_value >= -1 and score_value <= 1)
+    angle := score_value * (Math.PI / 2)
+    unscaled := if angle >= Math.PI / 2 - 1e-6 then 1e6 else if angle <= -Math.PI / 2 + 1e-6 then -1e6 else Math.tan(angle)
+
+    return unscaled * (scale * sqrt_area)
+}

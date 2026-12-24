@@ -1,0 +1,370 @@
+// Http's server side: read_request, respond and serve_file, on Network's
+// connections.
+
+// The most of a request's first line and headers that's read.
+HEADER_LIMIT :: 16 * 1024
+
+// A request's target's path, %XX decoded (in the current arena), and its
+// query, what follows its ? ("" for none).
+target_parts :: (target: string -> path: string, query: string) [bad_request: i32] {
+    path = ""
+    query = ""
+    *path_end := target.count
+    if question := String.first_index(target, "?") is not absent {
+        path_end = question
+        query = target[question + 1:]
+    }
+
+    encoded := target[:path_end]
+    for c, i: encoded {
+        if c == "%" and (i + 2 >= encoded.count or String.hex_digit(encoded[i + 1]) < 0 or String.hex_digit(encoded[i + 2]) < 0)
+            fail: bad_request = 400
+    }
+
+    path = String.percent_decoded(encoded)
+}
+
+read_request :: (connection: Network.Connection, body_limit: i64 = 1024 * 1024 -> request: Request) [ended, bad_request: i32, os_error: Network.System_Error] {
+    request = ⟨⟩
+    *buffer: [HEADER_LIMIT] u8
+    *have: i64 = 0
+    *header_end: i64 = -1
+    while header_end < 0 {
+        if have == buffer.count then fail: bad_request = 431
+
+        if count := connection.receive(buffer[have:]) is ended { fail: ended }
+        else if os_error { fail: os_error }
+
+        have += count
+        if at := String.first_index(string'buffer[:have], "\r\n\r\n") is not absent then header_end = at
+    }
+
+    text := String.copy(string'buffer[:header_end])
+
+    // The first line: the method, the target, the version; then a header a
+    // line. (sized as they are, not [..]s: each of those would reserve its own
+    // address space, a request's every time)
+    *headers: [String.count_of(text, "\r\n")] Header in #arena
+    *header_count: i64 = 0
+    *first := true
+    for line: text.split("\r\n") {
+        // (a CR or an LF alone ends no line: one left in what a response then
+        // says again, a Location's, would end the response's)
+        for c: line {
+            if c == "\r" or c == "\n" or c == 0 or (first and (c < " " or c == 0x7F))
+                fail: bad_request = 400
+        }
+
+        if first {
+            first = false
+            *words: [3] string
+            *count: i64 = 0
+            for word: line.split(" ") {
+                if count == 3 then fail: bad_request = 400
+
+                words[count] = word
+                count += 1
+            }
+
+            if count != 3 or !words[2].starts_with("HTTP/1.")
+                fail: bad_request = 400
+
+            if words[0].count == 0 or words[1].count == 0 or words[1][0] != "/"
+                fail: bad_request = 400
+
+            request.method = words[0]
+            request.target = words[1]
+            continue
+        }
+
+        *colon: i64 = 0
+        if at := String.first_index(line, ":") is absent
+            fail: bad_request = 400
+
+        colon = at
+        name := line[:colon]
+        if name.count == 0 or name.contains_any(" \t")
+            fail: bad_request = 400
+
+        headers[header_count] = ⟨name, line[colon + 1:].trim()⟩
+        header_count += 1
+    }
+
+    request.headers = headers[:header_count]
+
+    // The path, %XX decoded, and the query after its ?.
+    if path, query := target_parts(request.target) is bad_request
+        fail: bad_request
+
+    request.path = path
+    request.query = query
+
+    // The body: Content-Length's bytes, some come with the headers.
+    if _ := header(request, "Transfer-Encoding") is not absent
+        fail: bad_request = 501
+
+    *size: i64 = 0
+    if value := header(request, "Content-Length") is not absent {
+        if n := String.to_i64(value) is invalid or too_big
+            fail: bad_request = 400
+
+        size = n
+        if size < 0 then fail: bad_request = 400
+        if size > body_limit then fail: bad_request = 413
+    }
+
+    if size == 0 then return
+
+    *body: [size] u8 in #arena
+    *got := have - (header_end + 4)
+    if got > size then got = size
+    for k: 0 < got { body[k] = buffer[header_end + 4 + k] }
+    while got < size {
+        if count := connection.receive(body[got:]) is ended { fail: ended }
+        else if os_error { fail: os_error }
+
+        got += count
+    }
+
+    request.body = body
+}
+
+header :: (request: Request, name: string -> value: string) [absent] #pure {
+    value = ""
+    for h: request.headers {
+        if String.equals(h.name, name, .IGNORING_CASE) {
+            value = h.value
+            return
+        }
+    }
+
+    fail: absent
+}
+
+// What goes before a response's body, to the blank line that ends it, in the
+// current arena: its `first` line, its body's type and length, `Connection:
+// close` where it `closes` the connection, and the headers given.
+response_head :: (first: string, type: string, length: i64, closes: bool, headers: [] Header -> string) {
+    assert(!type.contains_any("\r\n"), "a Content-Type can't hold a line break: «type, ⟨quoted: true⟩»")
+    *b: String.Builder
+    b.add(first, "\r\nContent-Type: ", type, "\r\nContent-Length: «length»\r\n")
+    if closes then b.add("Connection: close\r\n")
+    for h: headers {
+        assert(!h.name.contains_any("\r\n:") and !h.value.contains_any("\r\n"), "a header's name or value can't hold a line break: «h.name, ⟨quoted: true⟩»")
+        b.add(h.name, ": ", h.value, "\r\n")
+    }
+
+    b.add("\r\n")
+
+    return b.build_and_reset()
+}
+
+respond :: (connection: Network.Connection, request: Request, status: i32, body: [] u8, type := "text/plain; charset=utf-8", headers: [] Header = ⟨⟩) [os_error: Network.System_Error] {
+    with scratch.rewind()
+
+    text := `scratch response_head("HTTP/1.1 «status» «reason(status)»", type, body.count, true, headers)
+    if connection.send([] u8'text) is os_error
+        fail: os_error
+
+    if request.method != "HEAD" and body.count > 0 {
+        if connection.send(body) is os_error
+            fail: os_error
+    }
+
+    // (what's refused before it's all read is still being sent: closed on,
+    // the connection would be reset, and this answer lost)
+    if request.method == "" and (status == 413 or status == 431 or status == 501) then drain(connection)
+}
+
+// How long, in milliseconds, what a client's still sending is read and let go
+// of, in all, and how long it may say nothing.
+DRAIN_TIME :: 2000
+DRAIN_WAIT :: 250
+
+drain :: (connection: Network.Connection) {
+    began := Time.instant()
+    *piece: [16384] u8
+    while Time.since(began) < Time.milliseconds(DRAIN_TIME) {
+        if !connection.is_ready(DRAIN_WAIT) then return
+
+        if _ := connection.receive(piece) is ended or os_error
+            return
+    }
+}
+
+reason :: (status: i32 -> string) #pure {
+    return if status is {
+        case 100: "Continue"
+        case 101: "Switching Protocols"
+        case 200: "OK"
+        case 201: "Created"
+        case 202: "Accepted"
+        case 204: "No Content"
+        case 206: "Partial Content"
+        case 301: "Moved Permanently"
+        case 302: "Found"
+        case 303: "See Other"
+        case 304: "Not Modified"
+        case 307: "Temporary Redirect"
+        case 308: "Permanent Redirect"
+        case 400: "Bad Request"
+        case 401: "Unauthorized"
+        case 403: "Forbidden"
+        case 404: "Not Found"
+        case 405: "Method Not Allowed"
+        case 406: "Not Acceptable"
+        case 408: "Request Timeout"
+        case 409: "Conflict"
+        case 410: "Gone"
+        case 411: "Length Required"
+        case 413: "Content Too Large"
+        case 414: "URI Too Long"
+        case 415: "Unsupported Media Type"
+        case 416: "Range Not Satisfiable"
+        case 418: "I'm a teapot"
+        case 422: "Unprocessable Content"
+        case 429: "Too Many Requests"
+        case 431: "Request Header Fields Too Large"
+        case 500: "Internal Server Error"
+        case 501: "Not Implemented"
+        case 502: "Bad Gateway"
+        case 503: "Service Unavailable"
+        case 504: "Gateway Timeout"
+        case 505: "HTTP Version Not Supported"
+        case: ""
+    }
+}
+
+content_type :: (path: string -> string) #pure {
+    extension := path.extension()
+
+    // (lower case, in place: no extension it knows is longer)
+    *lower: [5] u8
+    if extension.count > lower.count then return "application/octet-stream"
+
+    for c, k: [] u8'extension { lower[k] = c }
+    String.to_lower(lower[:extension.count])
+
+    return if string'lower[:extension.count] is {
+        case "html", "htm": "text/html; charset=utf-8"
+        case "css": "text/css; charset=utf-8"
+        case "js", "mjs": "text/javascript; charset=utf-8"
+        case "json": "application/json"
+        case "txt", "md": "text/plain; charset=utf-8"
+        case "csv": "text/csv; charset=utf-8"
+        case "xml": "application/xml"
+        case "svg": "image/svg+xml"
+        case "png": "image/png"
+        case "jpg", "jpeg": "image/jpeg"
+        case "gif": "image/gif"
+        case "webp": "image/webp"
+        case "avif": "image/avif"
+        case "ico": "image/x-icon"
+        case "woff": "font/woff"
+        case "woff2": "font/woff2"
+        case "ttf": "font/ttf"
+        case "otf": "font/otf"
+        case "pdf": "application/pdf"
+        case "zip": "application/zip"
+        case "apk": "application/vnd.android.package-archive"
+        case "wasm": "application/wasm"
+        case "mp3": "audio/mpeg"
+        case "ogg": "audio/ogg"
+        case "wav": "audio/wav"
+        case "mp4": "video/mp4"
+        case "webm": "video/webm"
+        case: "application/octet-stream"
+    }
+}
+
+// A status alone answered, its number and reason the body.
+respond_status :: (connection: Network.Connection, request: Request, status: i32, headers: [] Header = ⟨⟩) [os_error: Network.System_Error] {
+    with scratch.rewind()
+
+    phrase := reason(status)
+    text := `scratch "«status» «phrase»\n"
+    if respond(connection, request, status, [] u8'text, headers: headers) is os_error
+        fail: os_error
+}
+
+serve_file :: (connection: Network.Connection, request: Request, folder: string, headers: [] Header = ⟨⟩ -> status: i32) [os_error: Network.System_Error] {
+    with scratch.rewind()
+
+    status = 0
+    if request.method != "GET" and request.method != "HEAD" {
+        status = 405
+        if respond_status(connection, request, status, [] Header⟦⟨"Allow", "GET, HEAD"⟩⟧) is os_error
+            fail: os_error
+
+        return
+    }
+
+    // (none of its parts may leave the folder, or name another: a backslash
+    // is a folder's end on Windows, and a colon a drive's)
+    *outside := false
+    for part: request.path.split("/") {
+        if part == ".." or part.contains_any("\\\0") then outside = true
+        #if #program.os == .WINDOWS {
+            if part.contains(":") then outside = true
+        }
+    }
+
+    if outside {
+        status = 400
+        if respond_status(connection, request, status) is os_error
+            fail: os_error
+
+        return
+    }
+
+    // (the folder's own part of the path, without the slashes at its ends)
+    *inside := request.path
+    while inside.count > 0 and inside[0] == "/" { inside = inside[1:] }
+    while inside.count > 0 and inside[inside.count - 1] == "/" { inside = inside[:inside.count - 1] }
+    *path := if inside.count == 0 then folder else `scratch File.join_path(folder, inside)
+    if info := `scratch File.file_info(path) is absent or os_error {
+        // (what isn't a file is no file here: Windows opens its devices, NUL,
+        // in any folder)
+        path = ""
+    }
+    else {
+        if info.is_folder {
+            if !request.path.ends_with("/") {
+                // (its slashes at the start made one: //a/ would be a server's
+                // name to a browser)
+                *where := request.target
+                while where.starts_with("//") { where = where[1:] }
+                *query := ""
+                if question := String.first_index(where, "?") is not absent {
+                    query = where[question:]
+                    where = where[:question]
+                }
+
+                location := `scratch "«where»/«query»"
+                status = 301
+                if respond(connection, request, status, ⟨⟩, headers: [] Header⟦⟨"Location", location⟩⟧) is os_error
+                    fail: os_error
+
+                return
+            }
+
+            path = `scratch File.join_path(path, "index.html")
+        }
+    }
+
+    if bytes := `scratch File.read_file(path) {
+        status = 200
+        if respond(connection, request, status, [] u8'bytes, type: content_type(path), headers: headers) is os_error
+            fail: os_error
+    }
+    else if absent {
+        status = 404
+        if respond_status(connection, request, status) is os_error
+            fail: os_error
+    }
+    else if os_error {
+        status = 500
+        if respond_status(connection, request, status) is os_error
+            fail: os_error
+    }
+}

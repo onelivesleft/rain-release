@@ -1,0 +1,521 @@
+// A variable font's changes: where it is along its axes (fvar, avar), and what
+// that does to a glyph's points (gvar), its advance (HVAR) and a CFF2 font's
+// charstrings.
+//
+// Every change is a number times how much of a region of the axes' space the
+// font is in: 1 at the region's peak, falling to 0 at its edges, so what's
+// drawn between two designs is some of each.
+
+////////////////////////////////
+// The axes
+
+axis_at :: (font: Font, index: i64 -> Axis) #pure {
+    if index < 0 or index >= font.axis_count
+        return ⟨⟩
+
+    at := u16_at(font.fvar, 4) + index * u16_at(font.fvar, 10)
+
+    return ⟨Bytes.load_u32_be_or_zero(font.fvar, at), f16_16_at(font.fvar, at + 4), f16_16_at(font.fvar, at + 8), f16_16_at(font.fvar, at + 12)⟩
+}
+
+set_axes :: (font: *Font, values: [] f32) #pure {
+    font.varied = false
+    for k: 0 < AXES { font.coordinates[k] = 0 }
+
+    *map: i64 = 8 // avar's next axis's
+    for k: 0 < font.axis_count {
+        axis := axis_at(font, k)
+        value := Math.clamp(if k < values.count then values[k] else axis.default, Math.min(axis.least, axis.default), Math.max(axis.most, axis.default))
+        *along: f32 = 0
+        if value < axis.default { along = (value - axis.default) / (axis.default - axis.least) }
+        else if value > axis.default { along = (value - axis.default) / (axis.most - axis.default) }
+
+        if font.avar.count > 0 and k < u16_at(font.avar, 6) {
+            along = bent(font.avar, map, along)
+            map += 2 + 4 * u16_at(font.avar, map)
+        }
+
+        // (as the file's numbers are, to a 16,384th)
+        font.coordinates[k] = Math.round(along * 16384) / 16384
+        if font.coordinates[k] != 0 then font.varied = true
+    }
+}
+
+// How far along an axis is by avar's map of it: lines between its points.
+bent :: (avar: [] u8, map: i64, along: f32 -> f32) #pure {
+    count := u16_at(avar, map)
+    for k: 1 < count {
+        from := f2_14_at(avar, map + 2 + 4 * k)
+        if along <= from {
+            to := f2_14_at(avar, map + 4 + 4 * k)
+            from_before := f2_14_at(avar, map + 4 * k - 2)
+            to_before := f2_14_at(avar, map + 4 * k)
+            if from <= from_before then return to
+
+            return to_before + (to - to_before) * (along - from_before) / (from - from_before)
+        }
+    }
+
+    return along
+}
+
+// How much of a region an axis's place gives: all at its `peak`, none at or
+// past its `start` or `end`; all wherever it is, for one that doesn't care.
+share_of :: (along: f32, start: f32, peak: f32, end: f32 -> f32) #pure {
+    if peak == 0 or along == peak or start > peak or peak > end or (start < 0 and end > 0)
+        return 1
+
+    if along <= start or along >= end
+        return 0
+
+    return if along < peak then (along - start) / (peak - start) else (end - along) / (end - peak)
+}
+
+////////////////////////////////
+// Stores of changes: HVAR's, and CFF2's
+
+// How much of a store's region the font is in.
+region_share :: (font: Font, store: [] u8, region: i64 -> f32) #pure {
+    list := part(store, u32_at(store, 2))
+    axes := u16_at(list, 0)
+    if region >= u16_at(list, 2)
+        return 0
+
+    *share: f32 = 1
+    for k: 0 < axes {
+        at := 4 + 6 * (region * axes + k)
+        along := if k < AXES then font.coordinates[k] else 0
+        share *= share_of(along, f2_14_at(list, at), f2_14_at(list, at + 2), f2_14_at(list, at + 4))
+        if share == 0 then break
+    }
+
+    return share
+}
+
+// A set of a store's changes: where it is in the store, or none.
+change_set :: (store: [] u8, set: i64 -> [] u8) #pure {
+    if set >= u16_at(store, 6)
+        return ⟨⟩
+
+    return part(store, u32_at(store, 8 + 4 * set))
+}
+
+// What a store changes an item of a set by, where the font is.
+stored_change :: (font: Font, store: [] u8, set: i64, item: i64 -> f32) #pure {
+    data := change_set(store, set)
+    if item >= u16_at(data, 0)
+        return 0
+
+    // The first few of an item's changes are twice the size of the rest: 2
+    // bytes and 1, or 4 and 2.
+    words := u16_at(data, 2)
+    big := words & 0x8000 != 0
+    wide := words & 0x7FFF
+    regions := u16_at(data, 4)
+    size := if big then 2 else 1
+    row := 6 + 2 * regions + item * size * (regions + wide)
+    *total: f32 = 0
+    *at := row
+    for k: 0 < regions {
+        *change: i64 = 0
+        if k < wide {
+            change = if big then i32_at(data, at) else i16_at(data, at)
+            at += 2 * size
+        }
+        else {
+            change = if big then i16_at(data, at) else i8_at(data, at)
+            at += size
+        }
+
+        if at > data.count then break
+
+        if change != 0 then total += f32'change * region_share(font, store, u16_at(data, 6 + 2 * k))
+    }
+
+    return total
+}
+
+// How much a glyph's advance changes by, where the font is: HVAR says, or the
+// change of the glyph's own points does.
+advance_change :: (font: Font, glyph: i64 -> f32) #pure {
+    if font.hvar.count == 0
+        return if font.outlines == .GLYF then glyph_advance_change(font, glyph) else 0
+
+    store := part(font.hvar, u32_at(font.hvar, 4))
+    map_at := u32_at(font.hvar, 8)
+    if map_at == 0
+        return stored_change(font, store, glyph >> 16, glyph & 0xFFFF)
+
+    // Which item each glyph's is, the last's every one's after it.
+    map := part(font.hvar, map_at)
+    format := u8_at(map, 1)
+    big := u8_at(map, 0) == 1
+    count := if big then u32_at(map, 2) else u16_at(map, 2)
+    if count == 0 then return 0
+
+    size := ((format >> 4) & 3) + 1
+    *entry: i64 = 0
+    at := (if big then 6 else 4) + size * Math.min(glyph, count - 1)
+    for k: 0 < size { entry = (entry << 8) | u8_at(map, at + k) }
+    low := (format & 15) + 1
+
+    return stored_change(font, store, entry >> low, entry & ((1 << low) - 1))
+}
+
+////////////////////////////////
+// gvar: a TrueType glyph's points
+
+// A glyph's changes: what of gvar is its, or none.
+glyph_changes :: (font: Font, glyph: i64 -> [] u8) #pure {
+    if !font.varied or font.gvar.count < 20 or glyph >= u16_at(font.gvar, 12)
+        return ⟨⟩
+
+    offsets := part(font.gvar, 20)
+    long := u16_at(font.gvar, 14) & 1 != 0
+    from := if long then u32_at(offsets, 4 * glyph) else 2 * u16_at(offsets, 2 * glyph)
+    to := if long then u32_at(offsets, 4 * glyph + 4) else 2 * u16_at(offsets, 2 * glyph + 2)
+
+    return part(font.gvar, u32_at(font.gvar, 16) + from, to - from)
+}
+
+// One of a glyph's sets of changes, `share` of which it takes: where its point
+// numbers and their moves are, or `share` 0 for one that's not for here.
+Move_Set :: struct {
+    share: f32
+    numbered: bool // it has point numbers of its own
+    data: [] u8
+}
+
+// The glyph's sets in turn: `at` its header, and `from` its data, moved past
+// it.
+next_set :: (font: Font, changes: [] u8, at: *i64, from: *i64 -> set: Move_Set) #pure {
+    set = ⟨⟩
+    size := u16_at(changes, at)
+    which := u16_at(changes, at + 2)
+    set.data = part(changes, from, size)
+    set.numbered = which & 0x2000 != 0
+    from += size
+    axes := u16_at(font.gvar, 4)
+    *header := at + 4
+
+    // Its peak is its own, or one that many glyphs share.
+    *peaks := part(font.gvar, u32_at(font.gvar, 8) + 2 * axes * (which & 0xFFF), 2 * axes)
+    if which & 0x8000 != 0 {
+        peaks = part(changes, header, 2 * axes)
+        header += 2 * axes
+    }
+
+    *share: f32 = 1
+    for k: 0 < Math.min(axes, AXES) {
+        peak := f2_14_at(peaks, 2 * k)
+        *start := Math.min(peak, 0)
+        *end := Math.max(peak, 0)
+        if which & 0x4000 != 0 {
+            start = f2_14_at(changes, header + 2 * k)
+            end = f2_14_at(changes, header + 2 * (axes + k))
+            share *= share_of(font.coordinates[k], start, peak, end)
+        }
+        else if peak != 0 {
+            // (to its peak from 0, and none past it)
+            along := font.coordinates[k]
+            some: f32 = if along == peak then 1 else if along <= start or along >= end then 0 else along / peak
+            share *= some
+        }
+    }
+
+    if which & 0x4000 != 0 then header += 4 * axes
+    at = header
+    set.share = share
+}
+
+// Numbers packed: a run of point numbers, each from the one before, or of
+// moves. `at` is moved past them.
+//
+// The point numbers into `numbers`: how many, or -1 for every point.
+take_numbers :: (data: [] u8, at: *i64, numbers: [] *i32 -> count: i64) #pure {
+    *said := u8_at(data, at)
+    at += 1
+    if said & 0x80 != 0 {
+        said = ((said & 0x7F) << 8) | u8_at(data, at)
+        at += 1
+    }
+
+    if said == 0 then return -1
+
+    *number: i64 = 0
+    *done: i64 = 0
+    while done < said and at < data.count {
+        control := u8_at(data, at)
+        at += 1
+        for 1 <= Math.min((control & 0x7F) + 1, said - done) {
+            if control & 0x80 != 0 {
+                number += u16_at(data, at)
+                at += 2
+            }
+            else {
+                number += u8_at(data, at)
+                at += 1
+            }
+
+            if done < numbers.count then numbers[done] = i32'Math.min(number, 0xFF_FFFF)
+            done += 1
+        }
+    }
+
+    return Math.min(done, numbers.count)
+}
+
+// So many moves along one axis into `moves` (those there's room for).
+take_moves :: (data: [] u8, at: *i64, count: i64, moves: [] *f32) #pure {
+    *done: i64 = 0
+    while done < count {
+        if at >= data.count {
+            for k: done < Math.min(count, moves.count) { moves[k] = 0 }
+            return
+        }
+
+        control := u8_at(data, at)
+        at += 1
+        for 1 <= Math.min((control & 0x3F) + 1, count - done) {
+            *move: i64 = 0
+            if control & 0x80 == 0 {
+                if control & 0x40 != 0 {
+                    move = i16_at(data, at)
+                    at += 2
+                }
+                else {
+                    move = i8_at(data, at)
+                    at += 1
+                }
+            }
+
+            if done < moves.count then moves[done] = f32'move
+            done += 1
+        }
+    }
+}
+
+// What a glyph's points move by, into `moves`, one for each of `points` (its
+// own and then the four its advance and bearings are measured by): `ends`, the
+// last point of each contour, for those its changes don't name, which move with
+// their neighbours; or none, for a composite's parts.
+glyph_moves :: (font: Font, glyph: i64, points: [] V2, ends: [] i32, moves: [] *V2) {
+    changes := glyph_changes(font, glyph)
+    if changes.count < 4 then return
+
+    n := points.count
+    *shared: [n] i32 in scratch
+    *own: [n] i32 in scratch
+    *across: [n] f32 in scratch
+    *up: [n] f32 in scratch
+    *named: [n] bool in scratch
+    *each: [n] V2 in scratch
+
+    said := u16_at(changes, 0)
+    *at: i64 = 4
+    *from := u16_at(changes, 2)
+    *shared_count: i64 = -1
+    if said & 0x8000 != 0 then shared_count = take_numbers(changes, from, shared)
+    for 1 <= said & 0xFFF {
+        if at >= changes.count then break
+
+        set := next_set(font, changes, at, from)
+        if set.share == 0 then continue
+
+        *where: i64 = 0
+        *count := shared_count
+        *numbers := [] i32'shared[:]
+        if set.numbered {
+            count = take_numbers(set.data, where, own)
+            numbers = own[:]
+        }
+
+        taken := if count < 0 then n else count
+        take_moves(set.data, where, taken, across)
+        take_moves(set.data, where, taken, up)
+        if count < 0 {
+            for k: 0 < n { moves[k] = moves[k] + V2⟨across[k], up[k]⟩ * set.share }
+            continue
+        }
+
+        for k: 0 < n {
+            named[k] = false
+            each[k] = ⟨0, 0⟩
+        }
+
+        for k: 0 < count {
+            p := i64'numbers[k]
+            if p >= n then continue k
+
+            named[p] = true
+            each[p] = ⟨across[k], up[k]⟩
+        }
+
+        move_between(points, ends, named, each)
+        for k: 0 < n { moves[k] = moves[k] + each[k] * set.share }
+    }
+}
+
+// Points not named moved with the two named nearest them round their contour:
+// between the two, by where they are between; past them, as the nearer.
+move_between :: (points: [] V2, ends: [] i32, named: [] bool, moves: [] *V2) #pure {
+    *start: i64 = 0
+    for e: ends {
+        end := i64'e
+        if end >= points.count then break
+
+        *first: i64 = -1
+        for k: start <= end {
+            if named[k] {
+                first = k
+                break k
+            }
+        }
+
+        if first >= 0 {
+            // From each named to the next, round to the first again.
+            *before := first
+            *k := first
+            loop round: {
+                k = if k == end then start else k + 1
+                if !named[k] then continue round
+
+                *q := before
+                loop between: {
+                    q = if q == end then start else q + 1
+                    if q == k then break between
+
+                    moves[q].x = moved_between(points[q].x, points[before].x, points[k].x, moves[before].x, moves[k].x)
+                    moves[q].y = moved_between(points[q].y, points[before].y, points[k].y, moves[before].y, moves[k].y)
+                }
+
+                before = k
+                if k == first then break round
+            }
+        }
+
+        start = end + 1
+    }
+}
+
+// How far a place moves, between two that do.
+moved_between :: (at: f32, a: f32, b: f32, move_a: f32, move_b: f32 -> f32) #pure {
+    if a == b
+        return if move_a == move_b then move_a else 0
+
+    if a > b
+        return moved_between(at, b, a, move_b, move_a)
+
+    if at <= a then return move_a
+    if at >= b then return move_b
+
+    return move_a + (move_b - move_a) * (at - a) / (b - a)
+}
+
+// A glyph's advance's change by its own points', for a font with no HVAR: the
+// second of the four after its points less the first.
+glyph_advance_change :: (font: Font, glyph: i64 -> f32) #pure {
+    changes := glyph_changes(font, glyph)
+    if changes.count < 4 then return 0
+
+    last := truetype_point_count(font, glyph) // the first of the four
+    said := u16_at(changes, 0)
+    *at: i64 = 4
+    *from := u16_at(changes, 2)
+    *none: [0] i32
+    shared_from := from
+    *shared_every := true
+    if said & 0x8000 != 0 then shared_every = take_numbers(changes, from, none) < 0
+
+    *total: f32 = 0
+    for 1 <= said & 0xFFF {
+        if at >= changes.count then break
+
+        set := next_set(font, changes, at, from)
+        if set.share == 0 then continue
+
+        // Where in the set's moves the two are.
+        *where: i64 = 0
+        *left := last
+        *right := last + 1
+        *count := last + 4
+        if set.numbered {
+            count, left, right = places_named(set.data, where, last)
+        }
+        else if said & 0x8000 != 0 and !shared_every {
+            *shared_at := shared_from
+            count, left, right = places_named(changes, shared_at, last)
+        }
+
+        total += set.share * (move_at(set.data, where, count, right) - move_at(set.data, where, count, left))
+    }
+
+    return total
+}
+
+// Where two points, `point` and the one after it, are in a list of point
+// numbers (-1 for one that isn't), and how many it has.
+places_named :: (data: [] u8, at: *i64, point: i64 -> count: i64, left: i64, right: i64) #pure {
+    left = -1
+    right = -1
+    start := at
+    *none: [0] i32
+    if take_numbers(data, at, none) < 0 {
+        count = point + 4
+        left = point
+        right = point + 1
+
+        return
+    }
+
+    // (read again, each compared as it's come to)
+    *k := start
+    *said := u8_at(data, k)
+    k += 1
+    if said & 0x80 != 0 {
+        said = ((said & 0x7F) << 8) | u8_at(data, k)
+        k += 1
+    }
+
+    count = said
+    *number: i64 = 0
+    *done: i64 = 0
+    while done < said and k < data.count {
+        control := u8_at(data, k)
+        k += 1
+        for 1 <= Math.min((control & 0x7F) + 1, said - done) {
+            wide := control & 0x80 != 0
+            step := if wide then u16_at(data, k) else u8_at(data, k)
+            number += step
+            k += 1
+            if wide then k += 1
+            if number == point then left = done
+            if number == point + 1 then right = done
+            done += 1
+        }
+    }
+}
+
+// The move of a place in a list of `count` of them, 0 for none.
+move_at :: (data: [] u8, start: i64, count: i64, place: i64 -> f32) #pure {
+    if place < 0 or place >= count
+        return 0
+
+    *at := start
+    *done: i64 = 0
+    while at < data.count {
+        control := u8_at(data, at)
+        run := (control & 0x3F) + 1
+        size := if control & 0x80 != 0 then 0 else if control & 0x40 != 0 then 2 else 1
+        at += 1
+        if place < done + run {
+            within := at + size * (place - done)
+            return if size is { case 0: 0; case 1: f32'i8_at(data, within); case: f32'i16_at(data, within) }
+        }
+
+        at += run * size
+        done += run
+    }
+
+    return 0
+}

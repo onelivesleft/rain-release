@@ -1,0 +1,2199 @@
+// The search: KataGo's Monte Carlo tree search (search.cpp and its
+// helpers), on one thread, as a tree (a position reached two ways is two
+// nodes), with what its GTP and analysis engines set up: utility of the
+// result and the score, PUCT with its exploration growing and scaled by
+// the utility's spread, first-play urgency, uncertainty-weighted values,
+// noise pruning, the children's weights by their values, LCB to choose,
+// the ending bonus and the passing hacks, and the human-style network's
+// blend that plays at a rank, and avoided and allowed moves and the root's
+// focus. Left out: graph search, the subtree value bias, the symmetry
+// pruning of a symmetric root and tree reuse (each position's search
+// starts afresh).
+
+// A selection value nothing chooses.
+ILLEGAL_SELECTION_VALUE :: -1e50
+
+// A focus playout's move's selection value, above every other.
+FOCUS_SELECTION_VALUE :: 1e30
+
+// The most of the root's playouts a focus takes, and the most weight a
+// focus's move has.
+MAX_FOCUS_PROBABILITY :: 0.99
+MAX_FOCUS_WEIGHT :: 1e30
+
+// The score value table's board (KataGo's NNPos::MAX_BOARD_LEN), its
+// means' radius and its standard deviations.
+SCORE_VALUE_BOARD :: 19
+SCORE_VALUE_MEAN_RADIUS :: SCORE_VALUE_BOARD * SCORE_VALUE_BOARD + 60
+SCORE_VALUE_MEAN_COUNT :: SCORE_VALUE_MEAN_RADIUS * 2
+SCORE_VALUE_STDEV_COUNT :: SCORE_VALUE_BOARD * SCORE_VALUE_BOARD + 60
+
+// Student's t's CDF, 3 degrees of freedom, at 2000 places from -50 to
+// 50 (KataGo's valueWeightDistribution).
+T_CDF_COUNT :: 2000
+T_CDF :: t_cdf_table()
+
+t_cdf_table :: (-> table: [T_CDF_COUNT] f64) {
+    for *t, i: table {
+        z := -50.0 + f64'i * 100 / f64'(T_CDF_COUNT - 1)
+        x := z / Math.sqrt(3.0)
+        t = 0.5 + (Math.atan(x) + x / (1 + x * x)) / Math.PI
+    }
+
+    table[0] = 0
+    table[T_CDF_COUNT - 1] = 1
+}
+
+t_cdf :: (z: f64 -> f64) {
+    d := f64'(T_CDF_COUNT - 1) * (z + 50) / 100
+    if d <= 0 then return 0
+
+    i := i64'd
+    if i >= T_CDF_COUNT - 1
+        return 1
+
+    lambda := d - f64'i
+
+    return T_CDF[i] + lambda * (T_CDF[i + 1] - T_CDF[i])
+}
+
+// KataGo's search parameters, as `Setup::loadParams` gives them where a
+// config doesn't say (its GTP engine's).
+default_settings :: (-> p: Search_Settings) #pure {
+    p = ⟨⟩
+}
+
+// The analysis engine's: wide root noise, no dame filled before passing.
+analysis_settings :: (-> p: Search_Settings) #pure {
+    p = ⟨wide_root_noise: 0.04, fill_dame_before_pass: false⟩
+}
+
+// gtp_human5k_example.cfg's, which play as the human-style network's
+// profile does: a few visits decide whether to pass, and the human-style
+// policy, sampled, which move.
+human_settings :: (-> p: Search_Settings) #pure {
+    p = ⟨
+        max_visits: 40,
+        static_score_utility_factor: 0.3,
+        dynamic_score_utility_factor: 0,
+        use_uncertainty: false,
+        use_noise_pruning: false,
+        root_symmetries_to_sample: 2,
+        use_lcb_for_selection: false,
+        chosen_move_temperature: 0.7,
+        chosen_move_temperature_early: 0.85,
+        chosen_move_temperature_halflife: 80,
+        chosen_move_temperature_only_below_probability: 0.01,
+        chosen_move_prune: 0,
+        human_sl_cpuct_exploration: 0.5,
+        human_sl_cpuct_permanent: 0.2,
+        human_sl_chosen_move_proportion: 1,
+        human_sl_chosen_move_ignore_pass: true,
+        human_sl_chosen_move_pikl_lambda: 1e8,
+    ⟩
+}
+
+new_search :: (network: Network, settings: Search_Settings = ⟨⟩, human_network: Network = ⟨⟩, human_profile: Metadata = ⟨⟩, seed: u64 = 0 -> s: Search) {
+    random := if seed == 0 then Random.generator() else Random.generator(seed)
+    s = ⟨
+        network: network,
+        settings: settings,
+        human_network: human_network,
+        human_profile: human_profile,
+        random: random,
+    ⟩
+    s.memory = arena()
+}
+
+// Its memory given back.
+destroy_search :: (s: *Search) {
+    s.nodes = ⟨⟩
+    s.edges = ⟨⟩
+    s.evaluations = ⟨⟩
+    s.policies = ⟨⟩
+    s.ownerships = ⟨⟩
+    s.score_table = ⟨max_count: 842 * 421⟩
+    s.cache = ⟨⟩
+    s.history = ⟨⟩
+    s.focus = ⟨⟩
+    s.memory.reset()
+}
+
+set_position :: (s: *Search, b: Go.Board, h: Go.History, player: Go.Player) {
+    s.board = b
+    `s.memory s.history.copy_history_into(h)
+    s.player = player
+
+    // a player moving out of turn may take the ko back, and the rules see a
+    // game begun here, at the same turn (KataGo's setPlayerAndClearHistory)
+    if player != h.next_player {
+        s.board.clear_simple_ko()
+        `s.memory s.history.clear_history(s.board, player, h.rules, encore_phase: h.encore_phase)
+        `s.memory s.history.set_assume_multiple_starting_black_moves_are_handicap(h.assume_multiple_starting_black_moves_are_handicap)
+        s.history.initial_turn_number = h.current_turn_number()
+    }
+
+    s.sqrt_area = Math.sqrt(f64'(b.x_size * b.y_size))
+    s.avoiding = ⟨⟩
+    s.focus.clear()
+    s.focus_probability = 0
+    clear_tree(s)
+}
+
+avoid_moves :: (s: *Search, player: Go.Player, places: [] Go.Place, until_depth: i64) {
+    if !s.avoiding[player] {
+        for *until: s.avoid_until[player] { until = 0 }
+        s.avoiding[player] = true
+    }
+
+    for place: places { s.avoid_until[player][place] = i32'until_depth }
+    clear_tree(s)
+}
+
+allow_moves :: (s: *Search, player: Go.Player, places: [] Go.Place, until_depth: i64) {
+    for *until: s.avoid_until[player] { until = i32'until_depth }
+    for place: places { s.avoid_until[player][place] = 0 }
+    s.avoiding[player] = true
+    clear_tree(s)
+}
+
+set_focus :: (s: *Search, moves: [] Go.Place, weights: [] f64, probability: f64) {
+    s.focus.clear()
+    s.focus_probability = 0
+    if moves.count == 0 or probability <= 0
+        return
+
+    for place, i: moves {
+        weight := if i < weights.count then Math.min(weights[i], MAX_FOCUS_WEIGHT) else 1.0
+        `s.memory s.focus.add(⟨place, weight⟩)
+    }
+
+    s.focus_probability = Math.min(probability, MAX_FOCUS_PROBABILITY)
+}
+
+// Whether `player` avoids a move at `place`, `depth` moves below the root.
+is_avoided :: (s: Search, player: Go.Player, place: Go.Place, depth: i64 -> bool) {
+    return s.avoiding[player] and depth < i64's.avoid_until[player][place]
+}
+
+clear_tree :: (s: *Search) {
+    s.nodes.clear()
+    s.edges.clear()
+    s.evaluations.clear()
+    s.policies.clear()
+    s.ownerships.clear()
+    s.cache.clear()
+    s.root = NO_NODE
+    s.human_evaluation = NO_EVALUATION
+    s.playouts = 0
+}
+
+run :: (s: *Search) {
+    begin_search(s)
+    start := Time.instant()
+    *counted := 0
+    loop {
+        if counted + s.visits_at_start >= s.settings.max_visits
+            break
+
+        if s.settings.seconds > 0 and counted >= 2 and Time.since(start).in_seconds() >= s.settings.seconds
+            break
+
+        counted += playouts(s, s.settings.max_visits - s.visits_at_start - counted)
+    }
+
+    s.playouts += counted
+}
+
+// Readies the root: its safe area, the dynamic score's centre, the
+// score value table.
+begin_search :: (s: *Search) {
+    with scratch.rewind()
+
+    if s.score_table.count == 0 then fill_score_table(s)
+    if s.root != NO_NODE {
+        s.visits_at_start = s.nodes[s.root].visits
+
+        return
+    }
+
+    s.board.calculate_area(s.root_safe_area, non_pass_alive_stones: false, safe_big_territories: false, unsafe_big_territories: false, multi_stone_suicide_legal: s.history.suicide_legal_for_pass_alive())
+
+    // the centre the dynamic score's utility is about: most of the root's
+    // expected score
+    options := input_options(s, s.history, is_root: true)
+    s.first_root_evaluation = cached_evaluation(s, s.board, s.history, s.player, options, ownership: true)
+    expected := f64's.evaluations[s.first_root_evaluation].white_score_mean
+    cap := s.sqrt_area * s.settings.dynamic_score_center_scale
+    s.recent_score_center = Math.clamp(expected * (1 - s.settings.dynamic_score_center_zero_weight), expected - cap, expected + cap)
+
+    `s.memory s.nodes.add(⟨next_player: s.player, force_non_terminal: s.history.is_game_finished⟩)
+    s.root = Node_Index'(s.nodes.count - 1)
+    s.visits_at_start = 0
+}
+
+with_symmetry :: (options: Input_Options, symmetry: i64 -> Input_Options) {
+    *o := options
+    o.symmetry = symmetry
+
+    return o
+}
+
+// What a node's position is evaluated with (KataGo's MiscNNInputParams).
+input_options :: (s: Search, h: Go.History, is_root: bool -> o: Input_Options) {
+    p := s.settings
+    optimism := if is_root then p.root_policy_optimism else p.policy_optimism
+    o = ⟨
+        draw_equivalent_wins_for_white: p.draw_equivalent_wins_for_white,
+        conservative_pass: p.conservative_pass and is_root,
+        passing_hacks: p.passing_hacks,
+        policy_optimism: optimism,
+        policy_temperature: p.policy_temperature,
+    ⟩
+    if p.ignore_pre_root_history then o.max_history = if is_root then 0 else Math.max(0, h.moves.count - s.history.moves.count)
+}
+
+// What `evaluation_hash` folds in for each option (KataGo's own are random
+// too: only their being distinct matters, as the cache isn't KataGo's size).
+PASS_ENDS_PHASE_HASH :: Go.Hash'0x3C6E_F372_FE94_F82B_A54F_F53A_5F1D_36F1
+CONSERVATIVE_PASS_HASH :: Go.Hash'0x510E_527F_ADE6_82D1_9B05_688C_2B3E_6C1F
+FRIENDLY_PASS_HASH :: Go.Hash'0x1F83_D9AB_FB41_BD6B_5BE0_CD19_137E_2179
+PASSING_HACKS_HASH :: Go.Hash'0x6A09_E667_F3BC_C908_BB67_AE85_84CA_A73B
+GAME_OVER_HASH :: Go.Hash'0x428A_2F98_D728_AE22_7137_4491_23EF_65CD
+ZERO_HISTORY_HASH :: Go.Hash'0x3956_C25B_F348_B538_59F1_11F1_B605_D019
+PLAYOUT_DOUBLINGS_HASH :: Go.Hash'0x0923_F82A_4AF1_94F5_2B5E_86DE_E8A3_C4F3
+POLICY_TEMPERATURE_HASH :: Go.Hash'0x72BE_5D74_F27B_896F_1B6D_C4E8_3A7D_6C5F
+POLICY_OPTIMISM_HASH :: Go.Hash'0x7C19_BF17_4CF6_9258_0B3F_22B8_2E67_C4BD
+
+// A hash with a number folded in, `salt` naming which.
+fold_hash :: (hash: Go.Hash, salt: Go.Hash, value: i64 -> Go.Hash) {
+    return hash ~ salt ~ Go.Hash'(u128'u64''value << 32)
+}
+
+evaluation_hash :: (b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options -> Go.Hash) #pure {
+    *hash := Go.situation_rules_and_ko_hash(b, h, player, options.draw_equivalent_wins_for_white)
+    if h.pass_would_end_phase(b, player) {
+        hash = hash ~ PASS_ENDS_PHASE_HASH
+        if options.conservative_pass then hash = hash ~ CONSERVATIVE_PASS_HASH
+        if h.should_suppress_end_game_from_friendly_pass(b, player) then hash = hash ~ FRIENDLY_PASS_HASH
+    }
+
+    if options.passing_hacks then hash = hash ~ PASSING_HACKS_HASH
+    if h.is_game_finished or h.is_past_normal_phase_end then hash = hash ~ GAME_OVER_HASH
+    if options.max_history <= 0 then hash = hash ~ ZERO_HISTORY_HASH
+    if options.playout_doubling_advantage != 0 {
+        doublings := i64'Math.trunc(options.playout_doubling_advantage * 256)
+        hash = fold_hash(hash, PLAYOUT_DOUBLINGS_HASH, doublings)
+    }
+
+    if options.policy_temperature != 1 {
+        temperature := i64'Math.trunc(options.policy_temperature * 2048)
+        hash = fold_hash(hash, POLICY_TEMPERATURE_HASH, temperature)
+    }
+
+    if options.policy_optimism > 0 {
+        optimism := i64'Math.trunc(options.policy_optimism * 1024)
+        hash = fold_hash(hash, POLICY_OPTIMISM_HASH, optimism)
+    }
+
+    return hash
+}
+
+// A position's evaluation, kept: the cache's, where it has one (with
+// ownership, if that's wanted), else the network's (at a random symmetry,
+// if they're random), cached. Its index.
+cached_evaluation :: (s: *Search, b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options, ownership: bool -> Evaluation_Index) {
+    key := evaluation_hash(b, h, player, options)
+    if found := cached(s, key, ownership) is not absent
+        return found
+
+    symmetry := s.random_symmetry()
+    o := `scratch evaluate(s.network, b, h, player, options: with_symmetry(options, symmetry), metadata: s.human_profile)
+    stored := store_evaluation(s, o, ownership: ownership)
+    `s.memory s.cache.set(key, stored)
+
+    return stored
+}
+
+// The cache's evaluation of the position `key` names, where it has one (with
+// ownership, if that's wanted).
+cached :: (s: Search, key: Go.Hash, ownership: bool -> Evaluation_Index) [absent] {
+    if found := s.cache.get(key) is not absent {
+        if !ownership or s.evaluations[found].ownership_at != NO_OWNERSHIP
+            return found
+    }
+
+    fail: absent
+}
+
+symmetry_count :: (b: Go.Board -> i64) {
+    return if b.x_size == b.y_size then 8 else 4
+}
+
+random_symmetry :: (s: *Search -> i64) {
+    return if s.settings.random_symmetries then s.random.below(symmetry_count(s.board)) else 0
+}
+
+// A position's evaluation, `count` symmetries' averaged (each another, at
+// random), in the current arena.
+evaluate_averaged :: (s: *Search, network: Network, b: Go.Board, h: Go.History, player: Go.Player, options: Input_Options, count: i64, metadata: Metadata -> output: Output) {
+    if count <= 1 {
+        symmetry := s.random_symmetry()
+        output = evaluate(network, b, h, player, options: with_symmetry(options, symmetry), metadata: metadata)
+
+        return
+    }
+
+    *policy: [policy_size(b)] f32 in #arena
+    *ownership: [b.x_size * b.y_size] f32 in #arena
+    output = ⟨policy: policy, white_ownership: ownership, policy_optimism: f32'options.policy_optimism, x_size: b.x_size, y_size: b.y_size⟩
+    *symmetries: [8] i64
+    for *y, i: symmetries { y = i }
+    symmetries_here := symmetries[:symmetry_count(b)]
+    s.random.shuffle(symmetries_here)
+    used := Math.min(count, symmetries_here.count)
+    share := 1 / f32'used
+
+    add_share :: (o: Output) {
+        output.white_win += o.white_win * share
+        output.white_loss += o.white_loss * share
+        output.white_no_result += o.white_no_result * share
+        output.white_score_mean += o.white_score_mean * share
+        output.white_score_mean_square += o.white_score_mean_square * share
+        output.white_lead += o.white_lead * share
+        output.variance_time_left += o.variance_time_left * share
+        output.short_term_win_loss_error += o.short_term_win_loss_error * share
+        output.short_term_score_error += o.short_term_score_error * share
+        for *p, i: policy { p += o.policy[i] * share }
+        for *w, i: ownership { w += o.white_ownership[i] * share }
+    }
+
+    for symmetry: symmetries_here[:used] {
+        with scratch.rewind()
+
+        o := `scratch evaluate(network, b, h, player, options: with_symmetry(options, symmetry), metadata: metadata)
+        add_share(o)
+    }
+}
+
+// An evaluation kept in the search's arrays: its index.
+store_evaluation :: (s: *Search, o: Output, ownership: bool -> Evaluation_Index) {
+    policy_at := s.policies.count
+    `s.memory s.policies.append(o.policy)
+    ownership_at := if ownership then s.ownerships.count else NO_OWNERSHIP
+    if ownership then `s.memory s.ownerships.append(o.white_ownership)
+
+    `s.memory s.evaluations.add(⟨
+        white_win: o.white_win,
+        white_loss: o.white_loss,
+        white_no_result: o.white_no_result,
+        white_score_mean: o.white_score_mean,
+        white_score_mean_square: o.white_score_mean_square,
+        white_lead: o.white_lead,
+        short_term_win_loss_error: o.short_term_win_loss_error,
+        short_term_score_error: o.short_term_score_error,
+        policy_at: policy_at,
+        ownership_at: ownership_at,
+    ⟩)
+
+    return Evaluation_Index'(s.evaluations.count - 1)
+}
+
+// The root policy's temperature, where it isn't 1 (KataGo's
+// maybeAddPolicyNoiseAndTemp), on a copy of the root's evaluation (the
+// cache's stays as the network gave it).
+temper_root_policy :: (s: *Search, node: Node_Index) {
+    p := s.settings
+    if p.root_policy_temperature == 1 and p.root_policy_temperature_early == 1
+        return
+
+    temperature := interpolate_early(s, p.chosen_move_temperature_halflife, p.root_policy_temperature_early, p.root_policy_temperature)
+    *copy := s.evaluations[s.nodes[node].evaluation]
+    from := copy.policy_at
+    copy.policy_at = s.policies.count
+    for i: from < from + policy_size(s.board) { `s.memory s.policies.add(s.policies[i]) }
+    `s.memory s.evaluations.add(copy)
+    s.nodes[node].evaluation = Evaluation_Index'(s.evaluations.count - 1)
+    *most := 0.0
+    for q: s.policies[copy.policy_at:] { most = Math.max(most, f64'q) }
+    assert(most > 0)
+    log_most := Math.log(most)
+    *sum := 0.0
+    for i: copy.policy_at < s.policies.count {
+        q := s.policies[i]
+        if q > 0 {
+            tempered := f32'Math.exp((Math.log(f64'q) - log_most) / temperature)
+            s.policies[i] = tempered
+            sum += f64'tempered
+        }
+    }
+
+    for i: copy.policy_at < s.policies.count {
+        q := s.policies[i]
+        if q >= 0 then s.policies[i] = f32'(f64'q / sum)
+    }
+}
+
+// An evaluation's policy, a move's probability by its `policy_index`.
+policy_of :: (s: Search, evaluation: Evaluation_Index -> [] f32) {
+    at := s.evaluations[evaluation].policy_at
+
+    return s.policies[at:at + policy_size(s.board)]
+}
+
+policy_size :: (b: Go.Board -> i64) {
+    return b.x_size * b.y_size + 1
+}
+
+// A move's place in a policy (the board's size its grid's).
+policy_index :: (place: Go.Place, b: Go.Board -> i64) {
+    return if place == Go.PASS then b.x_size * b.y_size else grid_index(place, b.x_size, b.x_size)
+}
+
+policy_place :: (index: i64, b: Go.Board -> Go.Place) {
+    area := b.x_size * b.y_size
+
+    return if index == area then Go.PASS else Go.place_of(index % b.x_size, index / b.x_size, b.x_size)
+}
+
+// A node's evaluation's policy at a move.
+prior_of :: (s: Search, evaluation: Evaluation_Index, place: Go.Place -> f64) {
+    return f64's.policies[s.evaluations[evaluation].policy_at + policy_index(place, s.board)]
+}
+
+side_of :: (p: Go.Player -> f64) {
+    return if p == .WHITE then 1 else -1
+}
+
+////////////////////////////////
+// Utility
+
+// The score value table: each mean's and standard deviation's expected
+// score value, by KataGo's numeric integration (ScoreValue::initTables).
+fill_score_table :: (s: *Search) {
+    steps := 10
+    bound := 5
+    *normal: [2 * bound * steps + 1] f64 in scratch
+    for *w, i: normal {
+        x := f64'(i - bound * steps) / f64'steps
+        w = Math.exp(-0.5 * x * x)
+    }
+
+    min_steps := -(SCORE_VALUE_MEAN_RADIUS * steps + steps / 2 + bound * SCORE_VALUE_STDEV_COUNT * steps)
+    *values: [-2 * min_steps + 1] f64 in scratch
+    for *v, i: values {
+        mean := f64'(i + min_steps) / f64'steps
+        v = Math.atan(mean / f64'SCORE_VALUE_BOARD) * (2 / Math.PI)
+    }
+
+    *weight_sum := 0.0
+    for w: normal { weight_sum += w }
+    for mean_index: 0 < SCORE_VALUE_MEAN_COUNT {
+        mean_steps := (mean_index - SCORE_VALUE_MEAN_RADIUS) * steps - steps / 2
+        for stdev_index: 0 < SCORE_VALUE_STDEV_COUNT {
+            *sum := 0.0
+            for w, k: normal {
+                x := mean_steps + stdev_index * (k - bound * steps)
+                sum += w * values[x - min_steps]
+            }
+
+            `s.memory s.score_table.add(sum / weight_sum)
+        }
+    }
+}
+
+// E[score value] for a normal score (KataGo's expectedWhiteScoreValue).
+expected_score_value :: (s: Search, mean: f64, stdev: f64, centre: f64, scale: f64 -> f64) {
+    factor := f64'SCORE_VALUE_BOARD / (scale * s.sqrt_area)
+    mean_scaled := (mean - centre) * factor
+    stdev_scaled := stdev * factor
+    mean_rounded := Math.round(mean_scaled)
+    stdev_floored := Math.floor(stdev_scaled)
+    m := i64'mean_rounded + SCORE_VALUE_MEAN_RADIUS
+    m0 := Math.clamp(m, 0, SCORE_VALUE_MEAN_COUNT - 1)
+    m1 := Math.clamp(m + 1, 0, SCORE_VALUE_MEAN_COUNT - 1)
+    s0 := Math.min(i64'stdev_floored, SCORE_VALUE_STDEV_COUNT - 1)
+    s1 := Math.min(i64'stdev_floored + 1, SCORE_VALUE_STDEV_COUNT - 1)
+
+    lambda_mean := mean_scaled - mean_rounded + 0.5
+    lambda_stdev := stdev_scaled - stdev_floored
+    t: [] f64 = s.score_table
+    a00 := t[m0 * SCORE_VALUE_STDEV_COUNT + s0]
+    a01 := t[m0 * SCORE_VALUE_STDEV_COUNT + s1]
+    a10 := t[m1 * SCORE_VALUE_STDEV_COUNT + s0]
+    a11 := t[m1 * SCORE_VALUE_STDEV_COUNT + s1]
+    b0 := a00 + lambda_stdev * (a01 - a00)
+    b1 := a10 + lambda_stdev * (a11 - a10)
+
+    return b0 + lambda_mean * (b1 - b0)
+}
+
+score_stdev :: (mean: f64, mean_square: f64 -> f64) {
+    variance := mean_square - mean * mean
+
+    return if variance <= 0 then 0 else Math.sqrt(variance)
+}
+
+result_utility :: (s: Search, win_loss: f64, no_result: f64 -> f64) {
+    return win_loss * s.settings.win_loss_utility_factor + no_result * s.settings.no_result_utility_for_white
+}
+
+score_utility :: (s: Search, mean: f64, mean_square: f64 -> f64) {
+    stdev := score_stdev(mean, mean_square)
+    static_value := expected_score_value(s, mean, stdev, 0, 2)
+    dynamic_value := expected_score_value(s, mean, stdev, s.recent_score_center, s.settings.dynamic_score_center_scale)
+
+    return static_value * s.settings.static_score_utility_factor + dynamic_value * s.settings.dynamic_score_utility_factor
+}
+
+// What `delta` more points for white would add to the score's utility, its
+// spread kept.
+score_utility_difference :: (s: Search, mean: f64, mean_square: f64, delta: f64 -> f64) {
+    stdev := score_stdev(mean, mean_square)
+    p := s.settings
+    static_difference := expected_score_value(s, mean + delta, stdev, 0, 2) - expected_score_value(s, mean, stdev, 0, 2)
+    dynamic_difference := expected_score_value(s, mean + delta, stdev, s.recent_score_center, p.dynamic_score_center_scale) - expected_score_value(s, mean, stdev, s.recent_score_center, p.dynamic_score_center_scale)
+
+    return static_difference * p.static_score_utility_factor + dynamic_difference * p.dynamic_score_utility_factor
+}
+
+approximate_score_utility_derivative :: (s: Search, mean: f64 -> f64) {
+    derivative :: (centre: f64, scale: f64 -> f64) {
+        adjusted := mean - centre
+        factor := scale * s.sqrt_area
+
+        return factor / (factor * factor + adjusted * adjusted) * (2 / Math.PI)
+    }
+
+    return derivative(0, 2) * s.settings.static_score_utility_factor + derivative(s.recent_score_center, s.settings.dynamic_score_center_scale) * s.settings.dynamic_score_utility_factor
+}
+
+evaluation_utility :: (s: Search, e: Stored_Evaluation -> f64) {
+    win_loss := f64'e.white_win - f64'e.white_loss
+
+    return result_utility(s, win_loss, f64'e.white_no_result) + score_utility(s, f64'e.white_score_mean, f64'e.white_score_mean_square)
+}
+
+// An evaluation's weight: more as the network's surer of it.
+evaluation_weight :: (s: Search, e: Stored_Evaluation -> f64) {
+    p := s.settings
+    if !p.use_uncertainty or s.network.version < 9
+        return 1
+
+    uncertainty := p.win_loss_utility_factor * f64'e.short_term_win_loss_error + approximate_score_utility_derivative(s, f64'e.white_score_mean) * f64'e.short_term_score_error
+    powered := if p.uncertainty_exponent == 1 then uncertainty else if p.uncertainty_exponent == 0.5 then Math.sqrt(uncertainty) else Math.pow(uncertainty, p.uncertainty_exponent)
+
+    return p.uncertainty_coefficient / (powered + p.uncertainty_coefficient / p.uncertainty_max_weight)
+}
+
+////////////////////////////////
+// The tree's values
+
+child_weight :: (c: Search_Node, edge_visits: i64 -> f64) {
+    return c.weight_sum * f64'edge_visits / f64'Math.max(c.visits, 1)
+}
+
+child_weight_square :: (c: Search_Node, edge_visits: i64 -> f64) {
+    scale := f64'edge_visits / f64'Math.max(c.visits, 1)
+
+    return c.weight_square_sum * scale * scale
+}
+
+// Each of a node's children's edges, in the order they were made.
+each_edge :: #for (s: Search, node: Node_Index -> edge: Edge_Index) {
+    *e := s.nodes[node].first_edge
+    while e != NO_EDGE {
+        yield e
+        e = s.edges[e].next
+    }
+}
+
+// The index of a node's child `k`'s edge.
+nth_edge :: (s: Search, node: Node_Index, k: i64 -> Edge_Index) {
+    for e, i: s.each_edge(node) {
+        if i == k then return e
+    }
+
+    unreachable "a node has as many children as it counts"
+}
+
+// A child made for `place`, `player` to move there: its edge.
+add_child :: (s: *Search, node: Node_Index, place: Go.Place, player: Go.Player, force_non_terminal: bool -> edge: Edge_Index) {
+    `s.memory s.nodes.add(⟨next_player: player, force_non_terminal: force_non_terminal⟩)
+    `s.memory s.edges.add(⟨child: Node_Index'(s.nodes.count - 1), place: place⟩)
+    edge = Edge_Index'(s.edges.count - 1)
+    parent := ^s.nodes[node]
+    if parent.last_edge != NO_EDGE then s.edges[parent.last_edge].next = edge else parent.first_edge = edge
+    parent.last_edge = edge
+    parent.edge_count += 1
+}
+
+// What a leaf's result and score give a node, its utility worked out.
+leaf_values :: (s: Search, win_loss: f64, no_result: f64, score_mean: f64, score_mean_square: f64, lead: f64 -> v: Node_Values) {
+    utility := result_utility(s, win_loss, no_result) + score_utility(s, score_mean, score_mean_square)
+    v = ⟨win_loss, no_result, score_mean, score_mean_square, lead, utility, utility * utility⟩
+}
+
+// An evaluation's values, as a leaf's.
+evaluation_values :: (s: Search, e: Stored_Evaluation -> Node_Values) {
+    return leaf_values(s, f64'e.white_win - f64'e.white_loss, f64'e.white_no_result, f64'e.white_score_mean, f64'e.white_score_mean_square, f64'e.white_lead)
+}
+
+add_leaf_value :: (s: *Search, node: Node_Index, leaf: Node_Values, weight: f64, assume_no_existing: bool) {
+    n := ^s.nodes[node]
+    if assume_no_existing {
+        n.values = leaf
+        n.weight_square_sum = weight * weight
+        n.weight_sum = weight
+    }
+    else {
+        old := n.weight_sum
+        new := old + weight
+        #unroll for field: #fields_of(Node_Values) { n.values.$field = (n.values.$field * old + leaf.$field * weight) / new }
+        n.weight_square_sum += weight * weight
+        n.weight_sum = new
+    }
+
+    n.visits += 1
+}
+
+add_evaluation_as_leaf :: (s: *Search, node: Node_Index, assume_no_existing: bool) {
+    e := s.evaluations[s.nodes[node].evaluation]
+    s.add_leaf_value(node, evaluation_values(s, e), evaluation_weight(s, e), assume_no_existing: assume_no_existing)
+}
+
+// A finished game's value as a leaf's.
+add_terminal_value :: (s: *Search, node: Node_Index, h: Go.History) {
+    p := s.settings
+    weight := if p.use_uncertainty and s.network.version >= 9 then p.uncertainty_max_weight else 1
+    if h.is_no_result {
+        s.add_leaf_value(node, leaf_values(s, 0, 1, 0, 0, 0), weight, assume_no_existing: false)
+
+        return
+    }
+
+    white_wins := if h.winner == .WHITE then 1.0 else if h.winner == .BLACK then 0.0 else p.draw_equivalent_wins_for_white
+    final := f64'h.final_white_minus_black_score
+    adjustment := if Go.result_will_be_integer(h.rules) then p.draw_equivalent_wins_for_white - 0.5 else 0
+    score := final + f64'f32'adjustment
+    lower := final - 0.5
+    upper := final + 0.5
+    gridded := lower * lower + (upper * upper - lower * lower) * p.draw_equivalent_wins_for_white
+    score_square := if final != Math.trunc(final) then final * final else gridded
+    s.add_leaf_value(node, leaf_values(s, 2 * white_wins - 1, 0, score, score_square, score), weight, assume_no_existing: false)
+}
+
+// A child's statistics as its parent weighs them (KataGo's MoreNodeStats).
+Child_Statistics :: struct {
+    node: Node_Index
+    place: Go.Place
+    self_utility: f64
+    weight: f64
+}
+
+// A node's averages made again from its children's and its own
+// evaluation's (KataGo's recomputeNodeStats).
+recompute_node_statistics :: (s: *Search, node: Node_Index, visits_to_add: i64) {
+    with scratch.rewind()
+
+    n := s.nodes[node]
+    *statistics: [n.edge_count] Child_Statistics in scratch
+    *good := 0
+    *original_total := 0.0
+    for e: s.each_edge(node) {
+        edge := s.edges[e]
+        c := s.nodes[edge.child]
+        if c.visits <= 0 or c.weight_sum <= 0 or edge.visits <= 0
+            continue
+
+        statistics[good] = ⟨
+            node: edge.child,
+            place: edge.place,
+            self_utility: side_of(n.next_player) * c.values.utility,
+            weight: child_weight(c, edge.visits),
+        ⟩
+        original_total += statistics[good].weight
+        good += 1
+    }
+
+    children := statistics[:good]
+    total := if s.settings.use_noise_pruning and good > 0 {
+        *priors: [good] f64 in scratch
+        for *q, i: priors { q = Math.max(1e-30, prior_of(s, n.evaluation, children[i].place)) }
+        prune_noise_weight(s, children, original_total, priors)
+    }
+    else {
+        original_total
+    }
+
+    downweight_bad_children(s, children, total, total)
+
+    *sums: Node_Values = ⟨⟩
+    *weight_square_sum := 0.0
+    for c: children {
+        child := s.nodes[c.node]
+        scaling := c.weight / child.weight_sum
+        #unroll for field: #fields_of(Node_Values) { sums.$field += c.weight * child.values.$field }
+        weight_square_sum += scaling * scaling * child.weight_square_sum
+    }
+
+    e := s.evaluations[n.evaluation]
+    own := evaluation_values(s, e)
+    weight := evaluation_weight(s, e)
+    #unroll for field: #fields_of(Node_Values) { sums.$field += own.$field * weight }
+    weight_sum := total + weight
+    m := ^s.nodes[node]
+    #unroll for field: #fields_of(Node_Values) { m.values.$field = sums.$field / weight_sum }
+    m.weight_square_sum = weight_square_sum + weight * weight
+    m.weight_sum = weight_sum
+    m.visits += visits_to_add
+}
+
+// Children worse than those before them (in the order they were made)
+// that have more than twice their policy's share of the weight lose some
+// of the excess: the new total.
+prune_noise_weight :: (s: Search, statistics: [] *Child_Statistics, total: f64, priors: [] f64 -> f64) {
+    if statistics.count <= 1 or total <= 0.00001
+        return total
+
+    *utility_so_far := 0.0
+    *weight_so_far := 0.0
+    *prior_so_far := 0.0
+    for *c, i: statistics {
+        utility := c.self_utility
+        old := c.weight
+        prior := priors[i]
+        *new := old
+        if weight_so_far > 0 and prior_so_far > 0 {
+            gap := utility_so_far / weight_so_far - utility
+            if gap > 0 {
+                lenient_share := 2 * (weight_so_far * prior / prior_so_far)
+                if old > lenient_share {
+                    excess := old - lenient_share
+                    subtract := Math.min(excess * (1 - Math.exp(-gap / s.settings.noise_prune_utility_scale)), s.settings.noise_pruning_cap)
+                    new = old - subtract
+                    c.weight = new
+                }
+            }
+        }
+
+        utility_so_far += utility * new
+        weight_so_far += new
+        prior_so_far += prior
+    }
+
+    return weight_so_far
+}
+
+// Each child's weight times how likely it is to be better than their
+// average, to a power, then all scaled to `desired`.
+downweight_bad_children :: (s: Search, statistics: [] *Child_Statistics, current: f64, desired: f64) {
+    with scratch.rewind()
+
+    if statistics.count <= 0 or current <= 0
+        return
+
+    if s.settings.value_weight_exponent == 0 {
+        if current != desired {
+            factor := desired / current
+            for *c: statistics { c.weight *= factor }
+        }
+
+        return
+    }
+
+    *stdevs: [statistics.count] f64 in scratch
+    *simple_sum := 0.0
+    for c, i: statistics {
+        if s.nodes[c.node].visits == 0 then continue
+
+        precision := 1.5 * Math.sqrt(c.weight)
+        stdevs[i] = Math.sqrt(0.00000001 + 1 / precision)
+        simple_sum += c.self_utility * c.weight
+    }
+
+    simple := simple_sum / current
+    *total := 0.0
+    for *c, i: statistics {
+        if s.nodes[c.node].visits == 0 then continue
+
+        z := (c.self_utility - simple) / stdevs[i]
+        p := t_cdf(z) + 0.0001
+        c.weight *= Math.pow(p, s.settings.value_weight_exponent)
+        total += c.weight
+    }
+
+    assert(total > 0)
+    factor := desired / total
+    for *c: statistics { c.weight *= factor }
+}
+
+////////////////////////////////
+// Choosing a child to visit
+
+// First play urgency: the utility a child not yet visited is taken to
+// have, and what the exploration is scaled by.
+fpu_values :: (s: Search, node: Node_Index, player: Go.Player, is_root: bool, mass_visited: f64 -> fpu: f64, parent_utility: f64, parent_weight_per_visit: f64, stdev_factor: f64) {
+    n := s.nodes[node]
+    p := s.settings
+    assert(n.visits > 0 and n.weight_sum > 0)
+    parent_weight_per_visit = n.weight_sum / f64'n.visits
+    parent_utility = n.values.utility
+    prior := p.cpuct_utility_stdev_prior
+    stdev := if n.weight_sum > 1 {
+        utility_square := parent_utility * parent_utility
+        average_square := Math.max(n.values.utility_square, utility_square)
+        variance := ((utility_square + prior * prior) * p.cpuct_utility_stdev_prior_weight + average_square * n.weight_sum) / (p.cpuct_utility_stdev_prior_weight + n.weight_sum - 1) - utility_square
+        Math.sqrt(Math.max(0, variance))
+    }
+    else {
+        prior
+    }
+
+    stdev_factor = 1 + p.cpuct_utility_stdev_scale * (stdev / prior - 1)
+    for_fpu := if p.fpu_parent_weight_by_visited_policy {
+        average_weight := Math.min(1, Math.pow(mass_visited, p.fpu_parent_weight_by_visited_policy_power))
+        average_weight * parent_utility + (1 - average_weight) * evaluation_utility(s, s.evaluations[n.evaluation])
+    }
+    else if p.fpu_parent_weight > 0 {
+        p.fpu_parent_weight * evaluation_utility(s, s.evaluations[n.evaluation]) + (1 - p.fpu_parent_weight) * parent_utility
+    }
+    else {
+        parent_utility
+    }
+
+    reduction_max := if is_root then p.root_fpu_reduction_max else p.fpu_reduction_max
+    loss_proportion := if is_root then p.root_fpu_loss_proportion else p.fpu_loss_proportion
+    radius := p.win_loss_utility_factor + p.static_score_utility_factor + p.dynamic_score_utility_factor
+    reduction := reduction_max * Math.sqrt(mass_visited)
+    reduced := if player == .WHITE then for_fpu - reduction else for_fpu + reduction
+    loss := if player == .WHITE then -radius else radius
+    fpu = reduced + (loss - reduced) * loss_proportion
+}
+
+explore_scaling :: (s: Search, total_child_weight: f64, stdev_factor: f64 -> f64) {
+    p := s.settings
+    cpuct := p.cpuct_exploration + p.cpuct_exploration_log * Math.log((total_child_weight + p.cpuct_exploration_base) / p.cpuct_exploration_base)
+
+    return cpuct * Math.sqrt(total_child_weight + 0.01) * stdev_factor
+}
+
+explore_scaling_human :: (s: Search, total_child_weight: f64 -> f64) {
+    cpuct := s.settings.human_sl_cpuct_exploration + s.settings.human_sl_cpuct_permanent * Math.sqrt(total_child_weight)
+
+    return cpuct * Math.sqrt(total_child_weight + 0.01)
+}
+
+explore_value :: (scaling: f64, prior: f64, weight: f64, child_utility: f64, player: Go.Player -> f64) {
+    if prior < 0 then return ILLEGAL_SELECTION_VALUE
+
+    return scaling * prior / (1 + weight) + side_of(player) * child_utility
+}
+
+// The child weight that would give `value` (0 if less).
+explore_value_inverse :: (value: f64, scaling: f64, prior: f64, child_utility: f64, player: Go.Player -> f64) {
+    if prior < 0 then return 0
+
+    explore := value - side_of(player) * child_utility
+    if explore <= 0 then return 1e100
+
+    weight := scaling * prior / explore - 1
+
+    return Math.max(0, weight)
+}
+
+// Wide root noise: the policy flattened, and half the time a bonus.
+apply_wide_root_noise :: (s: *Search, utility: *f64, prior: *f64, player: Go.Player) {
+    noise := s.settings.wide_root_noise
+    prior = f64'f32'Math.pow(prior, 1 / (4 * noise + 1))
+    if s.random.chance(0.5) {
+        bonus := noise * Math.abs(gaussian(s))
+        utility += side_of(player) * bonus
+    }
+}
+
+gaussian :: (s: *Search -> f64) {
+    u := s.random.below(0.0, 1.0)
+    v := s.random.below(0.0, 1.0)
+
+    return Math.sqrt(-2 * Math.log(1 - u)) * Math.cos(2 * Math.PI * v)
+}
+
+// Whose a place is by an evaluation of the root's position (its ownership
+// kept), from the root's player's side: -1 to 1.
+root_ownership :: (s: Search, e: Stored_Evaluation, place: Go.Place -> f64) {
+    return side_of(s.player) * f64's.ownerships[e.ownership_at + policy_index(place, s.board)]
+}
+
+// The points the root's player is pushed by for a move at the game's end
+// (in white's points): filling its own sure area, or the opponent's,
+// discouraged, and under territory scoring passing early.
+ending_white_score_bonus :: (s: Search, node: Node_Index, place: Go.Place -> f64) {
+    if node != s.root or place == Go.NO_PLACE
+        return 0
+
+    e := s.evaluations[s.nodes[node].evaluation]
+    if e.ownership_at == NO_OWNERSHIP then return 0
+
+    b := s.board
+    player := s.player
+    rules := s.history.rules
+    areaish := rules.scoring == .AREA or (rules.scoring == .TERRITORY and s.history.encore_phase >= 2)
+    extreme := 0.95
+    tail := 0.05
+    bonus := s.settings.root_ending_bonus_points
+    *extra := 0.0
+    if place == Go.PASS {
+        if !areaish {
+            extra -= bonus * (2.0 / 3.0)
+        }
+        else if s.history.has_button {
+            extra -= bonus * 0.5
+        }
+    }
+    else if b.ko_place == Go.NO_PLACE {
+        own := root_ownership(s, e, place)
+        if own <= -extreme {
+            // (taking stones costs nothing where area's counted)
+            if !(areaish and b.would_be_capture(place, player)) then extra -= bonus * ((-extreme - own) / tail)
+        }
+        else if own >= extreme {
+            if !b.is_adjacent_to_player(place, Go.opponent(player)) and !b.is_non_pass_alive_self_connection(place, player, s.root_safe_area) then extra -= bonus * ((own - extreme) / tail)
+        }
+    }
+
+    return if player == .WHITE then extra else -extra
+}
+
+// A node's edge to its child for `place`. It fails with `absent` where it has
+// none.
+find_edge :: (s: Search, node: Node_Index, place: Go.Place -> Search_Edge) [absent] {
+    for e: s.each_edge(node) {
+        if s.edges[e].place == place
+            return s.edges[e]
+    }
+
+    fail: absent
+}
+
+// Under territory scoring, whether to keep the root from passing while a
+// move as good fills dame.
+should_suppress_pass :: (s: Search, node: Node_Index -> bool) {
+    if !s.settings.fill_dame_before_pass or node != s.root
+        return false
+
+    if s.history.rules.scoring != .TERRITORY or s.history.encore_phase > 0
+        return false
+
+    e := s.evaluations[s.nodes[node].evaluation]
+    if e.ownership_at == NO_OWNERSHIP then return false
+
+    b := s.board
+    player := s.player
+    if pass_edge := find_edge(s, node, Go.PASS) is absent
+        return false
+
+    pass_node := s.nodes[pass_edge.child]
+    pass_weight := child_weight(pass_node, pass_edge.visits)
+    if pass_node.visits <= 0 or pass_weight <= 1e-10
+        return false
+
+    extreme := 0.95
+    for i: s.each_edge(node) {
+        edge := s.edges[i]
+        if edge.place == Go.PASS then continue
+
+        beside_own :: (-> bool) {
+            for d: 0 < 4 {
+                beside := Go.Place'(edge.place + b.adjacent[d])
+                if b.is_on_board(beside) and root_ownership(s, e, beside) > extreme
+                    return true
+            }
+
+            return false
+        }
+
+        if root_ownership(s, e, edge.place) < -extreme and !beside_own()
+            continue
+
+        c := s.nodes[edge.child]
+        weight := child_weight(c, edge.visits)
+        if (edge.visits <= 500 and weight <= 2 * Math.sqrt(pass_weight)) or weight <= 1e-10
+            continue
+
+        if player == .WHITE and c.values.utility > pass_node.values.utility - 0.1 and c.values.score_mean > pass_node.values.score_mean - 0.5 and c.values.lead > pass_node.values.lead - 0.5
+            return true
+
+        if player == .BLACK and c.values.utility < pass_node.values.utility + 0.1 and c.values.score_mean < pass_node.values.score_mean + 0.5 and c.values.lead < pass_node.values.lead + 0.5
+            return true
+    }
+
+    return false
+}
+
+// Whether the root may play there: not in a pass-alive area after the
+// opponent's last four moves were passes.
+is_allowed_root_move :: (s: Search, place: Go.Place -> bool) {
+    moves := s.history.moves[:]
+    if !s.settings.root_prune_useless_moves or moves.count == 0 or place == Go.PASS
+        return true
+
+    last := moves.count - 1
+    opponent := Go.opponent(s.player)
+    if last < 6 then return true
+
+    for back: [] i64⟦0, 2, 4, 6⟧ {
+        m := moves[last - back]
+        if m.place != Go.PASS or m.player != opponent
+            return true
+    }
+
+    area := s.root_safe_area[place]
+
+    return area != opponent and area != s.player
+}
+
+// A focus playout's move: one of the focus's, by their weights, among
+// those the root may play (legal, not avoided, allowed). It fails with
+// `absent` where it may play none of them.
+choose_focus_target :: (s: *Search -> Go.Place) [absent] {
+    playable :: (place: Go.Place -> bool) {
+        return s.history.is_legal_move(s.board, place, s.player) and !is_avoided(s, s.player, place, 0) and is_allowed_root_move(s, place)
+    }
+
+    *sum := 0.0
+    for f: s.focus {
+        if playable(f.place) then sum += f.weight
+    }
+
+    if sum <= 0 then fail: absent
+
+    r := s.random.below(0.0, sum)
+    *cumulative := 0.0
+    for f: s.focus {
+        if !playable(f.place) then continue
+
+        cumulative += f.weight
+        if cumulative > r
+            return f.place
+    }
+
+    unreachable "r is below the playable moves' sum, which the last of them brings the cumulative weight to"
+}
+
+// A visited child's utility, with the ending bonus of its move.
+utility_with_bonus :: (s: Search, node: Node_Index, c: Search_Node, place: Go.Place -> f64) {
+    bonus := ending_white_score_bonus(s, node, place)
+    if bonus == 0
+        return c.values.utility
+
+    return c.values.utility + score_utility_difference(s, c.values.score_mean, c.values.score_mean_square, bonus)
+}
+
+// The child a playout visits next: an index among the node's children (its
+// child count for a new one), its move, whether it counts as a visit of
+// the edge (its weight added up the tree), and of the search. It fails with
+// `absent` where there's none to visit.
+select_child :: (s: *Search, node: Node_Index, b: Go.Board, h: Go.History, player: Go.Player, is_root: bool -> best: i64, best_place: Go.Place, count_edge: bool, count_playout: bool) [absent] {
+    with scratch.rewind()
+
+    best = -1
+    best_place = Go.NO_PLACE
+    count_edge = true
+    count_playout = true
+    depth := h.moves.count - s.history.moves.count
+
+    // a focus playout: one of the focus's moves, visited weightless
+    *focus_target := Go.NO_PLACE
+    if is_root and s.focus.count > 0 and s.random.below(0.0, 1.0) < s.focus_probability {
+        if target := choose_focus_target(s) is not absent {
+            focus_target = target
+            count_edge = false
+            count_playout = false
+        }
+    }
+
+    focus_playout := focus_target != Go.NO_PLACE
+    n := s.nodes[node]
+    *evaluation := n.evaluation
+    *mass_visited := 0.0
+    *total_child_weight := 0.0
+    *total_edge_visits := 0
+    for e: s.each_edge(node) {
+        edge := s.edges[e]
+        prior := prior_of(s, evaluation, edge.place)
+        if prior < 0 then continue
+
+        mass_visited += prior
+        total_child_weight += child_weight(s.nodes[edge.child], edge.visits)
+        total_edge_visits += edge.visits
+    }
+
+    // the human-style policy explored by at the root
+    *use_human := false
+    if is_root and s.human_evaluation != NO_EVALUATION {
+        weightless := s.settings.human_sl_root_explore_probability_weightless
+        weightful := s.settings.human_sl_root_explore_probability_weightful
+        if weightless + weightful > 0 {
+            r := s.random.below(0.0, 1.0)
+            if r < weightless {
+                use_human = true
+                count_edge = false
+            }
+            else if r < weightless + weightful {
+                use_human = true
+            }
+        }
+    }
+
+    if use_human {
+        evaluation = s.human_evaluation
+        mass_visited = 0
+        for e: s.each_edge(node) {
+            prior := prior_of(s, evaluation, s.edges[e].place)
+            if prior >= 0 then mass_visited += prior
+        }
+    }
+
+    // a weightless visit weighs the children by their own weight
+    if !count_edge {
+        total_child_weight = 0
+        for e: s.each_edge(node) {
+            edge := s.edges[e]
+            if prior_of(s, evaluation, edge.place) < 0
+                continue
+
+            total_child_weight += s.nodes[edge.child].weight_sum
+        }
+    }
+
+    fpu, _, _, stdev_factor := fpu_values(s, node, player, is_root, mass_visited)
+    scaling := if use_human then explore_scaling_human(s, total_child_weight) else explore_scaling(s, total_child_weight, stdev_factor)
+    noisy := is_root and count_edge and s.settings.wide_root_noise > 0
+    p := s.settings
+    radius := p.win_loss_utility_factor + p.static_score_utility_factor + p.dynamic_score_utility_factor
+    loss_utility := if player == .WHITE then -radius else radius
+    *max_value := ILLEGAL_SELECTION_VALUE
+    *tried: [policy_size(b)] bool in scratch
+    for e, k: s.each_edge(node) {
+        edge := s.edges[e]
+        c := s.nodes[edge.child]
+        *prior := prior_of(s, evaluation, edge.place)
+        *weight := if count_edge then child_weight(c, edge.visits) else c.weight_sum
+        *utility := if c.visits > 0 and weight > 0 then utility_with_bonus(s, node, c, edge.place) else fpu
+
+        // the batch's playouts through it, each a loss's weight
+        if c.virtual_losses > 0 {
+            loss_weight := f64'c.virtual_losses * VIRTUAL_LOSS_WEIGHT
+            share := loss_weight / (loss_weight + Math.max(0.25, weight))
+            utility += (loss_utility - utility) * share
+            weight += loss_weight
+        }
+
+        if noisy and prior >= 0 then s.apply_wide_root_noise(utility, prior, player)
+        *value := explore_value(scaling, prior, weight, utility, player)
+        if focus_playout and edge.place == focus_target and value > ILLEGAL_SELECTION_VALUE then value = FOCUS_SELECTION_VALUE
+        if value > max_value {
+            max_value = value
+            best = k
+            best_place = edge.place
+        }
+
+        tried[policy_index(edge.place, b)] = true
+    }
+
+    // the new child of the highest prior
+    child_count := n.edge_count
+    *new_place := Go.NO_PLACE
+    *new_prior := -1.0
+    *focus_is_new := false
+    for q, index: policy_of(s, evaluation) {
+        prior := f64'q
+        if tried[index] or prior < 0
+            continue
+
+        place := policy_place(index, b)
+        if is_root and !is_allowed_root_move(s, place)
+            continue
+
+        if is_avoided(s, player, place, depth) then continue
+
+        if focus_playout and place == focus_target then focus_is_new = true
+        if prior > new_prior {
+            new_prior = prior
+            new_place = place
+        }
+    }
+
+    // a focus's move not yet visited, above every other
+    if focus_is_new {
+        max_value = FOCUS_SELECTION_VALUE
+        best = child_count
+        best_place = focus_target
+    }
+
+    if new_place != Go.NO_PLACE {
+        *utility := fpu
+        *prior := new_prior
+        if noisy then s.apply_wide_root_noise(utility, prior, player)
+        value := explore_value(scaling, prior, 0, utility, player)
+        if value > max_value {
+            max_value = value
+            best = child_count
+            best_place = new_place
+        }
+    }
+
+    // with a pass that would end the phase, both passing and not passing
+    // are looked at (not where moves are avoided, which it might play, or
+    // in a focus playout, which plays its own)
+    if total_edge_visits >= 2 and s.settings.more_passing_hacks and h.pass_would_end_phase(b, player) and !s.avoiding[player] and !focus_playout {
+        *has_pass := false
+        *has_non_pass := false
+        for e: s.each_edge(node) {
+            if s.edges[e].place == Go.PASS then has_pass = true else has_non_pass = true
+        }
+
+        if !has_pass and best_place != Go.PASS and best_place != Go.NO_PLACE {
+            best = child_count
+            best_place = Go.PASS
+            count_edge = false
+            count_playout = false
+        }
+        else if !has_non_pass and best_place == Go.PASS and new_place != Go.PASS and new_place != Go.NO_PLACE {
+            best = child_count
+            best_place = new_place
+            count_edge = false
+            count_playout = false
+        }
+    }
+
+    if best < 0 then fail: absent
+}
+
+////////////////////////////////
+// Playouts
+
+Playout_Step :: struct {
+    node: Node_Index
+    edge: Edge_Index
+    count_edge: bool
+}
+
+// What a virtual loss weighs (KataGo's numVirtualLossesPerThread).
+VIRTUAL_LOSS_WEIGHT :: 3.0
+
+// What a search with no batch size of its own gathers on the GPU.
+GPU_BATCH :: 8
+
+// The leaves a search gathers to evaluate together.
+batch_size :: (s: Search -> i64) {
+    if s.settings.batch_size > 0
+        return s.settings.batch_size
+
+    return if on_gpu(s.network) then GPU_BATCH else 1
+}
+
+// A leaf of the batch being gathered that the network's to evaluate.
+Pending_Leaf :: struct {
+    node: Node_Index
+    // its descent's steps, in the batch's
+    steps_from: i64
+    steps_to: i64
+    board: Go.Board
+    history: Go.History
+    player: Go.Player
+    options: Input_Options
+    key: Go.Hash
+    evaluated: i64 // its position's place among those evaluated (another leaf's, where it's the same)
+    counted: bool
+}
+
+// Playouts from the root, each down to a leaf, gathered `batch_size` at a
+// time (at most `most`): each passes on a virtual loss to the nodes it
+// enters, so that the next looks elsewhere, and its leaf, if the network's
+// to evaluate it, waits for the others' (a finished game's, or one the
+// cache has, is added up the tree at once). Their leaves evaluated
+// together, each one's value is added up the tree, its virtual losses
+// taken off: how many count toward the search's visits. A playout that
+// comes to a leaf another is waiting on ends the gathering, uncounted, as
+// a KataGo search thread's does.
+playouts :: (s: *Search, most: i64 -> counted: i64) {
+    with scratch.rewind()
+
+    counted = 0
+    gathering := Math.min(most, batch_size(s))
+    *steps: [..] Playout_Step = ⟨max_count: Go.MAX_MOVES * gathering⟩
+    *leaves: [..] Pending_Leaf = ⟨max_count: gathering⟩
+    *inputs: [..] Inputs = ⟨max_count: gathering⟩
+    *symmetries: [..] i64 = ⟨max_count: gathering⟩
+    *optimisms: [..] f32 = ⟨max_count: gathering⟩
+    for 1 <= gathering {
+        from := steps.count
+        *b := s.board
+        *h := `scratch Go.copy_history(s.history)
+        *player := s.player
+        *counts := true
+        *waits := false
+        *collided := false
+        *node := s.root
+        loop descent: {
+            is_root := node == s.root
+            if h.is_game_finished and !s.nodes[node].force_non_terminal {
+                s.add_terminal_value(node, h)
+                break descent
+            }
+
+            if s.nodes[node].evaluation == NO_EVALUATION {
+                if is_root {
+                    evaluate_root(s, node, b, h, player)
+                    s.add_evaluation_as_leaf(node, assume_no_existing: true)
+                    break descent
+                }
+
+                // another playout's leaf (as each leaves a virtual loss on
+                // its own)
+                if s.nodes[node].virtual_losses > 1 {
+                    collided = true
+                    break descent
+                }
+
+                options := input_options(s, h, is_root: false)
+                key := evaluation_hash(b, h, player, options)
+                if found := cached(s, key, s.settings.tree_ownership) is not absent {
+                    s.nodes[node].evaluation = found
+                    s.add_evaluation_as_leaf(node, assume_no_existing: true)
+                    break descent
+                }
+
+                // its position evaluated once, where another leaf's is the same
+                *evaluated := inputs.count
+                for leaf: leaves {
+                    if leaf.key == key {
+                        evaluated = leaf.evaluated
+                        break leaf
+                    }
+                }
+
+                symmetry := if evaluated == inputs.count then s.random_symmetry() else 0
+                turned := with_symmetry(options, symmetry)
+                if evaluated == inputs.count {
+                    *made := `scratch fill_inputs(s.network, b, h, player, options: turned)
+                    if s.network.metadata_inputs > 0 {
+                        *row: [s.network.metadata_inputs] f32 in scratch
+                        fill_metadata(s.human_profile, player, b.x_size * b.y_size, row)
+                        made.metadata = row
+                    }
+
+                    `scratch inputs.add(made)
+                    `scratch symmetries.add(symmetry)
+                    `scratch optimisms.add(f32'turned.policy_optimism)
+                }
+
+                `scratch leaves.add(⟨
+                    node: node,
+                    steps_from: from,
+                    board: b,
+                    history: h,
+                    player: player,
+                    options: turned,
+                    key: key,
+                    evaluated: evaluated,
+                ⟩)
+                waits = true
+                break descent
+            }
+
+            if best, place, count_edge, count_playout := select_child(s, node, b, h, player, is_root) is absent {
+                s.add_evaluation_as_leaf(node, assume_no_existing: false)
+                break descent
+            }
+
+            if !count_playout then counts = false
+            assert(h.is_legal_move(b, place, player), "the search chose an illegal move")
+            is_new := best >= s.nodes[node].edge_count
+            friendly_pass := is_new and place == Go.PASS and h.should_suppress_end_game_from_friendly_pass(b, player)
+            `scratch h.make_move(b, place, player)
+            player = Go.opponent(player)
+            force := place == Go.PASS and h.is_game_finished and ((s.settings.conservative_pass and is_root) or friendly_pass)
+            edge := if is_new then s.add_child(node, place, player, force) else nth_edge(s, node, best)
+            `scratch steps.add(⟨node: node, edge: edge, count_edge: count_edge⟩)
+            child := s.edges[edge].child
+            s.nodes[child].virtual_losses += 1
+
+            // a child visited more than its edge (by a weightless visit) has
+            // its edge's visit counted, and isn't searched further: KataGo's
+            // maybeCatchUpEdgeVisits
+            if count_edge and s.nodes[child].visits > s.edges[edge].visits
+                break descent
+
+            node = child
+        }
+
+        if collided {
+            for step: steps[from:] { s.nodes[s.edges[step.edge].child].virtual_losses -= 1 }
+            break
+        }
+
+        if waits {
+            leaf := ^leaves[leaves.count - 1]
+            leaf.steps_to = steps.count
+            leaf.counted = counts
+            continue
+        }
+
+        back_up(s, steps[from:])
+        if counts then counted += 1
+    }
+
+    if leaves.count == 0 then return
+
+    raws := `scratch evaluate_raw_batch(s.network, inputs, symmetries, optimisms)
+
+    // (the leaf that made an input is the first to name it, the inputs in its
+    // order)
+    *stored: [..] Evaluation_Index = ⟨max_count: inputs.count⟩
+    for leaf: leaves {
+        if leaf.evaluated == stored.count {
+            given := inputs[leaf.evaluated]
+            o := `scratch finish_output(s.network, leaf.board, leaf.history, leaf.player, leaf.options, given.x_size, given.y_size, raws[leaf.evaluated])
+            `scratch stored.add(store_evaluation(s, o, ownership: s.settings.tree_ownership))
+            `s.memory s.cache.set(leaf.key, stored[leaf.evaluated])
+        }
+
+        s.nodes[leaf.node].evaluation = stored[leaf.evaluated]
+        s.add_evaluation_as_leaf(leaf.node, assume_no_existing: true)
+        back_up(s, steps[leaf.steps_from:leaf.steps_to])
+        if leaf.counted then counted += 1
+    }
+}
+
+// A playout's value added up the tree from its leaf (whose own is added
+// already), as far as its visits count, its virtual losses taken off.
+back_up :: (s: *Search, path: [] Playout_Step) {
+    for step: path { s.nodes[s.edges[step.edge].child].virtual_losses -= 1 }
+    for < step: path {
+        if !step.count_edge then break
+
+        s.edges[step.edge].visits += 1
+        s.recompute_node_statistics(step.node, 1)
+    }
+}
+
+// The root's evaluation (its symmetries averaged, where it samples several,
+// and the human-style network's too).
+evaluate_root :: (s: *Search, node: Node_Index, b: Go.Board, h: Go.History, player: Go.Player) {
+    options := input_options(s, h, is_root: true)
+    if s.settings.root_symmetries_to_sample <= 1 {
+        s.nodes[node].evaluation = s.first_root_evaluation
+    }
+    else {
+        o := `scratch s.evaluate_averaged(s.network, b, h, player, options, s.settings.root_symmetries_to_sample, s.human_profile)
+        s.nodes[node].evaluation = store_evaluation(s, o, ownership: true)
+    }
+
+    temper_root_policy(s, node)
+    if s.human_network.version > 0 and s.human_profile.initialized {
+        *human := options
+        human.policy_optimism = 0
+        count := Math.max(1, s.settings.root_symmetries_to_sample)
+        o := `scratch s.evaluate_averaged(s.human_network, b, h, player, human, count, s.human_profile)
+        s.human_evaluation = store_evaluation(s, o, ownership: false)
+    }
+}
+
+////////////////////////////////
+// Choosing a move
+
+interpolate_early :: (s: Search, halflife: f64, early: f64, value: f64 -> f64) {
+    raw := f64's.history.current_turn_number() / halflife
+    halflives := raw * 19 / s.sqrt_area
+
+    return value + (early - value) * Math.pow(0.5, halflives)
+}
+
+// The LCB of a child's utility for the node's player, and its radius.
+self_utility_lcb :: (s: Search, node: Node_Index, child: Node_Index, edge_visits: i64, place: Go.Place -> lcb: f64, radius: f64) {
+    p := s.settings
+    c := s.nodes[child]
+    weight := child_weight(c, edge_visits)
+    weight_square := child_weight_square(c, edge_visits)
+    range := p.win_loss_utility_factor + p.static_score_utility_factor + p.dynamic_score_utility_factor
+    radius = 2 * range * p.lcb_stdevs
+    lcb = -radius
+    if c.visits <= 0 or weight <= 0 or weight_square <= 0
+        return
+
+    // a prior of the range's square, weighed as the child's effective
+    // sample size makes it
+    child_effective_samples := weight * weight / weight_square
+    prior_weight := weight / (child_effective_samples * child_effective_samples * child_effective_samples)
+    child_square := Math.max(c.values.utility_square, c.values.utility * c.values.utility + 1e-8)
+    utility_square := (child_square * weight + (child_square + range * range) * prior_weight) / (weight + prior_weight)
+    with_prior := weight + prior_weight
+    effective_samples := with_prior * with_prior / (weight_square + prior_weight * prior_weight)
+    bonus := ending_white_score_bonus(s, node, place)
+    with_bonus := c.values.utility + score_utility_difference(s, c.values.score_mean, c.values.score_mean_square, bonus)
+    self_utility := side_of(s.nodes[node].next_player) * with_bonus
+    variance := utility_square - c.values.utility * c.values.utility
+    radius = Math.sqrt(variance / effective_samples) * p.lcb_stdevs
+    lcb = self_utility - radius
+}
+
+// A node's moves and how much each is wanted (KataGo's
+// getPlaySelectionValues): its children's weights, those visited more than
+// they turned out to deserve reduced, the best by LCB raised, the human
+// policy blended in; with no children (at the root, with
+// `allow_direct_policy_moves`), the policy's moves. In the current arena;
+// `lcbs` and `radii` each child's. It fails with `empty` where there are no
+// moves, or none is wanted.
+play_selection_values :: (s: *Search, node: Node_Index, scale_max_to_at_least: f64, allow_direct_policy_moves := false, always_compute_lcb := false, never_use_lcb := false -> places: [] Go.Place, values: [] f64, lcbs: [] f64, radii: [] f64) [empty] {
+    n := s.nodes[node]
+    is_root := node == s.root
+    evaluation := n.evaluation
+    p := s.settings
+    suppress_pass := should_suppress_pass(s, node)
+    size := policy_size(s.board)
+    *move_places: [size] Go.Place in #arena
+    *move_values: [size] f64 in #arena
+    *count := 0
+
+    add_move :: (place: Go.Place, value: f64) {
+        move_places[count] = place
+        move_values[count] = value
+        count += 1
+    }
+
+    *child_lcbs: [n.edge_count] f64 in #arena
+    *child_radii: [n.edge_count] f64 in #arena
+    lcbs = child_lcbs
+    radii = child_radii
+    *total_child_weight := 0.0
+    for e: s.each_edge(node) {
+        edge := s.edges[e]
+        weight := child_weight(s.nodes[edge.child], edge.visits)
+        total_child_weight += weight
+        illegal := (suppress_pass and edge.place == Go.PASS) or prior_of(s, evaluation, edge.place) < 0
+        value := if illegal then 0.0 else weight
+        add_move(edge.place, value)
+    }
+
+    child_count := n.edge_count
+
+    // the best before LCB: the most weighted, with a little of the policy
+    *best_index := 0
+    *best_weight := -1e30
+    *most := -1e30
+    for e, k: s.each_edge(node) {
+        edge := s.edges[e]
+        edge_visits := f64'edge.visits
+        g := move_values[k] * Math.max(0, edge_visits - 1) / Math.max(1, edge_visits) + 2 * prior_of(s, evaluation, edge.place)
+        if g > most {
+            most = g
+            best_weight = move_values[k]
+            best_index = k
+        }
+    }
+
+    // children visited more than they turned out to deserve
+    if is_root and child_count > 0 {
+        fpu, _, _, stdev_factor := fpu_values(s, node, s.player, is_root: true, mass_visited: 1)
+        scaling := explore_scaling(s, total_child_weight, stdev_factor)
+        best_edge := s.edges[nth_edge(s, node, best_index)]
+        best_child := s.nodes[best_edge.child]
+        best_child_weight := child_weight(best_child, best_edge.visits)
+        best_utility := if best_child.visits > 0 and best_child_weight > 0 then utility_with_bonus(s, node, best_child, best_edge.place) else fpu
+        best_value := explore_value(scaling, prior_of(s, evaluation, best_edge.place), best_child_weight, best_utility, n.next_player)
+        for e, k: s.each_edge(node) {
+            edge := s.edges[e]
+            if suppress_pass and edge.place == Go.PASS {
+                move_values[k] = 0
+            }
+            else if k != best_index {
+                c := s.nodes[edge.child]
+                weight := child_weight(c, edge.visits)
+                reduced := if c.visits > 0 and weight > 0 {
+                    utility := utility_with_bonus(s, node, c, edge.place)
+                    Math.min(weight, explore_value_inverse(best_value, scaling, prior_of(s, evaluation, edge.place), utility, n.next_player))
+                }
+                else {
+                    0.0
+                }
+
+                move_values[k] = Math.ceil(reduced)
+            }
+        }
+    }
+
+    // the best by LCB made at least as wanted as every child it beats
+    if !never_use_lcb and (always_compute_lcb or (p.use_lcb_for_selection and child_count > 0)) {
+        *best_lcb := -1e10
+        *best_lcb_index := -1
+        for e, k: s.each_edge(node) {
+            edge := s.edges[e]
+            lcb, radius := self_utility_lcb(s, node, edge.child, edge.visits, edge.place)
+            child_lcbs[k] = lcb
+            child_radii[k] = radius
+            weight := move_values[k]
+            if weight > 0 and weight >= p.min_visit_proportion_for_lcb * best_weight and lcb > best_lcb {
+                best_lcb = lcb
+                best_lcb_index = k
+            }
+        }
+
+        // (KataGo's buggy LCB passes over the first child)
+        found := if p.use_non_buggy_lcb then best_lcb_index >= 0 else best_lcb_index > 0
+        if p.use_lcb_for_selection and child_count > 0 and found {
+            *adjusted := move_values[best_lcb_index]
+            for lcb, i: child_lcbs {
+                if i == best_lcb_index then continue
+
+                excess := best_lcb - lcb
+                if excess < 0 then continue
+
+                radius := child_radii[i]
+                factor := (radius + excess) / (radius + 0.2 * excess)
+                adjusted = Math.max(adjusted, factor * factor * move_values[i])
+            }
+
+            move_values[best_lcb_index] = adjusted
+        }
+    }
+
+    okay_at_root :: (place: Go.Place, prior: f64, obey_allowed: bool -> bool) {
+        return s.history.is_legal_move(s.board, place, s.player) and prior >= 0 and (!obey_allowed or is_allowed_root_move(s, place)) and !is_avoided(s, s.player, place, 0)
+    }
+
+    if child_count == 0 {
+        if evaluation == NO_EVALUATION or !is_root or !allow_direct_policy_moves
+            fail: empty
+
+        policy := policy_of(s, evaluation)
+        for obey_allowed: [] bool⟦true, false⟧ {
+            for q, index: policy {
+                place := policy_place(index, s.board)
+                prior := f64'q
+                shown := if suppress_pass and place == Go.PASS then 0.0 else prior
+                if okay_at_root(place, prior, obey_allowed) then add_move(place, shown)
+            }
+
+            if count > 0 then break obey_allowed
+        }
+    }
+
+    if count == 0 then fail: empty
+
+    *max_value := 0.0
+    for v: move_values[:count] { max_value = Math.max(max_value, v) }
+    if max_value <= 1e-50 {
+        // every child weightless: by policy
+        for *v, i: move_values[:count] { v = Math.max(0, prior_of(s, evaluation, move_places[i])) }
+        for v: move_values[:count] { max_value = Math.max(max_value, v) }
+        if max_value <= 1e-50 then fail: empty
+    }
+
+    assert(max_value < 1e40)
+    subtract := Math.min(p.chosen_move_subtract, max_value / 64)
+    prune := Math.min(p.chosen_move_prune, max_value / 64)
+    for *v: move_values[:count] { v = if v < prune then 0 else Math.max(0, v - subtract) }
+
+    // the human-style policy blended in
+    if s.human_evaluation != NO_EVALUATION and p.human_sl_chosen_move_proportion > 0 and node == s.root {
+        with scratch.rewind()
+
+        human := policy_of(s, s.human_evaluation)
+
+        shown_prior :: (place: Go.Place -> f64) {
+            prior := f64'human[policy_index(place, s.board)]
+
+            return if (suppress_pass and place == Go.PASS) or prior < 0 then 0 else prior
+        }
+
+        if allow_direct_policy_moves {
+            for q, index: human {
+                place := policy_place(index, s.board)
+                if okay_at_root(place, f64'q, obey_allowed: true) and !move_places[:count].contains(place) then add_move(place, 0)
+            }
+        }
+
+        *shifted: [count] f64 in scratch
+        *utilities: [count] f64 in scratch
+        *utility_max := -1e10
+        *utility_sum := 0.0
+        for e, k: s.each_edge(node) {
+            edge := s.edges[e]
+            shifted[k] = shown_prior(edge.place)
+            utilities[k] = side_of(n.next_player) * s.nodes[edge.child].values.utility
+            utility_max = Math.max(utility_max, utilities[k])
+            utility_sum += utilities[k]
+        }
+
+        utility_average := utility_sum / f64'Math.max(1, child_count)
+        utility_max = Math.max(utility_max, utility_average)
+        for i: child_count < count {
+            shifted[i] = shown_prior(move_places[i])
+            utilities[i] = utility_average
+        }
+
+        *shifted_sum := 0.0
+        for *q, i: shifted {
+            q *= Math.exp((utilities[i] - utility_max) / p.human_sl_chosen_move_pikl_lambda)
+            shifted_sum += q
+        }
+
+        if shifted_sum > 0 {
+            for *q: shifted { q /= shifted_sum }
+            *value_sum := 0.0
+            *value_non_pass_sum := 0.0
+            for v, i: move_values[:count] {
+                value_sum += v
+                if move_places[i] != Go.PASS then value_non_pass_sum += v
+            }
+
+            if p.human_sl_chosen_move_ignore_pass {
+                *shifted_non_pass := 0.0
+                for q, i: shifted { if move_places[i] != Go.PASS then shifted_non_pass += q }
+                if shifted_non_pass > 0 {
+                    for *q, i: shifted {
+                        q = if move_places[i] != Go.PASS then q / shifted_non_pass * value_non_pass_sum / value_sum else (value_sum - value_non_pass_sum) / value_sum
+                    }
+                }
+            }
+
+            for *v, i: move_values[:count] { v += p.human_sl_chosen_move_proportion * (value_sum * shifted[i] - v) }
+        }
+    }
+
+    max_value = 0
+    for v: move_values[:count] { max_value = Math.max(max_value, v) }
+    assert(max_value > 0)
+    if max_value < scale_max_to_at_least {
+        for *v: move_values[:count] { v *= scale_max_to_at_least / max_value }
+    }
+
+    places = move_places[:count]
+    values = move_values[:count]
+}
+
+// An index chosen in proportion to `values`, those below
+// `only_below_probability` of their sum sharpened by the temperature.
+choose_index_with_temperature :: (s: *Search, values: [] f64, temperature: f64, only_below_probability: f64 -> i64) {
+    with scratch.rewind()
+
+    *most := 0.0
+    *sum := 0.0
+    for v: values {
+        sum += Math.max(0, v)
+        if v > most then most = v
+    }
+
+    assert(most > 0 and sum > 0)
+    if temperature <= 1e-4 and only_below_probability >= 1 {
+        *best := 0
+        for v, i: values { if v > values[best] then best = i }
+
+        return best
+    }
+
+    log_most := Math.log(most)
+    log_sum := Math.log(sum)
+    log_only_below := Math.log(Math.max(1e-50, only_below_probability))
+    *processed: [values.count] f64 in scratch
+    *total := 0.0
+    for v, i: values {
+        if v <= 0 {
+            processed[i] = 0
+        }
+        else {
+            log_relative := Math.log(v) - log_most
+            threshold := Math.min(0, log_only_below + log_sum - log_most)
+            new_log := if log_relative >= threshold then log_relative else (log_relative - threshold) / temperature + threshold
+            processed[i] = Math.exp(new_log)
+        }
+
+        total += processed[i]
+    }
+
+    assert(total > 0)
+    *r := s.random.below(0.0, total)
+    for q, i: processed {
+        if r < q and q > 0
+            return i
+
+        r -= q
+    }
+
+    // (where rounding leaves r past the total: the last that has a share)
+    for < q, i: processed {
+        if q > 0 then return i
+    }
+
+    unreachable "the total is more than 0"
+}
+
+chosen_move :: (s: *Search -> Go.Place) [absent] {
+    with scratch.rewind()
+
+    if s.root == NO_NODE then fail: absent
+
+    if places, values, _, _ := `scratch s.play_selection_values(s.root, scale_max_to_at_least: 0, allow_direct_policy_moves: true) is empty
+        fail: absent
+
+    p := s.settings
+    temperature := interpolate_early(s, p.chosen_move_temperature_halflife, p.chosen_move_temperature_early, p.chosen_move_temperature)
+    chosen := s.choose_index_with_temperature(values, temperature, p.chosen_move_temperature_only_below_probability)
+
+    return places[chosen]
+}
+
+////////////////////////////////
+// What the search found
+
+values_of :: (values: Node_Values, weight: f64, visits: i64 -> v: Search_Values) {
+    win_loss := Math.clamp(values.win_loss, -1, 1)
+    no_result := Math.clamp(values.no_result, 0, 1 - Math.abs(win_loss))
+    v = ⟨
+        win: Math.clamp(0.5 * (win_loss + (1 - no_result)), 0, 1),
+        loss: Math.clamp(0.5 * (-win_loss + (1 - no_result)), 0, 1),
+        no_result: no_result,
+        win_loss: win_loss,
+        score_mean: values.score_mean,
+        score_stdev: score_stdev(values.score_mean, values.score_mean_square),
+        lead: values.lead,
+        utility: values.utility,
+        weight: weight,
+        visits: visits,
+    ⟩
+}
+
+root_values :: (s: Search -> v: Search_Values) {
+    assert(s.root != NO_NODE, "a search's values before it's run")
+    n := s.nodes[s.root]
+    v = values_of(n.values, n.weight_sum, n.visits)
+}
+
+// The root's values from its children as their play selection values weigh
+// them, with its own evaluation (KataGo's getPrunedNodeValues: the analysis
+// engine's rootInfo).
+pruned_root_values :: (s: *Search -> v: Search_Values) {
+    with scratch.rewind()
+
+    node := s.root
+    n := s.nodes[node]
+    if _, values, _, _ := `scratch s.play_selection_values(node, scale_max_to_at_least: 1, never_use_lcb: true) is empty {
+        v = root_values(s)
+
+        return
+    }
+
+    *sums: Node_Values = ⟨⟩
+    *weight_sum := 0.0
+    for e, k: s.each_edge(node) {
+        edge := s.edges[e]
+        c := s.nodes[edge.child]
+        if c.visits > 0 and c.weight_sum > 0 and edge.visits > 0 {
+            #unroll for field: #fields_of(Node_Values) { sums.$field += values[k] * c.values.$field }
+            weight_sum += values[k]
+        }
+    }
+
+    e := s.evaluations[n.evaluation]
+    own := evaluation_values(s, e)
+    weight := evaluation_weight(s, e)
+    #unroll for field: #fields_of(Node_Values) { sums.$field = (sums.$field + own.$field * weight) / (weight_sum + weight) }
+    v = values_of(sums, n.weight_sum, n.visits)
+}
+
+// The root's evaluation by the network, as the search's values.
+raw_root_values :: (s: Search -> v: Search_Values) {
+    e := s.evaluations[s.nodes[s.root].evaluation]
+    v = values_of(evaluation_values(s, e), evaluation_weight(s, e), 1)
+}
+
+// The moves the search looked at from a node, in the order to play them:
+// at least `min_moves` (the policy's best unvisited ones after), each with
+// its line of `line_depth` moves at most. In the current arena.
+analyse :: (s: *Search, min_moves: i64 = 0, line_depth: i64 = 15, up_to_phase_end := true -> moves: [] Move_Analysis) {
+    node := s.root
+    assert(node != NO_NODE, "a search analysed before it's run")
+    *work := arena()
+    n := s.nodes[node]
+    if _, values, lcbs, radii := `work s.play_selection_values(node, scale_max_to_at_least: 1, always_compute_lcb: true) is empty {
+        p := s.settings
+        range := p.win_loss_utility_factor + p.static_score_utility_factor + p.dynamic_score_utility_factor
+        *zeros: [n.edge_count] f64 in work
+        *lcb_floors: [n.edge_count] f64 in work
+        *radius_ceilings: [n.edge_count] f64 in work
+        for *z: lcb_floors { z = -2 * range * p.lcb_stdevs }
+        for *z: radius_ceilings { z = 2 * range * p.lcb_stdevs }
+        values = zeros
+        lcbs = lcb_floors
+        radii = radius_ceilings
+    }
+
+    *mass_visited := 0.0
+    for e: s.each_edge(node) { mass_visited += Math.max(0, prior_of(s, n.evaluation, s.edges[e].place)) }
+    parent_score_stdev := score_stdev(n.values.score_mean, n.values.score_mean_square)
+    fpu, parent_utility, _, _ := fpu_values(s, node, n.next_player, is_root: true, mass_visited: mass_visited)
+    human_prior :: (place: Go.Place -> f64) { return if s.human_evaluation == NO_EVALUATION then -1 else prior_of(s, s.human_evaluation, place) }
+    policy := policy_of(s, n.evaluation)
+    *all: [..] Move_Analysis = ⟨max_count: policy.count⟩
+    for e, k: s.each_edge(node) {
+        edge := s.edges[e]
+        *data := single_child(s, edge.child, edge.visits, edge.place, prior_of(s, n.evaluation, edge.place), fpu, parent_utility, n, parent_score_stdev, line_depth, up_to_phase_end)
+        data.play_selection_value = values[k]
+        data.lcb = side_of(n.next_player) * lcbs[k]
+        data.radius = radii[k]
+        data.human_prior = human_prior(edge.place)
+        `work all.add(data)
+    }
+
+    // the rest from the policy
+    while all.count < min_moves {
+        *best_index := -1
+        *best_prior := -1.0
+        for q, index: policy {
+            prior := f64'q
+            if prior < best_prior then continue q
+
+            place := policy_place(index, s.board)
+            for m: all {
+                if m.place == place then continue q
+            }
+
+            best_index = index
+            best_prior = prior
+        }
+
+        if best_index < 0 or best_prior < 0
+            break
+
+        place := policy_place(best_index, s.board)
+        *data := single_child(s, NO_NODE, 0, place, best_prior, fpu, parent_utility, n, parent_score_stdev, line_depth, up_to_phase_end)
+        data.human_prior = human_prior(place)
+        `work all.add(data)
+    }
+
+    before :: (a: Move_Analysis, b: Move_Analysis -> bool) {
+        if a.visits > 0 and b.visits == 0
+            return true
+
+        if b.visits > 0 and a.visits == 0
+            return false
+
+        if a.play_selection_value != b.play_selection_value
+            return a.play_selection_value > b.play_selection_value
+
+        if a.visits != b.visits
+            return a.visits > b.visits
+
+        return a.prior > b.prior
+    }
+
+    // (sorted in place, stably, `before` called itself rather than given as
+    // a procedure value, so any thread can analyse: a few hundred moves at
+    // most)
+    *sorted: [all.count] Move_Analysis in #arena
+    for *m, i: sorted { m = all[i] }
+    for i: 1 < all.count {
+        *j := i
+        while j > 0 and before(sorted[j], sorted[j - 1]) {
+            sorted[j - 1], sorted[j] = sorted[j], sorted[j - 1]
+            j -= 1
+        }
+    }
+
+    for *m, i: sorted { m.order = i }
+    moves = sorted
+}
+
+// A move's analysis: its child's values, or for one not visited, what its
+// parent's and first play urgency give.
+single_child :: (s: *Search, child: Node_Index, edge_visits: i64, place: Go.Place, prior: f64, fpu: f64, parent_utility: f64, parent: Search_Node, parent_score_stdev: f64, line_depth: i64, up_to_phase_end: bool -> data: Move_Analysis) {
+    c := if child != NO_NODE then s.nodes[child] else Search_Node⟨⟩
+    data = ⟨place: place, visits: edge_visits, child_visits: c.visits, prior: prior, human_prior: -1, node: child⟩
+    if c.visits <= 0 or c.weight_sum <= 1e-30 {
+        data.utility = fpu
+        data.win_loss = if s.settings.win_loss_utility_factor == 1 then Math.clamp(parent.values.win_loss + (fpu - parent_utility), -1, 1) else 0
+        data.score_mean = parent.values.score_mean
+        data.score_stdev = parent_score_stdev
+        data.lead = parent.values.lead
+    }
+    else {
+        weight := child_weight(c, edge_visits)
+        weight_square := child_weight_square(c, edge_visits)
+        data.utility = c.values.utility
+        data.win_loss = c.values.win_loss
+        data.no_result = c.values.no_result
+        data.score_mean = c.values.score_mean
+        data.score_stdev = score_stdev(c.values.score_mean, c.values.score_mean_square)
+        data.lead = c.values.lead
+        data.weight = weight
+        data.effective_samples = weight * weight / Math.max(1e-8, weight_square)
+    }
+
+    // (the line's places made as long as it may be, its first moves used)
+    *line: [line_depth + 1] Go.Place in #arena
+    *line_visits: [line_depth + 1] i64 in #arena
+    *line_edge_visits: [line_depth + 1] i64 in #arena
+    line[0] = place
+    line_visits[0] = c.visits
+    line_edge_visits[0] = edge_visits
+    in_tree := if child != NO_NODE then s.append_line(line, line_visits, line_edge_visits, 1, child, line_depth) else 1
+    length := if up_to_phase_end then phase_end_length(s, line[:in_tree]) else in_tree
+    data.line = line[:length]
+    data.line_visits = line_visits[:length]
+    data.line_edge_visits = line_edge_visits[:length]
+}
+
+// How much of `line` is played before the phase ends (the encore's start):
+// all of it unless it passes, as KataGo's analysis shows it.
+phase_end_length :: (s: *Search, line: [] Go.Place -> length: i64) {
+    with scratch.rewind()
+
+    length = line.count
+    if !line.contains(Go.PASS) then return
+
+    *b := s.board
+    *h := `scratch Go.copy_history(s.history)
+    *player := s.player
+    for place, i: line {
+        `scratch h.make_move(b, place, player)
+        player = Go.opponent(player)
+        if h.encore_phase != s.history.encore_phase {
+            length = i
+
+            return
+        }
+    }
+}
+
+// The moves each node's play selection values would play, from `from`,
+// written into `line` after its first `length`, with each one's node's visits
+// and its edge's (0 for a move the policy gives, past the tree): its new
+// length.
+append_line :: (s: *Search, line: [] *Go.Place, visits: [] *i64, edge_visits: [] *i64, length: i64, from: Node_Index, depth: i64 -> new_length: i64) {
+    new_length = length
+    *node := from
+    for 1 <= depth {
+        with scratch.rewind()
+
+        if places, values, _, _ := `scratch s.play_selection_values(node, scale_max_to_at_least: 1, allow_direct_policy_moves: true) is empty
+            return
+
+        *best := 0
+        for v, i: values { if v > values[best] then best = i }
+        if places[best] == Go.NO_PLACE then return
+
+        line[new_length] = places[best]
+        visits[new_length] = 0
+        edge_visits[new_length] = 0
+        new_length += 1
+        if best >= s.nodes[node].edge_count then return
+
+        edge := s.edges[nth_edge(s, node, best)]
+        node = edge.child
+        visits[new_length - 1] = s.nodes[node].visits
+        edge_visits[new_length - 1] = edge.visits
+    }
+}
+
+Ownership_Step :: struct {
+    node: Node_Index
+    desired: f64
+}
+
+// Each place's ownership as the tree's evaluations, weighted, give it
+// (white's, -1 to 1), and its standard deviation (KataGo's
+// getAverageTreeOwnership): `Search_Settings.tree_ownership` keeps every
+// node's; without it, the root's alone. From the root down, or from `node`
+// down. In the current arena, [y][x].
+tree_ownership :: (s: Search -> ownership: [] f64, stdev: [] f64) {
+    assert(s.root != NO_NODE, "a search's ownership before it's run")
+    ownership, stdev = tree_ownership(s, s.root)
+}
+
+tree_ownership :: (s: Search, node: Node_Index -> ownership: [] f64, stdev: [] f64) {
+    assert(node != NO_NODE and i64'node < s.nodes.count, "a node of the search's tree")
+    area := s.board.x_size * s.board.y_size
+    *mean: [area] f64 in #arena
+    *spread: [area] f64 in #arena
+    tree_ownership_into(s, node, mean, spread)
+    ownership = mean
+    stdev = spread
+}
+
+tree_ownership_into :: (s: Search, from: Node_Index, mean: [] *f64, spread: [] *f64) {
+    with scratch.rewind()
+
+    area := mean.count
+    min_proportion := 0.5 / Math.pow(Math.max(1.0, f64's.nodes[from].visits), 0.75)
+    prune_proportion := 0.01 * min_proportion
+    *squares: [area] f64 in scratch
+    *total_proportion := 0.0
+
+    accumulate :: (node: Node_Index, proportion: f64) {
+        e := s.evaluations[s.nodes[node].evaluation]
+        if e.ownership_at == NO_OWNERSHIP then return
+
+        for i: 0 < area {
+            o := f64's.ownerships[e.ownership_at + i]
+            mean[i] += proportion * o
+            squares[i] += proportion * o * o
+        }
+
+        total_proportion += proportion
+    }
+
+    // each node with its share of the whole, its own evaluation's part
+    // given it and the rest shared among its children by the square of their
+    // weights
+    *stack: [..] Ownership_Step = ⟨max_count: s.nodes.count + 1⟩
+    `scratch stack.add(⟨node: from, desired: 1⟩)
+    while stack.count > 0 {
+        step := stack.pop()
+        node := step.node
+        desired := step.desired
+        n := s.nodes[node]
+        if n.evaluation == NO_EVALUATION then continue
+
+        if desired < min_proportion or n.edge_count == 0 {
+            accumulate(node, desired)
+            continue
+        }
+
+        *sum := 0.0
+        *sum_square := 0.0
+        for e: s.each_edge(node) {
+            edge := s.edges[e]
+            w := child_weight(s.nodes[edge.child], edge.visits)
+            sum += w
+            sum_square += w * w
+        }
+
+        network_weight := Math.max(1e-10, evaluation_weight(s, s.evaluations[n.evaluation]))
+        *own := desired * network_weight / (sum + network_weight)
+        from_children := desired * sum / (sum + network_weight)
+        if from_children <= 0 or sum_square <= 0 {
+            own += from_children
+        }
+        else {
+            for e: s.each_edge(node) {
+                edge := s.edges[e]
+                child := s.nodes[edge.child]
+                w := child_weight(child, edge.visits)
+                d := w * w / sum_square * from_children
+                if d < prune_proportion or child.evaluation == NO_EVALUATION or s.evaluations[child.evaluation].ownership_at == NO_OWNERSHIP then own += d else `scratch stack.add(⟨node: edge.child, desired: d⟩)
+            }
+        }
+
+        accumulate(node, own)
+    }
+
+    if total_proportion > 0 {
+        for *m, i: mean {
+            m /= total_proportion
+            spread[i] = Math.sqrt(Math.max(0, squares[i] / total_proportion - m * m))
+        }
+    }
+}

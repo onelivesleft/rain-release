@@ -1,0 +1,459 @@
+#import LWC
+#import Math
+#import Model_Scene
+#import Render_Graph
+#import Shader
+
+// A corner that says which triangle of which model it's from.
+Test_Corner :: struct {
+    model: u32
+    triangle: u32
+}
+
+// A model of `count` triangles side by side along x, a metre apart, facing
+// +z at z = 0.
+test_model :: (number: u32, count: i64 -> corners: [] Test_Corner, triangles: [] Shader.Ray_Triangle) {
+    *c: [count * 3] Test_Corner in #arena
+    *t: [count] Shader.Ray_Triangle in #arena
+    for i: 0 < count {
+        x := f32'i
+        t[i] = ⟨⟨x, 0, 0⟩, ⟨x + 0.9, 0, 0⟩, ⟨x, 0.9, 0⟩⟩
+        for k: 0 < 3 { c[i * 3 + k] = ⟨number, u32'i⟩ }
+    }
+
+    corners = c
+    triangles = t
+}
+
+// Room is taken from the first hole that has it, and given back joined to
+// what's free beside it.
+room_is_taken_and_given_back :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *holes: [..] Hole
+        holes.add(⟨0, 100⟩)
+        if a := take_room(holes, 30) is full { assert(false); return }
+        if b := take_room(holes, 30) is full { assert(false); return }
+        if c := take_room(holes, 30) is full { assert(false); return }
+        assert(a == 0 and b == 30 and c == 60 and holes.count == 1 and holes[0] == ⟨90, 10⟩)
+        if _ := take_room(holes, 11) is not full then assert(false, "11 don't fit in 10")
+
+        give_room(holes, ⟨b, 30⟩)
+        assert(holes.count == 2 and holes[0] == ⟨30, 30⟩, "b's hole is before the end's")
+        give_room(holes, ⟨a, 30⟩)
+        assert(holes.count == 2 and holes[0] == ⟨0, 60⟩, "a's joins b's")
+        give_room(holes, ⟨c, 30⟩)
+        assert(holes.count == 1 and holes[0] == ⟨0, 100⟩, "c's joins both sides: all free again")
+    }
+}
+
+// What a scene holds through adding, updating and removing models, and the
+// corners on the device those its models were given.
+models_are_kept_and_changed :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        with *device := Render_Graph.create_device() {
+            if *scene := create(device, Test_Corner, max_corners: 60) is os_error { assert(false, "«os_error»"); return }
+            defer destroy(scene, device)
+
+            added :: (number: u32, count: i64 -> Model) {
+                corners, triangles := test_model(number, count)
+                if model := scene.add_model(device, corners, triangles) { return model }
+                else if full or os_error { assert(false, "model «number» doesn't fit"); return ⟨⟩ }
+            }
+
+            first := added(1, 4)
+            second := added(2, 6)
+            assert(scene.corner_count() == 30)
+
+            // (a model that outgrows its place moves to another, the one
+            // before it as it was)
+            corners, triangles := test_model(3, 8)
+            if scene.update_model(device, first, corners, triangles) is stale or full or os_error then assert(false)
+
+            *kept: [60] Test_Corner
+            if Render_Graph.read_values(device, scene.corners, 0, kept) is os_error then assert(false)
+
+            if m: in scene.models[first.handle] is not stale {
+                assert(m.count == 24 and kept[m.first] == ⟨3, 0⟩ and kept[m.first + 23] == ⟨3, 7⟩)
+            }
+
+            if m: in scene.models[second.handle] is not stale {
+                assert(kept[m.first] == ⟨2, 0⟩ and kept[m.first + 17] == ⟨2, 5⟩, "the second model is untouched")
+            }
+
+            more, more_triangles := test_model(4, 20)
+            if _ := scene.add_model(device, more, more_triangles) is {
+                case full: _
+                case os_error: assert(false)
+            }
+            else {
+                assert(false, "60 corners more don't fit")
+            }
+
+            scene.remove_model(device, first)
+            scene.remove_model(device, second)
+            assert(scene.corner_count() == 0 and scene.holes.count == 1, "all free again: «scene.holes»")
+            if scene.place(second) is {
+                case stale: _
+                case full: assert(false)
+            }
+            else {
+                assert(false, "a model that's gone can't be placed")
+            }
+
+            if scene.update_model(device, first, corners, triangles) is {
+                case stale: _
+                case full, os_error: assert(false)
+            }
+            else {
+                assert(false, "nor updated")
+            }
+        }
+        else if unsupported or os_error {
+            assert(false, "no device")
+        }
+    }
+}
+
+////////////////////////////////
+// What a surface pass reads
+
+Probe_Params :: struct {
+    view: Pixel_View
+}
+
+probe_kernel :: (p: Shader.Uniforms(Probe_Params), corners: Shader.Storage(Test_Corner), placed: Shader.Storage(Placed_Model), scene: Shader.Acceleration_Structure, found: *Shader.Storage(V4)) {
+    gid := Shader.global_id()
+    if gid.x >= 4 or gid.y >= 4
+        return
+
+    ray, _, _ := pixel_rays(p.view, gid.x, gid.y)
+    *query: Shader.Ray_Query
+    query.initialize(scene, Shader.Ray_Flags⟨⟩, 0xFF, V3⟨0, 0, 0⟩, 0.01, ray, 1000)
+    while query.proceed() { }
+
+    i := i32'(gid.y * 4 + gid.x)
+    if !query.committed_hit() {
+        found[i] = ⟨-1, -1, -1, -1⟩
+        return
+    }
+
+    model := placed[i32'query.committed_instance()]
+    corner := corners[i32'(model.first_corner + query.committed_primitive() * 3)]
+    found[i] = ⟨f32'corner.model, f32'corner.triangle, f32'model.note, query.committed_t()⟩
+}
+
+
+Probe_Shader :: shader {
+    compute: probe_kernel
+    workgroup: ⟨4, 4, 1⟩
+}
+
+
+PROBE_CODE :: Probe_Shader(Render_Graph.TARGET)
+
+// A ray through the middle of a picture meets the model placed there, at its
+// distance, far from the world's middle, and gives its corners and its note;
+// with nothing placed, it meets nothing.
+placed_models_are_met :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        with *device := Render_Graph.create_device() {
+            if *scene := create(device, Test_Corner, max_corners: 300) is os_error { assert(false, "«os_error»"); return }
+            defer destroy(scene, device)
+
+            other_corners, other_triangles := test_model(7, 3)
+            if _ := scene.add_model(device, other_corners, other_triangles) is full or os_error then assert(false)
+
+            corners, triangles := test_model(9, 5)
+            if model := scene.add_model(device, corners, triangles) is full or os_error { assert(false); return }
+            if pipeline := Render_Graph.create_compute_pipeline(device, PROBE_CODE.code) is compile_error or os_error { assert(false); return }
+            if found := Render_Graph.create_buffer(device, 16 * 16) is os_error { assert(false); return }
+
+            // The camera 1000 km from the world's middle, 20 m before the
+            // model's third triangle.
+            far := LWC.World_Point⟨1_000_000, 0, 0⟩
+            camera := Camera⟨position: far + ⟨2.3, 0.3, 20⟩, target: far + ⟨2.3, 0.3, 0⟩, fov_y_radians: 0.002⟩
+            view := pixel_view(camera, camera, 4, 4, 1)
+
+            look :: (-> V4) {
+                if scene.commit(device, camera.position) is os_error then assert(false, "«os_error»")
+
+                *g: Render_Graph.Graph
+                kept := g.import_buffer(⟨name: "corners", bytes: scene.corners.bytes⟩)
+                places := g.import_buffer(⟨name: "placed", bytes: scene.placed.bytes⟩)
+                out := g.import_buffer(⟨name: "found", bytes: found.bytes⟩)
+                rays := g.import_acceleration_structure()
+                pass := g.add_pass("probe", .COMPUTE)
+                b := PROBE_CODE.bindings
+                g.set_uniforms(pass, b.p, Probe_Params⟨view⟩)
+                g.read_buffer(pass, kept, b.corners)
+                g.read_buffer(pass, places, b.placed)
+                g.read_acceleration_structure(pass, rays, b.scene)
+                g.write_buffer(pass, out, b.found)
+                g.set_compute(pass, pipeline, ⟦1, 1, 1⟧)
+                if compiled := g.compile() is cycle { assert(false); return ⟨⟩ }
+
+                bindings := Render_Graph.Execution_Bindings⟨
+                    buffers: ⟦⟨kept, scene.corners⟩, ⟨places, scene.placed⟩, ⟨out, found⟩⟧,
+                    acceleration_structures: ⟦⟨rays, scene.tlas⟩⟧,
+                ⟩
+                if _ := `scratch Render_Graph.submit(device, compiled, bindings) is unbound { assert(false, unbound) }
+                else if os_error { assert(false, "«os_error»") }
+
+                *got: [16] V4
+                if Render_Graph.read_values(device, found, 0, got) is os_error then assert(false)
+
+                return got[5]
+            }
+
+            if scene.place(model, at: far, note: 42) is stale or full then assert(false)
+
+            met := look()
+            assert(met.x == 9 and met.y == 2 and met.z == 42 and Math.abs(met.w - 20) < 0.01, "the middle's ray meets model 9's third triangle 20 m off: «met»")
+            assert(look().x == -1, "a frame with none placed is empty")
+        }
+        else if unsupported or os_error {
+            assert(false, "no device")
+        }
+    }
+}
+
+////////////////////////////////
+// Drawn, in place of traced
+
+Drawn :: #import Model_Scene(VISIBILITY: .DRAWN)
+
+TEST_LAYERS :: 3
+TEST_SIDE :: 32
+
+Peeled_Params :: struct {
+    view: Pixel_View
+}
+
+// The triangles a pixel's ray goes through, in turn, each what `found_at` says.
+found_at :: (model: Placed_Model, corner: Test_Corner, t: f32 -> V4) #pure {
+    return ⟨f32'corner.model, f32'corner.triangle, f32'model.note, t⟩
+}
+
+traced_layers_kernel :: (p: Shader.Uniforms(Peeled_Params), corners: Shader.Storage(Test_Corner), placed: Shader.Storage(Placed_Model), scene: Shader.Acceleration_Structure, found: *Shader.Storage(V4)) {
+    gid := Shader.global_id()
+    if gid.x >= TEST_SIDE or gid.y >= TEST_SIDE
+        return
+
+    ray, _, _ := pixel_rays(p.view, gid.x, gid.y)
+    *near: f32 = 0.01
+    for layer: i32'0 < TEST_LAYERS {
+        *query: Shader.Ray_Query
+        query.initialize(scene, Shader.Ray_Flags⟨⟩, 1, V3⟨0, 0, 0⟩, near, ray, 1000)
+        while query.proceed() { }
+
+        i := (layer * TEST_SIDE + i32'gid.y) * TEST_SIDE + i32'gid.x
+        found[i] = ⟨-1, -1, -1, -1⟩
+        if query.committed_hit() {
+            model := placed[i32'query.committed_instance()]
+            near = query.committed_t() + 0.004
+            found[i] = found_at(model, corners[i32'(model.first_corner + query.committed_primitive() * 3)], query.committed_t())
+        }
+    }
+}
+
+Traced_Layers_Shader :: shader { compute: traced_layers_kernel; workgroup: ⟨8, 8, 1⟩ }
+
+TRACED_LAYERS_CODE :: Traced_Layers_Shader(Render_Graph.TARGET)
+
+Drawn_Params :: struct {
+    view: Drawn.Pixel_View
+    from: V3 // where the view's taken from, frame-relative
+    layer: u32
+}
+
+drawn_layer_kernel :: (p: Shader.Uniforms(Drawn_Params), corners: Shader.Storage(Test_Corner), places: Shader.Storage(f32), placed: Shader.Storage(Placed_Model), layer: Shader.Texture_2D(f32), found: *Shader.Storage(V4)) {
+    gid := Shader.global_id()
+    if gid.x >= TEST_SIDE or gid.y >= TEST_SIDE
+        return
+
+    i := (i32'p.layer * TEST_SIDE + i32'gid.y) * TEST_SIDE + i32'gid.x
+    hit, instance, primitive := Drawn.layer_hit(Shader.load(layer, ⟨i32'gid.x, i32'gid.y⟩, 0))
+    found[i] = ⟨-1, -1, -1, -1⟩
+    if !hit then return
+
+    model := placed[i32'instance]
+    first := i32'(model.first_corner + primitive * 3)
+    *triangle: [3] V3
+    for k: i32'0 < 3 {
+        at := (first + k) * 3
+        triangle[k] = (model.world_from_model * V4⟨places[at], places[at + 1], places[at + 2], 1⟩).xyz - p.from
+    }
+
+    ray, _, _ := Drawn.pixel_rays(p.view, gid.x, gid.y)
+    shares := Drawn.shares_at(ray, triangle[0], triangle[1], triangle[2])
+    at := triangle[0] + (triangle[1] - triangle[0]) * shares.x + (triangle[2] - triangle[0]) * shares.y
+    found[i] = found_at(model, corners[first], Math.dot(at, ray))
+}
+
+Drawn_Layer_Shader :: shader { compute: drawn_layer_kernel; workgroup: ⟨8, 8, 1⟩ }
+
+DRAWN_LAYER_CODE :: Drawn_Layer_Shader(Render_Graph.TARGET)
+
+// A scene drawn finds what a scene traced does: the same models' same
+// triangles at each pixel, as far off, the nearest and those behind it in
+// turn, but for a pixel or two on an edge; and one whose mask isn't asked for
+// isn't there.
+layers_are_what_rays_meet :: () #test { compare_layers(⟨0, 0, 0⟩) }
+
+// And so do layers drawn from another place than the frame's camera.
+layers_from_another_place :: () #test { compare_layers(⟨3, -2, 5⟩) }
+
+// Both scenes seen from one eye, the drawn one's frame committed `from` short
+// of it.
+compare_layers :: (from: V3) {
+    with scratch.rewind()
+
+    `scratch {
+        with *device := Render_Graph.create_device() {
+            if *traced := create(device, Test_Corner, max_corners: 300) is os_error { assert(false, "«os_error»"); return }
+            defer destroy(traced, device)
+            if *drawn := Drawn.create(device, Test_Corner, max_corners: 300) is os_error { assert(false, "«os_error»"); return }
+            defer Drawn.destroy(drawn, device)
+
+            // The same models in each, placed about a point far from the
+            // world's middle, each turned another way.
+            far := LWC.World_Point⟨1_000_000, 0, 0⟩
+            for n: 1 <= 4 {
+                corners, triangles := test_model(u32'n, 6)
+                if of_rays := traced.add_model(device, corners, triangles) is full or os_error { assert(false); return }
+                if of_triangles := drawn.add_model(device, corners, triangles) is full or os_error { assert(false); return }
+
+                at := far + ⟨-3, f64'n * 0.3 - 3, -f64'n⟩
+                turn := Math.rotation(Math.normalize(V3⟨0.2, 0.5, f32'n⟩), f32'n * 0.1) * Math.scaling(V3⟨1, 6, 1⟩)
+                mask: u32 = if n == 4 then 2 else 1
+                if traced.place(of_rays, at: at, turn: turn, note: u32'(n * 10), mask: mask) is stale or full then assert(false)
+                if drawn.place(of_triangles, at: at, turn: turn, note: u32'(n * 10), mask: mask) is stale or full then assert(false)
+            }
+
+            eye := far + ⟨0.2, 0.1, 6⟩
+            if traced.commit(device, eye) is os_error then assert(false, "«os_error»")
+            if drawn.commit(device, eye - Math.Vector3(f64)⟨f64'from.x, f64'from.y, f64'from.z⟩) is os_error then assert(false, "«os_error»")
+            jitter := Math.Vector2(f32)⟨0.25, -0.4⟩
+            camera := Camera⟨position: eye, target: far, fov_y_radians: 0.8⟩
+            view := pixel_view(camera, camera, TEST_SIDE, TEST_SIDE, 1, jitter)
+            same_camera := Drawn.Camera⟨position: eye, target: far, fov_y_radians: 0.8⟩
+            same_view := Drawn.pixel_view(same_camera, same_camera, TEST_SIDE, TEST_SIDE, 1, jitter)
+
+            if by_rays := Render_Graph.create_compute_pipeline(device, TRACED_LAYERS_CODE.code) is compile_error or os_error { assert(false); return }
+            if by_layer := Render_Graph.create_compute_pipeline(device, DRAWN_LAYER_CODE.code) is compile_error or os_error { assert(false); return }
+            if *layered := Drawn.create_layer_pipelines(device) is compile_error or os_error { assert(false); return }
+
+            bytes := TEST_LAYERS * TEST_SIDE * TEST_SIDE * 16
+            if met := Render_Graph.create_buffer(device, bytes) is os_error { assert(false); return }
+            if seen := Render_Graph.create_buffer(device, bytes) is os_error { assert(false); return }
+
+            *g: Render_Graph.Graph
+            *buffers: [..] Render_Graph.Buffer_Binding
+
+            bound :: (name: string, buffer: Render_Graph.External_Buffer -> Render_Graph.Buffer_Handle) {
+                handle := g.import_buffer(⟨name: name, bytes: buffer.bytes⟩)
+                buffers.add(⟨handle, buffer⟩)
+
+                return handle
+            }
+
+            t := TRACED_LAYERS_CODE.bindings
+            rays := g.import_acceleration_structure()
+            tracing := g.add_pass("traced", .COMPUTE)
+            g.set_uniforms(tracing, t.p, Peeled_Params⟨view⟩)
+            g.read_buffer(tracing, bound("traced_corners", traced.corners), t.corners)
+            g.read_buffer(tracing, bound("traced_placed", traced.placed), t.placed)
+            g.read_acceleration_structure(tracing, rays, t.scene)
+            g.write_buffer(tracing, bound("met", met), t.found)
+            g.set_compute(tracing, by_rays, ⟦4, 4, 1⟧)
+
+            corners := bound("corners", drawn.corners)
+            places := bound("places", drawn.places)
+            placed := bound("placed", drawn.placed)
+            found := bound("seen", seen)
+            layers := Drawn.add_layer_passes(g, layered, drawn.drawn_models(), places, placed, same_view, near: 0.5, far: 100, mask: 1, count: TEST_LAYERS, from: from)
+            d := DRAWN_LAYER_CODE.bindings
+            for i: 0 < TEST_LAYERS {
+                reading := g.add_pass("drawn", .COMPUTE)
+                g.set_uniforms(reading, d.p, Drawn_Params⟨view: same_view, from: from, layer: u32'i⟩)
+                g.read_buffer(reading, corners, d.corners)
+                g.read_buffer(reading, places, d.places)
+                g.read_buffer(reading, placed, d.placed)
+                g.read_texture(reading, layers.hits[i], d.layer)
+                g.write_buffer(reading, found, d.found)
+                g.set_compute(reading, by_layer, ⟦4, 4, 1⟧)
+            }
+
+            if compiled := g.compile() is cycle { assert(false); return }
+            if _ := Render_Graph.submit(device, compiled, ⟨buffers: buffers[:], acceleration_structures: ⟦⟨rays, traced.tlas⟩⟧⟩) is unbound { assert(false, unbound) }
+            else if os_error { assert(false, "«os_error»") }
+
+            *want: [TEST_LAYERS * TEST_SIDE * TEST_SIDE] V4
+            *got: [TEST_LAYERS * TEST_SIDE * TEST_SIDE] V4
+            if Render_Graph.read_values(device, met, 0, want) is os_error then assert(false)
+            if Render_Graph.read_values(device, seen, 0, got) is os_error then assert(false)
+            for layer: 0 < TEST_LAYERS {
+                *hits := 0
+                *apart := 0
+                for i: layer * TEST_SIDE * TEST_SIDE < (layer + 1) * TEST_SIDE * TEST_SIDE {
+                    if want[i].x > 0 then hits += 1
+                    if want[i].xyz != got[i].xyz or Math.abs(want[i].w - got[i].w) > 0.002 then apart += 1
+                }
+
+                assert(hits >= 40, "layer «layer» has «hits» hits: too few to tell")
+                assert(apart <= 8, "layer «layer»: «apart» pixels aren't what their rays meet, of «hits»")
+            }
+        }
+        else if unsupported or os_error {
+            assert(false, "no device")
+        }
+    }
+}
+
+// A still surface under a still camera has no motion; a camera that moves
+// right leaves it further right on last frame's picture; and a surface that
+// moves with the camera has none.
+motion_vectors :: () #test {
+    before := Camera⟨position: ⟨0, 0, 0⟩, target: ⟨0, 0, -10⟩, fov_y_radians: 1⟩
+    after := Camera⟨position: ⟨1, 0, 0⟩, target: ⟨1, 0, -10⟩, fov_y_radians: 1⟩
+    at := V3⟨0, 0, -10⟩
+    still := picture_motion(pixel_view(before, before, 100, 100, 1), at, ⟨0, 0, 0⟩)
+    assert(Math.length(still) < 1e-6, "«still»")
+
+    view := pixel_view(after, before, 100, 100, 1)
+    moving := picture_motion(view, at, ⟨0, 0, 0⟩)
+    want := f32'(1 / (2 * 10 * Math.tan(0.5)))
+    assert(Math.abs(moving.x - want) < 1e-5 and Math.abs(moving.y) < 1e-6 and Math.abs(moving.w) < 1e-5, "it was «want» of the picture to the right: «moving»")
+
+    beside := picture_motion(view, at, ⟨1, 0, 0⟩)
+    assert(Math.length(beside) < 1e-5, "what moves with the camera stays on the picture: «beside»")
+}
+
+// The shares of a triangle's corners under a pixel's ray give back the place
+// it meets, and the pixel beside it one a pixel on.
+shares_give_the_place :: () #test {
+    camera := Camera⟨position: ⟨0, 0, 0⟩, target: ⟨0, 0, -10⟩, fov_y_radians: 1⟩
+    view := pixel_view(camera, camera, 101, 101, 1)
+    a := V3⟨-3, -3, -10⟩
+    b := V3⟨5, -3, -10⟩
+    c := V3⟨-3, 5, -10⟩
+    ray, right, below := pixel_rays(view, 50, 50)
+    assert(Math.length(ray - V3⟨0, 0, -1⟩) < 1e-5, "the middle's ray goes straight on: «ray»")
+    s := shares_at(ray, a, b, c)
+    at := a + (b - a) * s.x + (c - a) * s.y
+    assert(Math.length(at - V3⟨0, 0, -10⟩) < 1e-4, "«at»")
+
+    pixel := f32'(2 * 10 * Math.tan(0.5) / 101)
+    r := shares_at(right, a, b, c)
+    beside := a + (b - a) * r.x + (c - a) * r.y
+    assert(Math.length(beside - V3⟨pixel, 0, -10⟩) < 1e-4, "a pixel right: «beside»")
+    d := shares_at(below, a, b, c)
+    under := a + (b - a) * d.x + (c - a) * d.y
+    assert(Math.length(under - V3⟨0, -pixel, -10⟩) < 1e-4, "a pixel down: «under»")
+}

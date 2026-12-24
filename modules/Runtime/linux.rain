@@ -1,0 +1,1342 @@
+// The Runtime on Linux: the Windows calls the Runtime is written with, made
+// of Linux's system calls (there's no C library), so the rest of it is the
+// same on both; and the command line, from the stack the program starts
+// with. Runtime.rain loads it with #if #program.os == .LINUX, and for
+// Android (the same kernel). What differs is the processor's, not the
+// system's: arm64's numbers are the kernel's generic table's
+// (asm-generic/unistd.h), each #if #program.architecture == .ARM64 block
+// below having them in place of x64's after it, as on an arm64 Linux too
+// (1613). (arm64 has no open, so a file's opened by openat, from the
+// current folder, on both.)
+
+// On Linux, the stack the program started with (the entry sets it first):
+// the argument count, the arguments, then the environment.
+startup_stack: ^u64
+
+// Linux gives the arguments on the stack the program starts with: their
+// count, then a pointer to each, with a zero after it.
+split_command_line :: (-> args: [] string) {
+    args = ⟨⟩
+    if startup_stack == null then return
+
+    count := i64'startup_stack^
+    if count <= 0 then return
+
+    *strings: [count] string in arguments
+    for i: 0 < count {
+        p := ^u8'(startup_stack ++ (i + 1))^
+        *n := 0
+        while (p ++ n)^ != 0 { n += 1 }
+        strings[i] = string_from(p, n)
+    }
+
+    args = strings
+}
+
+syscall :: (number: i64, a: i64 = 0, b: i64 = 0, c: i64 = 0, d: i64 = 0, e: i64 = 0, f: i64 = 0 -> i64) #intrinsic
+
+#if #program.architecture == .ARM64 {
+    SYS_WRITE :: 64
+    SYS_MMAP :: 222
+    SYS_MPROTECT :: 226
+    SYS_MUNMAP :: 215
+    SYS_SCHED_YIELD :: 124
+    SYS_MADVISE :: 233
+    SYS_CLOCK_GETTIME :: 113
+    SYS_EXIT_GROUP :: 94
+}
+#elseif #program.architecture == .X64 {
+    SYS_WRITE :: 1
+    SYS_MMAP :: 9
+    SYS_MPROTECT :: 10
+    SYS_MUNMAP :: 11
+    SYS_SCHED_YIELD :: 24
+    SYS_MADVISE :: 28
+    SYS_CLOCK_GETTIME :: 228
+    SYS_EXIT_GROUP :: 231
+}
+LINUX_PAGE : u64 : 4096 // PAGE_SIZE
+PROT_READ_WRITE :: 3 // PROT_READ | PROT_WRITE
+MAP_PRIVATE_ANONYMOUS_NORESERVE :: 0x4022 // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+MADV_DONTNEED :: 4
+CLOCK_MONOTONIC :: 1
+
+// The kernel's numbers here are checked against C's headers by
+// tools/linux/linux.rain check, which writes linux.tests.rain: each is
+// named as C names it, or its comment gives C's expression for it (or the
+// header it's from, if it isn't glibc's). A struct's comment names its C
+// struct and its members, in its fields' order.
+
+// A time, as clock_gettime takes it.
+Time_Spec :: struct #c { // struct timespec: tv_sec, tv_nsec
+    seconds: i64
+    nanoseconds: i64
+}
+
+// A reservation (or an allocation, committed at once) starts a page into
+// its mapping: that page holds the mapping's size, which munmap needs and
+// VirtualFree isn't given. Committing part of a reservation makes its
+// pages readable and writable.
+VirtualAlloc :: (lpAddress: ^void, dwSize: u64, flAllocationType: u32, flProtect: u32 -> ^void) {
+    if lpAddress != null and flAllocationType & MEM_RESET != 0 {
+        // Its contents aren't wanted: the pages go back, and come again as
+        // zeros when written, its protection (and so its mapping) unchanged.
+        _ := syscall(SYS_MADVISE, a: i64'lpAddress, b: i64'dwSize, c: MADV_DONTNEED)
+
+        return lpAddress
+    }
+
+    if lpAddress != null {
+        from := u64'lpAddress & ~(LINUX_PAGE - 1)
+        to := (u64'lpAddress + dwSize + LINUX_PAGE - 1) & ~(LINUX_PAGE - 1)
+        if syscall(SYS_MPROTECT, a: i64'from, b: i64'(to - from), c: PROT_READ_WRITE) != 0
+            return null
+
+        return lpAddress
+    }
+
+    size := ((dwSize + LINUX_PAGE - 1) & ~(LINUX_PAGE - 1)) + LINUX_PAGE
+    protection: i64 = if flAllocationType & (MEM_COMMIT | MEM_WRITABLE) != 0 then PROT_READ_WRITE else 0
+    p := syscall(SYS_MMAP, a: 0, b: i64'size, c: protection, d: MAP_PRIVATE_ANONYMOUS_NORESERVE, e: -1, f: 0)
+    if p < 0 then return null
+
+    if protection == 0 and syscall(SYS_MPROTECT, a: p, b: i64'LINUX_PAGE, c: PROT_READ_WRITE) != 0
+        return null
+
+    (^u64'p)^ = size
+
+    return ^void'(p + i64'LINUX_PAGE)
+}
+
+// A [..] array's address space on Linux (Runtime.rain's shared pieces say
+// why most are pieces of larger mappings): mapped readable and writable
+// from the start (`MEM_WRITABLE`, with MAP_NORESERVE: a page is made as it's
+// first written), so committing part of one changes no protection and
+// splits no mapping. Committing is VirtualAlloc's `MEM_COMMIT`, as on Windows
+// (while running, a protection it already has; while compiling, the
+// machine's own commit).
+reserve_space :: (size: u64 -> ^void) {
+    return VirtualAlloc(null, size, MEM_RESERVE | MEM_WRITABLE, PAGE_READWRITE)
+}
+
+// A shared piece given back: its pages are dropped (and come again as zeros
+// when written), its protection, and so its mapping, unchanged.
+empty_piece :: (base: ^void, size: u64) {
+    _ := VirtualAlloc(base, size, MEM_RESET, PAGE_READWRITE)
+}
+
+// How many bytes from a [..] array's piece's start are committed, for
+// keeping it to reuse: not known on Linux, where one this large is mapped
+// writable from the start (its pages made as they're written), so it's
+// released as before. (A small one is a piece of a larger mapping, reused
+// already.)
+piece_committed :: (base: ^u8, size: u64 -> committed: u64, known: bool) {
+    committed = 0
+    known = false
+}
+
+// Memory by call site's callers (sites.rain): the return addresses above
+// the Runtime's own two frames (this and its caller), walked by the
+// program's .eh_frame as the profiler walks a thread it samples, from where
+// this is (the runtime text's rain_linux_caller_registers gives its
+// registers). None on arm64 (Android's), whose walk is still to come.
+#if #program.architecture == .X64 {
+    rain_linux_caller_registers :: (registers: ^u64) #foreign rain_runtime // where its caller is: its rip, rsp and rbp
+
+    capture_callers :: (callers: *[SITE_CALLERS] u64) {
+        if !sites_eh_looked {
+            sites_eh_index = profile_eh_frame_index()
+            sites_eh_looked = true
+        }
+
+        if sites_eh_index == 0 then return
+
+        *registers: [3] u64
+        rain_linux_caller_registers(^registers[0])
+        *rip := registers[0]
+        *rsp := registers[1]
+        *rbp := registers[2]
+        *depth: i64 = 0
+        *kept: i64 = 0
+        while kept < SITE_CALLERS and rip >= 0x10000 {
+            if depth >= 2 {
+                callers[kept] = rip
+                kept += 1
+            }
+
+            depth += 1
+
+            // (each a return address: the call's in the instruction before)
+            rule, found := cfi_rule_at(sites_eh_index, rip - 1)
+            if !found then break
+
+            base := if rule.cfa_register == 7 then rsp else rbp
+            cfa := u64'(i64'base + rule.cfa_offset)
+            if cfa <= rsp or cfa - rsp > PROFILE_MOST_FRAME
+                break // (a stack grows down: each caller's above)
+
+            if rule.bp_kept then rbp = (^u64'u64'(i64'cfa + rule.bp_offset))^
+            rip = (^u64'(cfa - 8))^
+            rsp = cfa
+        }
+    }
+
+    sites_eh_index: u64 // the program's .eh_frame_hdr (capture_callers' own), once looked for
+    sites_eh_looked: bool
+}
+#elseif #program.architecture == .ARM64 {
+    capture_callers :: (callers: *[SITE_CALLERS] u64) { }
+}
+
+// Dumps (dumps.rain): none yet on Linux, whose own (an ELF core the
+// Runtime writes, with each thread's registers by the profiler's signal)
+// is to come; so no crash is caught, and no watchdog is started.
+write_dump :: (kind: Dump_Kind, hang: bool, given: ^Exception_Pointers) { }
+keep_fault_place :: (entry: ^void) { }
+forget_fault_place :: () { }
+
+catch_crashes :: () { }
+arm_watchdog :: () { }
+
+// `MEM_RELEASE` unmaps the whole of it; `MEM_DECOMMIT` drops the pages'
+// contents and makes them unusable again.
+VirtualFree :: (lpAddress: ^void, dwSize: u64, dwFreeType: u32 -> i32) {
+    if dwFreeType == MEM_RELEASE {
+        base := i64'lpAddress - i64'LINUX_PAGE
+        if syscall(SYS_MUNMAP, a: base, b: i64'(^u64'base)^) != 0
+            return 0
+
+        return 1
+    }
+
+    _ := syscall(SYS_MADVISE, a: i64'lpAddress, b: i64'dwSize, c: MADV_DONTNEED)
+    _ := syscall(SYS_MPROTECT, a: i64'lpAddress, b: i64'dwSize, c: 0)
+
+    return 1
+}
+
+// (an Android app's output reaches logcat through a pipe a thread reads:
+// emptied before the process ends, or what it wrote last is lost)
+#if #program.os == .ANDROID and #program.subsystem == .WINDOWS {
+    rain_android_drain :: () #foreign rain_runtime
+}
+
+ExitProcess :: (uExitCode: u32) #exits {
+    if PROFILE then finish_profile()
+    if USAGE then finish_usage()
+    forget_watch_name()
+    #if #program.os == .ANDROID and #program.subsystem == .WINDOWS { rain_android_drain() }
+    _ := syscall(SYS_EXIT_GROUP, a: i64'uExitCode)
+    unreachable "exit_group ends the process"
+}
+
+// Windows' handles -10, -11 and -12 are Linux's descriptors 0, 1 and 2.
+GetStdHandle :: (nStdHandle: u32 -> ^void) {
+    return ^void'u64'(0xFFFF_FFF6 - nStdHandle)
+}
+
+WriteFile :: (hFile: ^void, lpBuffer: ^void, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: ^u32, lpOverlapped: ^void -> i32) {
+    n := syscall(SYS_WRITE, a: i64'hFile, b: i64'lpBuffer, c: i64'nNumberOfBytesToWrite)
+    if n < 0 then return 0
+
+    if lpNumberOfBytesWritten != null then lpNumberOfBytesWritten^ = u32'n
+
+    return 1
+}
+
+// The monotonic clock, in nanoseconds.
+QueryPerformanceCounter :: (lpPerformanceCount: ^i64 -> i32) {
+    *time: Time_Spec
+    _ := syscall(SYS_CLOCK_GETTIME, a: CLOCK_MONOTONIC, b: i64'^time)
+    lpPerformanceCount^ = time.seconds * 1_000_000_000 + time.nanoseconds
+
+    return 1
+}
+
+// The monotonic clock's ticks a second: QueryPerformanceCounter gives
+// nanoseconds.
+QueryPerformanceFrequency :: (lpFrequency: ^i64 -> i32) {
+    lpFrequency^ = 1_000_000_000
+    return 1
+}
+
+SwitchToThread :: (-> i32) {
+    _ := syscall(SYS_SCHED_YIELD)
+    return 1
+}
+
+// A channel's waiting, on a futex: the kernel compares the low 32 bits of
+// what value points at (a counter that changes before each wake, so 2^32
+// changes between the look and the sleep would be needed to miss one).
+FUTEX_WAKE :: 1 // <linux/futex.h>
+FUTEX_PRIVATE_FLAG :: 128 // <linux/futex.h>
+
+// Sleeps while `value`^ is `expected`, until it's woken or `milliseconds` pass
+// (-1: until it's woken). It may wake for no reason: the caller looks again.
+wait_on_address :: (value: ^i64, expected: i64, milliseconds: i64) {
+    low := expected & 0xFFFF_FFFF
+    if milliseconds < 0 {
+        _ := syscall(SYS_FUTEX, a: i64'value, b: FUTEX_WAIT | FUTEX_PRIVATE_FLAG, c: low, d: 0)
+        return
+    }
+
+    time := Time_Spec⟨milliseconds / 1000, (milliseconds % 1000) * 1_000_000⟩
+    _ := syscall(SYS_FUTEX, a: i64'value, b: FUTEX_WAIT | FUTEX_PRIVATE_FLAG, c: low, d: i64'^time)
+}
+
+// Wakes one sleeping on `value` (or each, `all`).
+wake_address :: (value: ^i64, all: bool) {
+    count: i64 = if all then 0x7FFF_FFFF else 1
+    _ := syscall(SYS_FUTEX, a: i64'value, b: FUTEX_WAKE | FUTEX_PRIVATE_FLAG, c: count)
+}
+
+////////////////////////////////
+// Hearing of a stack overflow. A bad access is SIGSEGV (or SIGBUS), handled
+// on an alternate stack (each thread's own: the stack Windows keeps in
+// reserve), and given to the exception handler as Windows would give it:
+// STATUS_STACK_OVERFLOW when it's at the stack pointer, otherwise
+// STATUS_ACCESS_VIOLATION. If the handler doesn't end the program, the
+// signal's handling goes back to Linux's own, and the access, made again,
+// ends it as Linux would.
+
+rain_linux_restorer :: (-> i64) #foreign rain_runtime // where a signal handler returns to: rt_sigreturn
+
+#if #program.architecture == .ARM64 {
+    SYS_RT_SIGACTION :: 134
+    SYS_SIGALTSTACK :: 132
+    CONTEXT_SP_AT :: 432 // offsetof(ucontext_t, uc_mcontext.sp)
+}
+#elseif #program.architecture == .X64 {
+    SYS_RT_SIGACTION :: 13
+    SYS_SIGALTSTACK :: 131
+    CONTEXT_SP_AT :: 160 // offsetof(ucontext_t, uc_mcontext.gregs[REG_RSP])
+}
+SIGBUS :: 7
+SIGSEGV :: 11
+SA_SIGINFO : u64 : 4
+SA_RESTORER : u64 : 0x0400_0000 // <asm/signal.h>
+SA_ONSTACK : u64 : 0x0800_0000
+SS_DISABLE :: 2
+SIGSET_SIZE :: 8 // sizeof(sigset_t), <asm/signal.h>
+SIGINFO_ADDRESS_AT :: 16 // offsetof(siginfo_t, si_addr)
+STACK_GUARD : u64 : 64 * 1024 // below a thread's stack, mapped with no access
+
+Signal_Stack :: struct #c { // stack_t: ss_sp, ss_flags, ss_size
+    sp: ^void
+    flags: i32
+    size: u64
+}
+
+// The kernel's sigaction, which rt_sigaction takes (not glibc's).
+Signal_Action :: struct #c { // struct sigaction: sa_handler, sa_flags, sa_restorer, sa_mask, <asm/signal.h>
+    handler: Signal_Handler // (null: Linux's own handling)
+    flags: u64
+    restorer: i64
+    mask: u64
+}
+
+// A signal's action set. An Android app's (an APK's, 1614) goes through
+// Bionic's sigaction (the runtime text's rain_linux_sigaction, which makes
+// the kernel's struct Bionic's): Android's runtime chains the handlers, its
+// own faults (the Java code's null checks) first, so the program's doesn't
+// take them. Elsewhere, rt_sigaction.
+#if #program.os == .ANDROID and #program.subsystem == .WINDOWS {
+    rain_linux_sigaction :: (signal: i64, action: ^Signal_Action, old: ^void -> i64) #foreign rain_runtime
+
+    set_signal_action :: (signal: i64, action: ^Signal_Action -> i64) {
+        return rain_linux_sigaction(signal, action, null)
+    }
+}
+#elseif #program.os == .LINUX or #program.subsystem == .CONSOLE {
+    set_signal_action :: (signal: i64, action: ^Signal_Action -> i64) {
+        return syscall(SYS_RT_SIGACTION, a: signal, b: i64'action, c: 0, d: SIGSET_SIZE)
+    }
+}
+
+// The calling thread's alternate stack, if it hasn't one: a thread the
+// Runtime starts has its own already (in its stack's mapping).
+SetThreadStackGuarantee :: (StackSizeInBytes: ^u32 -> i32) {
+    *current: Signal_Stack
+    if syscall(SYS_SIGALTSTACK, a: 0, b: i64'^current) == 0 and current.flags & SS_DISABLE == 0
+        return 1
+
+    size := if u64'StackSizeInBytes^ > ALTERNATE_STACK then u64'StackSizeInBytes^ else ALTERNATE_STACK
+    stack := VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if stack == null then return 0
+
+    alternate := Signal_Stack⟨sp: stack, size: size⟩
+    if syscall(SYS_SIGALTSTACK, a: i64'^alternate, b: 0) != 0
+        return 0
+
+    return 1
+}
+
+AddVectoredExceptionHandler :: (First: u32, Handler: Exception_Handler -> ^void) {
+    exception_handler = Handler
+    action := Signal_Action⟨handler: on_signal, flags: SA_SIGINFO | SA_ONSTACK | SA_RESTORER, restorer: rain_linux_restorer()⟩
+    if set_signal_action(SIGSEGV, ^action) != 0
+        return null
+
+    if set_signal_action(SIGBUS, ^action) != 0
+        return null
+
+    return ^void'^exception_handler
+}
+
+// A bad access, on the alternate stack: `info` is the kernel's siginfo (with
+// the address), and `context` its ucontext (with the stack pointer: its
+// mcontext's rsp).
+on_signal :: (signal: i32, info: ^u8, context: ^u8) #c {
+    hear_bad_access((^u64'(info ++ SIGINFO_ADDRESS_AT))^, (^u64'(context ++ CONTEXT_SP_AT))^)
+    linux_own := Signal_Action⟨⟩
+    _ := set_signal_action(i64'signal, ^linux_own)
+}
+
+////////////////////////////////
+// Threads, by clone: each with its own stack and thread-local block. What
+// 'rain can't say itself is in the Linux runtime text, imported from
+// "rain_runtime" (no library: the compiler gives them).
+
+rain_runtime :: #system_library "rain_runtime"
+rain_linux_tls_block :: (-> i64) #foreign rain_runtime // a new thread-local block: its thread pointer
+rain_linux_tls_free :: (thread_pointer: i64) #foreign rain_runtime
+rain_linux_clone :: (flags: i64, stack_top: ^void, parent_tid: ^void, child_tid: ^void, tls: i64, entry: Thread_Entry, block: ^void -> i64) #foreign rain_runtime
+
+// A thread, which its handle points at. Its stack's mapping holds, from the
+// bottom, its alternate stack, a guard with no access, then its stack.
+Linux_Thread :: struct {
+    tid: i64 // its ID while it runs: the kernel clears it as it ends, and wakes a futex waiting on it
+    stack: ^void
+    stack_size: u64
+    tls: i64 // its thread pointer
+    entry: Thread_Entry
+    parameter: ^void
+}
+
+////////////////////////////////
+// rain -profile on Linux (TODO 23): the program's threads sampled 1000
+// times a second, its recording written as it ends, as windows.rain's is
+// (the same layout, version 4: the CPU time's rate follows the memory).
+//
+// A sampler thread wakes each millisecond and reads each thread's CPU time
+// by the kernel's clock of it, without disturbing it. One that ran since the
+// tick before (or each, for -profile:wall) is sent SIGPROF: its handler, on
+// that thread, gives the sampler where it was (its rip and rsp, from the
+// context the kernel saved) and waits while the sampler walks its stack and
+// records it. A thread that waited is never interrupted, but for -profile:
+// wall, whose signal can end a wait (a nanosleep) early.
+//
+// The walk is by the program's unwind data, its .eh_frame (rain's own
+// backend's and LLVM's alike, and the start's and archives', as debuggers
+// read it), found by its index, .eh_frame_hdr, which the program's headers
+// give (PT_GNU_EH_FRAME): each frame's FDE says where its CFA is (from rsp
+// or rbp) and where rbp was kept, the return address being under the CFA.
+// It ends at code the index hasn't (a shared library's, in a glibc program).
+
+SIGPROF :: 27
+SA_RESTART : u64 : 0x1000_0000
+#if #program.architecture == .ARM64 {
+    SYS_GETPID :: 172
+    SYS_GETTID :: 178
+    SYS_TGKILL :: 131
+    SYS_CLOCK_NANOSLEEP :: 115
+    SYS_GETDENTS64 :: 61
+    SYS_READ :: 63
+    O_DIRECTORY :: 0x4000
+    CONTEXT_IP_AT :: 440 // offsetof(ucontext_t, uc_mcontext.pc)
+    CONTEXT_BP_AT :: 416 // offsetof(ucontext_t, uc_mcontext.regs[29])
+}
+#elseif #program.architecture == .X64 {
+    SYS_GETPID :: 39
+    SYS_GETTID :: 186
+    SYS_TGKILL :: 234
+    SYS_CLOCK_NANOSLEEP :: 230
+    SYS_GETDENTS64 :: 217
+    SYS_READ :: 0
+    O_DIRECTORY :: 0x1_0000
+    CONTEXT_IP_AT :: 168 // offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP])
+    CONTEXT_BP_AT :: 120 // offsetof(ucontext_t, uc_mcontext.gregs[REG_RBP])
+}
+TIMER_ABSTIME :: 1
+O_WRONLY_CREAT_TRUNC :: 0x241 // O_WRONLY | O_CREAT | O_TRUNC
+AT_PHDR : u64 : 3 // <elf.h>: the auxiliary vector's program headers' address
+AT_PHNUM : u64 : 5 // ...and their count
+PT_PHDR : u32 : 6
+PT_GNU_EH_FRAME : u32 : 0x6474_E550
+PROFILE_MOST_FRAME : u64 : 256 * 1024 * 1024 // a frame bigger than this is a walk gone wrong
+LINUX_IMAGE_BASE : u64 : 0x40_0000 // where rain's linker puts a program
+
+PROFILE_MAX_FRAMES : u64 : 64
+PROFILE_MAX_THREADS :: 256
+PROFILE_RESERVE : u64 : 1024 * 1024 * 1024
+PROFILE_COMMIT : u64 : 1024 * 1024
+PROFILE_IDLE_NS : u64 : 50_000 // less CPU time between ticks is only the sampling's own: it waited
+PROFILE_TEXT : u64 : 1024 * 1024 // room for /proc/self/maps, /proc/self/status, the modules
+
+Profile_State :: struct #c {
+    stop: i64 // 1 as the program ends
+    stopped: i64 // 1 once the sampler has
+    want: i64 // the thread the handler is wanted on now (its TID), or 0
+    seen: i64 // 1 once that handler has its registers here, and waits; 2 once the walk's done
+    seen_ip: u64
+    seen_sp: u64
+    seen_bp: u64
+    wall: u32
+    ticks: u32
+    sampler_tid: i64
+    start: i64
+    end: i64
+    data: ^u8 // the samples: reserved, committed as they grow
+    size: u64
+    committed: u64
+    samples: u64
+    dropped: u64
+    eh_index: u64 // the program's .eh_frame_hdr, or 0
+    thread_count: i64
+    thread_ids: [256] i64
+    thread_cpu: [256] u64 // each one's CPU time (ns) at the tick before
+    entries: [4096] u8 // /proc/self/task's, read
+    path: [1024] u8 // RAIN_PROFILE's value, with a zero after it
+    timing: Profile_Timing // the frames and timed procedures' events (timing.rain)
+}
+
+#include "recording.rain"
+
+// The profiler's state, for the signal's handler (on whichever thread), or
+// null.
+profile_linux: ^Profile_State
+
+// The environment the program started with, on its stack (its arguments, a
+// null, then it): null if it isn't known.
+starting_entries :: (-> ^^u8) {
+    if startup_stack == null then return null
+
+    return ^^u8'(startup_stack ++ (i64'startup_stack^ + 2))
+}
+
+start_profile :: () {
+    path, found := starting_variable("RAIN_PROFILE")
+    if !found or path.count == 0 or path.count >= 1024
+        return
+
+    s := ^Profile_State'VirtualAlloc(null, #size_of(Profile_State), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if s == null then return
+
+    for c, i: path { s.path[i] = c }
+    _, wall := starting_variable("RAIN_PROFILE_WALL")
+    if wall then s.wall = 1
+    s.eh_index = profile_eh_frame_index()
+    QueryPerformanceCounter(^s.start)
+    s.data = ^u8'VirtualAlloc(null, PROFILE_RESERVE, MEM_RESERVE, PAGE_READWRITE)
+    if s.data == null or !start_timing(^s.timing)
+        return
+
+    action := Signal_Action⟨handler: on_profile_signal, flags: SA_SIGINFO | SA_ONSTACK | SA_RESTART | SA_RESTORER, restorer: rain_linux_restorer()⟩
+    if set_signal_action(SIGPROF, ^action) != 0
+        return
+
+    profile_linux = s
+    if CreateThread(null, 0, profile_sampler, ^void's, 0, null) == null then profile_linux = null
+}
+
+profile_thread_started :: () { } // (the sampler lists the threads each tenth tick)
+
+// The frames and timed procedures' state, or null (timing.rain's).
+profile_timing :: (-> ^Profile_Timing) {
+    s := profile_linux
+    if s == null then return null
+
+    return ^s.timing
+}
+
+profile_thread_id :: (-> u32) {
+    return u32'syscall(SYS_GETTID)
+}
+
+// Where the thread was, given to the sampler, then waiting while it's walked
+// (a tenth of a second at most: a sampler that gave up on it doesn't hold it).
+on_profile_signal :: (signal: i32, info: ^u8, context: ^u8) #c {
+    s := profile_linux
+    if s == null or load(^s.want) != syscall(SYS_GETTID)
+        return
+
+    s.seen_ip = (^u64'(context ++ CONTEXT_IP_AT))^
+    s.seen_sp = (^u64'(context ++ CONTEXT_SP_AT))^
+    s.seen_bp = (^u64'(context ++ CONTEXT_BP_AT))^
+    store(^s.seen, 1)
+    wake_address(^s.seen, true)
+    *waited := 0
+    while load(^s.seen) == 1 and waited < 100 {
+        wait_on_address(^s.seen, 1, 1)
+        waited += 1
+    }
+}
+
+profile_sampler :: (block: ^void -> u32) #c {
+    s := ^Profile_State'block
+    s.sampler_tid = syscall(SYS_GETTID)
+    *next: i64 = 0
+    QueryPerformanceCounter(^next)
+    period: i64 = 1_000_000
+    profile_find_threads(s)
+    *tick: u32 = 0
+    while load(^s.stop) == 0 {
+        next += period
+        due := Time_Spec⟨next / 1_000_000_000, next % 1_000_000_000⟩
+        _ := syscall(SYS_CLOCK_NANOSLEEP, a: CLOCK_MONOTONIC, b: TIMER_ABSTIME, c: i64'^due, d: 0)
+        *now: i64 = 0
+        QueryPerformanceCounter(^now)
+        if now > next + period then next = now // (fallen behind: don't hurry to catch up)
+        tick += 1
+        s.ticks = tick
+        if tick % 10 == 0 then profile_find_threads(s)
+        profile_sample_threads(s)
+    }
+
+    store(^s.stopped, 1)
+    wake_address(^s.stopped, true)
+
+    return 0
+}
+
+// A thread's CPU clock, as the kernel names it (MAKE_THREAD_CPUCLOCK: its TID,
+// CPUCLOCK_PERTHREAD and CPUCLOCK_SCHED), and its time in nanoseconds; false
+// once it's ended.
+profile_cpu_time :: (tid: i64 -> ns: u64, alive: bool) {
+    clock := (~tid << 3) | 6
+    *time: Time_Spec
+    alive = syscall(SYS_CLOCK_GETTIME, a: clock, b: i64'^time) == 0
+    ns = if alive then u64'time.seconds * 1_000_000_000 + u64'time.nanoseconds else 0
+}
+
+// The process's threads (/proc/self/task's), but the sampler: each new one
+// added, from its CPU time now.
+profile_find_threads :: (s: ^Profile_State) {
+    folder := "/proc/self/task"
+    *name: [16] u8
+    for c, i: folder { name[i] = c }
+    dir := open_path(^name[0], O_DIRECTORY, 0)
+    if dir < 0 then return
+
+    loop {
+        got := syscall(SYS_GETDENTS64, a: dir, b: i64'^s.entries[0], c: 4096)
+        if got <= 0 then break
+
+        *at: i64 = 0
+        while at < got {
+            // linux_dirent64: d_ino, d_off, d_reclen (u16 at 16), d_type, then
+            // the name
+            length := i64'(^u16'^s.entries[at + 16])^
+            *tid: i64 = 0
+            *k := at + 19
+            while s.entries[k] >= 0x30 and s.entries[k] <= 0x39 {
+                tid = tid * 10 + i64'(s.entries[k] - 0x30)
+                k += 1
+            }
+
+            if tid > 0 and tid != s.sampler_tid then profile_add_thread(s, tid)
+            at += length
+        }
+    }
+
+    _ := syscall(SYS_CLOSE, a: dir)
+}
+
+profile_add_thread :: (s: ^Profile_State, tid: i64) {
+    for k: 0 < s.thread_count { if s.thread_ids[k] == tid then return }
+    if s.thread_count >= PROFILE_MAX_THREADS then return
+
+    ns, alive := profile_cpu_time(tid)
+    if !alive then return
+
+    s.thread_ids[s.thread_count] = tid
+    s.thread_cpu[s.thread_count] = ns // (from here: its first sample isn't all its life's)
+    s.thread_count += 1
+}
+
+// Each thread, sampled: one that's ended is let go.
+profile_sample_threads :: (s: ^Profile_State) {
+    pid := syscall(SYS_GETPID)
+    *k: i64 = 0
+    while k < s.thread_count {
+        tid := s.thread_ids[k]
+        ns, alive := profile_cpu_time(tid)
+        if !alive {
+            last := s.thread_count - 1
+            s.thread_ids[k] = s.thread_ids[last]
+            s.thread_cpu[k] = s.thread_cpu[last]
+            s.thread_count -= 1
+            continue
+        }
+
+        used := ns - s.thread_cpu[k]
+        s.thread_cpu[k] = ns
+        ran := used > PROFILE_IDLE_NS
+        if !ran and s.wall == 0 {
+            k += 1 // (CPU time: a thread that waited isn't counted, so it isn't disturbed)
+            continue
+        }
+
+        // Its handler tells where it is; the walk; then it goes on.
+        store(^s.seen, 0)
+        store(^s.want, tid)
+        if syscall(SYS_TGKILL, a: pid, b: tid, c: SIGPROF) == 0 {
+            *waited := 0
+            while load(^s.seen) != 1 and waited < 20 {
+                wait_on_address(^s.seen, 0, 1)
+                waited += 1
+            }
+
+            if load(^s.seen) == 1 then profile_walk(s, u32'tid, ran, used, s.seen_ip, s.seen_sp, s.seen_bp)
+        }
+
+        store(^s.want, 0)
+        store(^s.seen, 2)
+        wake_address(^s.seen, true)
+        k += 1
+    }
+}
+
+// The program's .eh_frame_hdr (its PT_GNU_EH_FRAME's), from its program
+// headers, which the auxiliary vector (after the environment's null) gives;
+// 0 if it has none, or one in a form this doesn't read.
+profile_eh_frame_index :: (-> u64) {
+    if startup_stack == null then return 0
+
+    count := i64'startup_stack^
+    *at := startup_stack ++ (count + 2)
+    while at^ != 0 { at = at ++ 1 }
+    at = at ++ 1
+    *headers: u64 = 0
+    *header_count: u64 = 0
+    while at^ != 0 { // (type, value) pairs, to AT_NULL
+        if at^ == AT_PHDR then headers = (at ++ 1)^
+        if at^ == AT_PHNUM then header_count = (at ++ 1)^
+        at = at ++ 2
+    }
+
+    if headers == 0 then return 0
+
+    // (A program loaded elsewhere than it says, as a PIE is, is moved by
+    // what its PT_PHDR shows.)
+    *bias: u64 = 0
+    *index: u64 = 0
+    for k: 0 < header_count {
+        header := headers + 56 * k
+        kind := (^u32'header)^
+        address := (^u64'(header + 16))^
+        if kind == PT_PHDR then bias = headers - address
+        if kind == PT_GNU_EH_FRAME then index = address
+    }
+
+    if index == 0 then return 0
+
+    index += bias
+
+    // version 1; .eh_frame's place pcrel sdata4, the count udata4, the
+    // table's entries datarel sdata4 (as rain's linker and others write it)
+    if (^u8'index)^ != 1 or (^u8'(index + 1))^ != 0x1B or (^u8'(index + 2))^ != 0x03 or (^u8'(index + 3))^ != 0x3B
+        return 0
+
+    return index
+}
+
+// A reader of .eh_frame's records: where it is, and their end.
+Cfi_Reader :: struct {
+    at: u64
+    end: u64
+}
+
+cfi_u8 :: (r: *Cfi_Reader -> u64) {
+    if r.at >= r.end then return 0
+
+    v := u64'(^u8'r.at)^
+    r.at += 1
+
+    return v
+}
+
+cfi_uleb :: (r: *Cfi_Reader -> u64) {
+    *v: u64 = 0
+    *shift: u64 = 0
+    while r.at < r.end and shift < 64 {
+        c := u64'(^u8'r.at)^
+        r.at += 1
+        v |= (c & 0x7F) << shift
+        shift += 7
+        if c & 0x80 == 0
+            break
+    }
+
+    return v
+}
+
+cfi_sleb :: (r: *Cfi_Reader -> i64) {
+    *v: u64 = 0
+    *shift: u64 = 0
+    *c: u64 = 0
+    while r.at < r.end and shift < 64 {
+        c = u64'(^u8'r.at)^
+        r.at += 1
+        v |= (c & 0x7F) << shift
+        shift += 7
+        if c & 0x80 == 0
+            break
+    }
+
+    if shift < 64 and c & 0x40 != 0 then v |= ~u64'0 << shift
+
+    return i64'v
+}
+
+// A pointer in a record by its encoding (DW_EH_PE_*'s pcrel or absolute,
+// sdata4, udata4 or 8 bytes); ok is false for another.
+cfi_pointer :: (r: *Cfi_Reader, encoding: u64 -> value: u64, ok: bool) {
+    place := r.at
+    value = 0
+    ok = true
+    form := encoding & 0x0F
+    if form is {
+        case 0x0B:
+            value = u64'i64'(^i32'r.at)^
+            r.at += 4
+        case 0x03:
+            value = u64'(^u32'r.at)^
+            r.at += 4
+        case 0x00, 0x04, 0x0C:
+            value = (^u64'r.at)^
+            r.at += 8
+        case:
+            ok = false
+
+            return
+    }
+
+    if encoding & 0x70 == 0x10 then value += place
+}
+
+// Where a frame's caller's registers are: the CFA (from rsp, register 7,
+// or rbp, 6) and, if rbp was kept, its place from the CFA.
+Cfi_Rule :: struct {
+    cfa_register: u64
+    cfa_offset: i64
+    bp_kept: bool
+    bp_offset: i64
+}
+
+// A CIE's or FDE's instructions run, from loc, to the rule at pc: false at
+// one this doesn't follow (a CFA by an expression, say).
+cfi_run :: (r: *Cfi_Reader, code_align: u64, data_align: i64, pc: u64, loc: *u64, rule: *Cfi_Rule, initial: Cfi_Rule -> ok: bool) {
+    ok = true
+    *remembered: [4] Cfi_Rule
+    *remembered_count := 0
+    while r.at < r.end {
+        op := cfi_u8(r)
+        high := op & 0xC0
+        low := op & 0x3F
+        *advance: u64 = 0
+        if high is {
+            case 0x40:
+                advance = low * code_align
+            case 0x80:
+                offset := i64'cfi_uleb(r) * data_align
+                if low == 6 { rule.bp_kept = true; rule.bp_offset = offset }
+            case 0xC0:
+                if low == 6 { rule.bp_kept = initial.bp_kept; rule.bp_offset = initial.bp_offset }
+            case:
+                if op is {
+                    case 0x00: _
+                    case 0x02:
+                        advance = cfi_u8(r) * code_align
+                    case 0x03:
+                        advance = u64'(^u16'r.at)^ * code_align
+                        r.at += 2
+                    case 0x04:
+                        advance = u64'(^u32'r.at)^ * code_align
+                        r.at += 4
+                    case 0x05, 0x11, 0x2F:
+                        // offset_extended, its _sf,
+                        // GNU_negative_offset_extended
+                        register := cfi_uleb(r)
+                        offset := if op is { case 0x11: cfi_sleb(r) * data_align; case 0x05: i64'cfi_uleb(r) * data_align; case: -(i64'cfi_uleb(r) * data_align) }
+                        if register == 6 { rule.bp_kept = true; rule.bp_offset = offset }
+                    case 0x06, 0x07, 0x08:
+                        // restore_extended, undefined, same_value
+                        register := cfi_uleb(r)
+                        if register == 6 {
+                            rule.bp_kept = if op == 0x06 then initial.bp_kept else false
+                            rule.bp_offset = initial.bp_offset
+                        }
+                    case 0x09:
+                        register := cfi_uleb(r)
+                        _ := cfi_uleb(r)
+                        if register == 6 then ok = false
+                    case 0x0A:
+                        if remembered_count < 4 {
+                            remembered[remembered_count] = rule
+                            remembered_count += 1
+                        }
+                    case 0x0B:
+                        if remembered_count > 0 {
+                            remembered_count -= 1
+                            rule = remembered[remembered_count]
+                        }
+                    case 0x0C:
+                        rule.cfa_register = cfi_uleb(r)
+                        rule.cfa_offset = i64'cfi_uleb(r)
+                    case 0x0D:
+                        rule.cfa_register = cfi_uleb(r)
+                    case 0x0E:
+                        rule.cfa_offset = i64'cfi_uleb(r)
+                    case 0x12:
+                        rule.cfa_register = cfi_uleb(r)
+                        rule.cfa_offset = cfi_sleb(r) * data_align
+                    case 0x13:
+                        rule.cfa_offset = cfi_sleb(r) * data_align
+                    case 0x10, 0x16:
+                        // expression, val_expression: a register's, by an
+                        // expression
+                        register := cfi_uleb(r)
+                        r.at += cfi_uleb(r)
+                        if register == 6 then ok = false
+                    case 0x14, 0x15:
+                        register := cfi_uleb(r)
+                        _ := cfi_uleb(r)
+                        if register == 6 then ok = false
+                    case 0x2E:
+                        _ := cfi_uleb(r) // GNU_args_size
+                    case:
+                        ok = false // (def_cfa_expression, set_loc, and what's unknown)
+                }
+        }
+
+        if !ok then return
+
+        if advance != 0 {
+            if loc + advance > pc
+                return
+
+            loc += advance
+        }
+    }
+}
+
+// The rule at pc, from the program's .eh_frame: found is false where it
+// has no FDE for it, or one this doesn't follow.
+cfi_rule_at :: (index: u64, pc: u64 -> rule: Cfi_Rule, found: bool) {
+    rule = ⟨⟩
+    found = false
+    count := u64'(^u32'(index + 8))^
+    table := index + 12
+
+    // The last entry starting at pc or before.
+    *low: u64 = 0
+    *high := count
+    while low < high {
+        middle := (low + high) / 2
+        if index + u64'i64'(^i32'(table + 8 * middle))^ <= pc then low = middle + 1 else high = middle
+    }
+
+    if low == 0 then return
+
+    fde := index + u64'i64'(^i32'(table + 8 * (low - 1) + 4))^
+    fde_length := u64'(^u32'fde)^
+    if fde_length == 0 or fde_length == 0xFFFF_FFFF
+        return
+
+    cie := fde + 4 - u64'(^u32'(fde + 4))^
+
+    // - its CIE: version, augmentation, the alignments, the return address's
+    // register, then (for "z...") its augmentation's data
+    cie_length := u64'(^u32'cie)^
+    if cie_length == 0 or cie_length == 0xFFFF_FFFF
+        return
+
+    *c := Cfi_Reader⟨cie + 9, cie + 4 + cie_length⟩
+    version := (^u8'(cie + 8))^
+    augmentation := c.at
+    while c.at < c.end and (^u8'c.at)^ != 0 { c.at += 1 }
+    c.at += 1
+    code_align := cfi_uleb(c)
+    data_align := cfi_sleb(c)
+    if version == 1 { _ := cfi_u8(c) } else { _ := cfi_uleb(c) }
+    *encoding: u64 = 0
+    has_data := (^u8'augmentation)^ == 0x7A // 'z'
+    if has_data {
+        size := cfi_uleb(c)
+        after := c.at + size
+        *a := augmentation + 1
+        while (^u8'a)^ != 0 and c.at < after {
+            letter := (^u8'a)^
+            if letter is {
+                case 0x52: // R: the FDEs' addresses' encoding
+                    encoding = cfi_u8(c)
+                case 0x4C: // L: the LSDA's
+                    _ := cfi_u8(c)
+                case 0x50: // P: the personality's encoding, and it
+                    personality := cfi_u8(c)
+                    _, _ := cfi_pointer(c, personality)
+                case: _
+            }
+
+            a += 1
+        }
+
+        c.at = after
+    }
+
+    // - the FDE: its code's start and length, then its instructions
+    *f := Cfi_Reader⟨fde + 8, fde + 4 + fde_length⟩
+    start, start_ok := cfi_pointer(f, encoding)
+    range, range_ok := cfi_pointer(f, encoding & 0x0F)
+    if !start_ok or !range_ok or pc < start or pc >= start + range
+        return
+
+    if has_data then f.at += cfi_uleb(f)
+    *loc := start
+    initial: Cfi_Rule = ⟨cfa_register: 7, cfa_offset: 8⟩
+    *r := initial
+    if !cfi_run(c, code_align, data_align, pc, loc, r, initial) then return
+
+    after_cie := r
+    if !cfi_run(f, code_align, data_align, pc, loc, r, after_cie) then return
+
+    if r.cfa_register != 7 and r.cfa_register != 6
+        return
+
+    rule = r
+    found = true
+}
+
+// A sample: its thread, its depth, whether it ran, the CPU time it ran since
+// the tick before (ns), its time, then its stack, the innermost frame first.
+profile_walk :: (s: ^Profile_State, id: u32, ran: bool, used: u64, ip: u64, sp: u64, bp: u64) {
+    room := 24 + 8 * PROFILE_MAX_FRAMES
+    if s.size + room > s.committed {
+        if s.committed + PROFILE_COMMIT > PROFILE_RESERVE {
+            s.dropped += 1
+            return
+        }
+
+        if VirtualAlloc(^void'(s.data + s.committed), PROFILE_COMMIT, MEM_COMMIT, PAGE_READWRITE) == null {
+            s.dropped += 1
+            return
+        }
+
+        s.committed += PROFILE_COMMIT
+    }
+
+    record := s.data + s.size
+    frames := ^u64'(record + 24)
+    *rip := ip
+    *rsp := sp
+    *rbp := bp
+    *depth: u64 = 0
+    while depth < PROFILE_MAX_FRAMES and rip >= 0x10000 {
+        (frames ++ i64'depth)^ = rip
+        depth += 1
+        if s.eh_index == 0 or rsp < 0x10000
+            break
+
+        // (A caller's place is its return address: the call's in the
+        // instruction before, which may be its procedure's last.)
+        pc := if depth == 1 then rip else rip - 1
+        rule, found := cfi_rule_at(s.eh_index, pc)
+        if !found then break
+
+        base := if rule.cfa_register == 7 then rsp else rbp
+        cfa := u64'(i64'base + rule.cfa_offset)
+        if cfa <= rsp or cfa - rsp > PROFILE_MOST_FRAME
+            break // (a stack grows down: each caller's above)
+
+        if rule.bp_kept then rbp = (^u64'u64'(i64'cfa + rule.bp_offset))^
+        rip = (^u64'(cfa - 8))^
+        rsp = cfa
+    }
+
+    (^u32'record)^ = id
+    (^u16'(record + 4))^ = u16'depth
+    (^u8'(record + 6))^ = if ran then 1 else 0
+    (^u8'(record + 7))^ = 0
+    (^u64'(record + 8))^ = used
+    *now: i64 = 0
+    QueryPerformanceCounter(^now)
+    (^i64'(record + 16))^ = now
+    s.size += 24 + 8 * depth
+    s.samples += 1
+}
+
+// A file's bytes, as far as room goes (a /proc file, whose size isn't
+// known): how many.
+profile_read_file :: (name: string, into: ^u8, room: u64 -> u64) {
+    *path: [64] u8
+    for c, i: name { path[i] = c }
+    file := open_path(^path[0], 0, 0)
+    if file < 0 then return 0
+
+    *total: u64 = 0
+    loop {
+        got := syscall(SYS_READ, a: file, b: i64'(into + total), c: i64'(room - total))
+        if got <= 0 then break
+
+        total += u64'got
+        if total >= room then break
+    }
+
+    _ := syscall(SYS_CLOSE, a: file)
+
+    return total
+}
+
+Recording_File :: i64 // a descriptor
+
+// All of the bytes written, however the kernel takes them.
+recording_write :: (file: Recording_File, data: ^u8, size: u64) {
+    *at: u64 = 0
+    while at < size {
+        wrote := syscall(SYS_WRITE, a: i64'file, b: i64'(data + at), c: i64'(size - at))
+        if wrote == -4 then continue // EINTR
+        if wrote <= 0 then return
+
+        at += u64'wrote
+    }
+}
+
+// A hex number's value, from text at a place: and where it ends.
+profile_hex :: (text: ^u8, at: u64, end: u64 -> value: u64, next: u64) {
+    value = 0
+    next = at
+    while next < end {
+        c := (text + next)^
+        digit: u64 = if c >= 0x30 and c <= 0x39 then u64'(c - 0x30) else if c >= 0x61 and c <= 0x66 then u64'(c - 0x61 + 10) else 99
+        if digit == 99 then return
+
+        value = value * 16 + digit
+        next += 1
+    }
+}
+
+// The sampling stopped, and the recording written: the header, the memory,
+// each module mapped (its lowest address, its size and its path, from
+// /proc/self/maps), then the samples.
+finish_profile :: () {
+    s := profile_linux
+    if s == null then return
+
+    *sites := sites_header_now() // (as the program ends: not the recording's own time, reading /proc and writing)
+    profile_linux = null
+    store(^s.stop, 1)
+    *waited := 0
+    while load(^s.stopped) == 0 and waited < 500 {
+        wait_on_address(^s.stopped, 0, 10)
+        waited += 1
+    }
+
+    QueryPerformanceCounter(^s.end)
+    text := ^u8'VirtualAlloc(null, 3 * PROFILE_TEXT, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if text == null then return
+
+    modules := text + PROFILE_TEXT
+    status := modules + PROFILE_TEXT
+    *modules_size: u64 = 0
+    *module_count: u32 = 0
+
+    // Each line: start-end perms offset dev inode path. A path's first
+    // mapping is its base; its last's end, its end.
+    size := profile_read_file("/proc/self/maps", text, PROFILE_TEXT)
+    *line: u64 = 0
+    *last_at: u64 = 0xFFFF_FFFF_FFFF_FFFF // (the entry the line before added, by its path)
+    while line < size {
+        *end := line
+        while end < size and (text + end)^ != 0x0A { end += 1 }
+        low, after_low := profile_hex(text, line, end)
+        high, _ := profile_hex(text, after_low + 1, end)
+        *path := end
+        *k := line
+        while k < end { if (text + k)^ == 0x2F and path == end then path = k; k += 1 }
+        if path < end {
+            name_size := end - path
+            *same := last_at != 0xFFFF_FFFF_FFFF_FFFF and u64'(^u32'(modules + last_at + 12))^ == name_size
+            if same {
+                for i: 0 < i64'name_size { if (modules + last_at + 16 + u64'i)^ != (text + path + u64'i)^ then same = false }
+            }
+
+            if same {
+                base := (^u64'(modules + last_at))^
+                (^u32'(modules + last_at + 8))^ = u32'(high - base)
+            }
+            else if modules_size + 16 + name_size + 8 <= PROFILE_TEXT {
+                at := modules + modules_size
+                (^u64'at)^ = low
+                (^u32'(at + 8))^ = u32'(high - low)
+                (^u32'(at + 12))^ = u32'name_size
+                for i: 0 < i64'name_size { (at + 16 + u64'i)^ = (text + path + u64'i)^ }
+                last_at = modules_size
+                modules_size += (16 + name_size + 7) & ~u64'7
+                module_count += 1
+            }
+        }
+
+        line = end + 1
+    }
+
+    *path_name: [1024] u8
+    for i: 0 < 1024 { path_name[i] = s.path[i] }
+    file := open_path(^path_name[0], O_WRONLY_CREAT_TRUNC, FILE_MODE)
+    if file < 0 then return
+
+    // VmHWM:  1234 kB (the most it had resident)
+    status_size := profile_read_file("/proc/self/status", status, PROFILE_TEXT)
+    *most_resident: u64 = 0
+    *at: u64 = 0
+    while at + 6 < status_size {
+        if (status + at)^ == 0x56 and (status + at + 1)^ == 0x6D and (status + at + 2)^ == 0x48 and (status + at + 3)^ == 0x57 and (status + at + 4)^ == 0x4D {
+            *k := at + 6
+            while k < status_size and ((status + k)^ == 0x20 or (status + k)^ == 0x09) { k += 1 }
+            *kb: u64 = 0
+            while k < status_size and (status + k)^ >= 0x30 and (status + k)^ <= 0x39 { kb = kb * 10 + u64'((status + k)^ - 0x30); k += 1 }
+            most_resident = kb * 1024
+            break
+        }
+
+        at += 1
+    }
+
+    // (a sample's CPU time is in nanoseconds)
+    write_recording(Recording_File'file, s, ^sites, LINUX_IMAGE_BASE, 1_000_000_000, most_resident, 1_000_000_000, modules, modules_size, module_count)
+    _ := syscall(SYS_CLOSE, a: file)
+}
+
+THREAD_STACK :: 8 * 1024 * 1024
+// CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+// CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID
+CLONE_THREAD_FLAGS :: 0x3D_0F00
+#if #program.architecture == .ARM64 {
+    SYS_FUTEX :: 98
+}
+#elseif #program.architecture == .X64 {
+    SYS_FUTEX :: 202
+}
+FUTEX_WAIT :: 0 // <linux/futex.h>
+
+CreateThread :: (lpThreadAttributes: ^void, dwStackSize: u64, lpStartAddress: Thread_Entry, lpParameter: ^void, dwCreationFlags: u32, lpThreadId: ^u32 -> ^void) {
+    thread := ^Linux_Thread'VirtualAlloc(null, #size_of(Linux_Thread), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if thread == null then return null
+
+    stack_size: u64 = if dwStackSize > THREAD_STACK then dwStackSize else THREAD_STACK
+    size := stack_size + ALTERNATE_STACK + STACK_GUARD
+    stack := VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) // (only what's used is taken)
+    if stack == null {
+        _ := VirtualFree(thread, 0, MEM_RELEASE)
+        return null
+    }
+
+    thread.stack = stack
+    thread.stack_size = size
+    thread.entry = lpStartAddress
+    thread.parameter = lpParameter
+    _ := syscall(SYS_MPROTECT, a: i64'stack + i64'ALTERNATE_STACK, b: i64'STACK_GUARD, c: 0)
+    thread.tls = rain_linux_tls_block()
+    top := ^void'((u64'stack + size) & ~u64'15)
+    started := rain_linux_clone(CLONE_THREAD_FLAGS, top, ^thread.tid, ^thread.tid, thread.tls, linux_thread_start, thread)
+    if started < 0 {
+        CloseHandle(thread)
+        return null
+    }
+
+    return thread
+}
+
+// A new thread's first act: its alternate stack, then what it was started
+// to do.
+linux_thread_start :: (parameter: ^void -> u32) #c {
+    thread := ^Linux_Thread'parameter
+    alternate := Signal_Stack⟨sp: thread.stack, size: ALTERNATE_STACK⟩
+    _ := syscall(SYS_SIGALTSTACK, a: i64'^alternate, b: 0)
+
+    return thread.entry(thread.parameter)
+}
+
+// Waits until the thread has ended: its ID cleared.
+WaitForSingleObject :: (hHandle: ^void, dwMilliseconds: u32 -> u32) {
+    thread := ^Linux_Thread'hHandle
+    loop {
+        tid := load(^thread.tid)
+        if tid == 0 then return 0
+
+        _ := syscall(SYS_FUTEX, a: i64'^thread.tid, b: FUTEX_WAIT, c: tid, d: 0)
+    }
+}
+
+// A thread that has ended: its stack, thread-local block and record freed.
+CloseHandle :: (hObject: ^void -> i32) {
+    thread := ^Linux_Thread'hObject
+    if thread.stack != null then _ := VirtualFree(thread.stack, 0, MEM_RELEASE)
+    if thread.tls != 0 then rain_linux_tls_free(thread.tls)
+    _ := VirtualFree(thread, 0, MEM_RELEASE)
+
+    return 1
+}
+
+////////////////////////////////
+// Files, for -coverage's and rain -watch's (posix.rain)
+
+#if #program.architecture == .ARM64 {
+    SYS_OPENAT :: 56
+    SYS_CLOSE :: 57
+    SYS_FTRUNCATE :: 46
+}
+#elseif #program.architecture == .X64 {
+    SYS_OPENAT :: 257
+    SYS_CLOSE :: 3
+    SYS_FTRUNCATE :: 77
+}
+AT_FDCWD :: -100
+O_RDWR_CREAT_TRUNC :: 0x242 // O_RDWR | O_CREAT | O_TRUNC
+FILE_MODE :: 0x1A4 // S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH
+MAP_SHARED :: 1
+
+// open, as openat from the current folder: the path (with a zero after it),
+// the flags and the mode (arm64, Android's, has no open).
+open_path :: (path: ^u8, flags: i64, mode: i64 -> i64) {
+    return syscall(SYS_OPENAT, a: AT_FDCWD, b: i64'path, c: flags, d: mode)
+}
+
+// A debug run's usage record (usage.rain's), made.
+usage_open :: (path: string -> file: Recording_File, opened: bool) {
+    *name: [path.count + 1] u8 in scratch
+    for c, i: path { name[i] = c }
+    descriptor := open_path(^name[0], O_WRONLY_CREAT_TRUNC, FILE_MODE)
+    file = Recording_File'descriptor
+    opened = descriptor >= 0
+}
+
+usage_close :: (file: Recording_File) {
+    _ := syscall(SYS_CLOSE, a: i64'file)
+}
+
+// (rain -watch's block is in memory, not on a disk. unlink is unlinkat from
+// the current folder: arm64 has no unlink)
+WATCH_PREFIX :: "/dev/shm/rain-memory-"
+#if #program.architecture == .ARM64 {
+    SYS_UNLINKAT :: 35
+}
+#elseif #program.architecture == .X64 {
+    SYS_UNLINKAT :: 263
+}
+O_CLOEXEC :: 0x8_0000
+OWNER_MODE :: 0x180 // S_IRUSR | S_IWUSR
+
+set_file_size :: (file: i64, size: i64 -> bool) { return syscall(SYS_FTRUNCATE, a: file, b: size) == 0 }
+close_file :: (file: i64) { _ := syscall(SYS_CLOSE, a: file) }
+remove_path :: (path: ^u8) { _ := syscall(SYS_UNLINKAT, a: AT_FDCWD, b: i64'path, c: 0) }
+
+map_file :: (file: i64, size: u64 -> ^u8) {
+    view := syscall(SYS_MMAP, a: 0, b: i64'size, c: PROT_READ_WRITE, d: MAP_SHARED, e: file, f: 0)
+    return if view < 0 then null else ^u8'view
+}
+
+watch_pid :: (-> u32) { return u32'syscall(SYS_GETPID) }
+watch_image_base :: (-> u64) { return LINUX_IMAGE_BASE }
+
+#include "posix.rain"

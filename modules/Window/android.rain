@@ -1,0 +1,673 @@
+// Window on Android (TODO 94): an app's one window, its activity's, whose
+// surface (an ANativeWindow, the window's handle) comes and goes as the app's
+// shown and hidden: null while it has none, when update_windows waits for it
+// rather than going round. OS_Android gives what happens to the activity (its
+// surface made, resized and gone, its input queue, its focus, its end) and
+// its input; a looper on the program's main thread waits for both, made as
+// the window's made. A surface that goes is the program's until the next
+// update_windows (so it can let it go, as Draw's renderers do), and Android
+// waits for that (OS_Android's done_with).
+//
+// Touches are the window's touches (w.touches), each finger its own; without
+// the window's TOUCHES flag, the first finger down is the mouse as well (its
+// left button), as Windows makes one. The back key is the close button, or the
+// key .BACK where the program handles it (w.handles_back). A keyboard's keys
+// are keys, and its text typed text, by its layout (Java's KeyCharacterMap).
+// The keyboard on the screen is shown while the program sets a window's
+// text_input (and shown again when it's touched, if it was put away), its text
+// Java's (OS_Android's Java side, 1617): a word being typed comes as it
+// changes, Backspaces then the new text, a key that follows text in a frame
+// held to the next, so the keys a frame gives (which a text field takes first)
+// come before its text. What covers the window (the system's bars, the
+// keyboard) is what `uncovered` leaves out. The clipboard is the system's, its
+// text alone. There's no menu, tray or file dialog yet. An activity Android
+// makes again (for a change of configuration the manifest doesn't take) is the
+// same window's: the program goes on, as it does through a turn.
+
+LOOPER_EVENTS : i32 : 1
+LOOPER_INPUT : i32 : 2
+LOOPER_JAVA : i32 : 3
+META_CTRL_ON : i32 : 0x1000
+
+app: ^Window // create_window's, or null
+surface_now: OS_Android.Surface // the activity's surface, or null: a window made while there's one has it at once, as Android tells of it only as it's made
+insets_now: [4] i32 // what covers it, as Java last said
+focused_now := true // whether the activity has the focus
+looper: OS_Android.Looper
+listening: bool
+input_queue: OS_Android.Input_Queue
+owed: bool // a surface went (or the activity ended): done_with at the next update
+java_wake: i64 = -1 // the Java side's eventfd, or -1 without it
+keyboard_shown: bool // the keyboard on the screen was asked for
+keyboard_up: bool // ...and it's up (Java's insets say)
+java_size: Wide.i32x2 // the window's size as Java last gave it, or 0s before it has
+touched: bool // a finger went down since the last update
+typed_this_frame: bool // text came this frame
+held_key: i32 // a key that came after text, for the next frame...
+held_down: bool
+has_held: bool // ...if there's one
+
+// The looper, made on the thread that makes the window (the program's main
+// thread), watching the activity's events; and Android told to wait for
+// what's taken away to be let go.
+start_listening :: () {
+    if listening then return
+
+    listening = true
+    looper = OS_Android.prepare_looper()
+    OS_Android.watch(looper, OS_Android.events_descriptor(), LOOPER_EVENTS)
+    if wake := OS_Android.start_java() is not unsupported {
+        java_wake = wake
+        OS_Android.watch(looper, wake, LOOPER_JAVA)
+    }
+
+    OS_Android.listen()
+}
+
+// What's come (waiting up to `milliseconds` for the first, -1 as long as it
+// takes), each event and input handled.
+pump :: (milliseconds: i32) {
+    *wait := milliseconds
+    loop {
+        ident := OS_Android.poll_looper(wait)
+        if ident is {
+            case LOOPER_EVENTS: take_activity_events()
+            case LOOPER_INPUT: take_input()
+            case LOOPER_JAVA:
+                OS_Linux.clear_event(java_wake)
+                take_java()
+            case: return
+        }
+
+        wait = 0
+    }
+}
+
+take_activity_events :: () {
+    loop {
+        if event := OS_Android.next_activity_event() is absent
+            return
+
+        handle_activity(event)
+    }
+}
+
+handle_activity :: (e: OS_Android.Activity_Event) {
+    w := app
+    if e.kind is {
+        case .SURFACE_MADE, .SURFACE_RESIZED:
+            surface_now = OS_Android.Surface'e.pointer
+            if w != null then take_surface(w)
+        case .SURFACE_GONE:
+            // (with no window, nothing's drawing on it to be waited for)
+            surface_now = null
+            if w == null {
+                OS_Android.done_with()
+                return
+            }
+
+            w.handle = null
+            owed = true
+        case .INPUT_MADE:
+            if input_queue != null then OS_Android.detach_input(input_queue)
+            input_queue = OS_Android.Input_Queue'e.pointer
+            OS_Android.attach_input(input_queue, looper, LOOPER_INPUT)
+        case .INPUT_GONE:
+            if input_queue != null then OS_Android.detach_input(input_queue)
+            input_queue = null
+            OS_Android.done_with()
+        case .FOCUS_CHANGED:
+            focused_now = e.pointer != null
+            if w != null {
+                if w.focus_changed(focused_now) and !focused_now then mouse_finger = -1
+            }
+        case .PAUSED:
+            OS_Android.done_with()
+        case .DESTROYED:
+            // (one Android's making again goes on into the next: ACTIVITY_MADE,
+            // then its surface and input)
+            if w != null and !OS_Android.recreating() then w.request_close()
+            owed = true
+        case .NONE, .STARTED, .RESUMED, .STOPPED, .REDRAW_NEEDED, .CONTENT_CHANGED, .LOW_MEMORY, .ACTIVITY_MADE: _
+        case .CONFIGURATION_CHANGED:
+            // (the screen's density, as the app's moved to another or the
+            // user's set its display size)
+            if w == null or OS_Android.activity() == null
+                return
+
+            scale := f32'OS_Android.density(OS_Android.activity()) / 160
+            if scale > 0 then w.scale_changed(scale)
+    }
+}
+
+// The activity's surface the window's, at the window's size as Java last gave
+// it: the surface's own is its buffers', a swap chain's, till it has.
+take_surface :: (w: ^Window) {
+    w.handle = surface_now
+    size := if java_size[0] > 0 then java_size else OS_Android.surface_size(surface_now)
+    w.size_changed(size)
+}
+
+take_input :: () {
+    q := input_queue
+    if q == null then return
+
+    loop {
+        if event := OS_Android.next_input(q) is absent
+            return
+
+        handled := handle_input(event)
+        OS_Android.finish_input(q, event, handled)
+    }
+}
+
+// What the Java side was given (the keyboard on the screen's text and keys,
+// the window's insets), in order, as the window's; a key after this frame's
+// text is held for the next.
+take_java :: () {
+    w := app
+    if w == null or java_wake < 0
+        return
+
+    if has_held {
+        if typed_this_frame then return
+
+        has_held = false
+        java_key(w, held_key, held_down)
+    }
+
+    loop {
+        *input: OS_Android.Java_Input
+        *got := false
+
+        // (its text is scratch's: add_typed copies it)
+        if given := `scratch OS_Android.next_java_input() is not absent {
+            input = given
+            got = true
+        }
+
+        if !got then return
+
+        if input.kind is {
+            case .TEXT:
+                for c: Unicode.code_points(input.text) { w.add_typed(c) }
+                typed_this_frame = true
+            case .KEY:
+                if typed_this_frame {
+                    held_key = input.key
+                    held_down = input.down
+                    has_held = true
+
+                    return
+                }
+
+                java_key(w, input.key, input.down)
+            case .INSETS:
+                insets_now = input.insets
+                w.native.insets = insets_now
+                keyboard_up = input.keyboard
+            case .SIZE:
+                java_size = input.size
+                if input.size[0] > 0 and input.size[1] > 0 then w.size_changed(input.size)
+            case .CLIPBOARD, .NONE: _
+        }
+    }
+}
+
+java_key :: (w: ^Window, code: i32, down: bool) {
+    if code == OS_Android.KEYCODE_BACK {
+        back_key(w, down, false)
+        return
+    }
+
+    key := key_from_android(code)
+    if key == .UNKNOWN then return
+
+    w.key_changed(key, key_label(key), down, false)
+}
+
+// The back key (the input queue's, or Android 16's back callback's, by
+// Java): the close button, on its release, as Android's own back is, or a key
+// the program steps back by (handles_back); but while the keyboard on the
+// screen's up, it puts that away, to come back as the field's touched.
+back_key :: (w: ^Window, down: bool, repeat: bool) {
+    if w.handles_back and !keyboard_up {
+        w.key_changed(.BACK, 0, down, repeat)
+    }
+    else if !down {
+        if keyboard_up {
+            OS_Android.show_keyboard(false, false)
+            keyboard_up = false
+        }
+        else {
+            w.request_close()
+        }
+    }
+}
+
+// The keyboard on the screen as the program last asked (text_input): shown
+// or hidden as that changes, and shown again at a touch while it's wanted
+// (put away by the back key, it comes back as the field's touched).
+sync_keyboard :: () {
+    w := app
+    if w == null or java_wake < 0
+        return
+
+    if w.text_input != keyboard_shown {
+        OS_Android.show_keyboard(w.text_input, true)
+        keyboard_shown = w.text_input
+    }
+    else if keyboard_shown and touched {
+        OS_Android.show_keyboard(true, false)
+    }
+
+    touched = false
+}
+
+// An input event given to the window: whether it's the window's (Android
+// handles the rest: the volume keys, say).
+handle_input :: (e: OS_Android.Input_Event -> bool) {
+    w := app
+    if w == null then return false
+
+    if OS_Android.input_kind(e) is {
+        case .MOTION:
+            action, pointer := OS_Android.motion_action(e)
+            if action is {
+                case .DOWN, .POINTER_DOWN:
+                    touched = true
+                    w.touch_pressed(OS_Android.pointer_id(e, pointer), OS_Android.pointer_position(e, pointer), OS_Android.pointer_is_pen(e, pointer))
+                case .MOVE:
+                    for i: 0 < OS_Android.pointer_count(e) { w.touch_moved(OS_Android.pointer_id(e, i), OS_Android.pointer_position(e, i)) }
+                case .UP, .POINTER_UP:
+                    w.touch_released(OS_Android.pointer_id(e, pointer), OS_Android.pointer_position(e, pointer))
+                case .CANCEL:
+                    w.release_touches()
+                    if mouse_finger >= 0 {
+                        w.release_button(.LEFT, w.mouse.position)
+                        mouse_finger = -1
+                    }
+                case:
+                    // (a mouse's own, which aren't touches: not the
+                    // window's yet)
+                    return false
+            }
+
+            return true
+        case .KEY:
+            code := OS_Android.key_code(e)
+            down := OS_Android.key_action(e) == OS_Android.KEY_DOWN
+            if code == OS_Android.KEYCODE_BACK {
+                // (from Android 16, for an app that targets it, as an APK
+                // does, back's the activity's back callback's, by Java: the
+                // key left to Android, which gives it to the callback, once)
+                if OS_Android.api_level() >= 36
+                    return false
+
+                back_key(w, down, OS_Android.key_repeat(e) > 0)
+
+                return true
+            }
+
+            // (its character typed, as its layout gives it, but with Control:
+            // a shortcut's)
+            if down and (OS_Android.key_meta(e) & META_CTRL_ON) == 0 {
+                c := OS_Android.character_of(e)
+                if (c >= 0x20 and c != 0x7F) or c == 0x09 or c == 0x0A then w.add_typed(c)
+            }
+
+            key := key_from_android(code)
+            if key == .UNKNOWN then return false
+
+            w.key_changed(key, key_label(key), down, OS_Android.key_repeat(e) > 0)
+
+            return true
+        case .FOCUS, .CAPTURE, .DRAG, .TOUCH_MODE:
+            return false
+    }
+}
+
+////////////////////////////////
+// Keys: Android's key codes (AKEYCODE_) as Window's Keys.
+
+Android_Key :: struct {
+    key: Key
+    code: i32
+}
+
+ANDROID_KEYS :: [] Android_Key⟦
+    ⟨.DIGIT_0, 7⟩,
+    ⟨.DIGIT_1, 8⟩,
+    ⟨.DIGIT_2, 9⟩,
+    ⟨.DIGIT_3, 10⟩,
+    ⟨.DIGIT_4, 11⟩,
+    ⟨.DIGIT_5, 12⟩,
+    ⟨.DIGIT_6, 13⟩,
+    ⟨.DIGIT_7, 14⟩,
+    ⟨.DIGIT_8, 15⟩,
+    ⟨.DIGIT_9, 16⟩,
+    ⟨.UP, 19⟩,
+    ⟨.DOWN, 20⟩,
+    ⟨.LEFT, 21⟩,
+    ⟨.RIGHT, 22⟩,
+    ⟨.A, 29⟩,
+    ⟨.B, 30⟩,
+    ⟨.C, 31⟩,
+    ⟨.D, 32⟩,
+    ⟨.E, 33⟩,
+    ⟨.F, 34⟩,
+    ⟨.G, 35⟩,
+    ⟨.H, 36⟩,
+    ⟨.I, 37⟩,
+    ⟨.J, 38⟩,
+    ⟨.K, 39⟩,
+    ⟨.L, 40⟩,
+    ⟨.M, 41⟩,
+    ⟨.N, 42⟩,
+    ⟨.O, 43⟩,
+    ⟨.P, 44⟩,
+    ⟨.Q, 45⟩,
+    ⟨.R, 46⟩,
+    ⟨.S, 47⟩,
+    ⟨.T, 48⟩,
+    ⟨.U, 49⟩,
+    ⟨.V, 50⟩,
+    ⟨.W, 51⟩,
+    ⟨.X, 52⟩,
+    ⟨.Y, 53⟩,
+    ⟨.Z, 54⟩,
+    ⟨.COMMA, 55⟩,
+    ⟨.PERIOD, 56⟩,
+    ⟨.LEFT_ALT, 57⟩,
+    ⟨.RIGHT_ALT, 58⟩,
+    ⟨.LEFT_SHIFT, 59⟩,
+    ⟨.RIGHT_SHIFT, 60⟩,
+    ⟨.TAB, 61⟩,
+    ⟨.SPACE, 62⟩,
+    ⟨.ENTER, 66⟩,
+    ⟨.BACKSPACE, 67⟩,
+    ⟨.GRAVE, 68⟩,
+    ⟨.MINUS, 69⟩,
+    ⟨.EQUALS, 70⟩,
+    ⟨.LEFT_BRACKET, 71⟩,
+    ⟨.RIGHT_BRACKET, 72⟩,
+    ⟨.BACKSLASH, 73⟩,
+    ⟨.SEMICOLON, 74⟩,
+    ⟨.APOSTROPHE, 75⟩,
+    ⟨.SLASH, 76⟩,
+    ⟨.MENU, 82⟩,
+    ⟨.PAGE_UP, 92⟩,
+    ⟨.PAGE_DOWN, 93⟩,
+    ⟨.ESCAPE, 111⟩,
+    ⟨.DELETE, 112⟩,
+    ⟨.LEFT_CONTROL, 113⟩,
+    ⟨.RIGHT_CONTROL, 114⟩,
+    ⟨.CAPS_LOCK, 115⟩,
+    ⟨.SCROLL_LOCK, 116⟩,
+    ⟨.LEFT_META, 117⟩,
+    ⟨.RIGHT_META, 118⟩,
+    ⟨.PRINT_SCREEN, 120⟩,
+    ⟨.PAUSE, 121⟩,
+    ⟨.HOME, 122⟩,
+    ⟨.END, 123⟩,
+    ⟨.INSERT, 124⟩,
+    ⟨.F1, 131⟩,
+    ⟨.F2, 132⟩,
+    ⟨.F3, 133⟩,
+    ⟨.F4, 134⟩,
+    ⟨.F5, 135⟩,
+    ⟨.F6, 136⟩,
+    ⟨.F7, 137⟩,
+    ⟨.F8, 138⟩,
+    ⟨.F9, 139⟩,
+    ⟨.F10, 140⟩,
+    ⟨.F11, 141⟩,
+    ⟨.F12, 142⟩,
+    ⟨.NUM_LOCK, 143⟩,
+    ⟨.NUMPAD_0, 144⟩,
+    ⟨.NUMPAD_1, 145⟩,
+    ⟨.NUMPAD_2, 146⟩,
+    ⟨.NUMPAD_3, 147⟩,
+    ⟨.NUMPAD_4, 148⟩,
+    ⟨.NUMPAD_5, 149⟩,
+    ⟨.NUMPAD_6, 150⟩,
+    ⟨.NUMPAD_7, 151⟩,
+    ⟨.NUMPAD_8, 152⟩,
+    ⟨.NUMPAD_9, 153⟩,
+    ⟨.NUMPAD_DIVIDE, 154⟩,
+    ⟨.NUMPAD_MULTIPLY, 155⟩,
+    ⟨.NUMPAD_MINUS, 156⟩,
+    ⟨.NUMPAD_PLUS, 157⟩,
+    ⟨.NUMPAD_PERIOD, 158⟩,
+    ⟨.NUMPAD_ENTER, 160⟩,
+    ⟨.NUMPAD_EQUALS, 161⟩,
+⟧
+
+// (Android's own layout is Java's, so a US one's)
+key_label :: (key: Key -> u32) { return us_key_label(key) }
+
+key_from_android :: (code: i32 -> Key) {
+    for k: ANDROID_KEYS {
+        if k.code == code
+            return k.key
+    }
+
+    return .UNKNOWN
+}
+
+////////////////////////////////
+// The window
+
+// The app's window: one, the activity's (a second create_window gives the
+// first, while it's open). It's made once Android has made its surface
+// (waiting up to 5 s), so its size is the surface's.
+create_window :: (title: string, size: Wide.i32x2, flags: Window_Flags = .DEFAULT, monitor: i32 = -1, position: Wide.i32x2 = ⟨CENTRED, CENTRED⟩, background: u32 = 0x262633 -> window: ^Window) [os_error: Window_Error] {
+    window = null
+    if app != null and app.is_open {
+        window = app
+        return
+    }
+
+    if OS_Android.activity() == null
+        fail: os_error = .ENOSYS // (a command-line program has no window)
+
+    start_listening()
+    window = new_window(flags)
+    w := window
+    w.scale = f32'OS_Android.density(OS_Android.activity()) / 160
+    w.native.background = background
+    w.is_open = true
+    w.has_focus = focused_now
+    w.has_been_shown = true
+    app = window
+
+    // (one made after another: the surface is there already)
+    w.native.insets = insets_now
+    if surface_now != null then take_surface(window)
+    *waited := 0
+    while w.handle == null and waited < 50 and !w.close_requested {
+        pump(100)
+        waited += 1
+    }
+}
+
+destroy :: (w: ^Window) {
+    if !w.is_open then return
+
+    w.closed()
+    if app == w {
+        app = null
+        mouse_finger = -1
+
+        // (a surface that went while it was this window's is let go of now)
+        if owed then OS_Android.done_with()
+        owed = false
+    }
+}
+
+update_system_windows :: (location: ^Source_Location -> bool) {
+    heartbeat(location) // (a turn of the main loop: rain -watch and the hang watchdog count it)
+    if app == null then return false
+
+    // (the keyboard as the frame before asked, from the input it was given)
+    sync_keyboard()
+    typed_this_frame = false
+    app.clear_frame()
+    if owed {
+        OS_Android.done_with()
+        owed = false
+    }
+
+    pump(0)
+    take_java()
+
+    // (with no surface, the app's hidden: wait for one, or the end)
+    while app != null and app.is_open and app.handle == null and !app.close_requested {
+        if owed {
+            OS_Android.done_with()
+            owed = false
+        }
+
+        pump(-1)
+    }
+
+    return app != null and app.is_open
+}
+
+// What a window on a phone has no part in: its own title, size and place
+// (the activity's are Android's), opacity.
+set_title :: (w: ^Window, title: string) { }
+set_size :: (w: ^Window, size: Wide.i32x2) { }
+set_position :: (w: ^Window, position: Wide.i32x2) { }
+show :: (w: ^Window) { }
+hide :: (w: ^Window) { }
+
+// (the status and navigation bars hidden: immersive, a swipe from an edge
+// showing them a moment)
+set_fullscreen :: (w: ^Window, on: bool) {
+    w.is_fullscreen = on
+    OS_Android.set_fullscreen(on)
+}
+
+set_opacity :: (w: ^Window, opacity: f32) { }
+
+add_tray_icon :: (w: ^Window, tooltip: string, icon: Icon_Handle = null) [os_error: Window_Error] { fail: os_error = .ENOSYS }
+notify :: (w: ^Window, title: string, message: string) { }
+remove_tray_icon :: (w: ^Window) { }
+set_tray_menu :: (w: ^Window, items: [] Menu_Item) { _ := w.store_tray_menu(items) }
+set_menu :: (w: ^Window, items: [] Menu_Item) { _ := w.store_bar_menu(items) }
+
+show_menu :: (items: [] Menu_Item -> chosen: i64) [cancelled] {
+    chosen = 0
+    fail: cancelled
+}
+
+choose_file :: (w: ^Window, choice: File_Choice -> path: string) [cancelled, os_error: Window_Error] {
+    path = ""
+    if choice.save and choice.choose_folder
+        fail: cancelled
+
+    fail: os_error = .ENOSYS
+}
+
+// Waits for the activity's events or input (or one of `events`, a
+// descriptor, polled a hundredth of a second at a time between the
+// looper's waits).
+wait_for_input :: (events: [] Event_Handle = ⟨⟩, milliseconds: u32 = INFINITE -> event: i64) [timed_out] {
+    with heartbeat_paused()
+
+    event = -1
+    start_listening()
+    if has_held then return // (a key kept for this next frame)
+
+    if events.count == 0 {
+        wait: i32 = if milliseconds == INFINITE or milliseconds > 0x7FFF_FFFF then -1 else i32'milliseconds
+        ident := OS_Android.poll_looper(wait)
+        if ident == OS_Android.LOOPER_TIMEOUT then fail: timed_out
+
+        return
+    }
+
+    with scratch.rewind() {
+        *entries: [events.count] OS_Linux.Poll_Entry in scratch
+        for e, i: events { entries[i] = ⟨i32'e, i16'OS_Linux.POLLIN, 0⟩ }
+        *left := i64'milliseconds
+        loop {
+            if ready := OS_Linux.poll(entries, 0) is not os_error {
+                if ready > 0 {
+                    for p, i: entries {
+                        if p.returned != 0 {
+                            event = i
+                            return
+                        }
+                    }
+                }
+            }
+
+            slice: i32 = if milliseconds == INFINITE or left > 10 then 10 else i32'left
+            ident := OS_Android.poll_looper(slice)
+            if ident != OS_Android.LOOPER_TIMEOUT then return
+
+            if milliseconds != INFINITE {
+                left -= 10
+                if left <= 0 then fail: timed_out
+            }
+        }
+    }
+}
+
+// The next frame, about: a sixtieth of a second (a surface's buffers pace
+// what's posted to them).
+wait_for_next_frame :: () { OS_Linux.sleep(16) }
+
+// The clipboard's text is the system's, by the Java side, and its images: a
+// content URI read, or one of the app's own given (OS_Android's).
+clipboard_text :: (-> text: string) [absent, os_error: Window_Error] {
+    text = ""
+    if got := OS_Android.clipboard_text() is absent { fail: absent }
+    else if os_error { fail: os_error }
+
+    text = got
+}
+
+set_clipboard_text :: (text: string) [os_error: Window_Error] {
+    if OS_Android.set_clipboard_text(text) is os_error
+        fail: os_error
+}
+
+// (not yet: an ACTION_VIEW intent, through the activity)
+open_link :: (address: string) [unsupported, os_error: Window_Error] {
+    fail: unsupported
+
+    unreachable os_error
+}
+
+clipboard_image :: (-> size: Wide.i32x2, pixels: [] u32) [absent, os_error: Window_Error] {
+    size = ⟨0, 0⟩
+    pixels = ⟨⟩
+    if measured, got := OS_Android.clipboard_image() is absent { fail: absent }
+    else if os_error { fail: os_error }
+
+    size = measured
+    pixels = got
+}
+
+set_clipboard_image :: (size: Wide.i32x2, pixels: [] u32) [os_error: Window_Error] {
+    if OS_Android.set_clipboard_image(size, pixels) is os_error
+        fail: os_error
+}
+
+clipboard_changes :: (-> u64) { return OS_Android.clipboard_changes() }
+
+keep_orientation :: (orientation: Display_Orientation -> bool) {
+    code: i32 = if orientation is {
+        case .ANY: OS_Android.ORIENTATION_ANY
+        case .LANDSCAPE: OS_Android.ORIENTATION_LANDSCAPE
+        case .PORTRAIT: OS_Android.ORIENTATION_PORTRAIT
+        case .CURRENT: OS_Android.ORIENTATION_LOCKED
+    }
+
+    return OS_Android.keep_orientation(code)
+}
+
+keyboard_attached :: (-> bool) { return OS_Android.keyboard_attached() }

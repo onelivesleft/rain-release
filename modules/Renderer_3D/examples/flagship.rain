@@ -1,0 +1,397 @@
+// Flagship engine demo, on Vulkan 1.3 with hardware ray tracing: every
+// subsystem of Renderer_3D's flagship profile in one Render_Graph frame.
+//   - LWC's 64-bit world (the camera 10,000 km out)
+//   - Virtual_Geometry (Unreal's Nanite: a cluster DAG, culled by the HZB,
+//     drawn by its software rasterizer into a 64-bit visibility buffer)
+//   - Virtual_Shadows (virtual shadow maps: pages asked for, mapped and drawn
+//     from the casters, PCF-filtered)
+//   - Global_Illumination (Unreal's Lumen: the Surface Cache, screen probes
+//     and the radiance cache, traced by ray queries), which sees the virtual
+//     geometry too: among the surfaces on the screen, and in the world by
+//     its fallback mesh (in the acceleration structure) and its cards
+//   - Stochastic_Lighting (Unreal's MegaLights: 64 local lights at 2 shadow
+//     rays a pixel, guided)
+//   - Materials (Substrate's packed slabs), Scene_GPU (the HZB, the light
+//     grid), Atmosphere (the sky and aerial perspective)
+//   - Temporal (TSR, 2× upscaling: 128 × 128 to 256 × 256), Post (bloom and
+//     the ACES grade)
+//
+// Each check fails the program with what it found (in a release build too,
+// where asserts are left out): it prints PASS only where every one held.
+//
+//     rain -run modules/Renderer_3D/examples/flagship.rain
+
+#import Console
+#import Global_Illumination
+#import LWC
+#import Materials
+#import Math
+#import Render_Graph(BACKEND: .VULKAN)
+#import Scene_GPU
+#import Shader
+#import Stochastic_Lighting
+#import Time
+#import Virtual_Geometry
+
+Flagship :: #import Renderer_3D(
+    GEOMETRY: .VIRTUAL,
+    SHADOWS: .VIRTUAL,
+    GI: .HARDWARE_TRACED,
+    DIRECT_LIGHTING: .STOCHASTIC,
+    UPSCALER: .TSR,
+)
+
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+
+main :: () [failed: string] {
+    RW :: 128
+    RH :: 128
+    DW :: 256 // 2× TSR upscaling
+    DH :: 256
+    LOCAL_LIGHTS :: 64
+    CARD_RES :: 8
+
+    settings := Flagship.Settings⟨shadows: ⟨virtual_levels: 4, virtual_base_radius: 10, virtual_atlas_pages: ⟨4, 4⟩, virtual_page_size: 64⟩⟩
+    with *r := Flagship.create(settings) {
+        Console.write("=== Rain Flagship Engine Demo (Vulkan 1.3+ HWRT) ===\n")
+        Console.write("  Profile: virtual geometry + virtual shadows + traced GI + stochastic lighting (64 lights @ 2 rpp) + Substrate + TSR 2x + bloom + ACES\n")
+        Console.write("  GPU features: int64_atomics=«r.device.has_int64_atomics» float16=«r.device.has_float16» ray_query=«r.device.has_ray_query» mesh_shader=«r.device.has_mesh_shader»\n")
+        if !r.device.has_ray_query or !r.device.has_int64_atomics {
+            Console.write("  GPU lacks HWRT or 64-bit atomics; skipping live Vulkan execution.\n")
+            return
+        }
+
+        // The camera at 10,000 km (LWC's precision).
+        cam_world := LWC.World_Point⟨10_000_000.0, 1.0, 5_000_000.0⟩
+        tgt_world := LWC.World_Point⟨10_000_000.0, 0.2, 4_999_995.0⟩
+        origin := LWC.make_origin(cam_world)
+
+        // 1. Virtual geometry: a 16 × 16 terrain patch before the camera,
+        // over the floor's right half (the rays meet it, so its shadow from
+        // the local lights falls there, beside the roof's from the sun).
+        n_verts, n_idx := Virtual_Geometry.make_grid_mesh(16, 16, size: 5.0, height_amp: 0.35)
+        if dag := Virtual_Geometry.cluster_dag(n_verts[:], n_idx[:]) is bad_mesh
+            fail: failed = "the terrain isn't a mesh: «bad_mesh»"
+
+        lin := Math.identity(Math.Matrix3(f64))
+        nanite_world := Scene_GPU.Instance_World⟨
+            transform: ⟨position: ⟨10_000_002.5, 0.3, 4_999_995.5⟩, linear: lin⟩,
+            prev_transform: ⟨position: ⟨10_000_002.5, 0.3, 4_999_995.5⟩, linear: lin⟩,
+            local_bounds: ⟨⟨-3.0, -0.6, -3.0⟩, ⟨3.0, 0.6, 3.0⟩⟩,
+            material_id: 1,
+        ⟩
+        insts := [1] Scene_GPU.Gpu_Instance⟦Scene_GPU.rebase_instance(nanite_world, origin)⟧
+
+        // Its fallback, made once: what the GI's rays meet of it.
+        fallback := Virtual_Geometry.fallback_mesh(dag)
+
+        // 2. The G-buffer: a floor (the bottom three quarters: its left half
+        // at y = -1, its right half at y = -2.5, under a caster), the sky
+        // above it.
+        slab := Materials.Slab⟨diffuse_albedo: ⟨0.8, 0.78, 0.74⟩, roughness: 0.45, normal: ⟨0, 1, 0⟩⟩
+        gb := Materials.pack_fast_pixel(slab)
+        *gb_px: [RW * RH] Materials.Substrate_Pixel_Gbuffer in #arena
+        *wp_px: [RW * RH] V4 in #arena
+        *zero_r: [RW * RH] V4 in #arena
+        *zero_d: [DW * DH] V4 in #arena
+        for y: 0 < RH {
+            for x: 0 < RW {
+                idx := y * RW + x
+                gb_px[idx] = gb
+                if y >= RH / 4 {
+                    wx := (f32'x / f32'RW - 0.5) * 6.0
+                    wz := -2.0 - (f32'(RH - 1 - y) / f32'RH) * 6.0
+                    wy := if x < RW / 2 then f32'-1.0 else f32'-2.5
+                    wp_px[idx] = ⟨wx, wy, wz, -wz⟩
+                }
+                else {
+                    wp_px[idx] = ⟨0, 0, 0, 0⟩
+                }
+            }
+        }
+
+        // 3. 64 local lights (a warm and cool ring) and the sun, whose
+        // shadow is the virtual shadow map's.
+        *lights: [LOCAL_LIGHTS + 1] Scene_GPU.Gpu_Light in #arena
+        for i: 0 < LOCAL_LIGHTS {
+            angle := f32'i * (6.2831853 / f32'LOCAL_LIGHTS)
+            rad := 2.0 + f32'(i % 4) * 0.7
+            col := if i % 2 == 0 then V3⟨1.0, 0.78, 0.52⟩ else V3⟨0.55, 0.80, 1.0⟩
+            lights[i] = ⟨
+                position_radius: ⟨Math.cos(angle) * rad, 1.4 + f32'(i % 3) * 0.5, -4.5 + Math.sin(angle) * rad, 14.0⟩,
+                direction: ⟨0, -1, 0⟩,
+                kind: .POINT,
+                color_intensity: ⟨col, 3.5⟩,
+            ⟩
+        }
+
+        lights[LOCAL_LIGHTS] = ⟨direction: ⟨0, -1, 0⟩, kind: .DIRECTIONAL, color_intensity: ⟨1.0, 0.96, 0.9, 3.0⟩⟩
+
+        // 4. The sun's casters: a roof over the right half, between it and the
+        // left half's height.
+        casters := [2] Flagship.Shadow_Caster⟦
+            ⟨a: ⟨0.2, -1.8, -9⟩, b: ⟨3.5, -1.8, -9⟩, c: ⟨3.5, -1.8, -1⟩⟩,
+            ⟨a: ⟨0.2, -1.8, -9⟩, b: ⟨3.5, -1.8, -1⟩, c: ⟨0.2, -1.8, -1⟩⟩,
+        ⟧
+
+        // 5. The ray scene's meshes: the floor, a wall (in x = 0, from z = -9
+        // to -1), placed twice, red to the left and green turned to the right,
+        // and the terrain's fallback (instance 3).
+        floor_triangles := [2] Shader.Ray_Triangle⟦⟨⟨-5, -1, -9⟩, ⟨5, -1, -9⟩, ⟨5, -1, -1⟩⟩, ⟨⟨-5, -1, -9⟩, ⟨5, -1, -1⟩, ⟨-5, -1, -1⟩⟩⟧
+        wall_triangles := [2] Shader.Ray_Triangle⟦⟨⟨0, -1, -9⟩, ⟨0, -1, -1⟩, ⟨0, 4, -1⟩⟩, ⟨⟨0, -1, -9⟩, ⟨0, 4, -1⟩, ⟨0, 4, -9⟩⟩⟧
+        fallback_triangles := Virtual_Geometry.fallback_ray_mesh(fallback)
+
+        // 6. The GI's Surface Cache cards (the atlas's frame begun first) and
+        // its radiance cache.
+        *atlas := Global_Illumination.init_surface_cache(max_tiles: 32, tile_res: CARD_RES)
+        Global_Illumination.begin_frame(atlas)
+        *cards: [..] Global_Illumination.Gpu_Mesh_Card
+        *icards: [..] Global_Illumination.Gpu_Instance_Cards
+        icards.add(Global_Illumination.generate_instance_cards(atlas, 0, ⟨-5, -1.1, -9⟩, ⟨5, -0.9, -1⟩, ⟨0.8, 0.78, 0.74⟩, out_cards: cards))
+        icards.add(Global_Illumination.generate_instance_cards(atlas, 1, ⟨-3.6, -1, -9⟩, ⟨-3.4, 4, -1⟩, ⟨0.95, 0.12, 0.10⟩, emissive: ⟨0.4, 0.02, 0.01⟩, out_cards: cards))
+        icards.add(Global_Illumination.generate_instance_cards(atlas, 2, ⟨3.4, -1, -9⟩, ⟨3.6, 4, -1⟩, ⟨0.10, 0.92, 0.18⟩, emissive: ⟨0.01, 0.35, 0.02⟩, out_cards: cards))
+        icards.add(Global_Illumination.generate_instance_cards(atlas, 3, insts[0].bounds_min_pad.xyz, insts[0].bounds_max_pad.xyz, ⟨0.78, 0.75, 0.70⟩, roughness: 0.45, out_cards: cards))
+        sc_texels := cards.count * CARD_RES * CARD_RES
+        *sc_zero: [sc_texels] V4 in #arena
+        rc_cfg := Global_Illumination.make_radiance_cache_config(⟨0, 0, -5⟩, cell_size: 4.0, dim_x: 4, dim_y: 2, dim_z: 4)
+        rc_count := Global_Illumination.radiance_cache_probe_count(rc_cfg)
+        *rc_probes: [rc_count] Global_Illumination.Gpu_Radiance_Probe in #arena
+        zenith, horizon := Flagship.sky_light(r.settings.sky, ⟨0, -1, 0⟩)
+        Global_Illumination.fill_radiance_cache_sky(rc_cfg, zenith, horizon, rc_probes)
+
+        // 7. Stochastic lighting's guide.
+        guide_n := Stochastic_Lighting.guide_buffer_cell_count(RW, RH)
+        *guide_cells: [guide_n] Stochastic_Lighting.Gpu_Guide_Cell in #arena
+        Stochastic_Lighting.init_guide_cells(guide_cells)
+
+        // The GPU's buffers, textures and acceleration structure.
+        history_desc := Render_Graph.Texture_Desc⟨name: "history", format: .RGBA32F, width: RW, height: RH⟩
+        if ext_gb := Render_Graph.create_buffer(r.device, i64'(RW * RH) * #size_of(Materials.Substrate_Pixel_Gbuffer)) is os_error
+            fail: failed = "the G-buffer: «os_error»"
+
+        if ext_l := Render_Graph.create_buffer(r.device, i64'(LOCAL_LIGHTS + 1) * #size_of(Scene_GPU.Gpu_Light)) is os_error
+            fail: failed = "the lights: «os_error»"
+
+        if ext_wp := Render_Graph.create_texture(r.device, ⟨name: "wp", format: .RGBA32F, width: RW, height: RH⟩) is os_error
+            fail: failed = "the world positions: «os_error»"
+
+        if ext_gi_a := Render_Graph.create_texture(r.device, history_desc) is os_error
+            fail: failed = "the GI's history: «os_error»"
+
+        if ext_gi_b := Render_Graph.create_texture(r.device, history_desc) is os_error
+            fail: failed = "the GI's history: «os_error»"
+
+        if ext_ml_a := Render_Graph.create_texture(r.device, history_desc) is os_error
+            fail: failed = "the lighting's history: «os_error»"
+
+        if ext_ml_b := Render_Graph.create_texture(r.device, history_desc) is os_error
+            fail: failed = "the lighting's history: «os_error»"
+
+        if ext_mot := Render_Graph.create_buffer(r.device, i64'(RW * RH) * #size_of(V4)) is os_error
+            fail: failed = "the motion: «os_error»"
+
+        if ext_hp := Render_Graph.create_buffer(r.device, i64'(DW * DH) * #size_of(V4)) is os_error
+            fail: failed = "TSR's history: «os_error»"
+
+        if ext_hn := Render_Graph.create_buffer(r.device, i64'(DW * DH) * #size_of(V4)) is os_error
+            fail: failed = "TSR's history: «os_error»"
+
+        if ext_out := Render_Graph.create_buffer(r.device, i64'(DW * DH) * #size_of(V4)) is os_error
+            fail: failed = "the display: «os_error»"
+
+        if floor_mesh := Render_Graph.create_ray_mesh(r.device, floor_triangles) is os_error
+            fail: failed = "the floor's mesh: «os_error»"
+
+        if wall_mesh := Render_Graph.create_ray_mesh(r.device, wall_triangles) is os_error
+            fail: failed = "the wall's mesh: «os_error»"
+
+        if fallback_mesh := Render_Graph.create_ray_mesh(r.device, fallback_triangles) is os_error
+            fail: failed = "the terrain's fallback mesh: «os_error»"
+
+        ray_instances := [4] Render_Graph.Ray_Instance⟦
+            ⟨mesh: floor_mesh, world_from_mesh: Math.identity(Math.Matrix4(f32)), id: 0⟩,
+            ⟨mesh: wall_mesh, world_from_mesh: Math.translation(V3⟨-3.5, 0, 0⟩), id: 1⟩,
+            ⟨mesh: wall_mesh, world_from_mesh: Math.translation(V3⟨3.5, 0, -10⟩) * Math.rotation(V3⟨0, 1, 0⟩, f32'Math.PI), id: 2⟩,
+            ⟨mesh: fallback_mesh, world_from_mesh: insts[0].world_from_local, id: 3, mask: Virtual_Geometry.FALLBACK_RAY_MASK⟩,
+        ⟧
+        if ext_tlas := Render_Graph.create_acceleration_structure(r.device, ray_instances) is os_error
+            fail: failed = "the acceleration structure: «os_error»"
+
+        if ext_casters := Render_Graph.create_buffer(r.device, 2 * #size_of(Flagship.Shadow_Caster)) is os_error
+            fail: failed = "the casters: «os_error»"
+
+        if ext_ni := Render_Graph.create_buffer(r.device, #size_of(Scene_GPU.Gpu_Instance)) is os_error
+            fail: failed = "the terrain's instance: «os_error»"
+
+        if ext_ncl := Render_Graph.create_buffer(r.device, dag.clusters.count * #size_of(Virtual_Geometry.Gpu_Cluster)) is os_error
+            fail: failed = "the clusters: «os_error»"
+
+        if ext_nvtx := Render_Graph.create_buffer(r.device, dag.vertices.count * #size_of(Virtual_Geometry.Gpu_Vertex)) is os_error
+            fail: failed = "the vertices: «os_error»"
+
+        if ext_nidx := Render_Graph.create_buffer(r.device, dag.indices.count * 4) is os_error
+            fail: failed = "the indices: «os_error»"
+
+        if ext_nst := Render_Graph.create_buffer(r.device, #size_of(Virtual_Geometry.Cull_Stats)) is os_error
+            fail: failed = "the cull's stats: «os_error»"
+
+        if ext_lc := Render_Graph.create_buffer(r.device, cards.count * #size_of(Global_Illumination.Gpu_Mesh_Card)) is os_error
+            fail: failed = "the cards: «os_error»"
+
+        if ext_lic := Render_Graph.create_buffer(r.device, icards.count * #size_of(Global_Illumination.Gpu_Instance_Cards)) is os_error
+            fail: failed = "the instances' cards: «os_error»"
+
+        if ext_lscp := Render_Graph.create_buffer(r.device, sc_texels * #size_of(V4)) is os_error
+            fail: failed = "the Surface Cache: «os_error»"
+
+        if ext_lscc := Render_Graph.create_buffer(r.device, sc_texels * #size_of(V4)) is os_error
+            fail: failed = "the Surface Cache: «os_error»"
+
+        if ext_lrc := Render_Graph.create_buffer(r.device, rc_count * #size_of(Global_Illumination.Gpu_Radiance_Probe)) is os_error
+            fail: failed = "the radiance cache: «os_error»"
+
+        if ext_mgc := Render_Graph.create_buffer(r.device, guide_n * #size_of(Stochastic_Lighting.Gpu_Guide_Cell)) is os_error
+            fail: failed = "the guide: «os_error»"
+
+        // The GPU's starting state.
+        *written := true
+        if Render_Graph.write_values(r.device, ext_gb, 0, gb_px) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_l, 0, lights) is os_error then written = false
+        if Render_Graph.write_texture(r.device, ext_wp, [] u8''wp_px) is os_error then written = false
+        if Render_Graph.write_texture(r.device, ext_gi_a, [] u8''zero_r) is os_error then written = false
+        if Render_Graph.write_texture(r.device, ext_ml_a, [] u8''zero_r) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_mot, 0, zero_r) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_hp, 0, zero_d) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_casters, 0, casters) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_ni, 0, insts[:]) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_ncl, 0, dag.clusters[:]) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_nvtx, 0, dag.vertices[:]) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_nidx, 0, dag.indices[:]) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_lc, 0, cards[:]) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_lic, 0, icards[:]) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_lscp, 0, sc_zero) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_lscc, 0, sc_zero) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_lrc, 0, rc_probes) is os_error then written = false
+        if Render_Graph.write_values(r.device, ext_mgc, 0, guide_cells) is os_error then written = false
+        if !written then fail: failed = "can't write the GPU's starting state"
+
+        gi_uniforms := Global_Illumination.Lumen_Uniforms⟨
+            sky_zenith_intensity: zenith,
+            sky_horizon_bounce: ⟨horizon, 1⟩,
+            camera_trace: ⟨0, 0, 0, 35.0⟩,
+            rc_origin_cell: ⟨rc_cfg.origin, rc_cfg.cell_size⟩,
+            rc_dims: ⟨rc_cfg.dim_x, rc_cfg.dim_y, rc_cfg.dim_z, u32'cards.count⟩,
+        ⟩
+
+        // Two frames (the Surface Cache's second bounce, the guide's average
+        // and TSR's history warming), each frame's histories swapped.
+        for frame_i: u32'0 < 2 {
+            if frame_i > 0 then Global_Illumination.begin_frame(atlas)
+            even := frame_i % 2 == 0
+            inputs := Flagship.Frame_Inputs⟨
+                camera: ⟨position: cam_world, target: tgt_world⟩,
+                config: ⟨render_width: RW, render_height: RH, display_width: DW, display_height: DH, sun_direction: ⟨0, -1, 0⟩, reset_history: frame_i == 0⟩,
+                gbuffer: ext_gb,
+                world_pos: ext_wp,
+                lights: ext_l,
+                light_count: LOCAL_LIGHTS + 1,
+                motion: ext_mot,
+                history_prev: if even then ext_hp else ext_hn,
+                history_next: if even then ext_hn else ext_hp,
+                out_display: ext_out,
+                shadow_casters: ext_casters,
+                shadow_caster_count: 2,
+                tlas: ext_tlas,
+                virtual_geometry: ⟨
+                    enabled: true,
+                    instances: ext_ni,
+                    clusters: ext_ncl,
+                    vertices: ext_nvtx,
+                    indices: ext_nidx,
+                    cluster_count: u32'dag.clusters.count,
+                    instance_count: 1,
+                    error_threshold_px: 1.5,
+                    stats: ext_nst,
+                ⟩,
+                global_illumination: ⟨
+                    enabled: true,
+                    uniforms: gi_uniforms,
+                    card_count: u32'cards.count,
+                    atlas: ^atlas,
+                    ray_count: 8,
+                    glossy_roughness_cutoff: 0.8,
+                    temporal_alpha: 0.25,
+                    cards: ext_lc,
+                    instance_cards: ext_lic,
+                    surface_cache_prev: if even then ext_lscp else ext_lscc,
+                    surface_cache_cur: if even then ext_lscc else ext_lscp,
+                    radiance_probes: ext_lrc,
+                    history: if even then ext_gi_a else ext_gi_b,
+                    next_history: if even then ext_gi_b else ext_gi_a,
+                ⟩,
+                stochastic_lighting: ⟨
+                    enabled: true,
+                    samples_per_pixel: 2,
+                    temporal_alpha: 0.25,
+                    guide_cells: ext_mgc,
+                    history: if even then ext_ml_a else ext_ml_b,
+                    next_history: if even then ext_ml_b else ext_ml_a,
+                ⟩,
+            ⟩
+            if res := Flagship.render_frame(r, inputs) is bad_frame {
+                fail: failed = "the frame can't be rendered: «bad_frame»"
+            }
+            else if cycle {
+                fail: failed = "the graph has a cycle"
+            }
+            else if os_error {
+                fail: failed = "Vulkan failed: «os_error»"
+            }
+
+            ms := res.total.in_seconds() * 1000
+            *got_stats: [1] Virtual_Geometry.Cull_Stats
+            if Render_Graph.read_values(r.device, ext_nst, 0, got_stats) is os_error
+                fail: failed = "can't read the cull's stats: «os_error»"
+
+            Console.write(
+                "  Frame «frame_i»: «ms» ms | passes=«res.compile_stats.live_passes»/«res.compile_stats.total_passes» barriers=«res.compile_stats.barrier_count» hzb=«res.hzb_levels» shadow pages=«res.shadow_pages_rendered» | virtual geometry clusters=«got_stats[0].small_cluster_count + got_stats[0].big_cluster_count» fallback=«Virtual_Geometry.fallback_triangle_count(fallback)» triangles | buf_alias=«res.compile_stats.transient_buffer_bytes_aliased»/«res.compile_stats.transient_buffer_bytes_raw» B | tex_alias=«res.compile_stats.transient_texture_slots_aliased»/«res.compile_stats.transient_texture_slots_raw»\n",
+            )
+            if !res.geometry_ran or !res.gi_ran or !res.stochastic_ran
+                fail: failed = "every subsystem runs: geometry «res.geometry_ran», GI «res.gi_ran», stochastic lighting «res.stochastic_ran»"
+
+            if got_stats[0].small_cluster_count + got_stats[0].big_cluster_count == 0
+                fail: failed = "virtual geometry draws the terrain's clusters, and drew none"
+        }
+
+        // The final 256 × 256 frame, upscaled and graded.
+        *got: [DW * DH] V4 in #arena
+        if Render_Graph.read_values(r.device, ext_out, 0, got) is os_error
+            fail: failed = "can't read the display: «os_error»"
+
+        lit_px := got[(3 * DH / 4) * DW + (DW / 4)]
+        shd_px := got[(3 * DH / 4) * DW + (3 * DW / 4)]
+        sky_px := got[4 * DW + (DW / 2)]
+        Console.write("  Display 256x256 ACES RGB: lit=(«lit_px.x»,«lit_px.y»,«lit_px.z») shd=(«shd_px.x»,«shd_px.y»,«shd_px.z») sky=(«sky_px.x»,«sky_px.y»,«sky_px.z»)\n")
+
+        if lit_px.x <= 0.05 or lit_px.y <= 0.05
+            fail: failed = "the lit floor is lit by the sun, the local lights and the GI: «lit_px»"
+
+        if lit_px.x <= shd_px.x then fail: failed = "the virtual shadow map's shadowed floor («shd_px») is darker than the lit one («lit_px»)"
+        if sky_px.z <= sky_px.x then fail: failed = "the sky is blue: «sky_px»"
+
+        if lit_px.x > 1.0 or sky_px.z > 1.0
+            fail: failed = "the grade's output is in [0, 1]: lit «lit_px», sky «sky_px»"
+
+        Console.write("PASS: Flagship Engine Demo (every subsystem live on Vulkan 1.3+ HWRT)\n")
+    }
+    else if unsupported {
+        Console.write("No Vulkan 1.3 device available; skipping.\n")
+    }
+    else if compile_error {
+        fail: failed = "a pipeline didn't compile: «compile_error»"
+    }
+    else if os_error {
+        fail: failed = "no renderer: «os_error»"
+    }
+}

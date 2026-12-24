@@ -1,0 +1,235 @@
+// The contact solver: sequential impulses, each contact's accumulated over
+// the iterations (the normal's never below 0, friction's within the cone
+// the normal's allows) and warm-started from the step before, matched by
+// bodies and feature. Penetration is taken out by a velocity toward the
+// surface (Baumgarte's), past a small slop.
+
+// How far bodies may overlap before they're pushed apart.
+SLOP :: 0.005
+
+// The share of an overlap (past the slop) a substep takes out.
+BAUMGARTE :: 0.2
+
+// The least closing speed (m/s) that bounces.
+RESTITUTION_SPEED :: 1.0
+
+// A contact's accumulated impulses at the end of a step, by which contact
+// it is (its bodies and its feature), to start the next step's solve from.
+Warm_Start :: struct {
+    key: u128
+    normal: f64
+    tangent: f64
+    bitangent: f64
+}
+
+// A contact key's second body where it's the ground.
+GROUND_KEY : u32 : 0xFFFF_FFFF
+
+// A point of contact between the solver's bodies `a` and `b` (0 the ground,
+// still and of no mass; i + 1 the world's tree.bodies[i]), and what the
+// solver works out for it.
+Contact :: struct {
+    a: i64
+    b: i64
+    normal: V3 // from a toward b
+    depth: f64
+    key: u128 // its bodies' slots and generations and its feature
+    friction: f64
+    restitution: f64
+    ra: V3 // from a's centre of mass to the point
+    rb: V3
+    tangent: V3
+    bitangent: V3
+    normal_mass: f64
+    tangent_mass: f64
+    bitangent_mass: f64
+    target: f64 // the normal velocity it's to reach at least
+    normal_impulse: f64
+    tangent_impulse: f64
+    bitangent_impulse: f64
+}
+
+// A body as the solver changes it.
+Solver_Body :: struct {
+    velocity: V3
+    spin: V3
+    inv_mass: f64
+    inv_inertia: M3
+}
+
+// The points where the world's bodies touch each other and the ground, in
+// the current arena: each body (in slot order) against the ground, then
+// against each body after it whose box its box overlaps.
+find_contacts :: (world: World -> [..] Contact) {
+    *contacts: [..] Contact
+
+    // Each point of a manifold as a contact of the solver's bodies first and
+    // second.
+    keep :: (points: Manifold, first: i64, second: i64) {
+        a_handle := world.tree.bodies[first - 1]
+        a_body := body_of(world, a_handle)
+        *b_key := GROUND_KEY
+        *b_generation: u32 = 0
+        *friction := Math.sqrt(Math.max(0.0, a_body.friction * world.ground_friction))
+        *restitution := Math.max(a_body.restitution, world.ground_restitution)
+        *b_centre := V3⟨0, 0, 0⟩
+        if second > 0 {
+            b_handle := world.tree.bodies[second - 1]
+            b_body := body_of(world, b_handle)
+            b_key = b_handle.index
+            b_generation = b_handle.generation
+            friction = Math.sqrt(Math.max(0.0, a_body.friction * b_body.friction))
+            restitution = Math.max(a_body.restitution, b_body.restitution)
+            b_centre = b_body.position
+        }
+
+        mix := u32'((u64'a_handle.generation * 65_599 + u64'b_generation) & 0xFFFF_FFFF)
+        for p: points.points[0:points.count] {
+            contacts.add(⟨
+                a: first,
+                b: second,
+                normal: p.normal,
+                depth: p.depth,
+                key: (u128'a_handle.index << 96) | (u128'b_key << 64) | (u128'p.feature << 32) | u128'mix,
+                friction: friction,
+                restitution: restitution,
+                ra: p.point - a_body.position,
+                rb: if second > 0 then p.point - b_centre else V3⟨0, 0, 0⟩,
+            ⟩)
+        }
+    }
+
+    if world.has_ground_plane {
+        for h, i: world.tree.bodies {
+            b := body_of(world, h)
+            if b.kind != .DYNAMIC or b.bounds.min.y >= world.ground_y
+                continue
+
+            keep(touch_ground(b, world.ground_y), i + 1, 0)
+        }
+    }
+
+    tree := tree_of(world)
+    for h, i: world.tree.bodies {
+        a := body_of(world, h)
+        for j: tree.overlapping(a.bounds) {
+            if i64'j <= i
+                continue j
+
+            b := body_of(world, world.tree.bodies[j])
+            if (a.inv_mass == 0 and b.inv_mass == 0) or (a.layer_mask & b.layer_mask) == 0
+                continue j
+
+            keep(collide(a, b), i + 1, i64'j + 1)
+        }
+    }
+
+    return contacts
+}
+
+// Solves `contacts` over `iterations`, sets the bodies' velocities from
+// them, and keeps each contact's impulses for the next step's warm start.
+solve :: (world: *World, contacts: [] *Contact, h: f64, iterations: i32) {
+    with scratch.rewind() {
+        *bodies: [world.tree.bodies.count + 1] Solver_Body in scratch
+        for handle, i: world.tree.bodies {
+            b := body_of(world, handle)
+            bodies[i + 1] = ⟨b.linear_velocity, b.angular_velocity, b.inv_mass, world_inverse_inertia(b)⟩
+        }
+
+        for *c: contacts {
+            c.tangent, c.bitangent = Math.tangent_basis(c.normal)
+            c.normal_mass = mass_along(bodies, c, c.normal)
+            c.tangent_mass = mass_along(bodies, c, c.tangent)
+            c.bitangent_mass = mass_along(bodies, c, c.bitangent)
+            closing := Math.dot(relative_velocity(bodies, c), c.normal)
+            bounce := if closing < -RESTITUTION_SPEED then -c.restitution * closing else 0.0
+            c.target = Math.max(bounce, BAUMGARTE / h * Math.max(c.depth - SLOP, 0.0))
+            if warm := warm_start(world.warm, c.key) is not absent {
+                c.normal_impulse = warm.normal
+                c.tangent_impulse = warm.tangent
+                c.bitangent_impulse = warm.bitangent
+                apply(bodies, c, c.normal * warm.normal + c.tangent * warm.tangent + c.bitangent * warm.bitangent)
+            }
+        }
+
+        for 1 <= iterations {
+            for *c: contacts {
+                // Friction first, within the cone the normal impulse allows;
+                // then the normal, which matters more, last.
+                v := relative_velocity(bodies, c)
+                tangent := c.tangent_impulse - Math.dot(v, c.tangent) * c.tangent_mass
+                bitangent := c.bitangent_impulse - Math.dot(v, c.bitangent) * c.bitangent_mass
+                limit := c.friction * c.normal_impulse
+                size := Math.sqrt(tangent * tangent + bitangent * bitangent)
+                scale := if size > limit then limit / size else 1.0
+                apply(bodies, c, c.tangent * (tangent * scale - c.tangent_impulse) + c.bitangent * (bitangent * scale - c.bitangent_impulse))
+                c.tangent_impulse = tangent * scale
+                c.bitangent_impulse = bitangent * scale
+
+                closing := Math.dot(relative_velocity(bodies, c), c.normal)
+                total := Math.max(c.normal_impulse + c.normal_mass * (c.target - closing), 0.0)
+                apply(bodies, c, c.normal * (total - c.normal_impulse))
+                c.normal_impulse = total
+            }
+        }
+
+        for handle, i: world.tree.bodies {
+            if *b: in world.bodies[handle] is not stale {
+                b.linear_velocity = bodies[i + 1].velocity
+                b.angular_velocity = bodies[i + 1].spin
+            }
+        }
+    }
+
+    world.warm.clear()
+    for c: contacts {
+        world.warm.add(⟨c.key, c.normal_impulse, c.tangent_impulse, c.bitangent_impulse⟩)
+    }
+
+    world.warm.merge_sort((x, y) { x.key < y.key })
+}
+
+// The warm start kept for the contact `key` names.
+warm_start :: (warm: [] Warm_Start, key: u128 -> Warm_Start) [absent] #pure {
+    *low: i64 = 0
+    *high := warm.count
+    while low < high {
+        middle := (low + high) / 2
+        if warm[middle].key < key then low = middle + 1
+        else high = middle
+    }
+
+    if low >= warm.count or warm[low].key != key
+        fail: absent
+
+    return warm[low]
+}
+
+// How fast b's point of the contact moves away from a's.
+relative_velocity :: (bodies: [] Solver_Body, c: Contact -> V3) #pure {
+    a := bodies[c.a]
+    b := bodies[c.b]
+
+    return b.velocity + Math.cross(b.spin, c.rb) - a.velocity - Math.cross(a.spin, c.ra)
+}
+
+// The mass the contact's two bodies have against an impulse along unit
+// `direction` at its point (0 where they can't be moved).
+mass_along :: (bodies: [] Solver_Body, c: Contact, direction: V3 -> f64) #pure {
+    a := bodies[c.a]
+    b := bodies[c.b]
+    turn_a := Math.cross(c.ra, direction)
+    turn_b := Math.cross(c.rb, direction)
+    k := a.inv_mass + b.inv_mass + Math.dot(turn_a, a.inv_inertia * turn_a) + Math.dot(turn_b, b.inv_inertia * turn_b)
+
+    return if k > 1e-12 then 1.0 / k else 0.0
+}
+
+// `impulse` on b at the contact's point, and its opposite on a.
+apply :: (bodies: [] *Solver_Body, c: Contact, impulse: V3) {
+    bodies[c.a].velocity -= impulse * bodies[c.a].inv_mass
+    bodies[c.a].spin -= bodies[c.a].inv_inertia * Math.cross(c.ra, impulse)
+    bodies[c.b].velocity += impulse * bodies[c.b].inv_mass
+    bodies[c.b].spin += bodies[c.b].inv_inertia * Math.cross(c.rb, impulse)
+}

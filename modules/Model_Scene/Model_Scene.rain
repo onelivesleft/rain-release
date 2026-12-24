@@ -1,0 +1,783 @@
+// Model_Scene: a game's models kept on the GPU, and met there by rays. Each
+// model is triangles with corners of the game's own type (what its surfaces
+// are made of: colours, texture places, materials), given once and kept in
+// one buffer from frame to frame, with a ray mesh of them; each frame places
+// the models that are there, and `commit` gives the frame's acceleration
+// structure, which Renderer_3D's traced profiles take (`Frame_Inputs.tlas`).
+// One whose shape changes (a crowd, a wreck) is updated in place.
+//
+//     if *models := Model_Scene.create(device, Corner, max_corners: 3_000_000) { ... } else if os_error { }
+//     house := models.add_model(device, corners, triangles)     // once
+//     ... each frame:
+//     models.place(house, at)
+//     if models.commit(device, camera) is os_error { }
+//
+// A game's surface pass is its own compute shader, which casts each pixel's
+// ray and works out its own materials, as it alone knows what its corners
+// mean. What every one needs is here, for its kernel to call: a pixel's ray
+// (`pixel_rays`), where it meets a triangle and the pixels beside it meet the
+// triangle's plane (`shares_at`, for a texture's gradients), which corners
+// those are (a `Placed_Model`'s first, and the hit's primitive), and how far
+// the surface has moved on the picture (`picture_motion`, Temporal's motion
+// vector). Example: modules/Model_Scene/examples/blocks.rain.
+//
+// Where the GPU has no ray queries (most phones), or none to spare, import it
+// to draw its models instead:
+//
+//     #import Model_Scene(VISIBILITY: .DRAWN)
+//
+// The models are kept, placed and committed as before, with no ray meshes or
+// acceleration structure; what a pixel's ray meets first, and what's behind
+// that, are layers drawn as triangles (add_layer_passes), textures the
+// surface pass reads (layer_hit) in place of tracing: the same model,
+// triangle and place a ray gives. Renderer_3D's drawn shadows (SHADOWS:
+// .DRAWN) take the same models (drawn_models).
+//
+// The declarations in its module block are the interface.
+
+
+Model_Scene :: module(VISIBILITY: Visibility_Mode = .TRACED) {
+    #import LWC
+    #import Math
+    #import Render_Graph
+    #import Scene_GPU
+    #import Shader
+
+    // How a surface pass finds what's at a pixel: by rays through the scene's
+    // acceleration structure, or from layers drawn as triangles.
+    Visibility_Mode :: enum { TRACED; DRAWN }
+
+    ////////////////////////////////
+    // The models
+
+    // A model in a scene: plain data, kept anywhere.
+    Model :: struct {
+        handle: Handle(Kept_Model)
+    }
+
+    // A model as the scene keeps it: its corners' place in the buffer (and
+    // how many that has room for), and its ray mesh, or, drawn, a sphere it's
+    // in, in its own space.
+    Kept_Model :: struct {
+        first: i64
+        count: i64
+        room: i64
+        mesh: Render_Graph.External_Ray_Mesh
+        middle: Math.Vector3(f32)
+        radius: f32
+    }
+
+    // A model placed in a frame, as a surface pass reads it, by the hit's
+    // instance (`Shader.committed_instance`, or layer_hit's): where its
+    // corners start (the hit's primitive's three are from `first_corner` +
+    // 3 × the primitive), a number of the game's own, how far it's moved since
+    // last frame, and its turn and its place from the frame's origin.
+    Placed_Model :: #alias Scene_GPU.Placed_Model
+
+    // The scene: the models and what's placed, its buffer of corners of type
+    // `C` (`corners`, for a surface pass to read as a Storage(C)), its buffer
+    // of Placed_Models (`placed`), and the acceleration structure (`tlas`),
+    // or, drawn, its buffer of the corners' places (`places`).
+    Scene :: struct (C: Type) {
+        corners: Render_Graph.External_Buffer
+        placed: Render_Graph.External_Buffer
+        tlas: Render_Graph.External_Acceleration_Structure
+        places: Render_Graph.External_Buffer
+        max_corners: i64
+        max_placed: i64
+        models: Pool(Kept_Model)
+        holes: [..] Hole // the corners' free places, in order
+        instances: [..] Render_Graph.Ray_Instance
+        placing: [..] Scene_GPU.Model_Draw // drawn: each placed model, till the commit places it from the origin
+        draws: [..] Scene_GPU.Model_Draw // drawn: the last commit's
+        records: [..] Placed_Model
+        positions: [..] LWC.World_Point // each placed model's, until the frame's origin's known
+        memory: Arena // what the lists above are in, whatever arena it's called in
+    }
+
+    // Free places among the corners: `count` from `first`.
+    Hole :: struct {
+        first: i64
+        count: i64
+    }
+
+    // A scene with room for `max_corners` corners of type `C` (three a
+    // triangle), and `max_placed` models placed in a frame: the memory's taken
+    // on the device here.
+    create :: (device: *Render_Graph.Device, $C: Type, max_corners: i64, max_placed: i64 = 4096 -> scene: Scene(C)) [os_error: Render_Graph.Graph_Error]
+
+    // What the scene made given back (before its device is).
+    destroy :: (scene: *Scene($C), device: *Render_Graph.Device)
+
+    // A model of `triangles` in its own space (what rays meet), with three
+    // `corners` each in their order. `full`: the scene hasn't the room.
+    add_model :: (scene: *Scene($C), device: *Render_Graph.Device, corners: [] C, triangles: [] Shader.Ray_Triangle -> model: Model) [full, os_error: Render_Graph.Graph_Error]
+
+    // The model made of others, from the next frame committed: in place where
+    // they fit what it had. One that's gone is `stale`.
+    update_model :: (scene: *Scene($C), device: *Render_Graph.Device, model: Model, corners: [] C, triangles: [] Shader.Ray_Triangle) [stale, full, os_error: Render_Graph.Graph_Error]
+
+    // The model gone, its place free for others (one already gone is let be).
+    remove_model :: (scene: *Scene($C), device: *Render_Graph.Device, model: Model)
+
+    // How many corners the scene holds.
+    corner_count :: (scene: Scene($C) -> i64) #pure
+
+    ////////////////////////////////
+    // A frame
+
+    // The model placed in this frame at `at`, turned (and scaled) by `turn`,
+    // having moved by `moved` since last frame: its `note` the surface pass's
+    // to read, met by rays whose cull mask shares a bit with `mask`. Placed
+    // more than once, it's there more than once. `full`: max_placed are
+    // placed; `stale`: the model's gone.
+    place :: (scene: *Scene($C), model: Model, at: LWC.World_Point = ⟨0, 0, 0⟩, turn: Math.Matrix4(f32) = IDENTITY, moved: Math.Vector3(f32) = ⟨0, 0, 0⟩, note: u32 = 0, mask: u32 = 0xFF) [stale, full]
+
+    IDENTITY :: Math.identity(Math.Matrix4(f32))
+
+    // The frame's models, those placed since the last commit, written to the
+    // device from the frame's origin (`LWC.make_origin` of the camera's
+    // place, as Renderer_3D has it), and the acceleration structure built of
+    // them, with what changed. The next frame starts with none placed.
+    commit :: (scene: *Scene($C), device: *Render_Graph.Device, camera: LWC.World_Point) [os_error: Render_Graph.Graph_Error]
+
+    #if VISIBILITY == .DRAWN {
+        // The last commit's models as they're drawn, till the next: what
+        // `add_layer_passes` and Renderer_3D's drawn shadows take.
+        drawn_models :: (scene: Scene($C) -> Scene_GPU.Drawn_Models) #pure
+
+        // The pipelines that draw the layers: the first, and those beyond
+        // another.
+        Layer_Pipelines :: struct {
+            first: Render_Graph.Pipeline
+            beyond: Render_Graph.Pipeline
+        }
+
+        create_layer_pipelines :: (device: *Render_Graph.Device -> pipelines: Layer_Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+        destroy_layer_pipelines :: (device: *Render_Graph.Device, pipelines: *Layer_Pipelines)
+
+        // The most layers a call draws.
+        MAX_LAYERS :: 8
+
+        // The layers a frame's graph draws: a texture each, the nearest
+        // surface's first, that says which triangle is at each pixel
+        // (`layer_hit` reads its texel).
+        Layers :: struct {
+            hits: [MAX_LAYERS] Render_Graph.Texture_Handle
+            count: i32
+        }
+
+        // Passes that draw what the pixels of `view` see of the models that
+        // share a bit with `mask`: the nearest triangle at each, then
+        // (`count` layers, 1 to MAX_LAYERS) the nearest beyond that, and so
+        // on, as a ray that goes on through what it meets does. `places` and
+        // `placed` are the scene's buffers, imported into the graph.
+        // What's nearer than `near` isn't drawn, nor what's past `far`
+        // (depths, in front of the camera): the larger `near` is, the finer
+        // two surfaces close together are told apart. The view's taken from
+        // `from`, frame-relative: the camera's own place, unless it's another
+        // eye in the same scene (a reflection's capture), whose surface pass
+        // casts its rays from there.
+        add_layer_passes :: (
+            g: *Render_Graph.Graph,
+            pipelines: Layer_Pipelines,
+            models: Scene_GPU.Drawn_Models,
+            places: Render_Graph.Buffer_Handle,
+            placed: Render_Graph.Buffer_Handle,
+            view: Pixel_View,
+            near: f32,
+            far: f32,
+            mask: u32 = 0xFF,
+            count: i32 = 1,
+            from: Math.Vector3(f32) = ⟨0, 0, 0⟩,
+            -> layers: Layers)
+
+        // The matrix that draws what `pixel_rays` casts through: from the
+        // frame's origin to clip space, this frame's jitter in it.
+        clip_from_frame :: (view: Pixel_View, near: f32, far: f32 -> Math.Matrix4(f32)) #pure
+
+        // What a layer's texel says is at its pixel: a placed model (its
+        // place in the Placed_Models) and which of its triangles, or no hit.
+        // Usable in a shader's stage; where on the triangle it is,
+        // `shares_at` gives.
+        layer_hit :: (texel: Math.Vector4(f32) -> hit: bool, instance: u32, primitive: u32) #pure
+    }
+
+    ////////////////////////////////
+    // A surface pass's help: usable in a shader's stage
+
+    // The camera as a surface pass casts its rays, made by `pixel_view`: the
+    // frame's origin is its place.
+    Pixel_View :: struct {
+        forward: Math.Vector4(f32) // w = the picture's width in pixels
+        across: Math.Vector4(f32) // half the picture's width at a depth of 1, w = its height in pixels
+        upward: Math.Vector4(f32) // half its height
+        jitter: Math.Vector4(f32) // xy = this frame's, in pixels (Temporal's)
+        prev_forward: Math.Vector4(f32)
+        prev_across: Math.Vector4(f32)
+        prev_upward: Math.Vector4(f32)
+        moved: Math.Vector4(f32) // xyz = how far the camera's come since last frame
+    }
+
+    // The view of a camera at `position` looking at `target`, as Renderer_3D's
+    // Camera_Desc has it, for a render of width × height pixels shown at
+    // that aspect, with this frame's jitter (`Temporal.jitter`, or none), and
+    // last frame's camera (the camera's own the first time).
+    Camera :: struct {
+        position: LWC.World_Point
+        target: LWC.World_Point
+        up: Math.Vector3(f64) = ⟨0, 1, 0⟩
+        fov_y_radians: f32 = 1.04719755
+    }
+
+    pixel_view :: (camera: Camera, before: Camera, width: i32, height: i32, aspect: f32, jitter: Math.Vector2(f32) = ⟨0, 0⟩ -> Pixel_View) #pure
+
+    // The ray through a pixel's middle (row 0 the top), of length 1, and
+    // those through the pixels to its right and below it (of any length).
+    pixel_rays :: (view: Pixel_View, x: u32, y: u32 -> ray: Math.Vector3(f32), right: Math.Vector3(f32), below: Math.Vector3(f32)) #pure
+
+    // Where the line along the direction from the origin meets the plane of a
+    // triangle: the second corner's share and the third's (the first has the
+    // rest), so a corner's value there is a + (b - a) × x + (c - a) × y.
+    // Outside the triangle they go on past 0 and 1.
+    shares_at :: (direction: Math.Vector3(f32), a: Math.Vector3(f32), b: Math.Vector3(f32), c: Math.Vector3(f32) -> Math.Vector2(f32)) #pure
+
+    // The motion vector (Temporal's: where it was on last frame's picture less
+    // where it is, as a fraction of the picture, and w how much further it
+    // was) of a surface at `at` from the origin, that has itself moved by
+    // `moved` since last frame; and of the sky in a direction.
+    picture_motion :: (view: Pixel_View, at: Math.Vector3(f32), moved: Math.Vector3(f32) -> Math.Vector4(f32)) #pure
+    sky_motion :: (view: Pixel_View, direction: Math.Vector3(f32) -> Math.Vector4(f32)) #pure
+
+    // A surface's linear depth, as Renderer_3D's world positions' w is.
+    depth_of :: (view: Pixel_View, at: Math.Vector3(f32) -> f32) #pure
+}
+
+
+V2 :: #alias Math.Vector2(f32)
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+M4 :: #alias Math.Matrix4(f32)
+
+////////////////////////////////
+// The models
+
+create :: (device: *Render_Graph.Device, $C: Type, max_corners: i64, max_placed: i64 = 4096 -> scene: Scene(C)) [os_error: Render_Graph.Graph_Error] {
+    scene = ⟨max_corners: max_corners, max_placed: max_placed⟩
+    *made := false
+    defer { if !made then destroy(scene, device) }
+    if corners := Render_Graph.create_buffer(device, max_corners * #size_of(C)) is os_error
+        fail: os_error
+
+    scene.corners = corners
+    if placed := Render_Graph.create_buffer(device, max_placed * #size_of(Placed_Model)) is os_error
+        fail: os_error
+
+    scene.placed = placed
+    if create_shapes(scene, device) is os_error
+        fail: os_error
+
+    scene.memory = arena()
+    `scene.memory scene.holes.add(⟨0, max_corners⟩)
+    made = true
+}
+
+destroy :: (scene: *Scene($C), device: *Render_Graph.Device) {
+    destroy_shapes(scene, device)
+    if scene.corners.bytes > 0 then Render_Graph.destroy_buffer(device, scene.corners)
+    if scene.placed.bytes > 0 then Render_Graph.destroy_buffer(device, scene.placed)
+    scene = ⟨⟩
+}
+
+add_model :: (scene: *Scene($C), device: *Render_Graph.Device, corners: [] C, triangles: [] Shader.Ray_Triangle -> model: Model) [full, os_error: Render_Graph.Graph_Error] {
+    assert(corners.count == triangles.count * 3, "a model's corners are three a triangle: «corners.count» for «triangles.count» triangles")
+    if first := take_room(scene.holes, corners.count) is full
+        fail: full
+
+    *kept := Kept_Model⟨first: first, count: corners.count, room: corners.count⟩
+    if keep_shape(scene, device, kept, triangles) is os_error {
+        `scene.memory give_room(scene.holes, ⟨first, corners.count⟩)
+        fail: os_error
+    }
+
+    model = ⟨`scene.memory scene.models.add(kept)⟩
+    if corners.count > 0 {
+        if Render_Graph.write_values(device, scene.corners, first * #size_of(C), corners) is os_error {
+            remove_model(scene, device, model)
+            fail: os_error
+        }
+    }
+}
+
+update_model :: (scene: *Scene($C), device: *Render_Graph.Device, model: Model, corners: [] C, triangles: [] Shader.Ray_Triangle) [stale, full, os_error: Render_Graph.Graph_Error] {
+    assert(corners.count == triangles.count * 3, "a model's corners are three a triangle: «corners.count» for «triangles.count» triangles")
+    *kept: Kept_Model
+    if m: in scene.models[model.handle] { kept = m }
+    else if stale { fail: stale }
+
+    // (a place a quarter larger than it needs where it outgrows its own, as
+    // what grows once will again)
+    if corners.count > kept.room {
+        wanted := corners.count + corners.count / 4
+        *given := wanted
+        `scene.memory give_room(scene.holes, ⟨kept.first, kept.room⟩)
+        kept.room = 0
+        *first: i64 = 0
+        if roomy := take_room(scene.holes, wanted) {
+            first = roomy
+        }
+        else if full {
+            given = corners.count
+            if just := take_room(scene.holes, given) is full {
+                if *m: in scene.models[model.handle] is not stale { m.room = 0; m.count = 0 }
+                fail: full
+            }
+
+            first = just
+        }
+
+        kept.first = first
+        kept.room = given
+    }
+
+    kept.count = corners.count
+    if keep_shape(scene, device, kept, triangles) is os_error
+        fail: os_error
+
+    if *m: in scene.models[model.handle] is not stale then m = kept
+    if corners.count == 0 then return
+
+    if Render_Graph.write_values(device, scene.corners, kept.first * #size_of(C), corners) is os_error
+        fail: os_error
+}
+
+remove_model :: (scene: *Scene($C), device: *Render_Graph.Device, model: Model) {
+    *kept: Kept_Model
+    if m: in scene.models[model.handle] { kept = m }
+    else if stale { return }
+
+    `scene.memory give_room(scene.holes, ⟨kept.first, kept.room⟩)
+    #if VISIBILITY == .TRACED { Render_Graph.destroy_ray_mesh(device, kept.mesh) }
+    scene.models.remove(model.handle)
+}
+
+corner_count :: (scene: Scene($C) -> i64) #pure {
+    *free: i64 = 0
+    for hole: scene.holes { free += hole.count }
+
+    return scene.max_corners - free
+}
+
+// The first place among the holes with room for `count`, taken from it.
+take_room :: (holes: *[..] Hole, count: i64 -> first: i64) [full] {
+    if count == 0 then return 0
+
+    for *hole: holes {
+        if hole.count < count then continue
+
+        first = hole.first
+        hole.first += count
+        hole.count -= count
+        if hole.count == 0 then remove hole
+
+        return
+    }
+
+    fail: full
+}
+
+// A place free again: among the holes in order, joined to those it touches.
+give_room :: (holes: *[..] Hole, room: Hole) {
+    if room.count == 0 then return
+
+    *joined := room
+    *at := 0
+    for *hole: holes {
+        if hole.first + hole.count == joined.first {
+            joined = ⟨hole.first, hole.count + joined.count⟩
+            remove hole
+        }
+        else if joined.first + joined.count == hole.first {
+            joined.count += hole.count
+            remove hole
+        }
+        else if hole.first < joined.first {
+            at += 1
+        }
+    }
+
+    // (in its place, those after it one on)
+    holes.add(joined)
+    *carried := joined
+    for i: at < holes.count { holes[i], carried = carried, holes[i] }
+}
+
+////////////////////////////////
+// A frame
+
+place :: (scene: *Scene($C), model: Model, at: LWC.World_Point = ⟨0, 0, 0⟩, turn: Math.Matrix4(f32) = IDENTITY, moved: V3 = ⟨0, 0, 0⟩, note: u32 = 0, mask: u32 = 0xFF) [stale, full] {
+    *kept: Kept_Model
+    if m: in scene.models[model.handle] { kept = m }
+    else if stale { fail: stale }
+
+    if scene.records.count >= scene.max_placed then fail: full
+
+    `scene.memory place_shape(scene, kept, turn, mask)
+    `scene.memory scene.records.add(⟨world_from_model: turn, moved: moved, first_corner: u32'kept.first, note: note⟩)
+    `scene.memory scene.positions.add(at)
+}
+
+commit :: (scene: *Scene($C), device: *Render_Graph.Device, camera: LWC.World_Point) [os_error: Render_Graph.Graph_Error] {
+    origin := LWC.make_origin(camera)
+    for at, i: scene.positions {
+        placed := Math.translation(LWC.to_relative(at, origin)) * scene.records[i].world_from_model
+        scene.records[i].world_from_model = placed
+    }
+
+    defer {
+        scene.records.clear()
+        scene.positions.clear()
+    }
+
+    if scene.records.count > 0 {
+        if Render_Graph.write_values(device, scene.placed, 0, scene.records[:]) is os_error
+            fail: os_error
+    }
+
+    if commit_shapes(scene, device) is os_error
+        fail: os_error
+}
+
+////////////////////////////////
+// The models' shapes: ray meshes in an acceleration structure
+
+#if VISIBILITY == .TRACED {
+    create_shapes :: (scene: *Scene($C), device: *Render_Graph.Device) [os_error: Render_Graph.Graph_Error] {
+        if tlas := Render_Graph.create_acceleration_structure(device, ⟦⟧) is os_error
+            fail: os_error
+
+        scene.tlas = tlas
+    }
+
+    destroy_shapes :: (scene: *Scene($C), device: *Render_Graph.Device) {
+        if scene.tlas.resource != ⟨⟩ then Render_Graph.destroy_acceleration_structure(device, scene.tlas)
+        for *model: scene.models { Render_Graph.destroy_ray_mesh(device, model.mesh) }
+    }
+
+    // The model's ray mesh made, or made again of these triangles.
+    keep_shape :: (scene: *Scene($C), device: *Render_Graph.Device, kept: *Kept_Model, triangles: [] Shader.Ray_Triangle) [os_error: Render_Graph.Graph_Error] {
+        if kept.mesh != ⟨⟩ {
+            if Render_Graph.update_ray_mesh(device, kept.mesh, triangles) is os_error
+                fail: os_error
+
+            return
+        }
+
+        if mesh := Render_Graph.create_ray_mesh(device, triangles) is os_error
+            fail: os_error
+
+        kept.mesh = mesh
+    }
+
+    place_shape :: (scene: *Scene($C), kept: Kept_Model, turn: M4, mask: u32) {
+        scene.instances.add(⟨mesh: kept.mesh, world_from_mesh: turn, id: u32'scene.records.count, mask: mask⟩)
+    }
+
+    commit_shapes :: (scene: *Scene($C), device: *Render_Graph.Device) [os_error: Render_Graph.Graph_Error] {
+        for *instance, i: scene.instances { instance.world_from_mesh = scene.records[i].world_from_model }
+
+        defer scene.instances.clear()
+        if Render_Graph.update_acceleration_structure(device, scene.tlas, scene.instances[:]) is os_error
+            fail: os_error
+    }
+}
+
+////////////////////////////////
+// The models' shapes: triangles drawn
+
+#if VISIBILITY == .DRAWN {
+    // A layer's texel has a placed model's place in its high bits and a
+    // triangle's in the TRIANGLE_BITS below them, and one more, so 0 is no hit.
+    TRIANGLE_BITS : u32 : 20
+    MOST_PLACED :: 4096
+    MOST_TRIANGLES :: 1024 * 1024 - 1
+
+    create_shapes :: (scene: *Scene($C), device: *Render_Graph.Device) [os_error: Render_Graph.Graph_Error] {
+        assert(scene.max_placed <= MOST_PLACED, "a layer's texel tells «MOST_PLACED» placed models apart, not «scene.max_placed»")
+        if places := Render_Graph.create_buffer(device, scene.max_corners * #size_of(V3)) is os_error
+            fail: os_error
+
+        scene.places = places
+    }
+
+    destroy_shapes :: (scene: *Scene($C), device: *Render_Graph.Device) {
+        if scene.places.bytes > 0 then Render_Graph.destroy_buffer(device, scene.places)
+    }
+
+    // The model's corners' places written, and the sphere it's in: about its
+    // box's middle, out to its furthest corner.
+    keep_shape :: (scene: *Scene($C), device: *Render_Graph.Device, kept: *Kept_Model, triangles: [] Shader.Ray_Triangle) [os_error: Render_Graph.Graph_Error] {
+        kept.middle = ⟨0, 0, 0⟩
+        kept.radius = 0
+        if triangles.count == 0 then return
+
+        assert(triangles.count <= MOST_TRIANGLES, "a layer's texel tells «MOST_TRIANGLES» triangles of a model apart, not «triangles.count»")
+        #assert(#size_of(Shader.Ray_Triangle) == 3 * #size_of(V3))
+        places := [] V3''triangles
+        *low := places[0]
+        *high := places[0]
+        for at: places {
+            low = Math.min(low, at)
+            high = Math.max(high, at)
+        }
+
+        kept.middle = (low + high) * 0.5
+        *furthest: f32 = 0
+        for at: places {
+            off := at - kept.middle
+            furthest = Math.max(furthest, Math.dot(off, off))
+        }
+
+        kept.radius = Math.sqrt(furthest)
+        if Render_Graph.write_values(device, scene.places, kept.first * #size_of(V3), places) is os_error
+            fail: os_error
+    }
+
+    place_shape :: (scene: *Scene($C), kept: Kept_Model, turn: M4, mask: u32) {
+        columns := turn.columns
+        scale := Math.max(Math.length(columns[0].xyz), Math.max(Math.length(columns[1].xyz), Math.length(columns[2].xyz)))
+        scene.placing.add(⟨first: i32'kept.first, count: i32'kept.count, instance: i32'scene.records.count, mask: mask, middle: kept.middle, radius: kept.radius * scale⟩)
+    }
+
+    commit_shapes :: (scene: *Scene($C), device: *Render_Graph.Device) [os_error: Render_Graph.Graph_Error] {
+        scene.draws.clear()
+        for draw, i: scene.placing {
+            *placed := draw
+            placed.middle = (scene.records[i].world_from_model * V4⟨draw.middle, 1⟩).xyz
+            `scene.memory scene.draws.add(placed)
+        }
+
+        scene.placing.clear()
+
+        return
+
+        unreachable os_error
+    }
+
+    drawn_models :: (scene: Scene($C) -> Scene_GPU.Drawn_Models) #pure {
+        return ⟨places: scene.places, placed: scene.placed, draws: scene.draws[:]⟩
+    }
+
+    ////////////////////////////////
+    // The layers
+
+    // A model's corner as it's drawn: its place alone.
+    Layer_Vertex :: struct { at: V3 }
+
+    Layer_Uniforms :: struct { clip: M4 }
+
+    layer_place :: (v: Layer_Vertex, u: Shader.Uniforms(Layer_Uniforms), placed: Shader.Storage(Placed_Model) -> position: Shader.Clip_Position, which: Math.Vector2(i32)) {
+        instance := Shader.instance_index()
+        model := placed[instance]
+        position = Shader.Clip_Position'(u.clip * (model.world_from_model * V4⟨v.at, 1⟩))
+        which = ⟨instance, (Shader.vertex_index() - i32'model.first_corner) / 3⟩
+    }
+
+    // Which triangle it is, a byte a channel.
+    layer_texel :: (which: Math.Vector2(i32) -> V4) #pure {
+        packed := ((u32'which.x << TRIANGLE_BITS) | u32'which.y) + 1
+
+        return V4⟨f32'(packed & 0xFF), f32'((packed >> 8) & 0xFF), f32'((packed >> 16) & 0xFF), f32'(packed >> 24)⟩ / 255
+    }
+
+    layer_hit :: (texel: V4 -> hit: bool, instance: u32, primitive: u32) #pure {
+        bytes := texel * 255 + 0.5
+        packed := u32'bytes.x | (u32'bytes.y << 8) | (u32'bytes.z << 16) | (u32'bytes.w << 24)
+        hit = packed != 0
+        instance = 0
+        primitive = 0
+        if hit {
+            instance = (packed - 1) >> TRIANGLE_BITS
+            primitive = (packed - 1) & ((1 << TRIANGLE_BITS) - 1)
+        }
+    }
+
+    first_shade :: (which: Math.Vector2(i32) -> colour: Shader.Colour) { colour = layer_texel(which) }
+
+    // What's no further than the layer before isn't in this one.
+    beyond_shade :: (which: Math.Vector2(i32), before: Shader.Texture_2D(f32) -> colour: Shader.Colour) {
+        at := Shader.fragment_position()
+        if at.z <= Shader.load(before, ⟨i32'at.x, i32'at.y⟩, 0).x then Shader.discard()
+        colour = layer_texel(which)
+    }
+
+    First_Layer_Shader :: shader { vertex: layer_place; fragment: first_shade }
+
+    Beyond_Layer_Shader :: shader { vertex: layer_place; fragment: beyond_shade }
+
+    FIRST_LAYER_CODE :: First_Layer_Shader(Render_Graph.TARGET)
+    BEYOND_LAYER_CODE :: Beyond_Layer_Shader(Render_Graph.TARGET)
+
+    create_layer_pipelines :: (device: *Render_Graph.Device -> pipelines: Layer_Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        if first := Render_Graph.create_graphics_pipeline(device, FIRST_LAYER_CODE.code, has_depth: true) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        pipelines = ⟨first: first⟩
+
+        if beyond := Render_Graph.create_graphics_pipeline(device, BEYOND_LAYER_CODE.code, has_depth: true) is compile_error {
+            destroy_layer_pipelines(device, pipelines)
+            fail: compile_error
+        }
+        else if os_error {
+            destroy_layer_pipelines(device, pipelines)
+            fail: os_error
+        }
+
+        pipelines.beyond = beyond
+    }
+
+    destroy_layer_pipelines :: (device: *Render_Graph.Device, pipelines: *Layer_Pipelines) {
+        Render_Graph.destroy_pipeline(device, pipelines.first)
+        Render_Graph.destroy_pipeline(device, pipelines.beyond)
+    }
+
+    // (a place's x and y on the picture are `on_picture`'s, moved by the
+    // jitter as pixel_rays' are, times its depth, which is its w)
+    clip_from_frame :: (view: Pixel_View, near: f32, far: f32 -> M4) #pure {
+        forward := view.forward.xyz
+        across := view.across.xyz / Math.dot(view.across.xyz, view.across.xyz) + forward * (2 * view.jitter.x / view.forward.w)
+        upward := view.upward.xyz / Math.dot(view.upward.xyz, view.upward.xyz) + forward * (2 * view.jitter.y / view.across.w)
+        deep := far / (far - near)
+
+        return ⟨⟦
+            ⟨across.x, upward.x, forward.x * deep, forward.x⟩,
+            ⟨across.y, upward.y, forward.y * deep, forward.y⟩,
+            ⟨across.z, upward.z, forward.z * deep, forward.z⟩,
+            ⟨0, 0, -near * deep, 0⟩,
+        ⟧⟩
+    }
+
+    add_layer_passes :: (
+        g: *Render_Graph.Graph,
+        pipelines: Layer_Pipelines,
+        models: Scene_GPU.Drawn_Models,
+        places: Render_Graph.Buffer_Handle,
+        placed: Render_Graph.Buffer_Handle,
+        view: Pixel_View,
+        near: f32,
+        far: f32,
+        mask: u32 = 0xFF,
+        count: i32 = 1,
+        from: V3 = ⟨0, 0, 0⟩,
+        -> layers: Layers) {
+        assert(count >= 1 and count <= MAX_LAYERS, "add_layer_passes draws 1 to «MAX_LAYERS» layers, not «count»")
+        width := i32'view.forward.w
+        height := i32'view.across.w
+        clip := clip_from_frame(view, near, far) * Math.translation(-from)
+        ranges := `scratch Scene_GPU.ranges_in_view(models.draws, clip, mask: mask)
+        layers = ⟨count: count⟩
+        *before: Render_Graph.Texture_Handle
+        for i: 0 < count {
+            hits := g.create_texture(⟨name: "layer", format: .RGBA8, width: width, height: height⟩)
+            depth := g.create_texture(⟨name: "layer_depth", format: .D32F, width: width, height: height⟩)
+            pass := g.add_pass("layer", .GRAPHICS)
+            g.color_target(pass, hits, clear: true, color: ⟨0, 0, 0, 0⟩)
+            g.depth_target(pass, depth, clear: true)
+            if i == 0 {
+                b := FIRST_LAYER_CODE.bindings
+                g.set_uniforms(pass, b.u, Layer_Uniforms⟨clip⟩)
+                g.read_buffer(pass, placed, b.placed)
+                g.set_draws(pass, pipelines.first, places, ranges)
+            }
+            else {
+                b := BEYOND_LAYER_CODE.bindings
+                g.set_uniforms(pass, b.u, Layer_Uniforms⟨clip⟩)
+                g.read_buffer(pass, placed, b.placed)
+                g.read_texture(pass, before, b.before)
+                g.set_draws(pass, pipelines.beyond, places, ranges)
+            }
+
+            layers.hits[i] = hits
+            before = depth
+        }
+    }
+}
+
+////////////////////////////////
+// A surface pass's help
+
+pixel_view :: (camera: Camera, before: Camera, width: i32, height: i32, aspect: f32, jitter: V2 = ⟨0, 0⟩ -> Pixel_View) #pure {
+    half := Math.tan(camera.fov_y_radians * 0.5)
+    half_before := Math.tan(before.fov_y_radians * 0.5)
+    forward, right, up := looking(camera)
+    prev_forward, prev_right, prev_up := looking(before)
+
+    return ⟨
+        forward: ⟨forward, f32'width⟩,
+        across: ⟨right * (half * aspect), f32'height⟩,
+        upward: ⟨up * half, 0⟩,
+        jitter: ⟨jitter, 0, 0⟩,
+        prev_forward: ⟨prev_forward, 0⟩,
+        prev_across: ⟨prev_right * (half_before * aspect), 0⟩,
+        prev_upward: ⟨prev_up * half_before, 0⟩,
+        moved: ⟨LWC.narrow(camera.position - before.position), 0⟩,
+    ⟩
+}
+
+// The camera's forward, right and up, each of length 1.
+looking :: (camera: Camera -> forward: V3, right: V3, up: V3) #pure {
+    toward := Math.normalize(camera.target - camera.position)
+    side := Math.normalize(Math.cross(toward, camera.up))
+    forward = LWC.narrow(toward)
+    right = LWC.narrow(side)
+    up = LWC.narrow(Math.cross(side, toward))
+}
+
+pixel_rays :: (view: Pixel_View, x: u32, y: u32 -> ray: V3, right: V3, below: V3) #pure {
+    size := V2⟨view.forward.w, view.across.w⟩
+    ndc_x := (f32'x + 0.5 - view.jitter.x) / size.x * 2 - 1
+    ndc_y := 1 - (f32'y + 0.5 + view.jitter.y) / size.y * 2
+    through := view.forward.xyz + view.across.xyz * ndc_x + view.upward.xyz * ndc_y
+    ray = Math.normalize(through)
+    right = through + view.across.xyz * (2 / size.x)
+    below = through - view.upward.xyz * (2 / size.y)
+}
+
+shares_at :: (direction: V3, a: V3, b: V3, c: V3 -> V2) #pure {
+    ab := b - a
+    ac := c - a
+    p := Math.cross(direction, ac)
+    det := Math.dot(ab, p)
+    safe := if Math.abs(det) < 1e-9 then f32'1e-9 else det
+    q := Math.cross(-a, ab)
+
+    return ⟨Math.dot(-a, p) / safe, Math.dot(direction, q) / safe⟩
+}
+
+// Where `at` falls on a picture of the camera's, from its middle: -1 to 1
+// each way, x right and y up.
+on_picture :: (at: V3, depth: f32, across: V3, upward: V3 -> V2) #pure {
+    return ⟨Math.dot(at, across) / (Math.dot(across, across) * depth), Math.dot(at, upward) / (Math.dot(upward, upward) * depth)⟩
+}
+
+picture_motion :: (view: Pixel_View, at: V3, moved: V3 -> V4) #pure {
+    was := at - moved + view.moved.xyz
+    depth := Math.max(Math.dot(at, view.forward.xyz), 0.001)
+    was_depth := Math.max(Math.dot(was, view.prev_forward.xyz), 0.001)
+    now_at := on_picture(at, depth, view.across.xyz, view.upward.xyz)
+    was_at := on_picture(was, was_depth, view.prev_across.xyz, view.prev_upward.xyz)
+
+    return ⟨(was_at.x - now_at.x) * 0.5, (now_at.y - was_at.y) * 0.5, 0, was_depth - depth⟩
+}
+
+sky_motion :: (view: Pixel_View, direction: V3 -> V4) #pure {
+    depth := Math.max(Math.dot(direction, view.forward.xyz), 0.001)
+    was_depth := Math.max(Math.dot(direction, view.prev_forward.xyz), 0.001)
+    now_at := on_picture(direction, depth, view.across.xyz, view.upward.xyz)
+    was_at := on_picture(direction, was_depth, view.prev_across.xyz, view.prev_upward.xyz)
+
+    return ⟨(was_at.x - now_at.x) * 0.5, (now_at.y - was_at.y) * 0.5, 0, 0⟩
+}
+
+depth_of :: (view: Pixel_View, at: V3 -> f32) #pure {
+    return Math.dot(at, view.forward.xyz)
+}

@@ -1,0 +1,490 @@
+// What's read of a font for shaping: its tables, found in its file's bytes and
+// read in place. The bytes are untrusted: a number past a table's end is 0,
+// and no loop runs longer than its table could make sense of.
+
+Font :: struct {
+    cmap: [] u8 // (the subtable chosen, to the table's end)
+    cmap_format: i64
+    gsub: [] u8 // (none if it has no lookups)
+    gpos: [] u8
+    gdef: [] u8
+    hmtx: [] u8
+    hvar: [] u8
+    fvar: [] u8
+    avar: [] u8
+    glyph_count: i64
+    metric_count: i64 // (glyphs with an advance of their own in hmtx)
+    default_advance: i64
+
+    axis_values: [] *f32 // (each axis's, as set)
+    axes: [] *i16 // (as normalized, of 0x4000; none for a font that isn't variable)
+
+    lookups: [] *Lookup // (GSUB's then GPOS's, each read once it's asked for)
+    gsub_lookups: i64
+    cover_steps: i64 // (how much more may go on finding the glyphs lookups start at)
+    plans: [] *^Plan // (each script's, once made)
+    known: [] *Item // (characters asked for lately, each at its code's low bits)
+}
+
+////////////////////////////////
+// Numbers
+
+u16_at :: (t: [] u8, at: i64 -> i64) #pure {
+    if at < 0 or at + 2 > t.count
+        return 0
+
+    return (i64't[at] << 8) | i64't[at + 1]
+}
+
+i16_at :: (t: [] u8, at: i64 -> i64) #pure {
+    n := u16_at(t, at)
+    return if n >= 0x8000 then n - 0x1_0000 else n
+}
+
+u32_at_i64 :: (t: [] u8, at: i64 -> i64) #pure { return (u16_at(t, at) << 16) | u16_at(t, at + 2) }
+u32_at :: (t: [] u8, at: i64 -> u32) #pure { return u32'u32_at_i64(t, at) }
+
+i32_at :: (t: [] u8, at: i64 -> i64) #pure { return (i16_at(t, at) << 16) | u16_at(t, at + 2) }
+
+// What's in a table from a place on, nothing past its end.
+from_place :: (t: [] u8, at: i64 -> [] u8) #pure {
+    if at < 0 or at >= t.count
+        return ⟨⟩
+
+    return t[at:]
+}
+
+////////////////////////////////
+// Finding the tables
+
+MOST_AXES :: 32
+
+// What finding the glyphs a font's lookups start at may take, a step a word of
+// 64 or a range: past it, they're asked at every glyph.
+MOST_COVER_STEPS :: 1 << 22
+
+table_of :: (bytes: [] u8, directory: i64, name: u32 -> [] u8) {
+    count := u16_at(bytes, directory + 4)
+    for k: 0 < Math.min(count, bytes.count / 16) {
+        record := directory + 12 + 16 * k
+        if u32_at(bytes, record) != name
+            continue
+
+        offset := u32_at_i64(bytes, record + 8)
+        length := u32_at_i64(bytes, record + 12)
+        if offset + length > bytes.count
+            continue
+
+        return bytes[offset:offset + length]
+    }
+
+    return ⟨⟩
+}
+
+// GSUB or GPOS, if it has the lists shaping needs.
+layout_table :: (t: [] u8 -> [] u8) [bad_font] {
+    if t.count < 10 then return ⟨⟩
+
+    scripts := u16_at(t, 4)
+    features := u16_at(t, 6)
+    lookups := u16_at(t, 8)
+    if scripts == 0 or features == 0 or lookups == 0
+        return ⟨⟩
+
+    if scripts + 2 > t.count or features + 2 > t.count or lookups + 2 + 2 * u16_at(t, lookups) > t.count
+        fail: bad_font
+
+    return t
+}
+
+// The font at an index of a file, what's kept for it in the current arena.
+read_font :: (bytes: [] u8, index: i64 -> font: Font) [bad_font] {
+    font = ⟨⟩
+    *directory := 0
+    *kind := u32_at(bytes, 0)
+    if kind == tag("ttcf") {
+        if index < 0 or index >= u32_at_i64(bytes, 8) or 16 + 4 * index > bytes.count
+            fail: bad_font
+
+        directory = u32_at_i64(bytes, 12 + 4 * index)
+        kind = u32_at(bytes, directory)
+    }
+
+    if (kind != 0x1_0000 and kind != tag("OTTO") and kind != tag("true")) or directory + 12 > bytes.count
+        fail: bad_font
+
+    if gsub := layout_table(table_of(bytes, directory, tag("GSUB"))) is bad_font
+        fail: bad_font
+
+    if gpos := layout_table(table_of(bytes, directory, tag("GPOS"))) is bad_font
+        fail: bad_font
+
+    font.gsub = gsub
+    font.gpos = gpos
+    font.gdef = table_of(bytes, directory, tag("GDEF"))
+    font.hmtx = table_of(bytes, directory, tag("hmtx"))
+    font.hvar = table_of(bytes, directory, tag("HVAR"))
+    font.fvar = table_of(bytes, directory, tag("fvar"))
+    font.avar = table_of(bytes, directory, tag("avar"))
+    font.glyph_count = u16_at(table_of(bytes, directory, tag("maxp")), 4)
+    if font.glyph_count == 0 then fail: bad_font
+
+    hhea := table_of(bytes, directory, tag("hhea"))
+    head := table_of(bytes, directory, tag("head"))
+    font.metric_count = Math.min(u16_at(hhea, 34), font.hmtx.count / 4)
+    font.default_advance = if head.count > 0 then u16_at(head, 18) / 2 else 1024
+
+    choose_cmap(font, table_of(bytes, directory, tag("cmap")))
+
+    // What's kept for each lookup, script and axis.
+    font.gsub_lookups = lookup_count(font.gsub)
+    *lookups: [font.gsub_lookups + lookup_count(font.gpos)] Lookup in #arena
+    font.lookups = lookups
+    font.cover_steps = MOST_COVER_STEPS
+    *plans: [SCRIPT_COUNT] ^Plan in #arena
+    font.plans = plans
+
+    axis_count := u16_at(font.fvar, 8)
+    if axis_count > 0 and axis_count <= MOST_AXES {
+        *values: [axis_count] f32 in #arena
+        *axes: [axis_count] i16 in #arena
+        for k: 0 < axis_count { values[k] = fixed_at(font.fvar, axis_at(font, k) + 8) }
+        font.axis_values = values
+        font.axes = axes
+        normalize_axes(font)
+    }
+}
+
+////////////////////////////////
+// Characters to glyphs
+
+// The best of a cmap's subtables: one of every character's before one of the
+// first 65536, and of two alike, Windows' (platform 3).
+choose_cmap :: (font: *Font, t: [] u8) {
+    *best := 0
+    for k: 0 < Math.min(u16_at(t, 2), t.count / 8) {
+        at := u32_at_i64(t, 4 + 8 * k + 4)
+        format := u16_at(t, at)
+        *worth := if format is {
+            case 12, 13: 8
+            case 10: 6
+            case 4: 4
+            case 0, 2, 6: 2
+            case: 0
+        }
+
+        if worth != 0 and u16_at(t, 4 + 8 * k) == 3 then worth += 1
+
+        if worth < best or worth == 0
+            continue
+
+        best = worth
+        font.cmap = from_place(t, at)
+        font.cmap_format = format
+    }
+}
+
+glyph_of :: (font: Font, code: u32 -> u16) #pure {
+    t := font.cmap
+    c := i64'code
+    *glyph := 0
+    if font.cmap_format is {
+        case 0: if c < 256 and 6 + c < t.count then glyph = i64't[6 + c]
+        case 2:
+            // (one or two bytes, each first byte's with a table of its own)
+            high := if c & 0xFF00 == 0 then c & 0xFF else (c >> 8) & 0xFF
+            key := u16_at(t, 6 + 2 * high) / 8
+            header := 6 + 512 + 8 * key
+            offset := (if key == 0 then high else c & 0xFF) - u16_at(t, header)
+            if c <= 0xFFFF and offset >= 0 and offset < u16_at(t, header + 2) {
+                glyph = u16_at(t, header + 6 + u16_at(t, header + 6) + 2 * offset)
+                if glyph != 0 then glyph += i16_at(t, header + 4)
+            }
+        case 4:
+            count := u16_at(t, 6) / 2
+            if c > 0xFFFF or count == 0
+                return 0
+
+            // The first segment that ends at it or past it.
+            *low := 0
+            *left := count
+            while left > 1 {
+                half := left / 2
+                if u16_at(t, 14 + 2 * (low + half - 1)) < c then low += half
+                left -= half
+            }
+
+            starts := 16 + 2 * count
+            start := u16_at(t, starts + 2 * low)
+            if c < start or c > u16_at(t, 14 + 2 * low)
+                return 0
+
+            delta := u16_at(t, starts + 2 * count + 2 * low)
+            range := starts + 4 * count + 2 * low
+            offset := u16_at(t, range)
+
+            // (a glyph of 0 in the array is none, whatever's added to the
+            // others)
+            glyph = if offset == 0 then c + delta else u16_at(t, range + offset + 2 * (c - start))
+            if offset != 0 and glyph != 0 then glyph += delta
+        case 6:
+            offset := c - u16_at(t, 6)
+            if offset >= 0 and offset < u16_at(t, 8) then glyph = u16_at(t, 10 + 2 * offset)
+        case 10:
+            offset := c - u32_at_i64(t, 12)
+            if offset >= 0 and offset < u32_at_i64(t, 16) then glyph = u16_at(t, 20 + 2 * offset)
+        case 12, 13:
+            count := Math.min(u32_at_i64(t, 12), t.count / 12)
+            if count == 0 then return 0
+
+            *low := 0
+            *left := count
+            while left > 1 {
+                half := left / 2
+                if u32_at_i64(t, 16 + 12 * (low + half - 1) + 4) < c then low += half
+                left -= half
+            }
+
+            group := 16 + 12 * low
+            start := u32_at_i64(t, group)
+            if c >= start and c <= u32_at_i64(t, group + 4) then glyph = u32_at_i64(t, group + 8) + (if font.cmap_format == 12 then c - start else 0)
+        case: _
+    }
+
+    return u16'(glyph & 0xFFFF)
+}
+
+////////////////////////////////
+// Coverage and classes
+
+// A glyph's place in a Coverage table, or -1.
+covered :: (t: [] u8, at: i64, glyph: u16 -> i64) #pure {
+    g := i64'glyph
+    *left := u16_at(t, at + 2)
+    if left == 0 then return -1
+
+    *low := 0
+    if u16_at(t, at) is {
+        case 1:
+            while left > 1 {
+                half := left / 2
+                if #inline u16_at(t, at + 4 + 2 * (low + half - 1)) < g then low += half
+                left -= half
+            }
+
+            return if u16_at(t, at + 4 + 2 * low) == g and at + 6 + 2 * low <= t.count then low else -1
+        case 2:
+            while left > 1 {
+                half := left / 2
+                if #inline u16_at(t, at + 4 + 6 * (low + half - 1) + 2) < g then low += half
+                left -= half
+            }
+
+            range := at + 4 + 6 * low
+            start := u16_at(t, range)
+            if range + 6 > t.count or g < start or g > u16_at(t, range + 2)
+                return -1
+
+            return u16_at(t, range + 4) + g - start
+        case: return -1
+    }
+}
+
+// A glyph's class in a Class Definition table: 0 if it isn't in it.
+class_in :: (t: [] u8, at: i64, glyph: u16 -> i64) #pure {
+    g := i64'glyph
+    if u16_at(t, at) is {
+        case 1:
+            offset := g - u16_at(t, at + 2)
+
+            return if offset >= 0 and offset < u16_at(t, at + 4) then u16_at(t, at + 6 + 2 * offset) else 0
+        case 2:
+            *left := u16_at(t, at + 2)
+            if left == 0 then return 0
+
+            *low := 0
+            while left > 1 {
+                half := left / 2
+                if #inline u16_at(t, at + 4 + 6 * (low + half - 1) + 2) < g then low += half
+                left -= half
+            }
+
+            range := at + 4 + 6 * low
+
+            return if g >= u16_at(t, range) and g <= u16_at(t, range + 2) then u16_at(t, range + 4) else 0
+        case: return 0
+    }
+}
+
+////////////////////////////////
+// Variable fonts
+
+// A 16.16 number.
+fixed_at :: (t: [] u8, at: i64 -> f32) #pure { return f32'(f64'i32_at(t, at) / 65536) }
+
+axis_at :: (font: Font, k: i64 -> i64) #pure { return u16_at(font.fvar, 4) + 20 * k }
+
+// Each axis's value as set, made -1 to 1 with 0 its default, then by avar's
+// maps, in 2.14 numbers.
+normalize_axes :: (font: *Font) {
+    *map := 8
+    for value, k: font.axis_values {
+        record := axis_at(font, k)
+        least := fixed_at(font.fvar, record + 4)
+        default := fixed_at(font.fvar, record + 8)
+        most := fixed_at(font.fvar, record + 12)
+        v := Math.max(Math.min(value, most), least)
+        *n: f32 = 0
+        if v < default and default > least then n = -(default - v) / (default - least)
+        if v > default and most > default then n = (v - default) / (most - default)
+
+        n = Intrinsics.floor(n * 65536 + 0.5) / 65536
+        *made := (i64'(n * 65536) + 2) >> 2
+
+        count := u16_at(font.avar, map)
+        *from := f32'i16_at(font.avar, map + 2) / 16384
+        *to := f32'i16_at(font.avar, map + 4) / 16384
+        for m: 1 < count {
+            next_from := f32'i16_at(font.avar, map + 2 + 4 * m) / 16384
+            next_to := f32'i16_at(font.avar, map + 4 + 4 * m) / 16384
+            if next_from >= n {
+                share := if next_from > from then (n - from) / (next_from - from) else 0
+                made = (i64'Intrinsics.round_even((to + (next_to - to) * share) * 65536) + 2) >> 2
+                break m
+            }
+
+            from = next_from
+            to = next_to
+        }
+
+        if font.avar.count > 0 then map += 2 + 4 * count
+
+        font.axes[k] = i16'Math.max(Math.min(made, 0x4000), -0x4000)
+    }
+}
+
+// How much an item of a variation store moves where the axes are set.
+item_delta :: (t: [] u8, store: i64, outer: i64, inner: i64, axes: [] i16 -> f32) #pure {
+    if axes.count == 0 or store <= 0 or outer >= u16_at(t, store + 6)
+        return 0
+
+    regions := store + u32_at_i64(t, store + 2)
+    axis_count := u16_at(t, regions)
+    data := store + u32_at_i64(t, store + 8 + 4 * outer)
+    if inner >= u16_at(t, data)
+        return 0
+
+    region_count := u16_at(t, data + 4)
+    word_count := u16_at(t, data + 2) & 0x7FFF
+    long := u16_at(t, data + 2) & 0x8000 != 0 // (words of 32 bits, and the rest of 16)
+    if word_count > region_count or region_count * 2 > t.count
+        return 0
+
+    word_size := if long then 4 else 2
+    size := (word_count + region_count) * word_size / 2
+    *delta := data + 6 + 2 * region_count + inner * size
+    *sum: f32 = 0
+    for r: 0 < region_count {
+        *d := 0
+        if r < word_count {
+            d = if long then i32_at(t, delta) else i16_at(t, delta)
+            delta += word_size
+        }
+        else if long {
+            d = i16_at(t, delta)
+            delta += 2
+        }
+        else {
+            d = if delta < t.count then i64'i8''t[delta] else 0
+            delta += 1
+        }
+
+        if d == 0 then continue
+
+        region := regions + 4 + u16_at(t, data + 6 + 2 * r) * axis_count * 6
+        *factor: f32 = 1
+        for a: 0 < Math.min(axis_count, axes.count) {
+            low := i16_at(t, region + 6 * a)
+            peak := i16_at(t, region + 6 * a + 2)
+            high := i16_at(t, region + 6 * a + 4)
+            v := i64'axes[a]
+            if peak == 0 or low > peak or peak > high or (low < 0 and high > 0) or v == peak
+                continue a
+
+            if v <= low or v >= high {
+                factor = 0
+                break a
+            }
+
+            share := if v < peak then f32'(v - low) / f32'(peak - low) else f32'(high - v) / f32'(high - peak)
+            factor *= share
+        }
+
+        sum += f32'd * factor
+    }
+
+    return sum
+}
+
+// A glyph's advance, as the axes are set.
+advance_of :: (font: Font, glyph: u16 -> i64) #pure {
+    g := i64'glyph
+    *advance := font.default_advance
+    if font.metric_count > 0 then advance = u16_at(font.hmtx, 4 * Math.min(g, font.metric_count - 1))
+
+    return (advance + advance_delta(font, g)) & 0xFFFF
+}
+
+advance_delta :: (font: Font, g: i64 -> i64) #pure {
+    t := font.hvar
+    if t.count == 0 or font.axes.count == 0
+        return 0
+
+    *outer := 0
+    *inner := g
+    map := u32_at_i64(t, 8)
+    if map != 0 {
+        format := u16_at(t, map) >> 8
+        entry := u16_at(t, map) & 0xFF
+        count := if format == 0 then u16_at(t, map + 2) else u32_at_i64(t, map + 2)
+        first := map + (if format == 0 then 4 else 6)
+        bytes := ((entry >> 4) & 3) + 1
+        bits := (entry & 15) + 1
+        if count > 0 {
+            at := first + Math.min(g, count - 1) * bytes
+            *packed := 0
+            for k: 0 < bytes { packed = (packed << 8) | (if at + k < t.count then i64't[at + k] else 0) }
+            inner = packed & ((1 << bits) - 1)
+            outer = packed >> bits
+        }
+    }
+
+    return i64'Intrinsics.round_even(item_delta(t, u32_at_i64(t, 4), outer, inner, font.axes))
+}
+
+// A device table's part, where it's a variable font's: how much a place in
+// GPOS moves (by GDEF's variation store).
+device_delta :: (font: Font, t: [] u8, at: i64 -> i64) #pure {
+    if font.axes.count == 0 or u16_at(t, at + 4) != 0x8000
+        return 0
+
+    store := if u32_at_i64(font.gdef, 0) >= 0x1_0003 then u32_at_i64(font.gdef, 14) else 0
+
+    return i64'Intrinsics.round_even(item_delta(font.gdef, store, u16_at(t, at), u16_at(t, at + 2), font.axes))
+}
+
+////////////////////////////////
+// Lookups' own tables
+
+lookup_count :: (t: [] u8 -> i64) #pure { return if t.count == 0 then 0 else u16_at(t, u16_at(t, 8)) }
+
+// A lookup's subtable, and its kind, through an extension (GSUB's 7, GPOS's
+// 9) to what it stands for.
+subtable_at :: (t: [] u8, l: Lookup, k: i64, $extension: i64 -> at: i64, kind: i64) #pure {
+    at = l.at + u16_at(t, l.at + 6 + 2 * k)
+    kind = l.kind
+    if kind == extension {
+        kind = u16_at(t, at + 2)
+        at += u32_at_i64(t, at + 4)
+    }
+}

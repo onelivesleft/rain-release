@@ -1,0 +1,309 @@
+// Global_Illumination (Lumen) on Vulkan: its passes (the Surface Cache's
+// cards lit, the radiance cache's probes and the screen probes traced, the
+// glossy reflections, the temporal resolve) over two bounces in a Cornell
+// box, traced by the GPU's
+// ray queries (VK_KHR_ray_query and VK_KHR_acceleration_structure) where it
+// has them, and in software, through the instances' tree, where it hasn't.
+
+#import Console
+#import Global_Illumination
+#import Math
+#import Render_Graph(BACKEND: .VULKAN)
+#import Scene_GPU
+#import Shader
+#import Time
+
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+
+// Whether to trace in software though the GPU has ray queries:
+// `-set:TRACE_IN_SOFTWARE=true`.
+TRACE_IN_SOFTWARE :: false
+
+// An axis-aligned box's 12 triangles, each facing out: the unit box's, 0 to
+// 1 each way, is the mesh each wall is an instance of.
+box_triangles :: (bmin: V3, bmax: V3 -> [12] Shader.Ray_Triangle) #pure {
+    c000 := V3⟨bmin.x, bmin.y, bmin.z⟩
+    c100 := V3⟨bmax.x, bmin.y, bmin.z⟩
+    c010 := V3⟨bmin.x, bmax.y, bmin.z⟩
+    c110 := V3⟨bmax.x, bmax.y, bmin.z⟩
+    c001 := V3⟨bmin.x, bmin.y, bmax.z⟩
+    c101 := V3⟨bmax.x, bmin.y, bmax.z⟩
+    c011 := V3⟨bmin.x, bmax.y, bmax.z⟩
+    c111 := V3⟨bmax.x, bmax.y, bmax.z⟩
+
+    tris := [12] [3] V3⟦
+        ⟦c101, c100, c110⟧,
+        ⟦c101, c110, c111⟧,
+        ⟦c000, c001, c011⟧,
+        ⟦c000, c011, c010⟧,
+        ⟦c011, c111, c110⟧,
+        ⟦c011, c110, c010⟧,
+        ⟦c000, c100, c101⟧,
+        ⟦c000, c101, c001⟧,
+        ⟦c001, c101, c111⟧,
+        ⟦c001, c111, c011⟧,
+        ⟦c100, c000, c010⟧,
+        ⟦c100, c010, c110⟧,
+    ⟧
+    *made: [12] Shader.Ray_Triangle
+    for t, i: tris { made[i] = ⟨t[0], t[1], t[2]⟩ }
+
+    return made
+}
+
+main :: () {
+    if *dev := Render_Graph.create_device() {
+        defer dev.destroy()
+        trace := if dev.has_ray_query and !TRACE_IN_SOFTWARE then Global_Illumination.Trace.HARDWARE else .SOFTWARE
+
+        *atlas := Global_Illumination.init_surface_cache(max_tiles: 64, tile_res: 8)
+        *cards: [..] Global_Illumination.Gpu_Mesh_Card
+        *inst_cards: [..] Global_Illumination.Gpu_Instance_Cards
+        *instances: [..] Scene_GPU.Gpu_Instance
+        Global_Illumination.begin_frame(atlas)
+
+        b_left_min := V3⟨-2.2, 0.0, -6.2⟩; b_left_max := V3⟨-2.0, 4.0, -0.5⟩
+        b_right_min := V3⟨2.0, 0.0, -6.2⟩; b_right_max := V3⟨2.2, 4.0, -0.5⟩
+        b_floor_min := V3⟨-2.2, -0.2, -6.2⟩; b_floor_max := V3⟨2.2, 0.0, -0.5⟩
+        b_ceil_min := V3⟨-2.2, 4.0, -6.2⟩; b_ceil_max := V3⟨2.2, 4.2, -0.5⟩
+        b_back_min := V3⟨-2.2, 0.0, -6.2⟩; b_back_max := V3⟨2.2, 4.0, -6.0⟩
+
+        inst_cards.add(Global_Illumination.generate_instance_cards(atlas, 0, b_left_min, b_left_max, ⟨0.95, 0.05, 0.05⟩, out_cards: cards))
+        inst_cards.add(Global_Illumination.generate_instance_cards(atlas, 1, b_right_min, b_right_max, ⟨0.05, 0.95, 0.05⟩, out_cards: cards))
+        inst_cards.add(Global_Illumination.generate_instance_cards(atlas, 2, b_floor_min, b_floor_max, ⟨0.85, 0.85, 0.85⟩, roughness: 0.25, out_cards: cards))
+        inst_cards.add(Global_Illumination.generate_instance_cards(atlas, 3, b_ceil_min, b_ceil_max, ⟨0.85, 0.85, 0.85⟩, out_cards: cards))
+        inst_cards.add(Global_Illumination.generate_instance_cards(atlas, 4, b_back_min, b_back_max, ⟨0.85, 0.85, 0.85⟩, out_cards: cards))
+
+        // The instances' tree, for the software trace.
+        lows := [5] V3⟦b_left_min, b_right_min, b_floor_min, b_ceil_min, b_back_min⟧
+        highs := [5] V3⟦b_left_max, b_right_max, b_floor_max, b_ceil_max, b_back_max⟧
+        for low, i: lows {
+            instances.add(⟨bounds_min_pad: ⟨low, 0⟩, bounds_max_pad: ⟨highs[i], 0⟩⟩)
+        }
+
+        nodes, indices := Scene_GPU.build_instance_bvh(instances[:])
+
+        lights := [1] Scene_GPU.Gpu_Light⟦⟨
+            position_radius: ⟨0.0, 2.4, -3.5, 16.0⟩,
+            direction: ⟨0.0, -1.0, 0.0⟩,
+            kind: .POINT,
+            color_intensity: ⟨1.0, 0.98, 0.95, 32.0⟩,
+        ⟩⟧
+
+        rc_cfg := Global_Illumination.make_radiance_cache_config(⟨0, 2, -3⟩, cell_size: 2.0, dim_x: 4, dim_y: 4, dim_z: 4)
+        *rc_probes: [64] Global_Illumination.Gpu_Radiance_Probe
+        Global_Illumination.fill_radiance_cache_sky(rc_cfg, ⟨0.04, 0.04, 0.05, 1.0⟩, ⟨0.03, 0.03, 0.04⟩, rc_probes[:])
+
+        W :: 128
+        H :: 64
+        *g_pos: [W * H] V4 in #arena
+        *g_norm: [W * H] V4 in #arena
+        *g_alb: [W * H] V4 in #arena
+        *g_hist: [W * H] V4 in #arena
+        *g_motion: [W * H] V4 in #arena
+        for y: 0 < H {
+            for x: 0 < W {
+                idx := y * W + x
+                fx := -1.8 + 3.6 * ((f32'x + 0.5) / f32'W)
+                fz := -2.5 - 2.0 * ((f32'y + 0.5) / f32'H)
+                g_pos[idx] = ⟨fx, 0.01, fz, -fz⟩
+                g_norm[idx] = ⟨0.0, 1.0, 0.0, 0.2⟩
+                g_alb[idx] = ⟨0.85, 0.85, 0.85, 0.0⟩
+            }
+        }
+
+        *pipes: Global_Illumination.Pipelines
+        if p := Global_Illumination.create_pipelines(dev, trace) { pipes = p }
+        else if compile_error { assert(false, compile_error) }
+        else if os_error { assert(false, "create_pipelines failed") }
+        defer Global_Illumination.destroy_pipelines(dev, pipes)
+
+        tex_desc := Render_Graph.Texture_Desc⟨name: "g", format: .RGBA32F, width: W, height: H⟩
+        *t_pos: Render_Graph.External_Texture
+        if t1 := dev.create_texture(tex_desc) { t_pos = t1 } else if os_error { assert(false) }
+        if dev.write_texture(t_pos, [] u8''g_pos[:]) is os_error then assert(false)
+
+        *t_norm: Render_Graph.External_Texture
+        if t2 := dev.create_texture(tex_desc) { t_norm = t2 } else if os_error { assert(false) }
+        if dev.write_texture(t_norm, [] u8''g_norm[:]) is os_error then assert(false)
+
+        *t_alb: Render_Graph.External_Texture
+        if t3 := dev.create_texture(tex_desc) { t_alb = t3 } else if os_error { assert(false) }
+        if dev.write_texture(t_alb, [] u8''g_alb[:]) is os_error then assert(false)
+
+        *t_hist: Render_Graph.External_Texture
+        if t4 := dev.create_texture(tex_desc) { t_hist = t4 } else if os_error { assert(false) }
+        if dev.write_texture(t_hist, [] u8''g_hist[:]) is os_error then assert(false)
+
+        *t_diff_out: Render_Graph.External_Texture
+        if t5 := dev.create_texture(tex_desc) { t_diff_out = t5 } else if os_error { assert(false) }
+
+        *t_comb_out: Render_Graph.External_Texture
+        if t6 := dev.create_texture(tex_desc) { t_comb_out = t6 } else if os_error { assert(false) }
+
+        card_bytes := cards.count * #size_of(Global_Illumination.Gpu_Mesh_Card)
+        ic_bytes := inst_cards.count * #size_of(Global_Illumination.Gpu_Instance_Cards)
+        cache_bytes := i64'(atlas.max_tiles * atlas.tile_res * atlas.tile_res) * #size_of(V4)
+        rc_bytes := i64'64 * #size_of(Global_Illumination.Gpu_Radiance_Probe)
+        motion_bytes := i64'(W * H) * #size_of(V4)
+        node_bytes := nodes.count * #size_of(Scene_GPU.Bvh_Node)
+        index_bytes := indices.count * #size_of(u32)
+
+        *b_cards: Render_Graph.External_Buffer
+        if b1 := dev.create_buffer(card_bytes) { b_cards = b1 } else if os_error { assert(false) }
+        if dev.write_values(b_cards, 0, cards[:]) is os_error then assert(false)
+
+        *b_ic: Render_Graph.External_Buffer
+        if b2 := dev.create_buffer(ic_bytes) { b_ic = b2 } else if os_error { assert(false) }
+        if dev.write_values(b_ic, 0, inst_cards[:]) is os_error then assert(false)
+
+        *b_lights: Render_Graph.External_Buffer
+        if b3 := dev.create_buffer(#size_of(Scene_GPU.Gpu_Light)) { b_lights = b3 } else if os_error { assert(false) }
+        if dev.write_values(b_lights, 0, lights[:]) is os_error then assert(false)
+
+        *b_rc: Render_Graph.External_Buffer
+        if b4 := dev.create_buffer(rc_bytes) { b_rc = b4 } else if os_error { assert(false) }
+        if dev.write_values(b_rc, 0, rc_probes[:]) is os_error then assert(false)
+
+        *b_cache_a: Render_Graph.External_Buffer
+        if b5 := dev.create_buffer(cache_bytes) { b_cache_a = b5 } else if os_error { assert(false) }
+        *b_cache_b: Render_Graph.External_Buffer
+        if b6 := dev.create_buffer(cache_bytes) { b_cache_b = b6 } else if os_error { assert(false) }
+
+        // A still camera: no motion.
+        *b_motion: Render_Graph.External_Buffer
+        if b7 := dev.create_buffer(motion_bytes) { b_motion = b7 } else if os_error { assert(false) }
+        if dev.write_values(b_motion, 0, g_motion[:]) is os_error then assert(false)
+
+        *b_nodes: Render_Graph.External_Buffer
+        if b8 := dev.create_buffer(node_bytes) { b_nodes = b8 } else if os_error { assert(false) }
+        if dev.write_values(b_nodes, 0, nodes) is os_error then assert(false)
+
+        *b_indices: Render_Graph.External_Buffer
+        if b9 := dev.create_buffer(index_bytes) { b_indices = b9 } else if os_error { assert(false) }
+        if dev.write_values(b_indices, 0, indices) is os_error then assert(false)
+
+        // The acceleration structure only where it's traced by the GPU: the
+        // unit box's mesh, and an instance of it for each wall, its id the
+        // wall's place among them.
+        hardware := trace == .HARDWARE
+        *cube: Render_Graph.External_Ray_Mesh
+        *tlas: Render_Graph.External_Acceleration_Structure
+        if hardware {
+            if m := dev.create_ray_mesh(box_triangles(⟨0, 0, 0⟩, ⟨1, 1, 1⟩)) { cube = m } else if os_error { assert(false) }
+            *walls: [5] Render_Graph.Ray_Instance
+            for low, i: lows { walls[i] = ⟨mesh: cube, world_from_mesh: Math.translation(low) * Math.scaling(highs[i] - low), id: u32'i⟩ }
+            if a := dev.create_acceleration_structure(walls) { tlas = a } else if os_error { assert(false) }
+        }
+
+        defer if hardware {
+            dev.destroy_acceleration_structure(tlas)
+            dev.destroy_ray_mesh(cube)
+        }
+
+        uniforms := Global_Illumination.Lumen_Uniforms⟨
+            sky_zenith_intensity: ⟨0.04, 0.04, 0.05, 1.0⟩,
+            sky_horizon_bounce: ⟨0.03, 0.03, 0.04, 0.85⟩,
+            camera_trace: ⟨0.0, 0.0, 0.0, 20.0⟩,
+            rc_origin_cell: ⟨rc_cfg.origin, rc_cfg.cell_size⟩,
+            rc_dims: ⟨rc_cfg.dim_x, rc_cfg.dim_y, rc_cfg.dim_z, 0⟩,
+        ⟩
+
+        *bounce1_energy: f32 = 0.0
+        *bounce2_energy: f32 = 0.0
+        *diff_pixels: [W * H] V4 in #arena
+        t0 := Time.instant()
+        for frame: 0 < u32'2 {
+            with scratch.rewind()
+
+            params := Global_Illumination.Lumen_Pass_Params⟨
+                width: u32'W,
+                height: u32'H,
+                card_count: u32'cards.count,
+                light_count: 1,
+                ray_count: 32,
+                frame_index: frame,
+                temporal_alpha: if frame == 0 then 1.0 else 0.5,
+                glossy_roughness_cutoff: 0.6,
+            ⟩
+
+            *g: Render_Graph.Graph
+            h_pos := g.import_texture(⟨name: "pos", format: .RGBA32F, width: W, height: H⟩)
+            h_norm := g.import_texture(⟨name: "norm", format: .RGBA32F, width: W, height: H⟩)
+            h_alb := g.import_texture(⟨name: "alb", format: .RGBA32F, width: W, height: H⟩)
+            h_hist := g.import_texture(⟨name: "hist", format: .RGBA32F, width: W, height: H⟩)
+            h_motion := g.import_buffer(⟨name: "motion", bytes: motion_bytes⟩)
+            h_cards := g.import_buffer(⟨name: "cards", bytes: card_bytes⟩)
+            h_ic := g.import_buffer(⟨name: "ic", bytes: ic_bytes⟩)
+            h_lights := g.import_buffer(⟨name: "lights", bytes: #size_of(Scene_GPU.Gpu_Light)⟩)
+            h_rc := g.import_buffer(⟨name: "rc", bytes: rc_bytes⟩)
+            h_cprev := g.import_buffer(⟨name: "cprev", bytes: cache_bytes⟩)
+            h_ccur := g.import_buffer(⟨name: "ccur", bytes: cache_bytes⟩)
+            h_nodes := g.import_buffer(⟨name: "bvh_nodes", bytes: node_bytes⟩)
+            h_indices := g.import_buffer(⟨name: "bvh_indices", bytes: index_bytes⟩)
+            h_tlas := g.import_acceleration_structure()
+
+            outs := Global_Illumination.add_lumen_passes(g, pipes, atlas, uniforms, params, ⟨
+                gbuf_pos_depth: h_pos,
+                gbuf_normal_rough: h_norm,
+                gbuf_albedo_metal: h_alb,
+                history_gi: h_hist,
+                motion: h_motion,
+                cards: h_cards,
+                instance_cards: h_ic,
+                surface_cache_prev: h_cprev,
+                surface_cache_cur: h_ccur,
+                lights: h_lights,
+                radiance_probes: h_rc,
+                tlas: h_tlas,
+                bvh_nodes: h_nodes,
+                bvh_indices: h_indices,
+            ⟩)
+
+            h_diff_exp := g.import_texture(⟨name: "diff_exp", format: .RGBA32F, width: W, height: H⟩)
+            h_comb_exp := g.import_texture(⟨name: "comb_exp", format: .RGBA32F, width: W, height: H⟩)
+            cp1 := g.add_pass("copy_diff", .TRANSFER)
+            g.set_copy_texture(cp1, outs.diffuse_gi, h_diff_exp)
+            cp2 := g.add_pass("copy_comb", .TRANSFER)
+            g.set_copy_texture(cp2, outs.combined_indirect, h_comb_exp)
+
+            prev_buf := if frame % 2 == 0 then b_cache_a else b_cache_b
+            cur_buf := if frame % 2 == 0 then b_cache_b else b_cache_a
+            structures := [1] Render_Graph.Acceleration_Structure_Binding⟦⟨h_tlas, tlas⟩⟧
+            if compiled := `scratch g.compile() {
+                if _ := `scratch dev.submit(compiled, ⟨
+                    textures: ⟦⟨h_pos, t_pos⟩, ⟨h_norm, t_norm⟩, ⟨h_alb, t_alb⟩, ⟨h_hist, t_hist⟩, ⟨h_diff_exp, t_diff_out⟩, ⟨h_comb_exp, t_comb_out⟩⟧,
+                    buffers: ⟦⟨h_motion, b_motion⟩, ⟨h_cards, b_cards⟩, ⟨h_ic, b_ic⟩, ⟨h_lights, b_lights⟩, ⟨h_rc, b_rc⟩, ⟨h_cprev, prev_buf⟩, ⟨h_ccur, cur_buf⟩, ⟨h_nodes, b_nodes⟩, ⟨h_indices, b_indices⟩⟧,
+                    acceleration_structures: structures[:if hardware then 1 else 0],
+                ⟩) is {
+                    case unbound: assert(false, "lumen's «unbound» was unbound")
+                    case os_error: assert(false, "lumen's Vulkan submit failed")
+                }
+            }
+            else if cycle {
+                assert(false)
+            }
+
+            if dev.read_texture(t_diff_out, [] *u8''diff_pixels[:]) is os_error then assert(false)
+            if dev.write_texture(t_hist, [] u8''diff_pixels[:]) is os_error then assert(false)
+            *e_sum: f32 = 0.0
+            for px: diff_pixels { e_sum += px.x + px.y + px.z }
+            if frame == 0 then bounce1_energy = e_sum else bounce2_energy = e_sum
+        }
+
+        ms := (Time.instant() - t0).in_milliseconds()
+        left_px := diff_pixels[(H / 2) * W + 8]
+        right_px := diff_pixels[(H / 2) * W + (W - 9)]
+        assert(left_px.x > left_px.y * 1.15, "red bleed left")
+        assert(right_px.y > right_px.x * 1.15, "green bleed right")
+        assert(bounce2_energy > bounce1_energy, "multi-bounce energy gain")
+        Console.write("Lumen Vulkan demo, traced by «if hardware then "the GPU's ray queries" else "software"»: PASS (2 bounces in «ms» ms, left RGB=«left_px.x»,«left_px.y»,«left_px.z», right RGB=«right_px.x»,«right_px.y»,«right_px.z», energy «bounce1_energy» -> «bounce2_energy»)\n")
+    }
+    else if unsupported {
+        Console.write("Vulkan unavailable\n")
+    }
+    else if os_error {
+        assert(false, "Vulkan device creation failed")
+    }
+}

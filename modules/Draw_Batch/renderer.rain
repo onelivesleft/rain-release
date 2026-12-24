@@ -1,0 +1,478 @@
+// What Draw's GPU renderers share: Draw's procedures (Draw_Renderer's
+// interface's bodies; text's and images' fronts are common.rain's, which
+// Draw_Software has too), the batch they fill (batch.rain) and the glyph atlas
+// (atlas.rain), all `#include`d by each renderer's module as its own, with no
+// API's call in them. The renderer gives, beside its module block:
+// - in that block, `Gpu_Texture`: a texture on the GPU (a canvas's, an
+//   image's, a mask's, the atlas's), with its size, ⟨⟩ none; and `Canvas`,
+//   `Font` and `Image`, Draw_Batch's of it. Beside it, `operator?`, whether
+//   there's one, and `operator==`, whether two are the same one, by its
+//   handle (asked of every quad: a struct's own compares all its bytes).
+// - `TARGET`, its shaders' Shader.Target, and `Shaders`, Draw_Batch as it
+//   imports it; `ATLAS`, the atlas's width and height; `MAX_DRAWS`, the most a
+//   flush draws; and the errors `UNSUPPORTED`, `BAD_FONT` and `NO_MEMORY`.
+// - `start(window)`: its device, its shaders and `atlas` (clear), made the
+//   first time, then `started` set.
+// - `make_canvas_texture(size)` (black) and `texture_of(size, texels, bytes)`,
+//   each ⟨⟩ if it can't be made; `update_texture(texture, bytes)`, an image's
+//   pixels put in place of its old; `free_texture(texture)`. (What draws from
+//   a texture is always flushed before it's changed or freed.)
+// - `write_atlas(at, size, coverage)`: a glyph's mask, its bytes put in the
+//   atlas for the draws after it; `write_pictures(at, size, pixels)`, a
+//   glyph's in colour into `pictures`. `read_texture(texture)`: its pixels, read
+//   back, once what's flushed is drawn.
+// - `Pipeline` and `pipeline_of(code)`, a program's shader's.
+// - `draw_batch()`: what's waiting in the batch drawn (called with nothing
+//   waiting too).
+// - `present_canvas(canvas, window, at, size, vsync)`, what's drawn flushed.
+//
+// A change to what Draw draws is made here once for them all; Draw's tests
+// run with each (tests/draw_*_module_tests.rain).
+
+#import File
+#import Frame_Capture // (rain -capture's)
+#import Image_Files
+#import Unicode
+
+#include "atlas.rain"
+#include "batch.rain"
+#include "common.rain"
+
+V2 :: #alias Math.Vector2(f32)
+V4 :: #alias Math.Vector4(f32)
+
+started: bool // the device, the shaders and the atlas made (start's)
+
+////////////////////////////////
+// Canvases
+
+create_canvas :: (size: Wide.i32x2, window: Window_Handle = ⟨⟩ -> canvas: Canvas) [os_error: Draw_Error] {
+    canvas = ⟨⟩
+    if start(window) is os_error
+        fail: os_error
+
+    drawn_generation += 1
+    canvas.size = ⟨Math.max(size[0], 1), Math.max(size[1], 1)⟩
+
+    // Black, and opaque (the canvas's alpha stays 1: what's drawn blends only
+    // its colour).
+    texture := make_canvas_texture(canvas.size)
+    if !texture then fail: os_error = NO_MEMORY
+
+    canvas.native = ⟨texture, ⟨0, 0⟩, canvas.size⟩
+}
+
+resize :: (canvas: *Canvas, size: Wide.i32x2) [os_error: Draw_Error] {
+    wanted := Wide.i32x2⟨Math.max(size[0], 1), Math.max(size[1], 1)⟩
+    if canvas.size == wanted then return
+
+    destroy(canvas)
+    if made := create_canvas(wanted) is os_error
+        fail: os_error
+
+    // (its label kept)
+    canvas.size = made.size
+    canvas.native = made.native
+}
+
+destroy :: (canvas: *Canvas) {
+    if !canvas.native.texture then return
+
+    drawn_generation += 1
+    flush() // (what samples it, and so what's drawn into it, drawn first)
+    free_texture(canvas.native.texture)
+
+    // (its label kept, for a resize)
+    canvas.size = ⟨0, 0⟩
+    canvas.native = ⟨⟩
+}
+
+////////////////////////////////
+// Shapes
+
+clear :: (canvas: *Canvas, color: RGBA) {
+    *opaque := color
+    opaque.a = 1
+    at := canvas.native.clip_at
+    far := Wide.i32x2⟨at[0] + canvas.native.clip_size[0], at[1] + canvas.native.clip_size[1]⟩
+    low := V2⟨f32'at[0], f32'at[1]⟩
+    high := V2⟨f32'far[0], f32'far[1]⟩
+    canvas.add_shape(.RECT, low, high, ⟨low, high⟩, 0, opaque)
+}
+
+fill_rect :: (canvas: *Canvas, at: Math.Vector2(f32), size: Math.Vector2(f32), color: RGBA) {
+    if size.x <= 0 or size.y <= 0
+        return
+
+    far := at + size
+    canvas.add_shape(.RECT, at, far, ⟨at, far⟩, 0, color)
+}
+
+fill_rounded_rect :: (canvas: *Canvas, at: Math.Vector2(f32), size: Math.Vector2(f32), radius: f32, color: RGBA) {
+    if size.x <= 0 or size.y <= 0
+        return
+
+    r := Math.max(f32'0, Math.min(radius, Math.min(size.x, size.y) / 2))
+    far := at + size
+    canvas.add_shape(.ROUNDED, at, far, ⟨at, far⟩, r, color)
+}
+
+fill_rounded_box :: (canvas: *Canvas, middle: Math.Vector2(f32), half: Math.Vector2(f32), radius: f32, angle: f32, width: f32, color: RGBA) {
+    way := V2⟨Math.cos(angle), Math.sin(angle)⟩
+    reach := V2⟨Math.abs(way.x) * half.x + Math.abs(way.y) * half.y, Math.abs(way.y) * half.x + Math.abs(way.x) * half.y⟩
+    canvas.add_shape(.BOX, middle - reach, middle + reach, ⟨middle, half⟩, radius, color, way * (1 + width))
+}
+
+fill_circle :: (canvas: *Canvas, centre: Math.Vector2(f32), radius: f32, color: RGBA) {
+    if radius <= 0 then return
+
+    low := centre - V2⟨radius, radius⟩
+    high := centre + V2⟨radius, radius⟩
+    canvas.add_shape(.ROUNDED, low, high, ⟨low, high⟩, radius, color)
+}
+
+draw_line :: (canvas: *Canvas, from: Math.Vector2(f32), to: Math.Vector2(f32), width: f32, color: RGBA) {
+    if width <= 0 then return
+
+    half := width / 2
+    low := Math.min(from, to) - V2⟨half, half⟩
+    high := Math.max(from, to) + V2⟨half, half⟩
+    canvas.add_shape(.LINE, low, high, ⟨from, to⟩, half, color)
+}
+
+// Drawn by the shader, each pixel tested against its edges; one of more
+// than `MAX_SHADER_EDGES` points by Raster's coverage, a texture of its own
+// drawn at once.
+fill_polygon :: (canvas: *Canvas, points: [] Math.Vector2(f32), color: RGBA) {
+    if points.count < 3 then return
+
+    if points.count <= MAX_SHADER_EDGES {
+        canvas.add_polygon(points, color)
+        return
+    }
+
+    with scratch.rewind() {
+        `scratch {
+            mask := Raster.polygon_mask(points, canvas.native.clip_at, canvas.native.clip_size)
+            if mask.coverage.count == 0 then return
+
+            canvas.draw_mask_once(mask, color)
+        }
+    }
+}
+
+fill_polygon_gradient :: (canvas: *Canvas, points: [] Math.Vector2(f32), from: Math.Vector2(f32), to: Math.Vector2(f32), colours: [] RGBA, pattern: Patterns.Pattern = ⟨⟩, radial := false) {
+    assert(points.count <= MAX_SHADER_EDGES and colours.count >= 1 and colours.count <= MAX_GRADIENT_COLOURS, "the shader's gradient polygon has at most MAX_SHADER_EDGES points and 1 to MAX_GRADIENT_COLOURS colours")
+    if points.count < 3 then return
+
+    canvas.add_polygon(points, ⟨1, 1, 1, 1⟩, from: from, to: to, colours: colours, pattern: pattern, radial: radial)
+}
+
+fill_glow :: (canvas: *Canvas, centre: Math.Vector2(f32), radius: f32, color: RGBA, add: f32 = 0, axis: Math.Vector2(f32) = ⟨0, 0⟩, shape: i32 = 0) {
+    canvas.add_glow(centre, radius, color, add, axis, shape)
+}
+
+fill_light :: (canvas: *Canvas, centre: Math.Vector2(f32), reach: f32, radius: f32, color: RGBA, add: f32 = 0) {
+    canvas.add_glow(centre, radius, color, add, ⟨reach, 0⟩, LIGHT)
+}
+
+////////////////////////////////
+// A grid's cells (common.rain has the rest of text)
+
+draw_cells :: (canvas: *Canvas, font: Font, at: Math.Vector2(f32), cell_size: Wide.i32x2, baseline: i32, columns: i64, cells: [] $Cell, light_at: Math.Vector2(f32), reach: f32, light_color: Color.RGBA) {
+    if !started or !canvas.native.texture
+        return
+
+    if columns <= 0 or cells.count == 0 or cell_size[0] <= 0 or cell_size[1] <= 0
+        return
+
+    face := font.native.typeface
+    rows := (cells.count + columns - 1) / columns
+    with scratch.rewind() {
+        *packed: [rows * columns] Grid_Cell in scratch
+        for *c: packed { c = ⟨NO_TILE, 0⟩ }
+
+        // (packed again if the atlas began again as its tiles were made: those
+        // packed before point at what's gone)
+        *tries := 0
+        loop {
+            generation := atlas_generation
+            for c, i: cells { packed[i] = ⟨tile_for(face, c.character, cell_size, baseline), Color.packed_abgr(c.color)⟩ }
+            if generation == atlas_generation or tries == 1
+                break
+
+            tries += 1
+        }
+
+        origin := V2⟨Math.round(at.x), Math.round(at.y)⟩
+        cell := V2⟨f32'cell_size[0], f32'cell_size[1]⟩
+        strength := if reach > 0 then Math.clamp(light_color.a, 0, 1) else 0
+        frame: Grid_Frame = ⟨light: ⟨light_at.x, light_at.y, reach, strength⟩, light_colour: ⟨light_color.r, light_color.g, light_color.b, 1⟩, at: origin, cell: cell, grid: ⟨f32'columns, f32'rows⟩⟩
+
+        // (a cell either side: what the first and last reach into)
+        low := origin - V2⟨cell.x, 0⟩
+        high := origin + V2⟨cell.x * f32'(columns + 1), cell.y * f32'rows⟩
+        canvas.add_grid(frame, packed, low, high)
+    }
+}
+
+////////////////////////////////
+// Images
+
+// An image of `pixels` (0xAARRGGBB, alpha straight, or
+// `already_premultiplied`): premultiplied, kept (in memory of its own, let go
+// as it's destroyed), and a texture of them.
+image_of :: (size: Wide.i32x2, pixels: [] u32, already_premultiplied := false -> image: Image) [bad_image] {
+    with scratch.rewind()
+
+    image = ⟨⟩
+    if start() is os_error
+        fail: bad_image
+
+    count := i64'size[0] * i64'size[1]
+    kept := kept_pixels(count)
+    if kept.data == null then fail: bad_image
+
+    if already_premultiplied then copy_bytes(^u8'kept.data, ^u8'pixels.data, u64'(count * 4)) else Image_Files.premultiply_all(kept, pixels[:count])
+    if made := image_keeping(size, kept) is bad_image
+        fail: bad_image
+
+    image = made
+}
+
+// The image whose premultiplied pixels are `kept` (`kept_pixels`'s, which are
+// then the image's), and its texture.
+image_keeping :: (size: Wide.i32x2, kept: [] u32 -> image: Image) [bad_image] {
+    image = ⟨⟩
+    texture := texture_of(size, .PIXELS, [] u8''kept)
+    if !texture {
+        let_go_of_pixels(kept.data, kept.count * 4)
+        fail: bad_image
+    }
+
+    image.size = size
+    image.native.texture = texture
+    #if KEEPS_PIXELS {
+        image.native.pixels = kept.data
+        image.native.bytes = kept.count * 4
+    }
+}
+
+// Whether an image keeps its pixels, for `resized`: not on the web, whose
+// memory is 4 GB in all, and where they're read back.
+KEEPS_PIXELS :: #program.os != .WEB
+
+// Memory of its own for an image's `count` pixels (none, null, if the
+// system has none): where they aren't kept, scratch's.
+kept_pixels :: (count: i64 -> [] *u32) {
+    bytes := Math.max(count, 1) * 4
+    #if #program.os == .WEB {
+        *made: [bytes / 4] u32 in scratch
+        return made[:count]
+    }
+    #else {
+        if made := allocate_memory(bytes) { return view_from(^u32'made, count) }
+        else if os_error { return ⟨⟩ }
+    }
+}
+
+let_go_of_pixels :: (pixels: ^u32, bytes: i64) {
+    if !KEEPS_PIXELS or pixels == null
+        return
+
+    free_memory(pixels, Math.max(bytes, 4))
+}
+
+// (what's drawn from it so far is drawn first, with the pixels it had)
+update_image :: (image: *Image, pixels: [] u32) [bad_image] {
+    with scratch.rewind()
+
+    count := i64'image.size[0] * i64'image.size[1]
+    if !image.native.texture or pixels.count < count
+        fail: bad_image
+
+    flush()
+    kept := #if KEEPS_PIXELS { view_from(image.native.pixels, count) } #else { kept_pixels(count) }
+    Image_Files.premultiply_all(kept, pixels[:count])
+    update_texture(image.native.texture, [] u8''kept)
+}
+
+destroy :: (image: *Image) {
+    if !image.native.texture then return
+
+    flush() // (what samples it, drawn first)
+    free_texture(image.native.texture)
+    let_go_of_pixels(image.native.pixels, image.native.bytes)
+    image = ⟨⟩
+}
+
+resized :: (image: Image, size: Wide.i32x2 -> copy: Image) [bad_image] {
+    with scratch.rewind()
+
+    copy = ⟨⟩
+    if !image.native.texture or size[0] <= 0 or size[1] <= 0
+        fail: bad_image
+
+    #if KEEPS_PIXELS {
+        source := view_from(image.native.pixels, i64'image.size[0] * i64'image.size[1])
+    }
+    #else {
+        if source := `scratch read_texture(image.native.texture) is os_error
+            fail: bad_image
+    }
+
+    scaled := `scratch Image_Files.resample(source, image.size, size)
+    kept := kept_pixels(scaled.count)
+    if kept.data == null then fail: bad_image
+
+    copy_bytes(^u8'kept.data, ^u8'scaled.data, u64'(scaled.count * 4))
+    if made := image_keeping(size, kept) is bad_image
+        fail: bad_image
+
+    copy = made
+}
+
+draw_image :: (canvas: *Canvas, image: Image, at: Math.Vector2(f32), size: Math.Vector2(f32)) {
+    if !image.native.texture or size.x <= 0 or size.y <= 0
+        return
+
+    canvas.add_texture(⟨texture: image.native.texture, linear: true⟩, at, at + size, ⟨0, 0⟩, ⟨1, 1⟩)
+}
+
+// Turned about its middle: a quad turned, sampled bilinearly.
+draw_image :: (canvas: *Canvas, image: Image, at: Math.Vector2(f32), size: Math.Vector2(f32), angle: f32) {
+    if !image.native.texture or !canvas.native.texture or size.x <= 0 or size.y <= 0
+        return
+
+    canvas.use_batch(⟨texture: image.native.texture, linear: true⟩)
+    push_corners(turned_box(at, size, angle), ⟦⟨0, 0⟩, ⟨1, 0⟩, ⟨1, 1⟩, ⟨0, 1⟩⟧, ⟨1, 1, 1, 1⟩, .TEXTURE)
+}
+
+// ...tinted: its texels multiplied by the tint, premultiplied, as the batch
+// shader's TEXTURE takes it.
+draw_image_tinted :: (canvas: *Canvas, image: Image, at: Math.Vector2(f32), size: Math.Vector2(f32), angle: f32, tint: RGBA) {
+    if !image.native.texture or !canvas.native.texture or size.x <= 0 or size.y <= 0 or tint.a <= 0
+        return
+
+    canvas.use_batch(⟨texture: image.native.texture, linear: true⟩)
+    push_corners(turned_box(at, size, angle), ⟦⟨0, 0⟩, ⟨1, 0⟩, ⟨1, 1⟩, ⟨0, 1⟩⟧, ⟨tint.rgb * tint.a, tint.a⟩, .TEXTURE)
+}
+
+draw_canvas :: (canvas: *Canvas, source: *Canvas, at: Wide.i32x2) {
+    if !source.native.texture or source.native.texture == canvas.native.texture
+        return
+
+    low := V2⟨f32'at[0], f32'at[1]⟩
+    high := V2⟨f32'(at[0] + source.size[0]), f32'(at[1] + source.size[1])⟩
+
+    // (the `source`'s own drawing is the batch's before this: drawn first)
+    canvas.add_texture(⟨texture: source.native.texture⟩, low, high, ⟨0, 0⟩, ⟨1, 1⟩)
+}
+
+draw_shader :: (canvas: *Canvas, at: Math.Vector2(f32), size: Math.Vector2(f32), code: Shader.Code, slot: i32, params: [] u8) {
+    if code.target != TARGET then return
+
+    canvas.add_program(at, size, code, slot, params)
+}
+
+draw_shader_image :: (canvas: *Canvas, at: Math.Vector2(f32), size: Math.Vector2(f32), code: Shader.Code, slot: i32, params: [] u8, image: Image, texture_slot: i32, sampler_slot: i32) {
+    if code.target != TARGET or !image.native.texture
+        return
+
+    canvas.add_program(at, size, code, slot, params, source: ⟨texture: image.native.texture, linear: true⟩, texture_slot: texture_slot, sampler_slot: sampler_slot)
+}
+
+draw_shader_canvas :: (canvas: *Canvas, at: Math.Vector2(f32), size: Math.Vector2(f32), code: Shader.Code, slot: i32, params: [] u8, source: *Canvas, texture_slot: i32, sampler_slot: i32) {
+    if code.target != TARGET or !source.native.texture or source.native.texture == canvas.native.texture
+        return
+
+    // (the `source`'s own drawing is the batch's before this: drawn first)
+    canvas.add_program(at, size, code, slot, params, source: ⟨texture: source.native.texture, linear: true⟩, texture_slot: texture_slot, sampler_slot: sampler_slot)
+}
+
+// The light layers' glow is blurred at a quarter of their size, in canvases
+// of the renderer's own (halved, then a quarter twice, to blur between),
+// made (or remade) to the size wanted.
+glow_half: Canvas = ⟨label: "light glow, halved"⟩
+glow_a: Canvas = ⟨label: "light glow"⟩
+glow_b: Canvas = ⟨label: "light glow"⟩
+
+// A `canvas` of the renderer's own made (again) to a `size`, if it isn't.
+sized :: (canvas: *Canvas, size: Wide.i32x2) [os_error: Draw_Error] {
+    if canvas.size == size and canvas.native.texture
+        return
+
+    destroy(canvas)
+    if made := create_canvas(size) is os_error
+        fail: os_error
+
+    // (its label kept)
+    canvas.size = made.size
+    canvas.native = made.native
+}
+
+add_light :: (canvas: *Canvas, layer: *Canvas, radius: f32, strength: f32) {
+    if !layer.native.texture or layer.native.texture == canvas.native.texture
+        return
+
+    whole := V2⟨f32'canvas.size[0], f32'canvas.size[1]⟩
+    if radius > 0 and strength > 0 {
+        half := Wide.i32x2⟨Math.max(layer.size[0] / 2, 1), Math.max(layer.size[1] / 2, 1)⟩
+        small := Wide.i32x2⟨Math.max(layer.size[0] / 4, 1), Math.max(layer.size[1] / 4, 1)⟩
+        if sized(glow_half, half) is os_error
+            return
+
+        if sized(glow_a, small) is os_error
+            return
+
+        if sized(glow_b, small) is os_error
+            return
+
+        far := V2⟨f32'small[0], f32'small[1]⟩
+        step := V2⟨1 / far.x, 1 / far.y⟩
+        reach := radius / 4
+
+        // halved twice (each texel its four's mean, sampled bilinearly, so
+        // every pixel counts), blurred across into b, down back into a, then
+        // added up, scaled
+        glow_half.add_sampled(⟨texture: layer.native.texture, linear: true⟩, ⟨0, 0⟩, V2⟨f32'half[0], f32'half[1]⟩, .TEXTURE, ⟨1, 1, 1, 1⟩, ⟨0, 0, 0, 0⟩, 0)
+        glow_a.add_sampled(⟨texture: glow_half.native.texture, linear: true⟩, ⟨0, 0⟩, far, .TEXTURE, ⟨1, 1, 1, 1⟩, ⟨0, 0, 0, 0⟩, 0)
+        glow_b.add_sampled(⟨texture: glow_a.native.texture, linear: true⟩, ⟨0, 0⟩, far, .BLUR, ⟨1, 1, 1, 1⟩, ⟨step.x, 0, 0, 0⟩, reach)
+        glow_a.add_sampled(⟨texture: glow_b.native.texture, linear: true⟩, ⟨0, 0⟩, far, .BLUR, ⟨1, 1, 1, 1⟩, ⟨0, step.y, 0, 0⟩, reach)
+        canvas.add_sampled(⟨texture: glow_a.native.texture, linear: true⟩, ⟨0, 0⟩, whole, .LIGHT, ⟨1, 1, 1, strength⟩, ⟨0, 0, 0, 0⟩, 0)
+    }
+
+    canvas.add_sampled(⟨texture: layer.native.texture⟩, ⟨0, 0⟩, whole, .LIGHT, ⟨1, 1, 1, 1⟩, ⟨0, 0, 0, 0⟩, 0)
+}
+
+////////////////////////////////
+// Presenting, reading back and saving
+
+present :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2 = ⟨0, 0⟩, size: Wide.i32x2 = ⟨-1, -1⟩, vsync := false) {
+    if !canvas.native.texture then return
+
+    flush()
+    area := if size[0] >= 0 then Wide.i32x2⟨Math.min(size[0], canvas.size[0]), Math.min(size[1], canvas.size[1])⟩ else canvas.size
+    present_canvas(canvas, window, at, area, vsync)
+}
+
+read_pixels :: (canvas: *Canvas, pixels: [] *u32, at: Wide.i32x2, size: Wide.i32x2) [os_error: Draw_Error] {
+    flush()
+
+    // (the whole canvas, read back once until something's drawn: see
+    // `read_copy`)
+    if read_generation != drawn_generation or read_from != canvas.native.texture {
+        read_copy.clear()
+        with scratch.rewind() {
+            if whole := `scratch read_texture(canvas.native.texture) is os_error
+                fail: os_error
+
+            `global read_copy.append(whole)
+        }
+
+        read_generation = drawn_generation
+        read_from = canvas.native.texture
+    }
+
+    Draw_Renderer.copy_rectangle(pixels, read_copy, canvas.size[0], at, size)
+}

@@ -1,0 +1,504 @@
+// Volumes: Sparse Volume Textures (SVT) and heterogeneous participating-media
+// raymarching (smoke, fire, explosions, local fog), following Unreal Engine 5's
+// Sparse Volume Texture and Heterogeneous Volumes architecture.
+//
+// A 3D virtual grid is partitioned into 8x8x8 bricks indexed by a compact 3D
+// page table. Empty bricks are never allocated, and a march (the view's ray
+// and each shadow ray, on the CPU and the GPU alike) steps over them brick by
+// brick by the page table, sampling only where a brick holds something.
+// Voxels store (emission.rgb, extinction) as RGBA32F so CPU sparse grids
+// upload directly into Render_Graph compute raymarch passes. Smoke is lit by
+// Scene_GPU's lights, each kind by Scene_GPU.light_at.
+//
+// The declarations in its module block are the interface.
+
+
+Volumes :: module {
+    #import LWC
+    #import Math
+    #import Render_Graph
+    #import Scene_GPU
+
+    ////////////////////////////////
+    // Sparse volumes
+
+    // Voxels per brick side (8x8x8 = 512 voxels per allocated physical brick).
+    BRICK_SIZE :: 8
+    BRICK_VOXELS :: 512
+
+    // A page table's entry for a brick that holds nothing.
+    EMPTY_TILE : u32 : 0xFFFF_FFFF
+
+    // A Sparse Volume Texture storing only non-empty 8x8x8 bricks.
+    // Each brick voxel holds (emission.r, emission.g, emission.b, extinction).
+    Sparse_Volume :: struct {
+        dims: Math.Vector3(i32) // virtual voxel resolution (width, height, depth)
+        page_dims: Math.Vector3(i32) // page table resolution (ceil(dims / BRICK_SIZE))
+        page_table: [] *u32 // EMPTY_TILE or 0-based brick index
+
+        // The physical brick pool, BRICK_VOXELS a brick (brick_count of
+        // them): grown in the arena current at the first set_voxel that
+        // makes a brick, so a volume's voxels are set in one arena (the one
+        // its page table is in, as `` `arena vol.set_voxel(...) ``).
+        bricks: [..] Math.Vector4(f32)
+    }
+
+    // World-space placement and scattering properties of a volume instance.
+    Volume_Desc :: struct {
+        bounds: LWC.Local_Bounds = ⟨min: ⟨-1, 0, -1⟩, max: ⟨1, 2, 1⟩⟩
+        albedo: Math.Vector3(f32) = ⟨0.85, 0.85, 0.85⟩ // single-scatter albedo
+        ambient: Math.Vector3(f32) = ⟨0.15, 0.2, 0.28⟩ // light from everywhere (the sky's)
+        anisotropy: f32 = 0.35 // Henyey-Greenstein g in (-1, 1)
+        density_scale: f32 = 1.0
+        emission_scale: f32 = 1.0
+        step_size: f32 = 0.08 // world-space march step
+        shadow_steps: i32 = 8
+        max_steps: i32 = 64
+    }
+
+    // The most lights a raymarch on the GPU takes.
+    VOLUME_MAX_LIGHTS :: 4
+
+    // Create an empty sparse volume with virtual dimensions `dims`, its page
+    // table in the current arena.
+    create_volume :: (dims: Math.Vector3(i32) -> Sparse_Volume)
+
+    // Write voxel `(x, y, z)`, allocating its 8x8x8 brick on demand when
+    // `extinction > 0` or `emission` is non-zero.
+    set_voxel :: (vol: *Sparse_Volume, at: Math.Vector3(i32), extinction: f32, emission: Math.Vector3(f32) = ⟨0, 0, 0⟩)
+
+    // Read voxel `(x, y, z)` (returns all zeros for empty bricks or out of
+    // bounds).
+    get_voxel :: (vol: Sparse_Volume, at: Math.Vector3(i32) -> Math.Vector4(f32))
+
+    // Trilinearly sample the sparse volume at normalized UVW in [0, 1]^3.
+    sample_volume :: (vol: Sparse_Volume, uvw: Math.Vector3(f32) -> Math.Vector4(f32))
+
+    // Compact the brick pool by releasing bricks whose voxels are all zero.
+    prune_empty_bricks :: (vol: *Sparse_Volume -> removed: i32)
+
+    // Populate a procedural billowing smoke + hot-core fire plume inside `vol`.
+    fill_smoke_plume :: (vol: *Sparse_Volume, density: f32 = 4.0, fire_intensity: f32 = 6.0)
+
+    // How many bricks the volume holds.
+    brick_count :: (vol: Sparse_Volume -> i32) #pure
+
+    // Ratio of allocated brick bytes to an equivalent dense RGBA32F 3D texture
+    // (lower is sparser; 0.0 when empty).
+    occupancy :: (vol: Sparse_Volume -> f32) #pure
+
+    ////////////////////////////////
+    // Raymarching on the CPU
+
+    // Raymarch a `Sparse_Volume` on the CPU, stepping over its empty bricks,
+    // lit by `lights` (each by Scene_GPU.light_at, self-shadowed toward it,
+    // with a Henyey-Greenstein phase) and the ambient, with its emission.
+    // The lights' places are in the volume's space (its bounds').
+    raymarch_cpu :: (vol: Sparse_Volume, desc: Volume_Desc, lights: [] Scene_GPU.Gpu_Light, origin: Math.Vector3(f32), dir: Math.Vector3(f32) -> radiance: Math.Vector3(f32), transmittance: f32)
+
+    // Shadow transmittance through `vol` along `light_dir` from world point
+    // `pos`, as far as `reach` (a light's distance) at most.
+    shadow_transmittance :: (vol: Sparse_Volume, desc: Volume_Desc, pos: Math.Vector3(f32), light_dir: Math.Vector3(f32), reach: f32 = Scene_GPU.DIRECTIONAL_DISTANCE, steps: i32 = 8 -> f32)
+
+    ////////////////////////////////
+    // Raymarching through Render_Graph
+
+    // Std140-aligned uniform block for the GPU heterogeneous raymarch shader:
+    // the volume's place and scattering, its grid's sizes, its lights (the
+    // first light_count), and the camera's view (each pixel's ray by
+    // Scene_GPU.pixel_ray, rows from the top).
+    Raymarch_Uniforms :: struct {
+        bounds_min: Math.Vector3(f32)
+        anisotropy: f32
+        bounds_max: Math.Vector3(f32)
+        density_scale: f32
+        albedo: Math.Vector3(f32)
+        emission_scale: f32
+        ambient_radiance: Math.Vector3(f32)
+        step_size: f32
+        dims: Math.Vector3(i32)
+        shadow_steps: i32
+        page_x: i32
+        page_y: i32
+        page_z: i32
+        max_steps: i32
+        light_count: i32
+        _: [3] i32
+        lights: [VOLUME_MAX_LIGHTS] Scene_GPU.Gpu_Light
+        view: Scene_GPU.View_Uniforms
+    }
+
+    // The handles of `add_raymarch_pass`: the page table's and the bricks'
+    // imported buffers (bind the volume's), and the image it draws.
+    Raymarch_Handles :: struct {
+        page_table: Render_Graph.Buffer_Handle
+        bricks: Render_Graph.Buffer_Handle
+        output: Render_Graph.Texture_Handle
+    }
+
+    // The uniforms for raymarching `vol` placed by `desc` and lit by
+    // `lights` (VOLUME_MAX_LIGHTS at most: an assert), seen from
+    // `camera_pos` looking at `target` with `up` above, of vertical field of
+    // view `fov_y` (radians) and `aspect` (width / height).
+    make_raymarch_uniforms :: (vol: Sparse_Volume, desc: Volume_Desc, lights: [] Scene_GPU.Gpu_Light, camera_pos: Math.Vector3(f32), target: Math.Vector3(f32), up: Math.Vector3(f32) = ⟨0, 1, 0⟩, fov_y: f32 = 1.0472, aspect: f32 = 1.7778 -> Raymarch_Uniforms) #pure
+
+    // The uniforms for raymarching `vol` seen by a renderer's `view` (its
+    // projection and its view matrix; the volume's place and the lights' in
+    // the view's world).
+    make_raymarch_uniforms :: (vol: Sparse_Volume, desc: Volume_Desc, lights: [] Scene_GPU.Gpu_Light, view: Scene_GPU.View_Uniforms -> Raymarch_Uniforms) #pure
+
+    // The raymarching pipeline on `device`, destroyed by
+    // `destroy_raymarch_pipeline`, or by the `with` form as its block ends.
+    create_raymarch_pipeline :: (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_raymarch_pipeline :: #with (device: *Render_Graph.Device -> pipeline: Render_Graph.Pipeline) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_raymarch_pipeline :: (device: *Render_Graph.Device, pipeline: *Render_Graph.Pipeline)
+
+    // Schedule a Render_Graph compute pass raymarching a volume into a `width x
+    // height` RGBA32F output texture (RGB = in-scattered + emitted radiance, A
+    // = transmittance), its rows from the top.
+    add_raymarch_pass :: (g: *Render_Graph.Graph, pipeline: Render_Graph.Pipeline, uniforms: Raymarch_Uniforms, page_table_bytes: i64, bricks_bytes: i64, width: i32, height: i32 -> Raymarch_Handles)
+}
+
+
+#import Array
+#import Atmosphere
+#import Shader
+
+#include "passes.rain"
+
+V3 :: #alias Math.Vector3(f32)
+V4 :: #alias Math.Vector4(f32)
+I3 :: #alias Math.Vector3(i32)
+
+////////////////////////////////
+// Sparse volumes
+
+create_volume :: (dims: I3 -> Sparse_Volume) {
+    assert(dims.x > 0 and dims.y > 0 and dims.z > 0, "Sparse_Volume dimensions must be positive")
+    page_dims := I3⟨Scene_GPU.div_up_i32(dims.x, BRICK_SIZE), Scene_GPU.div_up_i32(dims.y, BRICK_SIZE), Scene_GPU.div_up_i32(dims.z, BRICK_SIZE)⟩
+    *pages: [i64'page_dims.x * i64'page_dims.y * i64'page_dims.z] u32 in #arena
+    for *page: pages { page = EMPTY_TILE }
+
+    return ⟨dims: dims, page_dims: page_dims, page_table: pages[:]⟩
+}
+
+page_index_of :: (page_dims: I3, bx: i32, by: i32, bz: i32 -> i64) #pure {
+    return (i64'bz * i64'page_dims.y + i64'by) * i64'page_dims.x + i64'bx
+}
+
+local_voxel_index :: (lx: i32, ly: i32, lz: i32 -> i64) #pure {
+    return (i64'lz * BRICK_SIZE + i64'ly) * BRICK_SIZE + i64'lx
+}
+
+// Whether `at` is a voxel of a volume of `dims`.
+inside :: (dims: I3, at: I3 -> bool) #pure {
+    return at.x >= 0 and at.x < dims.x and at.y >= 0 and at.y < dims.y and at.z >= 0 and at.z < dims.z
+}
+
+// A brick's voxels before any is set.
+EMPTY_BRICK : [BRICK_VOXELS] V4 : ⟨⟩
+
+set_voxel :: (vol: *Sparse_Volume, at: I3, extinction: f32, emission: V3 = ⟨0, 0, 0⟩) {
+    if !inside(vol.dims, at) then return
+
+    p_idx := page_index_of(vol.page_dims, at.x / BRICK_SIZE, at.y / BRICK_SIZE, at.z / BRICK_SIZE)
+    non_zero := extinction > 1e-6 or Math.any(Math.greater_than(emission, V3⟨1e-6, 1e-6, 1e-6⟩))
+
+    *tile := vol.page_table[p_idx]
+    if tile == EMPTY_TILE {
+        if !non_zero then return
+
+        tile = u32'brick_count(vol)
+        vol.page_table[p_idx] = tile
+        vol.bricks.append(EMPTY_BRICK)
+    }
+
+    v_idx := i64'tile * BRICK_VOXELS + local_voxel_index(at.x % BRICK_SIZE, at.y % BRICK_SIZE, at.z % BRICK_SIZE)
+    vol.bricks[v_idx] = ⟨emission, Math.max(f32'0.0, extinction)⟩
+}
+
+get_voxel :: (vol: Sparse_Volume, at: I3 -> V4) {
+    if !inside(vol.dims, at) then return ⟨0, 0, 0, 0⟩
+
+    tile := vol.page_table[page_index_of(vol.page_dims, at.x / BRICK_SIZE, at.y / BRICK_SIZE, at.z / BRICK_SIZE)]
+    if tile == EMPTY_TILE then return ⟨0, 0, 0, 0⟩
+
+    return vol.bricks[i64'tile * BRICK_VOXELS + local_voxel_index(at.x % BRICK_SIZE, at.y % BRICK_SIZE, at.z % BRICK_SIZE)]
+}
+
+sample_volume :: (vol: Sparse_Volume, uvw: V3 -> V4) {
+    if Math.any(Math.less_than(uvw, V3⟨0, 0, 0⟩)) or Math.any(Math.greater_than(uvw, V3⟨1, 1, 1⟩))
+        return ⟨0, 0, 0, 0⟩
+
+    f := uvw * V3⟨f32'vol.dims.x, f32'vol.dims.y, f32'vol.dims.z⟩ - 0.5
+    base := Math.floor(f)
+    x0 := i32'base.x
+    y0 := i32'base.y
+    z0 := i32'base.z
+    t := f - base
+
+    // Fast empty-brick check when all 8 corners lie in the same empty brick
+    if x0 >= 0 and y0 >= 0 and z0 >= 0 and x0 + 1 < vol.dims.x and y0 + 1 < vol.dims.y and z0 + 1 < vol.dims.z {
+        if (x0 / BRICK_SIZE) == ((x0 + 1) / BRICK_SIZE) and (y0 / BRICK_SIZE) == ((y0 + 1) / BRICK_SIZE) and (z0 / BRICK_SIZE) == ((z0 + 1) / BRICK_SIZE) {
+            if vol.page_table[page_index_of(vol.page_dims, x0 / BRICK_SIZE, y0 / BRICK_SIZE, z0 / BRICK_SIZE)] == EMPTY_TILE
+                return ⟨0, 0, 0, 0⟩
+        }
+    }
+
+    c000 := get_voxel(vol, ⟨x0, y0, z0⟩)
+    c100 := get_voxel(vol, ⟨x0 + 1, y0, z0⟩)
+    c010 := get_voxel(vol, ⟨x0, y0 + 1, z0⟩)
+    c110 := get_voxel(vol, ⟨x0 + 1, y0 + 1, z0⟩)
+    c001 := get_voxel(vol, ⟨x0, y0, z0 + 1⟩)
+    c101 := get_voxel(vol, ⟨x0 + 1, y0, z0 + 1⟩)
+    c011 := get_voxel(vol, ⟨x0, y0 + 1, z0 + 1⟩)
+    c111 := get_voxel(vol, ⟨x0 + 1, y0 + 1, z0 + 1⟩)
+
+    c00 := Math.mix(c000, c100, t.x)
+    c10 := Math.mix(c010, c110, t.x)
+    c01 := Math.mix(c001, c101, t.x)
+    c11 := Math.mix(c011, c111, t.x)
+    c0 := Math.mix(c00, c10, t.y)
+    c1 := Math.mix(c01, c11, t.y)
+
+    return Math.mix(c0, c1, t.z)
+}
+
+prune_empty_bricks :: (vol: *Sparse_Volume -> removed: i32) {
+    removed = 0
+    count := brick_count(vol)
+    if count == 0 then return
+
+    // Each brick's place once the empty ones are gone (EMPTY_TILE for those).
+    *work := arena()
+    *remap: [count] u32 in work
+    *kept: u32 = 0
+    for *place, b: remap {
+        voxels := vol.bricks[b * BRICK_VOXELS: (b + 1) * BRICK_VOXELS]
+        if voxels.any((v) { Math.any(Math.greater_than(v, V4⟨1e-6, 1e-6, 1e-6, 1e-6⟩)) }) {
+            place = kept
+            kept += 1
+        }
+        else {
+            place = EMPTY_TILE
+            removed += 1
+        }
+    }
+
+    if removed == 0 then return
+
+    // The empty bricks' voxels taken out, the rest kept in order.
+    *at: i64 = 0
+    for v: vol.bricks {
+        brick := at / BRICK_VOXELS
+        at += 1
+        if remap[brick] == EMPTY_TILE then remove v
+    }
+
+    for *tile: vol.page_table {
+        if tile != EMPTY_TILE then tile = remap[tile]
+    }
+}
+
+fill_smoke_plume :: (vol: *Sparse_Volume, density: f32 = 4.0, fire_intensity: f32 = 6.0) {
+    for z: 0 < vol.dims.z {
+        fz := (f32'z + 0.5) / f32'vol.dims.z * 2.0 - 1.0
+        for y: 0 < vol.dims.y {
+            fy := (f32'y + 0.5) / f32'vol.dims.y
+
+            // Rising cone that widens gently with height
+            radius := 0.22 + fy * 0.28
+            for x: 0 < vol.dims.x {
+                fx := (f32'x + 0.5) / f32'vol.dims.x * 2.0 - 1.0
+                r := Math.sqrt(fx * fx + fz * fz)
+                if r >= radius then continue x
+
+                falloff := 1.0 - r / radius
+                wisp := 0.65 + 0.35 * Math.sin(fx * 9.0 + fy * 7.0) * Math.cos(fz * 9.0 - fy * 5.0)
+                sigma := density * falloff * falloff * wisp * (1.0 - fy * 0.45)
+
+                // Hot emissive core near the base of the plume
+                heat := Math.max(f32'0.0, 1.0 - fy * 3.2) * falloff
+                emit := V3⟨1.0, 0.38, 0.06⟩ * (fire_intensity * heat * heat)
+                if sigma > 0.02 or heat > 0.02 {
+                    set_voxel(vol, ⟨x, y, z⟩, sigma, emit)
+                }
+            }
+        }
+    }
+}
+
+brick_count :: (vol: Sparse_Volume -> i32) #pure {
+    return i32'(vol.bricks.count / BRICK_VOXELS)
+}
+
+occupancy :: (vol: Sparse_Volume -> f32) #pure {
+    total_pages := i64'vol.page_dims.x * i64'vol.page_dims.y * i64'vol.page_dims.z
+    if total_pages <= 0 then return 0
+
+    return f32'brick_count(vol) / f32'total_pages
+}
+
+////////////////////////////////
+// Skipping empty bricks (the CPU's march and the GPU's)
+
+// How far in from a brick's faces, in voxels, a place's sample reads only
+// that brick's voxels: half a voxel (a sample reads the 2 × 2 × 2 voxels
+// about it), and a hundredth for rounding.
+BRICK_INSIDE : f32 : 0.51
+
+// Where `at` + `step` t, from t 0, leaves `low` to `high`: its t (past
+// everything where it never does).
+leaves :: (at: f32, step: f32, low: f32, high: f32 -> f32) #pure {
+    if step > 0
+        return (high - at) / step
+
+    if step < 0
+        return (low - at) / step
+
+    return 1e30
+}
+
+// Of the ray whose place in the volume's voxels (as sampling counts them) is
+// `start` + `step` t: from `t`, how far its samples are surely 0, by the page
+// table, brick by brick. Where its place at `t` is inside an empty brick (and
+// BRICK_INSIDE in from its faces), the t where it leaves that inside; `t`
+// itself elsewhere (a brick that holds something, near a face, or outside
+// the grid). The CPU's march and the GPU's alike: `page_table` a [] u32 or a
+// Storage of them.
+empty_until :: (page_table: $P, page_dims: I3, start: V3, step: V3, t: f32 -> f32) #pure {
+    at := start + step * t
+    brick := Math.floor(at / f32'BRICK_SIZE)
+    bx := i32'brick.x
+    by := i32'brick.y
+    bz := i32'brick.z
+    if bx < 0 or by < 0 or bz < 0 or bx >= page_dims.x or by >= page_dims.y or bz >= page_dims.z
+        return t
+
+    if page_table[(bz * page_dims.y + by) * page_dims.x + bx] != EMPTY_TILE
+        return t
+
+    low := brick * f32'BRICK_SIZE + BRICK_INSIDE
+    high := (brick + 1) * f32'BRICK_SIZE - BRICK_INSIDE
+    if Math.any(Math.less_than(at, low)) or Math.any(Math.greater_than(at, high))
+        return t
+
+    across := Math.min(leaves(at.x, step.x, low.x, high.x), Math.min(leaves(at.y, step.y, low.y, high.y), leaves(at.z, step.z, low.z, high.z)))
+
+    return t + across
+}
+
+// The index of the first of a march's samples (the i-th at `first` + i
+// `dt`) at or past `until`, past `i` and no further than `count`.
+next_sample :: (i: i32, until: f32, first: f32, dt: f32, count: i32 -> i32) #pure {
+    at := Math.ceil((until - first) / dt)
+
+    return Math.max(i + 1, i32'Math.min(at, f32'count))
+}
+
+// The way from `at` to `light` (against a sun's rays, toward a point's,
+// spot's or rectangle's centre): what light_at lights a point of a medium
+// toward, as it has no surface to face.
+toward_light :: (light: Scene_GPU.Gpu_Light, at: V3 -> V3) #pure {
+    if light.kind == .DIRECTIONAL
+        return -Math.normalize(light.direction)
+
+    offset := light.position_radius.xyz - at
+    length := Math.length(offset)
+
+    return if length > 0 then offset / length else V3⟨0, 1, 0⟩
+}
+
+////////////////////////////////
+// Raymarching on the CPU
+
+shadow_transmittance :: (vol: Sparse_Volume, desc: Volume_Desc, pos: V3, light_dir: V3, reach: f32 = Scene_GPU.DIRECTIONAL_DISTANCE, steps: i32 = 8 -> f32) {
+    od, _ := shadow_depth(vol, desc, pos, light_dir, reach, steps)
+
+    return Math.exp(-od)
+}
+
+// The optical depth from `pos` toward `light_dir`, as far as `reach` or
+// the volume's edge, sampled `steps` times (empty bricks stepped over where
+// `skip`), and how many samples it took.
+shadow_depth :: (vol: Sparse_Volume, desc: Volume_Desc, pos: V3, light_dir: V3, reach: f32, steps: i32, skip: bool = true -> od: f32, samples: i32) {
+    od = 0
+    samples = 0
+    l := Math.normalize(light_dir)
+    if _, t_far := LWC.ray_hit(desc.bounds, pos, Math.reciprocal(l), to: reach) is absent
+        return
+
+    size := desc.bounds.max - desc.bounds.min
+    scale := V3⟨f32'vol.dims.x, f32'vol.dims.y, f32'vol.dims.z⟩ / size
+    start := (pos - desc.bounds.min) * scale
+    dt := t_far / f32'steps
+    *i: i32 = 0
+    while i < steps {
+        t := (f32'i + 0.5) * dt
+        until := if skip then empty_until(vol.page_table, vol.page_dims, start, l * scale, t) else t
+        if until > t {
+            i = next_sample(i, until, 0.5 * dt, dt, steps)
+            continue
+        }
+
+        samples += 1
+        od += sample_volume(vol, (pos + l * t - desc.bounds.min) / size).w * desc.density_scale * dt
+        i += 1
+    }
+}
+
+raymarch_cpu :: (vol: Sparse_Volume, desc: Volume_Desc, lights: [] Scene_GPU.Gpu_Light, origin: V3, dir: V3 -> radiance: V3, transmittance: f32) {
+    radiance, transmittance, _ = march_cpu(vol, desc, lights, origin, dir)
+}
+
+// raymarch_cpu's march, and how many samples of the volume it took (its
+// shadow rays' left out); empty bricks stepped over where `skip`.
+march_cpu :: (vol: Sparse_Volume, desc: Volume_Desc, lights: [] Scene_GPU.Gpu_Light, origin: V3, dir: V3, skip: bool = true -> radiance: V3, transmittance: f32, samples: i32) {
+    radiance = ⟨0, 0, 0⟩
+    transmittance = 1.0
+    samples = 0
+    d := Math.normalize(dir)
+    if t_start, t_end := LWC.ray_hit(desc.bounds, origin, Math.reciprocal(d)) is absent
+        return
+
+    span := t_end - t_start
+    steps := Math.clamp(i32'Math.ceil(span / Math.max(f32'1e-3, desc.step_size)), 1, desc.max_steps)
+    dt := span / f32'steps
+    size := desc.bounds.max - desc.bounds.min
+    scale := V3⟨f32'vol.dims.x, f32'vol.dims.y, f32'vol.dims.z⟩ / size
+    start := (origin - desc.bounds.min) * scale
+    *i: i32 = 0
+    while i < steps and transmittance >= 0.005 {
+        t := t_start + (f32'i + 0.5) * dt
+        until := if skip then empty_until(vol.page_table, vol.page_dims, start, d * scale, t) else t
+        if until > t {
+            i = next_sample(i, until, t_start + 0.5 * dt, dt, steps)
+            continue
+        }
+
+        samples += 1
+        i += 1
+        p := origin + d * t
+        v := sample_volume(vol, (p - desc.bounds.min) / size)
+        sigma := v.w * desc.density_scale
+        emit := v.xyz * desc.emission_scale
+        if sigma > 1e-5 {
+            *lit := V3⟨0, 0, 0⟩
+            for light: lights {
+                l, reach, arriving := Scene_GPU.light_at(light, p, toward_light(light, p))
+                if Math.max(arriving.x, Math.max(arriving.y, arriving.z)) > 0 {
+                    od, _ := shadow_depth(vol, desc, p, l, reach, desc.shadow_steps, skip)
+                    lit += arriving * (Math.exp(-od) * Atmosphere.henyey_greenstein(Math.dot(d, l), desc.anisotropy))
+                }
+            }
+
+            in_scatter := desc.albedo * (lit + desc.ambient)
+            step_t := Math.exp(-sigma * dt)
+            radiance += (in_scatter * sigma + emit) * (transmittance * (1.0 - step_t) / sigma)
+            transmittance *= step_t
+        }
+        else {
+            radiance += emit * (transmittance * dt)
+        }
+    }
+}

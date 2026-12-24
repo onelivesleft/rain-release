@@ -1,0 +1,214 @@
+// The files a file's names need (its program's other files, and the modules
+// they all import: `know_file`'s) read and parsed on a thread of its own, so
+// opening a file shows its text at once. Its names are classed once those files
+// are known (a Document's names_waiting, till then): the first time a project's
+// file's opened, reading them is most of the work, a tenth of a second or more.
+// A file asked for meanwhile (a hover's, a command's) is read there and then,
+// as ever; the thread's answer for it is dropped.
+
+// Whether a file just opened waits for its names so: the window's do, but not
+// a test's or a snapshot's, or the scan's of files that aren't open (which
+// says what's wrong in each as it's read).
+reads_apart: bool
+
+Read_Answer :: struct {
+    path: string
+    known: Known_File // (its path "": it can't be read)
+}
+
+read_requests: Channel([] string) = ⟨max_count: 16⟩ // (several files each)
+read_answers: Channel(Read_Answer) = ⟨max_count: 256⟩
+
+reading_started: bool // `reading_worker` is running
+reads_waited: i64 // asked for, and not answered yet
+read_before: Table(string, bool) // each file asked for, and whether it's answered
+
+// The thread that reads them: on a fiber, as `deep_worker` is, for code that
+// nests deep.
+reading_worker :: () {
+    #if #program.os == .WINDOWS {
+        if _ := OS_Windows.convert_thread_to_fiber() is not os_error {
+            if fiber := OS_Windows.create_fiber(reading_fiber, null, DEEP_STACK) is not os_error then OS_Windows.switch_to_fiber(fiber)
+        }
+    }
+
+    answer_reads()
+}
+
+reading_fiber :: (parameter: ^void) #c {
+    _ := parameter
+    answer_reads()
+}
+
+answer_reads :: () {
+    loop {
+        job, asked := read_requests.wait()
+        _ := job
+        for wanted: asked {
+            with scratch.rewind()
+
+            *out := arena()
+            `out {
+                path := String.copy(wanted)
+                *known: Known_File = ⟨⟩
+                if entry := project_file_info(path) is not absent or os_error {
+                    if text := project_read_file(path) is not absent or os_error {
+                        parsed := `scratch Rain_Lang.parse(text, warn: true)
+                        known = known_of(path, text, entry.modified, parsed)
+                    }
+                }
+
+                read_answers.send_waiting(out, ⟨path, known⟩)
+            }
+        }
+    }
+}
+
+// Whether a file's known, or has been asked for and answered (it may not be
+// readable); one that hasn't been asked for is added to what's to be (in the
+// current arena).
+read_apart :: (path: string, asking: *[..] string -> known: bool) {
+    if _ := known_at.get(path) is not absent
+        return true
+
+    if answered := read_before.get(path) is not absent
+        return answered
+
+    asking.add(path)
+    `global read_before.set(String.copy(path), false)
+
+    return false
+}
+
+// Files asked for, together.
+ask_reads :: (asking: [] string) {
+    if asking.count == 0 then return
+
+    if !reading_started {
+        reading_started = true
+        _ := thread(reading_worker())
+    }
+
+    *job := arena()
+    sent := `job copy_strings(asking)
+    if read_requests.send(job, sent) is full {
+        // (no room: each read as it's needed)
+        for path: asking { `global read_before.set(String.copy(path), true) }
+
+        return
+    }
+
+    reads_waited += asking.count
+}
+
+// Whether every file that classing a file's names goes by is known, those that
+// aren't asked for: the files that may include it, then those
+// its program's made of, then the modules they import, so it's asked again as
+// each lot comes.
+names_known :: (path: string, includes: [] string, imports: [] Imported -> bool) {
+    with scratch.rewind()
+
+    *known := true
+    `scratch {
+        *asking: [..] string
+        for e: may_include(path) { if !read_apart(e, asking) then known = false }
+        if !known {
+            ask_reads(asking)
+            return false
+        }
+
+        *wanted: [..] Imported
+        for m: imports { wanted.add(m) }
+        for f: program_files(path, includes) {
+            if f == path then continue f
+
+            if !read_apart(f, asking) {
+                known = false
+                continue f
+            }
+
+            for m: know_file(f).imports { wanted.add(m) }
+        }
+
+        // (the Runtime's always)
+        wanted.add(⟨"Runtime", "Runtime"⟩)
+        for m: wanted {
+            file := module_file(m.module, path)
+            if file.count > 0 and !read_apart(file, asking) then known = false
+        }
+
+        ask_reads(asking)
+    }
+
+    return known
+}
+
+// The files read since the last frame kept, as `know_file` keeps those it
+// reads.
+keep_reads :: () {
+    loop {
+        if job, answer := read_answers.receive() is empty
+            break
+
+        _ := job
+        reads_waited -= 1
+        `global read_before.set(String.copy(answer.path), true)
+        if answer.known.path.count == 0 then continue
+
+        // (read meanwhile, by what couldn't wait)
+        if _ := known_at.get(answer.path) is not absent
+            continue
+
+        `global known_files.add(⟨looked_at: Time.since_launch().in_seconds()⟩)
+        k := known_files.count - 1
+        known_files[k].known = copy_known(answer.known, known_files[k].places[0])
+        `global known_at.set(String.copy(answer.path), k)
+    }
+}
+
+// Each frame: what's been read kept, and the open files whose names waited for
+// it classed.
+step_reads :: (ed: *Editing) {
+    keep_reads()
+    if naming_waits or reads_waited > 0
+        return
+
+    for *f: ed.files {
+        // (one typed in is made again once the typing's paused)
+        if f.free or !f.doc.names_waiting or f.doc.remake
+            continue f
+
+        if names_known(f.doc.path, f.doc.includes, f.doc.imports) then class_names(f.doc, f.made_place)
+    }
+}
+
+// A document's names classed now, whatever has to be read, for a command that
+// goes by them.
+name_now :: (doc: *Document, made_place: *Arena) {
+    if !doc.names_waiting then return
+
+    // (changed since: all of it's made again, its names as they were)
+    remake(doc, made_place)
+    if doc.names_waiting then class_names(doc, made_place)
+}
+
+// Whether a command goes by what the names under the cursor are.
+needs_names :: (command: Command -> bool) {
+    return if command is {
+        case .GO_TO_DEFINITION, .FIND_REFERENCES, .RENAME, .COMPLETE, .SHOW_HOVER: true
+        case: false
+    }
+}
+
+// A known file copied into `place`.
+copy_known :: (from: Known_File, place: *Arena -> known: Known_File) {
+    `place {
+        path := String.copy(from.path)
+        known = ⟨path: path, modified: from.modified, text: String.copy(from.text), declared: copy_declared(from.declared)⟩
+        known.imports = copy_imports(from.imports)
+        known.includes = copy_strings(from.includes)
+        known.declares_program = from.declares_program
+        known.parameters = copy_declared(from.parameters)
+        known.types = copy_types(from.types, path)
+    }
+}

@@ -1,0 +1,210 @@
+// The loading screen on Windows: a layered window (UpdateLayeredWindow's, each
+// pixel as see-through as its alpha), above every other (TOPMOST), with no
+// taskbar button (TOOLWINDOW), never active (NOACTIVATE) and clicked through
+// (TRANSPARENT), made by a thread of its own, which handles its messages,
+// shows each picture it's given and fades it, as the program loads on its own
+// thread.
+
+#import Time
+
+CLASS :: "Rain_Loading_Screen"
+
+// How long it takes to fade in and out (seconds).
+FADE_IN :: f32'0.25
+FADE_OUT :: f32'0.2
+
+// How making the window went, for `open`.
+Started :: struct {
+    ok: bool
+    error: Loading_Error
+}
+
+started: Channel(Started) = ⟨max_count: 1⟩
+
+// The window's thread, while one's open.
+window_thread: Thread
+
+screen_procedure :: (window: OS_Windows.Window_Handle, message: OS_Windows.Message, wparam: u64, lparam: i64 -> i64) #c {
+    return OS_Windows.default_window_procedure(window, message, wparam, lparam)
+}
+
+register :: () [os_error: Loading_Error] {
+    window_class := OS_Windows.Window_Class⟨name: CLASS, procedure: screen_procedure, instance: OS_Windows.module_handle()⟩
+    if OS_Windows.register_class(window_class) is already_registered or os_error {
+        if os_error then fail: os_error
+    }
+}
+
+// The monitor's rectangle: -1 the one the mouse is on, 0 the primary, then
+// the others in the order Windows lists them.
+monitor_area :: (monitor: i32 -> OS_Windows.Rect) {
+    *handle := OS_Windows.monitor_from_point(⟨0, 0⟩, .PRIMARY)
+    if monitor < 0 {
+        handle = OS_Windows.monitor_from_point(OS_Windows.cursor_position(), .NEAREST)
+    }
+    else if monitor > 0 {
+        with scratch.rewind()
+
+        `scratch {
+            *seen: i32 = 0
+            for m: OS_Windows.display_monitors() {
+                if m == handle then continue
+
+                seen += 1
+                if seen == monitor {
+                    handle = m
+                    break
+                }
+            }
+        }
+    }
+
+    if area, _, _ := handle.monitor_info() {
+        return area
+    }
+    else if os_error {
+        return ⟨right: 1920, bottom: 1080⟩
+    }
+}
+
+// The middle of the monitor, and its scale: its DPI's, found from a window
+// made there for a moment (per-monitor aware, as the screen's window is).
+placement :: (monitor: i32 -> middle: Wide.i32x2, scale: f32) {
+    previous := OS_Windows.set_thread_dpi_awareness_context(OS_Windows.DPI_PER_MONITOR_AWARE_V2)
+    defer OS_Windows.set_thread_dpi_awareness_context(previous)
+
+    area := monitor_area(monitor)
+    middle = ⟨area.left + (area.right - area.left) / 2, area.top + (area.bottom - area.top) / 2⟩
+    *dpi := OS_Windows.USER_DEFAULT_SCREEN_DPI
+    if register() is not os_error {
+        if probe := OS_Windows.create_window(.LAYERED | .TOOLWINDOW | .NOACTIVATE, CLASS, "", .POPUP, middle, ⟨1, 1⟩, OS_Windows.module_handle(), null) is not os_error {
+            dpi = OS_Windows.dpi_for_window(probe)
+            OS_Windows.destroy_window(probe)
+        } // (taken as 100%)
+    }
+
+    scale = f32'dpi / f32'OS_Windows.USER_DEFAULT_SCREEN_DPI
+}
+
+start_window :: (at: Wide.i32x2, size: Wide.i32x2) [unsupported, os_error: Loading_Error] {
+    window_thread = thread(run_window(at, size))
+    _, began := started.wait()
+    if !began.ok {
+        window_thread.join()
+        fail: os_error = began.error
+    }
+
+    return
+
+    unreachable unsupported
+}
+
+stop_window :: () { window_thread.join() }
+
+// The window's thread: the window made (or why not, to `open`), then shown
+// and kept up to date until its pictures' channel closes, when it fades out.
+run_window :: (at: Wide.i32x2, size: Wide.i32x2) {
+    OS_Windows.set_thread_dpi_awareness_context(OS_Windows.DPI_PER_MONITOR_AWARE_V2)
+    if register() is os_error {
+        started.send_waiting(⟨error: os_error⟩)
+        return
+    }
+
+    window: OS_Windows.Window_Handle = if made := OS_Windows.create_window(.LAYERED | .TOPMOST | .TOOLWINDOW | .NOACTIVATE | .TRANSPARENT, CLASS, "", .POPUP, at, size, OS_Windows.module_handle(), null) {
+        made
+    }
+    else if os_error {
+        started.send_waiting(⟨error: os_error⟩)
+        return
+    }
+
+    defer OS_Windows.destroy_window(window)
+
+    dc: OS_Windows.Device_Context = if made := OS_Windows.create_compatible_device_context() {
+        made
+    }
+    else if os_error {
+        started.send_waiting(⟨error: os_error⟩)
+        return
+    }
+
+    defer OS_Windows.delete_device_context(dc)
+
+    if bitmap, pixels := OS_Windows.create_dib_section(dc, size) {
+        was := OS_Windows.select_object(dc, bitmap)
+        started.send_waiting(⟨ok: true⟩)
+        keep_up(window, dc, view_from(pixels, i64'size.x * i64'size.y), at, size)
+        OS_Windows.select_object(dc, was)
+        OS_Windows.delete_object(bitmap)
+    }
+    else if os_error {
+        started.send_waiting(⟨error: os_error⟩)
+    }
+}
+
+// Each turn: the window's messages handled, the newest picture taken and the
+// window faded, and if anything's changed, the picture put in the bitmap and
+// shown; until it's faded out.
+keep_up :: (window: OS_Windows.Window_Handle, dc: OS_Windows.Device_Context, pixels: [] *u32, at: Wide.i32x2, size: Wide.i32x2) {
+    count := pixels.count
+    *have := false
+    *opacity := f32'0
+    *closing := false
+    *visible := false
+    *drawn_opacity := f32'-1
+    *fresh := false
+    *last := Time.instant()
+    loop {
+        scratch.reset()
+        loop messages: {
+            if message := OS_Windows.peek_message() is none
+                break messages
+
+            OS_Windows.translate_message(message)
+            OS_Windows.dispatch_message(message)
+        }
+
+        loop taking: {
+            if sent, next := frames.receive() is empty {
+                break taking
+            }
+            else if closed {
+                closing = true
+                break taking
+            }
+
+            if next.pixels.count == count {
+                for p, i: next.pixels { pixels[i] = p }
+                have = true
+                fresh = true
+            }
+        }
+
+        seconds := f32'Time.since(last).in_seconds()
+        last = Time.instant()
+        if closing {
+            opacity -= seconds / FADE_OUT
+            if opacity <= 0 then break
+        }
+        else if have {
+            opacity = Math.min(1, opacity + seconds / FADE_IN)
+        }
+
+        if have and (fresh or opacity != drawn_opacity) {
+            OS_Windows.gdi_flush()
+            alpha := u8'Math.round(Math.clamp(opacity, 0, 1) * 255)
+            if OS_Windows.update_layered_window(window, at, size, dc, alpha) is { case os_error: _ }
+
+            if !visible {
+                OS_Windows.show_window(window, .SHOWNOACTIVATE)
+                visible = true
+            }
+
+            fresh = false
+            drawn_opacity = opacity
+        }
+
+        // (a 60th of a second, or sooner for a message)
+        if _ := OS_Windows.msg_wait_for_multiple_objects([] OS_Windows.Event_Handle⟦⟧, 15) is { case timed_out, os_error: _ }
+    }
+}

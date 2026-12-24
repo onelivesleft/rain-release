@@ -1,0 +1,279 @@
+// Page_Cache: which pages of something too big to hold at once (a virtual
+// texture's tiles, a shadow map's pages, a mesh's clusters, a scene's
+// cards) are in a fixed number of slots now, and which to put out when
+// another is wanted: the one least recently used.
+//
+//     *tiles: Page_Cache(Tile_Key) = ⟨capacity: 1024⟩
+//
+//     tiles.begin_frame()                         // at each frame's start
+//     if slot, outcome, old := tiles.request(key) {
+//         if outcome is {
+//             case .HIT: _
+//             case .FILLED: stream(key, slot)
+//             case .EVICTED:
+//                 unmap(old)
+//                 stream(key, slot)
+//         }
+//     }
+//     else if full {
+//         ... draw it coarser this frame
+//     }
+//
+// It's the bookkeeping alone: what a slot holds (an atlas's tile, a buffer's
+// range) is the caller's, indexed by the slot. A page requested in this
+// frame is never put out in it (what's drawn this frame needs it), nor is a
+// pinned one ever; when every page is one or the other, a request fails with
+// full. Finding a page's slot, filling a slot and choosing what to put out
+// each take the same time however many pages it holds: a Table from key to
+// slot, a list of the released slots, and a list of the unpinned pages from
+// the least recently used to the most.
+//
+// Keys are compared with == and hashed with hash, as Table's are: plain data
+// (integers, enums, and structs of them) needs nothing more.
+//
+// Its memory is a [..] array of slots, up to its capacity, and its Table's,
+// in the arena that's current when it first fills a page (as a Pool's and a
+// Table's are): so the first request goes outside scratch. The declarations
+// in its module block are the interface.
+
+
+Page_Cache :: module {
+    #import Table
+
+    // The pages in a cache's slots. Its members are this module's to change:
+    // declare it with its capacity, ⟨capacity: n⟩, and read the rest.
+    Page_Cache :: struct (Key: Type) #sealed {
+        capacity: i32 #init // how many slots it has, set where it's declared
+        count: i32 // how many slots hold a page
+        frame: u64 // how many times begin_frame has been called
+        stats: Page_Stats // this frame's requests (begin_frame starts them again)
+        totals: Page_Stats // every request since the cache was declared
+        slots: [..] Page_Slot(Key) // made as pages first fill them, up to capacity
+        slot_of: Table(Key, i32) // each page's slot
+        free: i32 // the first released slot's place + 1 (0: none)
+        oldest: i32 // the least recently used unpinned page's slot + 1 (0: none)
+        newest: i32 // the most recently used unpinned page's slot + 1 (0: none)
+    }
+
+    // A slot, and the page it holds.
+    Page_Slot :: struct (Key: Type) {
+        key: Key
+        last_used: u64 // the frame it was last requested in (or unpinned in)
+        pinned: bool
+        in_use: bool // whether it holds a page
+        older: i32 // the next older unpinned page's slot + 1 (0: none); a released slot's, the next released slot's
+        newer: i32 // the next newer unpinned page's slot + 1 (0: none)
+    }
+
+    // How requests went: each is a hit or a miss, and a miss filled a free
+    // slot, put out an old page (evictions), or was refused (every slot
+    // pinned or used this frame).
+    Page_Stats :: struct {
+        hits: i64
+        misses: i64
+        filled: i64
+        evictions: i64
+        refused: i64
+    }
+
+    // What a request did: found the page in its slot, put it in a free one,
+    // or put it in the slot of the page it put out.
+    Outcome :: enum u8 { HIT; FILLED; EVICTED }
+
+    // Starts a frame: the pages requested in the last are now ones that can
+    // be put out, and this frame's stats start again from nothing.
+    begin_frame :: (cache: *Page_Cache($Key))
+
+    // The page's slot, as the most recently used page now (and pinned, with
+    // `pin`, until unpin). When it isn't there it's put in a free slot, or
+    // in the least recently used unpinned page's, not used this frame, whose
+    // key is `evicted` (to unmap what pointed at it; ⟨⟩ for the others).
+    // Fails with full when every slot holds a page pinned or used this frame.
+    request :: (cache: *Page_Cache($Key), key: Key, pin := false -> slot: i32, outcome: Outcome, evicted: Key) [full]
+
+    // The page's slot, if it's there, without counting as a use.
+    find :: (cache: Page_Cache($Key), key: Key -> slot: i32) [absent]
+
+    // The page a slot holds; absent for a slot that holds none. A slot
+    // outside 0 to the capacity is an assert.
+    key_of :: (cache: Page_Cache($Key), slot: i32 -> key: Key) [absent]
+
+    // Lets a pinned page be put out again: it counts as used this frame, so
+    // it's kept at least until the next. A page not pinned is left as it is.
+    unpin :: (cache: *Page_Cache($Key), key: Key) [absent]
+
+    // Takes the page out, pinned or not, leaving its slot free for the next
+    // (not counted as an eviction).
+    release :: (cache: *Page_Cache($Key), key: Key) [absent]
+
+    // Takes every page out. The memory stays, for filling again; the frame
+    // and the totals go on.
+    clear :: (cache: *Page_Cache($Key))
+
+    // Each slot that holds a page, and its page's key, in slot order.
+    pages :: #for (cache: *Page_Cache($Key) -> slot: i32, key: Key)
+
+    // Where a slot is in an atlas of tiles `columns` wide, filled a row at a
+    // time from the top left.
+    place_in_atlas :: (slot: i32, columns: i32 -> column: i32, row: i32) #pure
+}
+
+
+////////////////////////////////
+// Requests
+
+begin_frame :: (cache: *Page_Cache($Key)) {
+    cache.frame += 1
+    cache.stats = ⟨⟩
+}
+
+request :: (cache: *Page_Cache($Key), key: Key, pin := false -> slot: i32, outcome: Outcome, evicted: Key) [full] {
+    evicted = ⟨⟩
+    if held := cache.slot_of.get(key) is not absent {
+        if !cache.slots[held].pinned then unlink(cache, held)
+        cache.slots[held].last_used = cache.frame
+        if pin then cache.slots[held].pinned = true
+        if !cache.slots[held].pinned then link_newest(cache, held)
+        tally(cache.stats, .HIT)
+        tally(cache.totals, .HIT)
+        slot = held
+        outcome = .HIT
+
+        return
+    }
+
+    if cache.free != 0 {
+        slot = cache.free - 1
+        cache.free = cache.slots[slot].older
+        outcome = .FILLED
+    }
+    else if cache.slots.count < i64'cache.capacity {
+        if cache.slots.count == 0 then cache.slots = ⟨max_count: i64'cache.capacity⟩
+        cache.slots.add(⟨⟩)
+        slot = i32'(cache.slots.count - 1)
+        outcome = .FILLED
+    }
+    else if cache.oldest != 0 and cache.slots[cache.oldest - 1].last_used != cache.frame {
+        // The oldest unpinned page is the least recently used: one used this
+        // frame is the newest there is, so nothing older is left to put out.
+        slot = cache.oldest - 1
+        evicted = cache.slots[slot].key
+        unlink(cache, slot)
+        if cache.slot_of.remove(evicted) is absent then unreachable "a slot's page is in the table"
+
+        outcome = .EVICTED
+    }
+    else {
+        cache.stats.misses += 1
+        cache.stats.refused += 1
+        cache.totals.misses += 1
+        cache.totals.refused += 1
+        fail: full
+    }
+
+    cache.slots[slot] = ⟨key: key, last_used: cache.frame, pinned: pin, in_use: true⟩
+    if !pin then link_newest(cache, slot)
+    cache.slot_of.set(key, slot)
+    if outcome == .FILLED then cache.count += 1
+    tally(cache.stats, outcome)
+    tally(cache.totals, outcome)
+}
+
+// Counts a request that wasn't refused.
+tally :: (stats: *Page_Stats, outcome: Outcome) {
+    if outcome is {
+        case .HIT: stats.hits += 1
+        case .FILLED:
+            stats.misses += 1
+            stats.filled += 1
+        case .EVICTED:
+            stats.misses += 1
+            stats.evictions += 1
+    }
+}
+
+find :: (cache: Page_Cache($Key), key: Key -> slot: i32) [absent] {
+    if held := cache.slot_of.get(key) is absent
+        fail: absent
+
+    slot = held
+}
+
+key_of :: (cache: Page_Cache($Key), slot: i32 -> key: Key) [absent] {
+    assert(slot >= 0 and slot < cache.capacity, "slot «slot» is outside a cache of «cache.capacity»")
+    if i64'slot >= cache.slots.count or !cache.slots[slot].in_use
+        fail: absent
+
+    key = cache.slots[slot].key
+}
+
+unpin :: (cache: *Page_Cache($Key), key: Key) [absent] {
+    if slot := cache.slot_of.get(key) is absent
+        fail: absent
+
+    if !cache.slots[slot].pinned then return
+
+    cache.slots[slot].pinned = false
+    cache.slots[slot].last_used = cache.frame
+    link_newest(cache, slot)
+}
+
+release :: (cache: *Page_Cache($Key), key: Key) [absent] {
+    if slot := cache.slot_of.get(key) is absent
+        fail: absent
+
+    if !cache.slots[slot].pinned then unlink(cache, slot)
+    if cache.slot_of.remove(key) is absent then unreachable "the key was just found"
+
+    cache.slots[slot] = ⟨older: cache.free⟩
+    cache.free = slot + 1
+    cache.count -= 1
+}
+
+clear :: (cache: *Page_Cache($Key)) {
+    cache.slot_of.clear()
+    cache.count = 0
+    cache.oldest = 0
+    cache.newest = 0
+    cache.free = 0
+
+    // Freed from the last, so the first slot is filled first again.
+    *at := cache.slots.count
+    while at > 0 {
+        at -= 1
+        cache.slots[at] = ⟨older: cache.free⟩
+        cache.free = i32'at + 1
+    }
+}
+
+pages :: #for (cache: *Page_Cache($Key) -> slot: i32, key: Key) {
+    for s, i: cache.slots {
+        if s.in_use then yield i32'i, s.key
+    }
+}
+
+place_in_atlas :: (slot: i32, columns: i32 -> column: i32, row: i32) {
+    column = slot % columns
+    row = slot / columns
+}
+
+////////////////////////////////
+// The list of unpinned pages, from the least recently used to the most
+
+// Takes the slot's page out of the list.
+unlink :: (cache: *Page_Cache($Key), slot: i32) {
+    older := cache.slots[slot].older
+    newer := cache.slots[slot].newer
+    if older == 0 { cache.oldest = newer } else { cache.slots[older - 1].newer = newer }
+    if newer == 0 { cache.newest = older } else { cache.slots[newer - 1].older = older }
+    cache.slots[slot].older = 0
+    cache.slots[slot].newer = 0
+}
+
+// Puts the slot's page at the list's newest end.
+link_newest :: (cache: *Page_Cache($Key), slot: i32) {
+    cache.slots[slot].older = cache.newest
+    cache.slots[slot].newer = 0
+    if cache.newest == 0 { cache.oldest = slot + 1 } else { cache.slots[cache.newest - 1].newer = slot + 1 }
+    cache.newest = slot + 1
+}

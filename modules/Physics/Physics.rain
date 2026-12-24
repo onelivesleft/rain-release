@@ -1,0 +1,654 @@
+// Physics: rigid bodies in the style of Unreal's Chaos, on LWC's large-world
+// coordinates (f64), with scene queries through a bounding-volume tree
+// (raycasts, sphere sweeps, overlaps), suspension vehicles, pre-fractured
+// destruction, and snapshots to rewind to for networked games.
+//
+//     *world := Physics.create_world(has_ground_plane: true)
+//     ball := Physics.add_body(world, ⟨shape: .sphere(⟨radius: 0.5⟩), position: ⟨0, 5, 0⟩⟩)
+//     for 1 <= 60 { Physics.step(world, 1.0 / 60.0) }
+//     if b := Physics.find_body(world, ball) is not stale { ... b.position ... }
+//
+// Positions, bounds and the solver's maths are 64-bit floats, so bodies lie
+// still at planetary distances from the world's origin.
+//
+// Collision finds where each pair of shapes touches (spheres, boxes and
+// capsules, and the ground plane): closest points for the round shapes (a
+// capsule lying along another, or along a box's face, at both ends of where
+// they meet, so it lies still), and between boxes the separating axis test
+// with a manifold of up to four points, the incident face clipped against
+// the reference face. The solver is
+// sequential impulses, accumulated and warm-started from the step before
+// (each contact matched by its feature), with Coulomb friction in two
+// directions.
+//
+// Stepping is deterministic: a world given the same calls steps to the same
+// bits (nothing hashed, no threads, everything in the order of its bodies'
+// slots). `save_snapshot` keeps everything that steps (bodies, vehicles and
+// their wheels, fracture clusters and their pieces, the solver's warm
+// starts) and `restore_snapshot` puts it back, so a game rewinds to a
+// server's state and steps again to the same bits.
+//
+// The declarations in its module block are the interface.
+
+
+Physics :: module {
+    #import LWC
+    #import Math
+
+    // Physics' vectors, matrices and turns, of f64s.
+    V3 :: #alias Math.Vector3(f64)
+    M3 :: #alias Math.Matrix3(f64)
+    Quat :: #alias Math.Quaternion(f64)
+
+    // The most wheels a vehicle has.
+    MAX_WHEELS :: 8
+
+    ////////////////////////////////
+    // Bodies
+
+    // How a body moves: a STATIC one never, a KINEMATIC one by its own
+    // velocity (pushing what it meets, pushed by nothing), a DYNAMIC one by
+    // forces and contacts.
+    Body_Kind :: enum u8 { STATIC; KINEMATIC; DYNAMIC }
+
+    // A ball about the body's position.
+    Sphere :: struct { radius: f64 = 0.5 }
+
+    // A box about the body's position, `half_extents` along its own axes.
+    Box :: struct { half_extents: V3 = ⟨0.5, 0.5, 0.5⟩ }
+
+    // The points within `radius` of the segment from -half_height to
+    // half_height along the body's own y.
+    Capsule :: struct {
+        radius: f64 = 0.5
+        half_height: f64 = 0.5
+    }
+
+    // A body's solid shape.
+    Shape :: union {
+        sphere: Sphere
+        box: Box
+        capsule: Capsule
+    }
+
+    // A body as `add_body` makes it.
+    Body_Desc :: struct {
+        kind: Body_Kind = .DYNAMIC
+        shape: Shape
+        position: LWC.World_Point
+        orientation: Quat
+        linear_velocity: V3
+        angular_velocity: V3
+        mass: f64 = 1.0 // kg: what a static or kinematic body's is doesn't matter
+        friction: f64 = 0.5 // a contact's is the square root of its two bodies' product
+        restitution: f64 = 0.2 // a contact's is the larger of its two bodies'
+        linear_damping: f64 = 0.02 // the fraction of its velocity lost a second
+        angular_damping: f64 = 0.05
+        gravity_scale: f64 = 1.0
+        layer_mask: u32 = 0xFFFF_FFFF // bodies whose masks share no bit pass through each other
+        user_tag: u64 = 0 // the program's own, to know the body by
+    }
+
+    // A body as it is (`find_body`), changed only by Physics' procedures.
+    Body :: struct #sealed {
+        kind: Body_Kind
+        shape: Shape
+        position: LWC.World_Point // its centre of mass
+        orientation: Quat
+        linear_velocity: V3
+        angular_velocity: V3
+        force: V3 // what acts on it through the next step, its torque below (cleared as each step ends)
+        torque: V3
+        inv_mass: f64 // 0 for a static or kinematic body
+        inv_inertia_local: V3 // its inverse inertia about its own axes
+        friction: f64
+        restitution: f64
+        linear_damping: f64
+        angular_damping: f64
+        gravity_scale: f64
+        layer_mask: u32
+        user_tag: u64
+        bounds: LWC.World_Bounds // its box in the world as it is
+    }
+
+    // A body in a world. It's stale once the body's removed, or once a
+    // snapshot from before it was added is restored (until a body's added in
+    // its slot again, as replaying from the snapshot does, which takes the
+    // handle it took before).
+    Body_Handle :: #alias Handle(Body)
+
+    // What a query or a contact met: the ground plane, or a body.
+    Touched :: union {
+        ground
+        body: Body_Handle
+    }
+
+    // A ray's or a sweep's first hit: what it met, the point on its surface,
+    // the surface's normal there, and how far along the ray it is (for a
+    // sweep, how far the sphere's centre went).
+    Ray_Hit :: struct {
+        touched: Touched
+        point: LWC.World_Point
+        normal: V3
+        distance: f64
+    }
+
+    ////////////////////////////////
+    // Vehicles
+
+    // A wheel on a suspension spring, cast down from its mount: what it is
+    // (the fields from `attach` to `brake_force`), then what it did on the
+    // last step (from `grounded`).
+    Wheel :: struct {
+        attach: V3 // where it's mounted, in the chassis' own space
+        rest_length: f64 = 0.45 // m of spring
+        radius: f64 = 0.35
+        stiffness: f64 = 28_000.0 // N/m
+        damping: f64 = 3_200.0 // N s/m
+        steerable: bool = false
+        driven: bool = true
+        lateral_grip: f64 = 6.0
+        drive_force: f64 = 6_500.0 // N at full throttle
+        brake_force: f64 = 10_000.0 // N at full brake
+        grounded: bool
+        compression: f64 // m the spring is pressed in
+        contact_point: LWC.World_Point
+        contact_normal: V3
+    }
+
+    // A vehicle: its chassis, its first `wheel_count` wheels, and what its
+    // driver asks of it (`set_controls`), which `step` drives it by.
+    Vehicle :: struct {
+        chassis: Body_Handle
+        wheels: [MAX_WHEELS] Wheel
+        wheel_count: i32
+        steer_angle: f64 // radians, + to the left
+        throttle: f64 // -1 to 1
+        brake: f64 // 0 to 1
+    }
+
+    // A vehicle in a world, stale as a `Body_Handle` goes stale.
+    Vehicle_Handle :: #alias Handle(Vehicle)
+
+    ////////////////////////////////
+    // Pre-fractured destruction
+
+    // A piece of a fracture cluster: where it sits in the cluster, its size
+    // and mass, the strain that breaks it away, and once it has (or once the
+    // cluster's anchor is gone) its body.
+    Fracture_Piece :: struct {
+        local_offset: V3
+        half_extents: V3
+        mass: f64
+        strain_threshold: f64
+        detached: bool
+        body: Body_Handle
+    }
+
+    // A box made of pieces: while it's whole, one static `anchor` body
+    // stands in for them all; once a piece breaks away the anchor goes (its
+    // handle stale) and each piece still in place is a static body of its
+    // own. Its pieces are the world's `pieces[first_piece:first_piece +
+    // piece_count]` (`cluster_pieces`).
+    Fracture_Cluster :: struct {
+        origin: LWC.World_Point
+        orientation: Quat
+        anchor: Body_Handle
+        first_piece: i64
+        piece_count: i64
+        detached_count: i64
+    }
+
+    // A fracture cluster in a world, stale as a `Body_Handle` goes stale.
+    Fracture_Handle :: #alias Handle(Fracture_Cluster)
+
+    ////////////////////////////////
+    // Worlds and snapshots
+
+    // A world: its settings (gravity, the ground plane), which are the
+    // program's to change, its tick, and what's Physics' own: what steps
+    // (bodies, vehicles, fracture clusters and their pieces, the solver's
+    // warm starts), and a tree of its bodies' boxes for queries, which
+    // isn't state (made again as each substep ends, and until then, once
+    // bodies come or go, queries test each body).
+    World :: struct {
+        gravity: V3 = ⟨0, -9.81, 0⟩
+        has_ground_plane: bool = false
+        ground_y: f64 = 0.0
+        ground_friction: f64 = 0.6
+        ground_restitution: f64 = 0.1
+        tick: i64 = 0
+        last_contacts: i64 = 0 // the contact points the last substep solved
+        bodies: Pool(Body)
+        vehicles: Pool(Vehicle)
+        clusters: Pool(Fracture_Cluster)
+        pieces: [..] Fracture_Piece
+        warm: [..] Warm_Start
+        tree: Tree_Cache
+    }
+
+    // Everything a world steps, at one tick, for `restore_snapshot`: its
+    // fields are Physics' own.
+    Snapshot :: struct {
+        tick: i64
+        bodies: Pool(Body)
+        vehicles: Pool(Vehicle)
+        clusters: Pool(Fracture_Cluster)
+        pieces: [] Fracture_Piece
+        warm: [] Warm_Start
+    }
+
+    // An empty world.
+    create_world :: (gravity: V3 = ⟨0, -9.81, 0⟩, has_ground_plane: bool = false, ground_y: f64 = 0.0 -> World) #pure
+
+    // Adds a body as `desc` says, and gives its handle.
+    add_body :: (world: *World, desc: Body_Desc -> Body_Handle)
+
+    // Takes a body out of the world (a stale handle does nothing).
+    remove_body :: (world: *World, handle: Body_Handle)
+
+    // The body as it is now.
+    find_body :: (world: World, handle: Body_Handle -> Body) [stale] #pure
+
+    // A force through the body's centre of mass for the whole of the next
+    // step (nothing, for a static or kinematic body).
+    apply_force :: (world: *World, handle: Body_Handle, force: V3) [stale]
+
+    // A force at a point in the world for the whole of the next step: a push
+    // and a turn.
+    apply_force_at :: (world: *World, handle: Body_Handle, force: V3, world_point: LWC.World_Point) [stale]
+
+    // An impulse (N s) through the body's centre of mass, at once.
+    apply_impulse :: (world: *World, handle: Body_Handle, impulse: V3) [stale]
+
+    // An impulse at a point in the world, at once.
+    apply_impulse_at :: (world: *World, handle: Body_Handle, impulse: V3, world_point: LWC.World_Point) [stale]
+
+    // Sets a body's velocities (a kinematic body moves by these alone).
+    set_velocity :: (world: *World, handle: Body_Handle, linear: V3, angular: V3 = ⟨0, 0, 0⟩) [stale]
+
+    // Where the body is: its turn and its 64-bit position.
+    body_transform :: (world: World, handle: Body_Handle -> LWC.World_Transform) [stale] #pure
+
+    // Moves the world on by `dt` seconds, in `substeps`, each solving its
+    // contacts in `solver_iterations`: each vehicle's wheels push its
+    // chassis, forces and gravity act, contacts are found and solved, and
+    // bodies move. Then forces are cleared and the tick counts one more.
+    step :: (world: *World, dt: f64, substeps: i32 = 2, solver_iterations: i32 = 8)
+
+    ////////////////////////////////
+    // Snapshots and rewind
+
+    // Everything the world steps, as it is, in the current arena.
+    save_snapshot :: (world: World -> Snapshot)
+
+    // Puts back what `snapshot` kept, slot for slot, so each handle means
+    // what it meant then. What was added since it was taken is gone, its
+    // handles stale; a body (vehicle, cluster) added again takes the slot
+    // and the handle it took before, so stepping on from the snapshot gives
+    // the same handles as the first time (a replay's are the first play's).
+    restore_snapshot :: (world: *World, snapshot: Snapshot)
+
+    ////////////////////////////////
+    // Scene queries
+
+    // The first body (or the ground) a ray from `origin` along `direction`
+    // meets within `max_distance`, of those whose masks share a bit with
+    // `layer_mask`, but `ignore`. A ray that starts inside a body passes
+    // out of it, meeting nothing there. Fails with absent where it meets
+    // nothing.
+    raycast :: (world: World, origin: LWC.World_Point, direction: V3, max_distance: f64 = 1e6, layer_mask: u32 = 0xFFFF_FFFF, ignore: Body_Handle = ⟨⟩ -> Ray_Hit) [absent]
+
+    // As `raycast`, for a sphere of `radius` swept from `origin`: the
+    // distance its centre goes before it touches, and the point it touches.
+    sweep_sphere :: (world: World, origin: LWC.World_Point, radius: f64, direction: V3, max_distance: f64 = 1e6, layer_mask: u32 = 0xFFFF_FFFF, ignore: Body_Handle = ⟨⟩ -> Ray_Hit) [absent]
+
+    // The bodies the sphere at `centre` touches or holds, in the current
+    // arena, in slot order.
+    overlap_sphere :: (world: World, centre: LWC.World_Point, radius: f64, layer_mask: u32 = 0xFFFF_FFFF -> [] Body_Handle)
+
+    ////////////////////////////////
+    // Vehicles
+
+    // Adds a vehicle: a dynamic chassis as `chassis` says, on `wheels`
+    // (their state, from grounded on, is the step's). Fails with
+    // too_many_wheels, adding nothing, for more than MAX_WHEELS.
+    add_vehicle :: (world: *World, chassis: Body_Desc, wheels: [] Wheel -> Vehicle_Handle) [too_many_wheels]
+
+    // Adds a four-wheeled car facing -z, its front wheels steering and its
+    // back ones driven.
+    add_sedan :: (world: *World, position: LWC.World_Point, mass: f64 = 1400.0 -> Vehicle_Handle)
+
+    // What the driver asks for, from the next step on.
+    set_controls :: (world: *World, vehicle: Vehicle_Handle, throttle: f64, steer_angle: f64, brake: f64) [stale]
+
+    // The vehicle as it is: its wheels' state as the last step left it.
+    find_vehicle :: (world: World, handle: Vehicle_Handle -> Vehicle) [stale] #pure
+
+    ////////////////////////////////
+    // Pre-fractured destruction
+
+    // Adds a box of `half_extents` at `centre`, turned by `orientation`, made
+    // of subdivisions.x by y by z pieces (along its own axes), whole: one
+    // static body.
+    add_fracture_box :: (world: *World, centre: LWC.World_Point, half_extents: V3, orientation: Quat = ⟨⟩, subdivisions: Math.Vector3(i32) = ⟨2, 2, 2⟩, piece_mass: f64 = 25.0, strain_threshold: f64 = 100.0 -> Fracture_Handle)
+
+    // A blast: each piece still in place within `radius` of `epicentre`
+    // takes `strain` lessening to 0 at the radius, and where that's at
+    // least its threshold breaks away as a dynamic body, thrown out by
+    // `blast_impulse` (N s) lessening likewise. Gives how many broke away.
+    apply_strain_field :: (world: *World, cluster: Fracture_Handle, epicentre: LWC.World_Point, radius: f64, strain: f64, blast_impulse: f64 -> newly_detached: i64) [stale]
+
+    // The cluster as it is.
+    find_cluster :: (world: World, handle: Fracture_Handle -> Fracture_Cluster) [stale] #pure
+
+    // The cluster's pieces: a view of the world's, good until the next
+    // cluster is added or a snapshot restored.
+    cluster_pieces :: (world: World #reference, handle: Fracture_Handle -> [] Fracture_Piece) [stale] #pure
+}
+
+
+#import Array
+#import Bvh
+
+#include "collision.rain"
+#include "queries.rain"
+#include "solver.rain"
+#include "vehicle_fracture.rain"
+
+////////////////////////////////
+// Pools
+
+// The body `h`, which the caller knows is in the world: one of the tree's,
+// which is made again whenever bodies come or go.
+body_of :: (world: World, h: Body_Handle -> Body) #pure {
+    if b := world.bodies.look_up(h) is stale then unreachable "a body of the tree's is in the world"
+
+    return b
+}
+
+////////////////////////////////
+// Bodies
+
+create_world :: (gravity: V3 = ⟨0, -9.81, 0⟩, has_ground_plane: bool = false, ground_y: f64 = 0.0 -> World) {
+    return ⟨
+        gravity: gravity,
+        has_ground_plane: has_ground_plane,
+        ground_y: ground_y,
+    ⟩
+}
+
+// A body of `shape` and `mass`'s inverse inertia about its own axes (a
+// capsule's along its y): a solid of even density.
+compute_inv_inertia :: (shape: Shape, mass: f64 -> V3) #pure {
+    if mass <= 0 then return ⟨0, 0, 0⟩
+
+    inertia := if shape is {
+        case sphere:
+            i := 0.4 * mass * sphere.radius * sphere.radius
+            V3⟨i, i, i⟩
+        case box:
+            size := box.half_extents * 2.0
+            square := size * size
+            V3⟨square.y + square.z, square.x + square.z, square.x + square.y⟩ * (mass / 12.0)
+        case capsule:
+            // A cylinder and two hemispheres, the mass shared by volume;
+            // each hemisphere's inertia about its own centre of mass (3r/8
+            // from its flat face) moved to the capsule's (the parallel axis
+            // theorem) comes to its mass times 2r²/5 + h²/4 + 3hr/8.
+            r := capsule.radius
+            h := capsule.half_height * 2.0
+            cylinder := mass * h / (h + 4.0 * r / 3.0)
+            caps := mass - cylinder
+            along := cylinder * r * r / 2.0 + caps * 2.0 * r * r / 5.0
+            across := cylinder * (h * h / 12.0 + r * r / 4.0) + caps * (2.0 * r * r / 5.0 + h * h / 4.0 + 3.0 * h * r / 8.0)
+            V3⟨across, along, across⟩
+    }
+
+    return ⟨inverse_of(inertia.x), inverse_of(inertia.y), inverse_of(inertia.z)⟩
+}
+
+// 1 / x, or 0 for a moment too small to turn by.
+inverse_of :: (x: f64 -> f64) #pure {
+    return if x > 1e-12 then 1.0 / x else 0.0
+}
+
+// The body's box in the world.
+bounds_of :: (b: Body -> LWC.World_Bounds) #pure {
+    return if b.shape is {
+        case sphere: LWC.bounds_from_centre(b.position, V3⟨sphere.radius, sphere.radius, sphere.radius⟩)
+        case box: LWC.transform_bounds(LWC.bounds_from_centre(V3⟨0, 0, 0⟩, box.half_extents), ⟨linear: rotation_of(b), position: b.position⟩)
+        case capsule:
+            axis := b.orientation * V3⟨0, capsule.half_height, 0⟩
+            LWC.bounds_from_centre(b.position, Math.abs(axis) + capsule.radius)
+    }
+}
+
+// The body's turn as a matrix: its columns are its own axes in the world.
+rotation_of :: (b: Body -> M3) #pure {
+    return Math.top_left(Math.rotation(b.orientation))
+}
+
+// The body's inverse inertia in the world's axes.
+world_inverse_inertia :: (b: Body -> M3) #pure {
+    r := rotation_of(b)
+    i := b.inv_inertia_local
+    scaled := M3⟨⟦r.columns[0] * i.x, r.columns[1] * i.y, r.columns[2] * i.z⟧⟩
+
+    return scaled * Math.transpose(r)
+}
+
+add_body :: (world: *World, desc: Body_Desc -> Body_Handle) {
+    moves := desc.kind == .DYNAMIC and desc.mass > 0
+    *b := Body⟨
+        kind: desc.kind,
+        shape: desc.shape,
+        position: desc.position,
+        orientation: Math.normalize(desc.orientation),
+        linear_velocity: desc.linear_velocity,
+        angular_velocity: desc.angular_velocity,
+        inv_mass: if moves then 1.0 / desc.mass else 0.0,
+        inv_inertia_local: if moves then compute_inv_inertia(desc.shape, desc.mass) else V3⟨0, 0, 0⟩,
+        friction: desc.friction,
+        restitution: desc.restitution,
+        linear_damping: desc.linear_damping,
+        angular_damping: desc.angular_damping,
+        gravity_scale: desc.gravity_scale,
+        layer_mask: desc.layer_mask,
+        user_tag: desc.user_tag,
+    ⟩
+    b.bounds = bounds_of(b)
+    world.tree.fresh = false
+
+    return world.bodies.add(b)
+}
+
+remove_body :: (world: *World, handle: Body_Handle) {
+    world.bodies.remove(handle)
+    world.tree.fresh = false
+}
+
+find_body :: (world: World, handle: Body_Handle -> Body) [stale] {
+    if b := world.bodies.look_up(handle) is stale
+        fail: stale
+
+    return b
+}
+
+apply_force :: (world: *World, handle: Body_Handle, force: V3) [stale] {
+    if *b: in world.bodies[handle] is not stale {
+        push(b, force, ⟨0, 0, 0⟩)
+
+        return
+    }
+
+    fail: stale
+}
+
+apply_force_at :: (world: *World, handle: Body_Handle, force: V3, world_point: LWC.World_Point) [stale] {
+    if *b: in world.bodies[handle] is not stale {
+        push(b, force, Math.cross(world_point - b.position, force))
+
+        return
+    }
+
+    fail: stale
+}
+
+apply_impulse :: (world: *World, handle: Body_Handle, impulse: V3) [stale] {
+    if *b: in world.bodies[handle] is not stale {
+        kick(b, impulse, ⟨0, 0, 0⟩)
+
+        return
+    }
+
+    fail: stale
+}
+
+apply_impulse_at :: (world: *World, handle: Body_Handle, impulse: V3, world_point: LWC.World_Point) [stale] {
+    if *b: in world.bodies[handle] is not stale {
+        kick(b, impulse, Math.cross(world_point - b.position, impulse))
+
+        return
+    }
+
+    fail: stale
+}
+
+// A force and a torque for the next step, on a body they move.
+push :: (b: *Body, force: V3, torque: V3) {
+    if b.inv_mass == 0 then return
+
+    b.force += force
+    b.torque += torque
+}
+
+// An impulse and an angular impulse, at once, on a body they move.
+kick :: (b: *Body, impulse: V3, angular: V3) {
+    if b.inv_mass == 0 then return
+
+    b.linear_velocity += impulse * b.inv_mass
+    b.angular_velocity += world_inverse_inertia(b) * angular
+}
+
+set_velocity :: (world: *World, handle: Body_Handle, linear: V3, angular: V3 = ⟨0, 0, 0⟩) [stale] {
+    if *b: in world.bodies[handle] is not stale {
+        b.linear_velocity = linear
+        b.angular_velocity = angular
+
+        return
+    }
+
+    fail: stale
+}
+
+body_transform :: (world: World, handle: Body_Handle -> LWC.World_Transform) [stale] {
+    if b := world.bodies.look_up(handle) is stale
+        fail: stale
+
+    return ⟨linear: rotation_of(b), position: b.position⟩
+}
+
+////////////////////////////////
+// Stepping
+
+step :: (world: *World, dt: f64, substeps: i32 = 2, solver_iterations: i32 = 8) {
+    if dt <= 0 or substeps <= 0
+        return
+
+    // The world's own arrays grow in the caller's arena, so what a substep
+    // makes for itself is in an arena of the step's.
+    *work := arena()
+    drive_vehicles(world, dt)
+    h := dt / f64'substeps
+    for 1 <= substeps {
+        with work.rewind() {
+            substep(world, h, solver_iterations, work)
+        }
+    }
+
+    // Forces and torques act over the whole step, every substep.
+    for *b: world.bodies {
+        b.force = ⟨0, 0, 0⟩
+        b.torque = ⟨0, 0, 0⟩
+    }
+
+    world.tick += 1
+}
+
+// One substep of `h` seconds: forces into velocities, contacts found where
+// the bodies are and solved, then the bodies moved.
+substep :: (world: *World, h: f64, iterations: i32, work: *Arena) {
+    gravity := world.gravity
+    for *b: world.bodies {
+        accelerate(b, gravity, h)
+    }
+
+    refresh_tree(world)
+    *contacts := `work find_contacts(world)
+    world.last_contacts = contacts.count
+    solve(world, contacts, h, iterations)
+
+    for *b: world.bodies {
+        move(b, h)
+    }
+
+    // Made again where the bodies now are, for the next substep and the
+    // queries before it.
+    world.tree.fresh = false
+    refresh_tree(world)
+}
+
+// Gravity, the body's force and torque, and its damping, over `h` seconds.
+accelerate :: (b: *Body, gravity: V3, h: f64) {
+    if b.kind != .DYNAMIC or b.inv_mass == 0
+        return
+
+    b.linear_velocity += (gravity * b.gravity_scale + b.force * b.inv_mass) * h
+    b.angular_velocity += world_inverse_inertia(b) * b.torque * h
+    b.linear_velocity *= Math.max(0.0, 1.0 - b.linear_damping * h)
+    b.angular_velocity *= Math.max(0.0, 1.0 - b.angular_damping * h)
+}
+
+// The body moved by its velocities over `h` seconds.
+move :: (b: *Body, h: f64) {
+    if b.kind == .STATIC then return
+
+    b.position += b.linear_velocity * h
+    b.orientation = Math.normalize(Math.quaternion(b.angular_velocity * h) * b.orientation)
+    b.bounds = bounds_of(b)
+}
+
+////////////////////////////////
+// Snapshots
+
+save_snapshot :: (world: World -> Snapshot) {
+    // Each pool's copy reserves room for the slots it holds alone (one with
+    // none never grows).
+    *snapshot := Snapshot⟨
+        tick: world.tick,
+        bodies: ⟨max_count: world.bodies.slots.count⟩,
+        vehicles: ⟨max_count: world.vehicles.slots.count⟩,
+        clusters: ⟨max_count: world.clusters.slots.count⟩,
+        pieces: world.pieces.copied(),
+        warm: world.warm.copied(),
+    ⟩
+    snapshot.bodies.copy_pool(world.bodies)
+    snapshot.vehicles.copy_pool(world.vehicles)
+    snapshot.clusters.copy_pool(world.clusters)
+
+    return snapshot
+}
+
+restore_snapshot :: (world: *World, snapshot: Snapshot) {
+    world.tick = snapshot.tick
+    world.bodies.copy_pool(snapshot.bodies)
+    world.vehicles.copy_pool(snapshot.vehicles)
+    world.clusters.copy_pool(snapshot.clusters)
+    world.pieces.clear()
+    world.pieces.append(snapshot.pieces)
+    world.warm.clear()
+    world.warm.append(snapshot.warm)
+    world.tree.fresh = false
+    refresh_tree(world)
+}

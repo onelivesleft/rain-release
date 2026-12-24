@@ -1,0 +1,623 @@
+// A slice of an H.264 picture coded: some rows of its macroblocks, alone, so
+// a picture's slices are coded at once. Each macroblock is predicted (from
+// the picture before, or from what's beside it), what's left transformed,
+// quantized and written, and the picture a decoder will have of it made as
+// it goes. Video_Files.rain #includes it.
+
+Macroblock_Kind :: enum u8 {
+    SKIPPED
+    WHOLE
+    QUARTERS
+    INTRA_BLOCKS
+    INTRA_WHOLE
+}
+
+// What the macroblocks after one need of it.
+Macroblock :: struct {
+    kind: Macroblock_Kind
+    quantizer: u8
+    vectors: [4] Vector // each quarter's, row by row (0 where it's predicted from itself)
+    modes: [16] u8 // each block's, where they're predicted apart
+    luma_counts: [16] u8 // how many levels each block has, row by row
+    chroma_counts: [2] [4] u8
+}
+
+intra :: (kind: Macroblock_Kind -> bool) #pure {
+    return kind == .INTRA_BLOCKS or kind == .INTRA_WHOLE
+}
+
+// What a thread codes: `rows` rows of macroblocks from `first_row`, with
+// what's read of the whole picture, and these rows alone of what's written.
+Slice_Job :: struct {
+    key: bool // predicted from itself alone
+    quantizer: i64
+    picture_number: i64 // since the last key picture
+    key_number: i64
+    size: Wide.i32x2 // in macroblocks
+    first_row: i64
+    rows: i64
+    most_down: i64
+    source: [3] [] u8 // the picture's planes, with no margins
+    source_stride: i64
+    reference: Reference // the picture before
+    analyses: [] Analysis // these rows'
+    planes: [3] [] *u8 // these rows of the picture as it'll be decoded, with margins at their sides
+    stride: i64
+    chroma_stride: i64
+    macroblocks: [] *Macroblock
+    bytes: [] *u8 // its bits
+    length: [] *i64 // how many bytes of them, the one
+}
+
+// A macroblock's work: what it's predicted as, and its levels.
+Work :: struct {
+    luma: [256] u8
+    chroma: [2] [64] u8
+    levels: [16] [16] i16 // each block's, row by row
+    dcs: [16] i16 // sent apart, where it's predicted whole
+    chroma_dcs: [2] [4] i16
+    chroma_levels: [2] [4] [16] i16
+    coded_luma: i64 // which quarters have levels, a bit each
+    coded_chroma: i64 // 0: none; 1: DCs alone; 2: all of them
+    whole_mode: i64
+    chroma_mode: i64
+}
+
+// A macroblock's blocks in the order they're sent, by their places row by
+// row: each quarter's four, then the next's.
+SENT :: [16] u8⟦0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15⟧
+
+// Where a macroblock's samples are, and what's there beside it.
+Place :: struct {
+    column: i64
+    row: i64 // in the slice
+    here: i64 // in its macroblocks
+    source: i64
+    source_chroma: i64
+    luma: i64
+    chroma: i64
+    left: bool
+    above: bool
+    above_right: bool
+}
+
+code_slice :: (job: Slice_Job) {
+    *w := bit_writer(job.bytes)
+    wide := i64'job.size[0]
+    put_slice_header(w, job)
+    *work: Work
+    *skipped := 0
+    for row: 0 < job.rows {
+        for column: 0 < wide {
+            picture_row := job.first_row + row
+            place := Place⟨column: column, row: row, here: row * wide + column, source: (picture_row * 16) * job.source_stride + column * 16, source_chroma: (picture_row * 8) * (job.source_stride / 2) + column * 8, luma: row * 16 * job.stride + MARGIN + column * 16, chroma: row * 8 * job.chroma_stride + MARGIN / 2 + column * 8, left: column > 0, above: row > 0, above_right: row > 0 and column + 1 < wide⟩
+            *m := Macroblock⟨quantizer: u8'job.quantizer⟩
+            choose(job, place, work, m)
+            job.macroblocks[place.here] = m
+            if m.kind == .SKIPPED {
+                skipped += 1
+                continue column
+            }
+
+            if !job.key then put_unsigned(w, skipped)
+            skipped = 0
+            put_macroblock(w, job, place, work, m)
+        }
+    }
+
+    if skipped > 0 then put_unsigned(w, skipped)
+    finish_bits(w)
+    job.length[0] = w.at
+    smooth_slice(job.macroblocks, wide, job.planes[0], job.stride, job.planes[1], job.planes[2], job.chroma_stride)
+}
+
+put_slice_header :: (w: *Bytes.Bit_Writer, job: Slice_Job) {
+    put_unsigned(w, job.first_row * i64'job.size[0])
+    put_unsigned(w, if job.key then 7 else 5) // slice_type: I, or P, as every slice of the picture is
+    put_unsigned(w, 0) // pic_parameter_set_id
+    w.put_bits(u32'(job.picture_number % 256), 8) // frame_num
+    if job.key then put_unsigned(w, job.key_number % 2) // idr_pic_id
+    if !job.key then w.put_bits(0, 2) // num_ref_idx_active_override_flag, ref_pic_list_modification_flag_l0
+    w.put_bits(0, if job.key then 2 else 1) // dec_ref_pic_marking's: the picture before replaced
+    put_signed(w, job.quantizer - 26) // slice_qp_delta
+    put_unsigned(w, 2) // disable_deblocking_filter_idc: not the edges between slices
+    put_signed(w, 0)
+    put_signed(w, 0)
+}
+
+////////////////////////////////
+// What each is predicted from
+
+// How a macroblock is coded, and it coded: `m` and `work` say it, and its
+// picture is made.
+choose :: (job: Slice_Job, place: Place, work: *Work, m: *Macroblock) {
+    if job.key {
+        _ := code_intra(job, place, work, m)
+        return
+    }
+
+    a := job.analyses[place.here]
+    bit := bit_cost(job.quantizer)
+    cost := Math.min(a.cost, a.quarters_cost)
+    if a.intra_cost < cost * 5 / 4 {
+        if code_intra(job, place, work, m) < cost
+            return
+    }
+
+    // (moved as what's beside it, or not at all, if that's about as good: what
+    // costs nothing to say)
+    skip := skip_vector(job, place)
+    if in_reach(job, place, skip) {
+        predict_whole_from(job, place, skip, work)
+        as_skipped := transformed_difference(job.source[0], place.source, job.source_stride, work.luma, 0, 16, 16, 16)
+        if as_skipped <= cost + bit * 2 {
+            m.kind = .WHOLE
+            m.vectors = [4] Vector⟦skip, skip, skip, skip⟧
+            code_inter(job, place, work, m)
+            if work.coded_luma == 0 and work.coded_chroma == 0 then m.kind = .SKIPPED
+
+            return
+        }
+    }
+
+    if a.cost <= a.quarters_cost {
+        m.kind = .WHOLE
+        m.vectors = [4] Vector⟦a.vector, a.vector, a.vector, a.vector⟧
+        predict_whole_from(job, place, a.vector, work)
+    }
+    else {
+        m.kind = .QUARTERS
+        m.vectors = a.quarters
+        for v, k: a.quarters { predict_quarter(job, place, v, k, work) }
+    }
+
+    code_inter(job, place, work, m)
+    if m.kind == .WHOLE and work.coded_luma == 0 and work.coded_chroma == 0 and m.vectors[0] == skip then m.kind = .SKIPPED
+}
+
+// Whether a vector keeps a whole macroblock where the reference goes on to.
+in_reach :: (job: Slice_Job, place: Place, v: Vector -> bool) {
+    x := place.column * 64 + i64'v.x
+    y := (job.first_row + place.row) * 64 + i64'v.y
+    most_x := (i64'job.size[0] * 16 + REACH - 16) * 4
+    most_y := (i64'job.size[1] * 16 + REACH - 16) * 4
+
+    return x >= -REACH * 4 and y >= -REACH * 4 and x <= most_x and y <= most_y and i64'v.y >= -job.most_down and i64'v.y < job.most_down
+}
+
+predict_whole_from :: (job: Slice_Job, place: Place, v: Vector, work: *Work) {
+    x := place.column * 16
+    y := (job.first_row + place.row) * 16
+    predict_luma(job.reference, x * 4 + i64'v.x, y * 4 + i64'v.y, 16, 16, work.luma, 0, 16)
+    for plane, k: job.reference.chroma { predict_chroma(plane, job.reference.chroma_stride, x * 4 + i64'v.x, y * 4 + i64'v.y, 8, 8, work.chroma[k], 0, 8) }
+}
+
+predict_quarter :: (job: Slice_Job, place: Place, v: Vector, quarter: i64, work: *Work) {
+    qx := quarter % 2 * 8
+    qy := quarter / 2 * 8
+    x := place.column * 16 + qx
+    y := (job.first_row + place.row) * 16 + qy
+    predict_luma(job.reference, x * 4 + i64'v.x, y * 4 + i64'v.y, 8, 8, work.luma, qy * 16 + qx, 16)
+    for plane, k: job.reference.chroma { predict_chroma(plane, job.reference.chroma_stride, x * 4 + i64'v.x, y * 4 + i64'v.y, 4, 4, work.chroma[k], qy / 2 * 8 + qx / 2, 8) }
+}
+
+// A quarter's vector of the macroblock `dx` and `dy` from this one.
+beside_place :: (job: Slice_Job, place: Place, dx: i64, dy: i64, quarter: i64 -> Beside) {
+    column := place.column + dx
+    if column < 0 or column >= i64'job.size[0] or place.row + dy < 0
+        return ⟨⟩
+
+    m := job.macroblocks[place.here + dy * i64'job.size[0] + dx]
+
+    return ⟨true, !m.kind.intra(), m.vectors[quarter]⟩
+}
+
+// What the whole macroblock's vector is coded against.
+whole_prediction :: (job: Slice_Job, place: Place -> Vector) {
+    *right := beside_place(job, place, 1, -1, 2)
+    if !right.there then right = beside_place(job, place, -1, -1, 3)
+
+    return predicted_vector(beside_place(job, place, -1, 0, 1), beside_place(job, place, 0, -1, 2), right)
+}
+
+// What a quarter's is, those before it in `m`.
+quarter_prediction :: (job: Slice_Job, place: Place, m: Macroblock, quarter: i64 -> Vector) {
+    inside :: (k: i64 -> Beside) { return ⟨true, true, m.vectors[k]⟩ }
+
+    // (what's above and to its right, or to its left where that isn't there)
+    above_right := if quarter is {
+        case 0: beside_place(job, place, 0, -1, 3)
+        case 1: beside_place(job, place, 1, -1, 2)
+        case 2: inside(1)
+        case: inside(0)
+    }
+
+    above_left := if quarter == 0 then beside_place(job, place, -1, -1, 3) else beside_place(job, place, 0, -1, 2)
+    left := if quarter % 2 == 0 then beside_place(job, place, -1, 0, quarter + 1) else inside(quarter - 1)
+    above := if quarter < 2 then beside_place(job, place, 0, -1, quarter + 2) else inside(quarter - 2)
+
+    return predicted_vector(left, above, if above_right.there then above_right else above_left)
+}
+
+// The vector a skipped macroblock has (8.4.1.1): none where it's beside an
+// edge or one that hasn't moved.
+skip_vector :: (job: Slice_Job, place: Place -> Vector) {
+    left := beside_place(job, place, -1, 0, 1)
+    above := beside_place(job, place, 0, -1, 2)
+    if !left.there or !above.there
+        return ⟨⟩
+
+    if (left.inter and left.vector == ⟨0, 0⟩) or (above.inter and above.vector == ⟨0, 0⟩)
+        return ⟨⟩
+
+    return whole_prediction(job, place)
+}
+
+////////////////////////////////
+// Coding what's left
+
+// A macroblock predicted from the picture before (into `work`): its levels,
+// and its picture.
+code_inter :: (job: Slice_Job, place: Place, work: *Work, m: *Macroblock) {
+    work.coded_luma = 0
+    *scores := 0
+    *quarter_scores: [4] i64
+    for b: 0 < 16 {
+        bx := b % 4 * 4
+        by := b / 4 * 4
+        coefficients := transform_block(job.source[0], place.source + by * job.source_stride + bx, job.source_stride, work.luma, by * 16 + bx, 16)
+        levels, total := quantize(coefficients, job.quantizer, false, 0)
+        work.levels[b] = levels
+        m.luma_counts[b] = u8'total
+        if total > 0 then quarter_scores[quarter_of(b)] += worth(levels)
+    }
+
+    // (a few ±1s far from the rest cost more than they show)
+    for *score: quarter_scores {
+        if score < 4 then score = 0
+        scores += score
+    }
+
+    for b: 0 < 16 {
+        if scores < 6 or quarter_scores[quarter_of(b)] == 0 then m.luma_counts[b] = 0
+        if m.luma_counts[b] > 0 then work.coded_luma |= 1 << quarter_of(b)
+        picture_block(job, place, work, b, m.luma_counts[b] > 0)
+    }
+
+    code_chroma(job, place, work, m, false)
+}
+
+// What a block's levels are worth keeping for: much for any past ±1, and for
+// a ±1 more the nearer it is to the one before it.
+worth :: (levels: [16] i16 -> score: i64) #pure {
+    score = 0
+    *run := 0
+    for level: levels {
+        if level == 0 {
+            run += 1
+            continue
+        }
+
+        if level > 1 or level < -1
+            return 9
+
+        near := if run == 0 then 3 else if run < 3 then 2 else if run < 6 then 1 else 0
+        score += near
+        run = 0
+    }
+}
+
+// A luma block's picture: what it was predicted as, and its levels scaled
+// back and transformed if it has any.
+picture_block :: (job: Slice_Job, place: Place, work: *Work, b: i64, coded: bool) {
+    bx := b % 4 * 4
+    by := b / 4 * 4
+    coefficients := if coded then rescale(work.levels[b], job.quantizer) else [16] i32⟦⟧
+    add_block(coefficients, work.luma, by * 16 + bx, 16, job.planes[0], place.luma + by * job.stride + bx, job.stride)
+}
+
+// Both chroma planes of a macroblock, as they're predicted in `work`: from
+// the picture `itself`, or from the one before.
+code_chroma :: (job: Slice_Job, place: Place, work: *Work, m: *Macroblock, itself: bool) {
+    quantizer := i64'CHROMA_QUANTIZERS[job.quantizer]
+    chroma_stride := job.source_stride / 2
+    work.coded_chroma = 0
+    for c: 0 < 2 {
+        *coefficients: [4] [16] i32
+        *dcs: [4] i32
+        for b: 0 < 4 {
+            bx := b % 2 * 4
+            by := b / 2 * 4
+            coefficients[b] = transform_block(job.source[c + 1], place.source_chroma + by * chroma_stride + bx, chroma_stride, work.chroma[c], by * 8 + bx, 8)
+            dcs[b] = coefficients[b][0]
+        }
+
+        dc_levels, dc_total := quantize_chroma_dcs(dcs, quantizer, itself)
+        work.chroma_dcs[c] = dc_levels
+        if dc_total > 0 then work.coded_chroma = Math.max(work.coded_chroma, 1)
+        *score := 0
+        for b: 0 < 4 {
+            levels, total := quantize(coefficients[b], quantizer, itself, 1)
+            work.chroma_levels[c][b] = levels
+            m.chroma_counts[c][b] = u8'total
+            gain := if itself then total * 9 else worth(levels)
+            score += gain
+        }
+
+        if score < 7 {
+            m.chroma_counts[c] = ⟦⟧
+            work.chroma_levels[c] = ⟦⟧
+        }
+
+        scaled_dcs := rescale_chroma_dcs(dc_levels, quantizer)
+        for b: 0 < 4 {
+            *scaled: [16] i32
+            if m.chroma_counts[c][b] > 0 {
+                scaled = rescale(work.chroma_levels[c][b], quantizer)
+                work.coded_chroma = 2
+            }
+
+            scaled[0] = scaled_dcs[b]
+            bx := b % 2 * 4
+            by := b / 2 * 4
+            add_block(scaled, work.chroma[c], by * 8 + bx, 8, job.planes[c + 1], place.chroma + by * job.chroma_stride + bx, job.chroma_stride)
+        }
+    }
+}
+
+// A macroblock predicted from what's beside it, whichever way costs least,
+// and that cost.
+code_intra :: (job: Slice_Job, place: Place, work: *Work, m: *Macroblock -> cost: i64) {
+    m.vectors = ⟦⟧
+    bit := bit_cost(job.quantizer)
+    plane := job.planes[0]
+    cost = 1 << 40
+    *whole: [256] u8
+    for mode: 0 < 4 {
+        if !whole_mode_fits(place, mode) then continue
+
+        *predicted: [256] u8
+        predict_whole(plane, place.luma, job.stride, 16, place.left, place.above, mode, predicted)
+        mode_cost := transformed_difference(job.source[0], place.source, job.source_stride, predicted, 0, 16, 16, 16) + bit * 4
+        if mode_cost < cost {
+            cost = mode_cost
+            work.whole_mode = mode
+            whole = predicted
+        }
+    }
+
+    blocks_cost := code_blocks(job, place, work, m, cost)
+    if blocks_cost < cost {
+        m.kind = .INTRA_BLOCKS
+        cost = blocks_cost
+    }
+    else {
+        m.kind = .INTRA_WHOLE
+        m.modes = ⟦⟧
+        work.luma = whole
+        code_whole(job, place, work, m)
+    }
+
+    // (its chroma, both planes by one mode)
+    *best := i64'1 << 40
+    for mode: 0 < 4 {
+        if !whole_mode_fits(place, mode) then continue
+
+        *predicted: [2] [64] u8
+        *mode_cost := bit * signed_bits(CHROMA_MODES[mode])
+        for c: 0 < 2 {
+            predict_whole(job.planes[c + 1], place.chroma, job.chroma_stride, 8, place.left, place.above, mode, predicted[c])
+            mode_cost += transformed_difference(job.source[c + 1], place.source_chroma, job.source_stride / 2, predicted[c], 0, 8, 8, 8)
+        }
+
+        if mode_cost < best {
+            best = mode_cost
+            work.chroma_mode = CHROMA_MODES[mode]
+            work.chroma = predicted
+        }
+    }
+
+    cost += best / 2
+    code_chroma(job, place, work, m, true)
+}
+
+whole_mode_fits :: (place: Place, mode: i64 -> bool) #pure {
+    return if mode is {
+        case WHOLE_VERTICAL: place.above
+        case WHOLE_HORIZONTAL: place.left
+        case WHOLE_PLANE: place.above and place.left
+        case: true
+    }
+}
+
+// The 16 blocks each by a mode of its own, coded one by one, as each is
+// predicted from the last; what they cost, or as much as `most` once they've
+// come to it.
+code_blocks :: (job: Slice_Job, place: Place, work: *Work, m: *Macroblock, most: i64 -> cost: i64) {
+    bit := bit_cost(job.quantizer)
+    cost = bit * 6
+    work.coded_luma = 0
+    m.luma_counts = ⟦⟧
+    for b, sent: SENT {
+        bx := i64'b % 4
+        by := i64'b / 4
+        left := bx > 0 or place.left
+        above := by > 0 or place.above
+        corner := if bx > 0 then above else if by > 0 then place.left else place.left and place.above
+
+        // (what's above and to its right is coded before it but for these)
+        right := if by == 0 then (if bx == 3 then place.above_right else place.above) else sent != 3 and sent != 5 and sent != 7 and sent != 11 and sent != 13 and sent != 15
+        at := place.luma + by * 4 * job.stride + bx * 4
+        source := place.source + by * 4 * job.source_stride + bx * 4
+        edges := block_edges(job.planes[0], at, job.stride, left, above, corner, right)
+        expected := expected_mode(job, place, m, i64'b)
+        *best := i64'1 << 40
+        *best_mode := 0
+        *chosen: [16] u8
+        *wanted: [16] u8
+        for k: 0 < 16 { wanted[k] = job.source[0][source + k / 4 * job.source_stride + k % 4] }
+        for mode: 0 < BLOCK_MODES {
+            if !block_mode_fits(edges, mode) then continue mode
+
+            predicted := predict_block(edges, mode)
+            mode_cost := block_difference(wanted, predicted) + (if mode == expected then bit else bit * 4)
+            if mode_cost < best {
+                best = mode_cost
+                best_mode = mode
+                chosen = predicted
+            }
+        }
+
+        cost += best
+        if cost >= most then return
+
+        m.modes[b] = u8'best_mode
+        coefficients := transform_block(job.source[0], source, job.source_stride, chosen, 0, 4)
+        levels, total := quantize(coefficients, job.quantizer, true, 0)
+        work.levels[b] = levels
+        m.luma_counts[b] = u8'total
+        if total > 0 then work.coded_luma |= 1 << quarter_of(i64'b)
+        scaled := if total > 0 then rescale(levels, job.quantizer) else [16] i32⟦⟧
+        add_block(scaled, chosen, 0, 4, job.planes[0], at, job.stride)
+    }
+}
+
+// The mode a block's is coded against (8.3.1.1): the lower of those to its
+// left and above, or DC's where one isn't there (or says nothing).
+expected_mode :: (job: Slice_Job, place: Place, m: Macroblock, b: i64 -> i64) {
+    mode_in :: (other: Macroblock, block: i64 -> i64) { return if other.kind == .INTRA_BLOCKS then i64'other.modes[block] else BLOCK_DC }
+
+    if (b % 4 == 0 and !place.left) or (b < 4 and !place.above)
+        return BLOCK_DC
+
+    left := if b % 4 > 0 then i64'm.modes[b - 1] else mode_in(job.macroblocks[place.here - 1], b + 3)
+    above := if b >= 4 then i64'm.modes[b - 4] else mode_in(job.macroblocks[place.here - i64'job.size[0]], b + 12)
+
+    return Math.min(left, above)
+}
+
+// Luma predicted whole: its blocks' DCs transformed again and sent apart.
+code_whole :: (job: Slice_Job, place: Place, work: *Work, m: *Macroblock) {
+    *dcs: [16] i32
+    *any := false
+    for b: 0 < 16 {
+        bx := b % 4 * 4
+        by := b / 4 * 4
+        coefficients := transform_block(job.source[0], place.source + by * job.source_stride + bx, job.source_stride, work.luma, by * 16 + bx, 16)
+        dcs[b] = coefficients[0]
+        levels, total := quantize(coefficients, job.quantizer, true, 1)
+        work.levels[b] = levels
+        m.luma_counts[b] = u8'total
+        if total > 0 then any = true
+    }
+
+    work.coded_luma = if any then 15 else 0
+    dc_levels, _ := quantize_luma_dcs(dcs, job.quantizer)
+    work.dcs = dc_levels
+    scaled_dcs := rescale_luma_dcs(dc_levels, job.quantizer)
+    for b: 0 < 16 {
+        *scaled := if m.luma_counts[b] > 0 then rescale(work.levels[b], job.quantizer) else [16] i32⟦⟧
+        scaled[0] = scaled_dcs[b]
+        bx := b % 4 * 4
+        by := b / 4 * 4
+        add_block(scaled, work.luma, by * 16 + bx, 16, job.planes[0], place.luma + by * job.stride + bx, job.stride)
+    }
+}
+
+////////////////////////////////
+// Written
+
+// coded_block_pattern's codes (Table 9-4), by which quarters have luma levels
+// and 16 times what chroma has: for a macroblock whose blocks are predicted
+// from what's beside them, and for one moved.
+BLOCKS_PATTERNS :: pattern_codes([48] u8⟦47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41⟧)
+MOVED_PATTERNS :: pattern_codes([48] u8⟦0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41⟧)
+
+// Each pattern's code, from each code's pattern.
+pattern_codes :: (patterns: [48] u8 -> codes: [48] u8) #pure {
+    codes = ⟨⟩
+    for pattern, code: patterns { codes[pattern] = u8'code }
+}
+
+put_macroblock :: (w: *Bytes.Bit_Writer, job: Slice_Job, place: Place, work: Work, m: Macroblock) {
+    // (mb_type: in a picture that's moved, one predicted from itself is 5 on)
+    intra_types := if job.key then 0 else 5
+    pattern := work.coded_luma | work.coded_chroma << 4
+    if m.kind is {
+        case .WHOLE:
+            put_unsigned(w, 0)
+            put_vector(w, m.vectors[0], whole_prediction(job, place))
+            put_unsigned(w, i64'MOVED_PATTERNS[pattern])
+        case .QUARTERS:
+            put_unsigned(w, 3)
+            w.put_bits(0b1111, 4) // each quarter whole: four sub_mb_types of 0
+            for k: 0 < 4 { put_vector(w, m.vectors[k], quarter_prediction(job, place, m, k)) }
+            put_unsigned(w, i64'MOVED_PATTERNS[pattern])
+        case .INTRA_BLOCKS:
+            put_unsigned(w, intra_types)
+            for b: SENT {
+                expected := expected_mode(job, place, m, i64'b)
+                mode := i64'm.modes[b]
+                if mode == expected { w.put_bits(1, 1) } else { w.put_bits(u32'(if mode < expected then mode else mode - 1), 4) }
+            }
+
+            put_unsigned(w, work.chroma_mode)
+            put_unsigned(w, i64'BLOCKS_PATTERNS[pattern])
+        case .INTRA_WHOLE:
+            put_unsigned(w, intra_types + 1 + work.whole_mode + work.coded_chroma * 4 + (if work.coded_luma != 0 then 12 else 0))
+            put_unsigned(w, work.chroma_mode)
+        case .SKIPPED: _
+    }
+
+    whole := m.kind == .INTRA_WHOLE
+    if pattern == 0 and !whole
+        return
+
+    put_signed(w, 0) // mb_qp_delta
+    if whole then _ := put_levels(w, work.dcs, luma_expected(job, place, m, 0))
+    for b: SENT {
+        if work.coded_luma & (1 << quarter_of(i64'b)) == 0
+            continue
+
+        expected := luma_expected(job, place, m, i64'b)
+        total := put_levels(w, if whole then work.levels[b][1:] else work.levels[b][:], expected)
+        assert(total == i64'm.luma_counts[b], "a block's levels are those counted")
+    }
+
+    if work.coded_chroma == 0 then return
+
+    for c: 0 < 2 { _ := put_levels(w, work.chroma_dcs[c], 0) }
+    if work.coded_chroma < 2 then return
+
+    for c: 0 < 2 {
+        for b: 0 < 4 { _ := put_levels(w, work.chroma_levels[c][b][1:], chroma_expected(job, place, m, c, b)) }
+    }
+}
+
+put_vector :: (w: *Bytes.Bit_Writer, v: Vector, predicted: Vector) {
+    put_signed(w, i64'(v.x - predicted.x))
+    put_signed(w, i64'(v.y - predicted.y))
+}
+
+// How many levels a block is expected to have, by those to its left and
+// above it (9.2.1's nC).
+luma_expected :: (job: Slice_Job, place: Place, m: Macroblock, b: i64 -> i64) {
+    left := if b % 4 > 0 then i64'm.luma_counts[b - 1] else if place.left then i64'job.macroblocks[place.here - 1].luma_counts[b + 3] else -1
+    above := if b >= 4 then i64'm.luma_counts[b - 4] else if place.above then i64'job.macroblocks[place.here - i64'job.size[0]].luma_counts[b + 12] else -1
+
+    return expected_of(left, above)
+}
+
+chroma_expected :: (job: Slice_Job, place: Place, m: Macroblock, c: i64, b: i64 -> i64) {
+    left := if b % 2 > 0 then i64'm.chroma_counts[c][b - 1] else if place.left then i64'job.macroblocks[place.here - 1].chroma_counts[c][b + 1] else -1
+    above := if b >= 2 then i64'm.chroma_counts[c][b - 2] else if place.above then i64'job.macroblocks[place.here - i64'job.size[0]].chroma_counts[c][b + 2] else -1
+
+    return expected_of(left, above)
+}
+
+expected_of :: (left: i64, above: i64 -> i64) #pure {
+    if left >= 0 and above >= 0
+        return (left + above + 1) >> 1
+
+    return Math.max(Math.max(left, above), 0)
+}

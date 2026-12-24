@@ -1,0 +1,140 @@
+// Volumetric clouds: a shader-compatible density field of value noise
+// (Patterns.noise3) and Worley's cells (Patterns.cells3), dual-lobe
+// Henyey-Greenstein scattering, the Beer-Powder edge approximation,
+// multi-scattering octaves and the clouds' shadow on the ground.
+
+// Worley's cells inverted, from 1 at a cell's point to 0 a unit from it:
+// billowing puffs.
+billows :: (p: V3 -> f32) #pure {
+    return 1.0 - Math.clamp(Patterns.cells3(p), 0.0, 1.0)
+}
+
+sample_cloud_density :: (clouds: Cloud_Desc, world_km: V3 -> f32) #pure {
+    thickness := clouds.top_km - clouds.bottom_km
+    if thickness <= 0 then return 0
+
+    h := (world_km.y - clouds.bottom_km) / thickness
+    if h <= 0 or h >= 1
+        return 0
+
+    // Rounded bottom + wispy anvil top vertical profile
+    height_grad := Math.smoothstep(f32'0.0, f32'0.18, h) * (1.0 - Math.smoothstep(f32'0.72, f32'1.0, h))
+    if height_grad <= 0 then return 0
+
+    p := (world_km + clouds.wind_offset) * clouds.shape_scale
+    base_fbm := Patterns.noise3(p) * 0.55 + Patterns.noise3(p * 2.03 + V3⟨13.1, 7.7, 3.3⟩) * 0.30 + Patterns.noise3(p * 4.07 + V3⟨5.2, 19.4, 11.8⟩) * 0.15
+    shape := Math.mix(base_fbm, billows(p * 1.45), 0.45) * height_grad
+
+    // Coverage remap
+    thresh := 1.0 - Math.clamp(clouds.coverage, 0.0, 1.0)
+    base := Math.clamp((shape - thresh) / Math.max(f32'1e-3, 1.0 - thresh), 0.0, 1.0)
+    if base <= 0 then return 0
+
+    // High-frequency Worley edge erosion
+    erode := billows(p * 3.8 + V3⟨2.1, 9.3, 4.7⟩)
+    density := Math.max(f32'0.0, base - (1.0 - erode) * clouds.detail_erode * (1.0 - base))
+
+    return density * clouds.density_scale
+}
+
+cloud_light_optical_depth :: (clouds: Cloud_Desc, pos_km: V3, sun_dir: V3, steps: i32 -> f32) #pure {
+    if sun_dir.y <= 1e-4 then return 12.0
+
+    dist_to_top := Math.min(f32'6.0, Math.max(f32'0.2, (clouds.top_km - pos_km.y) / sun_dir.y))
+    dt := dist_to_top / f32'steps
+    *od: f32 = 0
+    for i: 0 < steps {
+        t := (f32'i + 0.5) * dt
+        od += sample_cloud_density(clouds, pos_km + sun_dir * t) * dt
+    }
+
+    return od
+}
+
+// The light a cloud layer's middle is lit by, the sun along unit `sun_dir`:
+// the sun's irradiance through the air to it, and the sky's radiance there
+// (its zenith's, single scattering: the ambient light, isotropic).
+cloud_light :: (atm: Atmosphere_Desc, clouds: Cloud_Desc, sun_dir: V3 -> sun: V3, sky: V3) #pure {
+    middle := V3⟨0, atm.bottom_radius_km + (clouds.bottom_km + clouds.top_km) * 0.5, 0⟩
+    sun = atm.sun_irradiance * integrate_transmittance(atm, middle.y, sun_dir.y, 12)
+    sky, _ = evaluate_sky(atm, middle, ⟨0, 1, 0⟩, sun_dir, include_sun_disk: false, steps: 8)
+}
+
+raymarch_clouds :: (atm: Atmosphere_Desc, clouds: Cloud_Desc, origin_km: V3, dir: V3, sun_dir: V3, max_dist_km: f32 = 40.0, steps: i32 = 32, light_steps: i32 = 6 -> radiance: V3, transmittance: f32) #pure {
+    radiance = ⟨0, 0, 0⟩
+    transmittance = 1.0
+    d := Math.normalize(dir)
+    s := Math.normalize(sun_dir)
+
+    // Intersect horizontal cloud slab [bottom_km, top_km]
+    *t0: f32 = 0.0
+    *t1: f32 = max_dist_km
+    if Math.abs(d.y) < 1e-4 {
+        if origin_km.y < clouds.bottom_km or origin_km.y > clouds.top_km
+            return
+    }
+    else {
+        ta := (clouds.bottom_km - origin_km.y) / d.y
+        tb := (clouds.top_km - origin_km.y) / d.y
+        t0 = Math.max(f32'0.0, Math.min(ta, tb))
+        t1 = Math.min(max_dist_km, Math.max(ta, tb))
+        if t1 <= t0 then return
+    }
+
+    cos_theta := Math.dot(d, s)
+    sun_col, ambient_col := cloud_light(atm, clouds, s)
+    dt := (t1 - t0) / f32'steps
+    octaves := Math.clamp(clouds.multi_scatter_octaves, 1, 6)
+
+    for i: 0 < steps {
+        if transmittance < 0.01 then break
+
+        t := t0 + (f32'i + 0.5) * dt
+        p := origin_km + d * t
+        sigma := sample_cloud_density(clouds, p)
+        if sigma <= 1e-5 then continue
+
+        od_light := cloud_light_optical_depth(clouds, p, s, light_steps)
+        powder := 1.0 - clouds.powder_strength * Math.exp(-od_light * 2.0)
+
+        // Multi-scattering octaves (Wrenninge / Hillaire)
+        *scatter_light: f32 = 0.0
+        *att: f32 = 1.0
+        *contrib: f32 = 1.0
+        *ecc: f32 = 1.0
+        for 1 <= octaves {
+            phase := dual_lobe_phase(cos_theta, clouds.forward_g * ecc, clouds.backward_g * ecc, clouds.lobe_blend)
+            scatter_light += contrib * Math.exp(-od_light * att) * phase
+            att *= 0.5
+            contrib *= 0.5
+            ecc *= 0.5
+        }
+
+        h_frac := Math.clamp((p.y - clouds.bottom_km) / Math.max(f32'1e-3, clouds.top_km - clouds.bottom_km), 0.0, 1.0)
+        in_lit := sun_col * (scatter_light * powder) + ambient_col * Math.mix(f32'0.35, f32'1.0, h_frac)
+
+        step_trans := Math.exp(-sigma * dt)
+        integ := (1.0 - step_trans) / sigma
+        radiance += in_lit * (transmittance * sigma * integ)
+        transmittance *= step_trans
+    }
+}
+
+cloud_shadow :: (clouds: Cloud_Desc, world_km: V3, sun_dir: V3, steps: i32 = 8 -> f32) #pure {
+    s := Math.normalize(sun_dir)
+    if s.y <= 1e-4 then return 0.0
+    if world_km.y >= clouds.top_km then return 1.0
+
+    t_bot := Math.max(f32'0.0, (clouds.bottom_km - world_km.y) / s.y)
+    t_top := (clouds.top_km - world_km.y) / s.y
+    if t_top <= t_bot then return 1.0
+
+    dt := (t_top - t_bot) / f32'steps
+    *od: f32 = 0.0
+    for i: 0 < steps {
+        t := t_bot + (f32'i + 0.5) * dt
+        od += sample_cloud_density(clouds, world_km + s * t) * dt
+    }
+
+    return Math.exp(-od)
+}

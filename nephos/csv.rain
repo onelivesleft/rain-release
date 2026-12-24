@@ -1,0 +1,1164 @@
+// A table's file (.csv, .tsv) shown and edited as a grid of cells. The text's
+// still the document: the grid is read from it again after each change, and
+// each edit here is a change to the text (so undo, save, find and what's
+// unsaved are the editor's own), of the cells it's of alone: the rest of the
+// file stays as it's written, quotes and all. Its drawing, the mouse, and a
+// cell being typed in are grid.rain's.
+//
+// A row is the first of its lines, as the editor's scrolling and its
+// scrollbar count them: a cell of several lines hides the others, as a fold
+// hides its own (`grid_hidden`). Where the cursor is, is the document's
+// cursor's byte, but that a cell a short row hasn't has none, so the grid keeps
+// the cell too (`place_now`).
+
+Grid :: struct {
+    shown: bool // the file's shown as a grid
+    delimiter: u8 // what's between its cells (0: not found out yet)
+    version: i64 = -1 // the text's version what follows was read from
+    cells: [..] i64 // where each cell starts, row after row (in made_place, as the next four are)
+    rows: [..] i64 // each row's first among them
+    widths: [..] i64 // how wide each column's shown, in characters
+    numeric: [..] bool // each column whose cells are all numbers: shown from the right
+    header: bool // the first row names the columns
+    pictures: bool // it has pictures in it (pictures.rain): its rows are taller
+    row_height: f32 // how tall the user's made its rows, in lines of text (0: as it comes; wrapped, the least a row is)
+    line_starts: [..] i64 // wrapped, each line of the file's first line of the grid's text (`wrap_grid`; in made_place)
+    fitted: [..] i64 // the widths the user's given the columns (0: none; in text_place)
+    cursor: Cell_Place
+    anchor: Cell_Place // the selection's other corner
+    cursor_byte: i64 = -1 // the document's cursor and anchor as the grid left them there, and the text's version then: moved since by anything else (find, undo), the cell's theirs
+    anchor_byte: i64 = -1
+    placed_version: i64 = -1
+}
+
+Cell_Place :: struct {
+    row: i64
+    column: i64
+}
+
+// A block of cells selected: its first and last rows and columns.
+Cell_Range :: struct {
+    first_row: i64
+    last_row: i64
+    first_column: i64
+    last_column: i64
+}
+
+// Text for a block of cells, row after row, `width` to a row.
+Cell_Block :: struct {
+    width: i64
+    values: [] string
+}
+
+// Whether a file's one to show as a grid, by its name.
+is_table_file :: (path: string -> bool) {
+    extension := File.extension(path)
+    return String.equals(extension, "csv", .IGNORING_CASE) or String.equals(extension, "tsv", .IGNORING_CASE)
+}
+
+grid_shown :: (doc: Document -> bool) { return doc.grid.shown }
+
+// Whether a document's a table, shown as a grid or as its text: its edit toggle
+// goes from one to the other, and it's edited in both.
+is_table :: (doc: Document -> bool) { return doc.grid.shown or (!doc.stands_in and is_table_file(doc.path)) }
+
+// Whether a grid's cells are wrapped at their columns' widths, each row as tall
+// as its tallest (View: Word Wrap, as for a text's long lines).
+cells_wrap :: (doc: Document -> bool) { return doc.grid.shown and doc.wrap }
+
+////////////////////////////////
+// Reading
+
+// Where a cell that starts at `from` ends: the delimiter or the line break
+// after it (or the text's end), past those in its quotes.
+cell_end :: (text: string, from: i64, delimiter: u8 -> i64) {
+    *at := from + uri_head(text, from, delimiter)
+    if at < text.count and text[at] == "\"" {
+        at += 1
+        while quoted: at < text.count {
+            if text[at] != "\"" { at += 1; continue quoted }
+
+            // (two are one of the cell's own)
+            if at + 1 < text.count and text[at + 1] == "\"" { at += 2; continue quoted }
+
+            at += 1
+            break quoted
+        }
+    }
+
+    while at < text.count and text[at] != delimiter and text[at] != "\n" { at += 1 }
+
+    return at
+}
+
+// How long the head of a data URI written with no quotes round it is, its comma
+// too, which is the cell's own and not one between two (0: the cell isn't one):
+// data:image/jpeg;base64, as many programs write a picture in a .csv.
+uri_head :: (text: string, from: i64, delimiter: u8 -> i64) {
+    if delimiter != "," or from >= text.count or text[from] != "d" or !String.starts_with(text[from:], "data:")
+        return 0
+
+    head := text[from:Math.min(from + 200, text.count)]
+    if comma := String.first_index(head, ",") is absent
+        return 0
+
+    return if String.ends_with(head[:comma], ";base64") then comma + 1 else 0
+}
+
+// Where each cell starts, and each row's first among them, in the current
+// arena (what the lists had, gone). A text that ends with a line break has a
+// last row with nothing in it, as it has a last line.
+read_cells :: (text: string, delimiter: u8, cells: *[..] i64, rows: *[..] i64) {
+    cells.clear()
+    rows.clear()
+    rows.add(0)
+    *at: i64 = 0
+    loop {
+        cells.add(at)
+        at = cell_end(text, at, delimiter)
+        if at >= text.count then return
+
+        if text[at] == "\n" then rows.add(cells.count)
+        at += 1
+    }
+}
+
+// What's between a text's cells: the one of , ; tab and | there's most of in
+// its first row, outside its quotes (a .tsv's, a tab).
+find_delimiter :: (path: string, text: string -> u8) {
+    if String.equals(File.extension(path), "tsv", .IGNORING_CASE)
+        return "\t"
+
+    return Csv.guess_dialect(text).delimiter
+}
+
+// The grid read again from the text, if it's changed since.
+keep_grid :: (doc: *Document, made_place: *Arena) {
+    if !doc.grid.shown or (doc.grid.version == doc.version and doc.grid.rows.count > 0)
+        return
+
+    if doc.grid.delimiter == 0 then doc.grid.delimiter = find_delimiter(doc.path, string'doc.text)
+    doc.grid.version = doc.version
+    `made_place {
+        // (as many as there are of what parts them, at most)
+        #if ON_A_PAGE {
+            if doc.grid.cells.count == 0 {
+                *parted: i64 = 1
+                for c: doc.text { if c == doc.grid.delimiter or c == "\n" then parted += 1 }
+                doc.grid.cells = ⟨max_count: room_for(parted, #size_of(i64))⟩
+                doc.grid.rows = ⟨max_count: room_for(doc.lines.count, #size_of(i64))⟩
+                doc.grid.line_starts = ⟨max_count: room_for(doc.lines.count + 1, #size_of(i64))⟩
+            }
+        }
+
+        read_cells(string'doc.text, doc.grid.delimiter, doc.grid.cells, doc.grid.rows)
+        size_columns(doc)
+    }
+}
+
+// How many rows are looked at to size the columns, and how wide and narrow one
+// is made by them (characters).
+SIZED_ROWS :: 600
+COLUMN_MOST :: 40
+COLUMN_LEAST :: 4
+PICTURE_COLUMN :: 14 // ...and how wide one of pictures is
+
+// Each column's width, whether it's of numbers, and whether the first row
+// names them (it has none of its own), from some of the rows (`sized_row`); in
+// the current arena.
+size_columns :: (doc: *Document) {
+    *columns: i64 = 1
+    for row: 0 < doc.grid.rows.count { columns = Math.max(columns, cell_count(doc, row)) }
+    doc.grid.widths.clear()
+    doc.grid.numeric.clear()
+    for 1 <= columns {
+        doc.grid.widths.add(COLUMN_LEAST)
+        doc.grid.numeric.add(false)
+    }
+
+    measure_columns(doc)
+}
+
+// The k-th row looked at to size the columns: a third of them the first, a
+// third spread through the file, and a third its last, where numbers that count
+// its rows are widest.
+sized_row :: (rows: i64, k: i64 -> i64) {
+    third := SIZED_ROWS / 3
+    if rows <= SIZED_ROWS or k < third
+        return k
+
+    return if k < 2 * third then third + (k - third) * (rows - 2 * third) / third else rows - SIZED_ROWS + k
+}
+
+measure_columns :: (doc: *Document) {
+    with scratch.rewind()
+
+    columns := doc.grid.widths.count
+    rows := Math.min(doc.grid.rows.count, SIZED_ROWS)
+    *filled: [columns] i64 in scratch // how many cells it has that aren't empty, and that are numbers
+    *numbers: [columns] i64 in scratch
+    for column: 0 < columns {
+        filled[column] = 0
+        numbers[column] = 0
+    }
+
+    doc.grid.pictures = false
+    *names := rows > 1
+    *named: i64 = 0
+    for k: 0 < rows {
+        with scratch.rewind()
+
+        row := sized_row(doc.grid.rows.count, k)
+        for column: 0 < cell_count(doc, row) {
+            // (binary data: as wide as its picture, or what's said of it)
+            from, to := cell_bytes(doc, row, column)
+            if binary := binary_in(string'doc.text[from:to]) is not absent {
+                width := if binary.kind.picture then PICTURE_COLUMN else columns_of(`scratch binary_label(binary))
+                doc.grid.widths[column] = Math.max(doc.grid.widths[column], Math.min(width, COLUMN_MOST))
+                if binary.kind.picture then doc.grid.pictures = true
+                if row == 0 { names = false } else { filled[column] += 1 }
+                continue column
+            }
+
+            value := `scratch cell_value(doc, row, column)
+            if value.count == 0 then continue column
+
+            doc.grid.widths[column] = Math.max(doc.grid.widths[column], Math.min(columns_of(value[:whole_to(value, Math.min(value.count, 4 * COLUMN_MOST))]), COLUMN_MOST))
+            number := is_number(value)
+            if row == 0 {
+                named += 1
+                if number then names = false
+            }
+            else {
+                filled[column] += 1
+                if number then numbers[column] += 1
+            }
+        }
+    }
+
+    doc.grid.header = names and named > 0
+    for column: 0 < columns {
+        doc.grid.numeric[column] = filled[column] > 0 and numbers[column] == filled[column]
+        if column < doc.grid.fitted.count and doc.grid.fitted[column] > 0 then doc.grid.widths[column] = doc.grid.fitted[column]
+    }
+}
+
+// How many columns the widest row has.
+column_count :: (doc: Document -> i64) { return Math.max(doc.grid.widths.count, 1) }
+
+// How many cells a row has.
+cell_count :: (doc: Document, row: i64 -> i64) {
+    next := if row + 1 < doc.grid.rows.count then doc.grid.rows[row + 1] else doc.grid.cells.count
+    return next - doc.grid.rows[row]
+}
+
+// A row's bytes, not its line break.
+grid_row_start :: (doc: Document, row: i64 -> i64) { return doc.grid.cells[doc.grid.rows[row]] }
+
+grid_row_end :: (doc: Document, row: i64 -> i64) {
+    if row + 1 >= doc.grid.rows.count
+        return doc.text.count
+
+    // (a CR before it, in a file that mixes its line ends)
+    end := grid_row_start(doc, row + 1) - 1
+
+    return if end > grid_row_start(doc, row) and doc.text[end - 1] == "\r" then end - 1 else end
+}
+
+// A cell's bytes, as they're written (one its row hasn't: none, at its end).
+cell_bytes :: (doc: Document, row: i64, column: i64 -> from: i64, to: i64) {
+    count := cell_count(doc, row)
+    if column >= count {
+        from = grid_row_end(doc, row)
+        to = from
+
+        return
+    }
+
+    first := doc.grid.rows[row]
+    from = doc.grid.cells[first + column]
+    to = if column + 1 < count then doc.grid.cells[first + column + 1] - 1 else grid_row_end(doc, row)
+}
+
+// What a cell says, its quotes taken off: the text's own bytes, or, where
+// there are quotes in it, in the current arena.
+cell_value :: (doc: Document, row: i64, column: i64 -> string) {
+    from, to := cell_bytes(doc, row, column)
+    return Csv.decoded(string'doc.text[from:to])
+}
+
+// A cell as it's written: in quotes if it needs them (it has a quote, a line
+// break or the delimiter in it) or `was_quoted`; in the current arena.
+encoded_cell :: (value: string, delimiter: u8, was_quoted: bool -> string) {
+    *b: String.Builder
+    Csv.write_cell(b, value, dialect: ⟨delimiter: delimiter⟩, quoted: was_quoted)
+
+    return b.build_and_reset()
+}
+
+// A number as a table has one: a sign, a currency's mark before it or a % after
+// it, and commas between its thousands if you like.
+number_of :: (value: string -> number: f64) [absent] {
+    number = 0
+    *text := String.trim(value)
+    *negative := false
+    if text.count > 0 and (text[0] == "-" or text[0] == "+") {
+        negative = text[0] == "-"
+        text = text[1:]
+    }
+
+    for mark: [] string⟦"$", "€", "£", "¥"⟧ { if String.starts_with(text, mark) then text = text[mark.count:] }
+    if String.ends_with(text, "%") then text = text[:# - 1]
+
+    // (a digit or a point first: inf and nan are words here)
+    if text.count == 0 or text.count > 40 or !(text[0] == "." or String.is_digit(text[0]))
+        fail: absent
+
+    *plain: [40] u8
+    *count: i64 = 0
+    for c: text {
+        if c == "," then continue
+
+        plain[count] = c
+        count += 1
+    }
+
+    if found := String.to_f64(string'plain[:count]) is invalid
+        fail: absent
+
+    number = if negative then 0 - found else found
+}
+
+is_number :: (value: string -> bool) {
+    if _ := number_of(value) is absent
+        return false
+
+    return true
+}
+
+// Whether a row's the last, with nothing in it, as a text that ends with a line
+// break has: where a new row's typed.
+is_blank_end :: (doc: Document, row: i64 -> bool) {
+    return row > 0 and row == doc.grid.rows.count - 1 and grid_row_start(doc, row) == doc.text.count
+}
+
+// The last row that's the file's own, not the blank one after it.
+last_grid_row :: (doc: Document -> i64) {
+    last := doc.grid.rows.count - 1
+    return if is_blank_end(doc, last) then last - 1 else last
+}
+
+////////////////////////////////
+// Wrapping
+
+// How many lines of a cell are shown, wrapped, at most.
+WRAP_MOST :: 200
+
+// A cell's text's lines: at its line breaks, and wrapped at `width` characters
+// (0: not), after a space if there's one, else where it must be. Spaces go past
+// the width rather than start a line. (A tab's `tab` characters wide.)
+cell_lines :: #for (text: string, width: i64, tab: i64 -> seg: Segment) {
+    *from: i64 = 0
+    *more := true
+    while more {
+        *at := from
+        *column: i64 = 0
+        *after_space := from
+        *cut := false
+        while fit: at < text.count and text[at] != "\n" {
+            next, cells, _ := character_at(text, at)
+            taken := if text[at] == "\t" then tab else cells
+            column += taken
+            if width > 0 and column > width and at > from and text[at] != " " {
+                cut = true
+                break fit
+            }
+
+            if text[at] == " " then after_space = next
+            at = next
+        }
+
+        if cut and after_space > from then at = after_space
+        yield ⟨from, at⟩
+        more = at < text.count
+        from = if cut then at else at + 1
+    }
+}
+
+// The fewest lines a wrapped grid's rows are tall.
+least_rows :: (doc: Document -> i64) { return Math.max(i64'Math.round(doc.grid.row_height), 1) }
+
+// How many lines a cell takes, wrapped.
+cell_rows :: (doc: Document, row: i64, column: i64 -> rows: i64) {
+    with scratch.rewind()
+
+    rows = 1
+    width := doc.grid.widths[column]
+    from, to := cell_bytes(doc, row, column)
+
+    // (short, and with no line break in it, as one not in quotes hasn't)
+    if to - from <= width and (to == from or doc.text[from] != "\"")
+        return
+
+    if binary := binary_in(string'doc.text[from:to]) is not absent {
+        if binary.kind.picture and doc.grid.row_height == 0 then rows = PICTURE_ROW
+        return
+    }
+
+    rows = 0
+    for _: cell_lines(`scratch cell_value(doc, row, column), width, 1) {
+        rows += 1
+        if rows >= WRAP_MOST then break
+    }
+}
+
+// Where each of the file's lines starts among the lines of the grid's text: a
+// row's as many as its tallest cell, the other lines a row has in the file
+// (hidden: `grid_hidden`) none. In the current arena.
+wrap_grid :: (doc: *Document) {
+    doc.grid.line_starts.clear()
+    *total: i64 = 0
+    *row: i64 = 0
+    least := least_rows(doc)
+    for start: doc.lines {
+        doc.grid.line_starts.add(total)
+        if row >= doc.grid.rows.count or grid_row_start(doc, row) != start
+            continue
+
+        *tallest := least
+        for column: 0 < cell_count(doc, row) { tallest = Math.max(tallest, cell_rows(doc, row, column)) }
+        total += tallest
+        row += 1
+    }
+
+    doc.grid.line_starts.add(total)
+}
+
+// How many lines tall a row is (1, not wrapped).
+grid_row_lines :: (doc: Document, row: i64 -> i64) {
+    return if doc.row_starts.count == 0 then 1 else rows_of(doc, line_of(doc, grid_row_start(doc, row)))
+}
+
+// The row a page up or down from one (`by` lines: above 0, down).
+page_row :: (doc: Document, row: i64, by: i64 -> i64) {
+    if doc.row_starts.count == 0
+        return row + by
+
+    to := row_on_line(doc, step_lines(doc, line_of(doc, grid_row_start(doc, row)), by))
+
+    // (one taller than the view's gone past all the same)
+    return if to != row then to else if by < 0 then row - 1 else row + 1
+}
+
+////////////////////////////////
+// Where the cursor is
+
+// The cell a byte's in.
+cell_at :: (doc: Document, at: i64 -> place: Cell_Place) {
+    place = ⟨⟩
+    *low: i64 = 0
+    *high := doc.grid.cells.count
+    while low < high {
+        middle := (low + high) / 2
+        if doc.grid.cells[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+
+    // (the last cell that starts at or before it, and the last row that does)
+    cell := Math.max(low - 1, 0)
+    low = 0
+    high = doc.grid.rows.count
+    while low < high {
+        middle := (low + high) / 2
+        if doc.grid.rows[middle] <= cell { low = middle + 1 } else { high = middle }
+    }
+
+    place.row = Math.max(low - 1, 0)
+    if doc.grid.rows.count > 0 then place.column = cell - doc.grid.rows[place.row]
+}
+
+// The cell the cursor's in, and the selection's other corner: as the grid put
+// them, unless something else has moved the document's cursor since.
+place_now :: (doc: Document -> cursor: Cell_Place, anchor: Cell_Place) {
+    if doc.grid.placed_version == doc.version and doc.cursor == doc.grid.cursor_byte and doc.anchor == doc.grid.anchor_byte {
+        cursor = doc.grid.cursor
+        anchor = doc.grid.anchor
+
+        return
+    }
+
+    cursor = cell_at(doc, doc.cursor)
+    anchor = cell_at(doc, doc.anchor)
+}
+
+range_of :: (a: Cell_Place, b: Cell_Place -> Cell_Range) {
+    return Cell_Range⟨Math.min(a.row, b.row), Math.max(a.row, b.row), Math.min(a.column, b.column), Math.max(a.column, b.column)⟩
+}
+
+selected_range :: (doc: Document -> Cell_Range) {
+    cursor, anchor := place_now(doc)
+    return range_of(cursor, anchor)
+}
+
+// The cursor put in a cell, the selection's other corner in another (the
+// document's at the start of each, or where a short row ends).
+place_cells :: (doc: *Document, cursor: Cell_Place, anchor: Cell_Place) {
+    rows := Math.max(doc.grid.rows.count, 1)
+    doc.grid.cursor = ⟨Math.clamp(cursor.row, 0, rows - 1), Math.max(cursor.column, 0)⟩
+    doc.grid.anchor = ⟨Math.clamp(anchor.row, 0, rows - 1), Math.max(anchor.column, 0)⟩
+    only_main(doc)
+    cursor_from, _ := cell_bytes(doc, doc.grid.cursor.row, doc.grid.cursor.column)
+    anchor_from, _ := cell_bytes(doc, doc.grid.anchor.row, doc.grid.anchor.column)
+    doc.cursor = cursor_from
+    doc.anchor = anchor_from
+    doc.goal_x = -1
+    doc.follow = true
+    doc.grid.cursor_byte = cursor_from
+    doc.grid.anchor_byte = anchor_from
+    doc.grid.placed_version = doc.version
+}
+
+// The same, in one cell, or with `extend`, the selection's other corner left.
+go_to_cell :: (doc: *Document, to: Cell_Place, extend: bool) {
+    _, anchor := place_now(doc)
+    place_cells(doc, to, if extend then anchor else to)
+}
+
+////////////////////////////////
+// Changing cells
+
+// Changes made to the text as one step of undo, and the grid read again.
+change_grid :: (doc: *Document, text_place: *Arena, made_place: *Arena, changes: [] Change) {
+    apply_changes(doc, text_place, changes, false, true)
+    keep_grid(doc, made_place)
+}
+
+// What puts a row's values in from a column: the cells that are there written
+// again (in quotes if they were), those it's short of added. Nothing, if
+// they're as they are. In the current arena.
+row_change :: (doc: Document, row: i64, column: i64, given: [] string -> made: Change) [absent] {
+    made = ⟨⟩
+    count := cell_count(doc, row)
+    blank_end := is_blank_end(doc, row)
+
+    // (none added to a short row only to be empty)
+    *n := given.count
+    while n > 0 and given[n - 1].count == 0 and (blank_end or column + n > count) { n -= 1 }
+    if n == 0 then fail: absent
+
+    delimiter := doc.grid.delimiter
+    made.from, _ = cell_bytes(doc, row, column)
+    _, made.to = cell_bytes(doc, row, column + n - 1)
+    *b: String.Builder
+    for 1 <= column - count + 1 { b.add_byte(delimiter) }
+    for value, i: given[:n] {
+        if i > 0 then b.add_byte(delimiter)
+        from, to := cell_bytes(doc, row, column + i)
+        was_quoted := to > from and doc.text[from] == "\""
+        b.add(`scratch encoded_cell(value, delimiter, was_quoted))
+    }
+
+    // (a new last row: as many cells as the others, and a line break after it)
+    if blank_end {
+        for 1 <= column_count(doc) - column - n { b.add_byte(delimiter) }
+        b.add_byte("\n")
+    }
+
+    made.inserted = b.build_and_reset()
+    if made.inserted == string'doc.text[made.from:made.to]
+        fail: absent
+}
+
+// Values put in from a cell on, over `height` rows and `width` columns, the
+// block again and again where they're more than it; rows past the last are
+// added. Whether anything changed.
+put_block :: (doc: *Document, text_place: *Arena, made_place: *Arena, at: Cell_Place, height: i64, width: i64, block: Cell_Block -> changed: bool) {
+    changed = false
+    if doc.read_only or block.values.count == 0 or width <= 0
+        return
+
+    with scratch.rewind() {
+        block_rows := block.values.count / block.width
+        *changes: [..] Change
+        *line: [width] string in scratch
+        *added: String.Builder // the rows past the last
+        ends_open := !is_blank_end(doc, doc.grid.rows.count - 1)
+        for r: 0 < height {
+            for *value, c: line { value = block.values[(r % block_rows) * block.width + c % block.width] }
+            row := at.row + r
+            if row < doc.grid.rows.count {
+                if found := `scratch row_change(doc, row, at.column, line) is not absent then `scratch changes.add(found)
+                continue
+            }
+
+            if ends_open then added.add_byte("\n")
+            for 1 <= at.column { added.add_byte(doc.grid.delimiter) }
+            for value, c: line {
+                if c > 0 then added.add_byte(doc.grid.delimiter)
+                added.add(`scratch encoded_cell(value, doc.grid.delimiter, false))
+            }
+
+            for 1 <= column_count(doc) - at.column - width { added.add_byte(doc.grid.delimiter) }
+            if !ends_open then added.add_byte("\n")
+        }
+
+        if added.count > 0 {
+            more := `scratch added.build_and_reset()
+
+            // (one change with what's put at the end of the last row, as no two
+            // can be at one place)
+            if changes.count > 0 and changes[# - 1].to == doc.text.count {
+                changes[# - 1].inserted = `scratch "«changes[# - 1].inserted»«more»"
+            }
+            else {
+                `scratch changes.add(⟨doc.text.count, doc.text.count, more⟩)
+            }
+        }
+
+        if changes.count == 0 then return
+
+        change_grid(doc, text_place, made_place, changes)
+        changed = true
+    }
+}
+
+// The cells selected emptied.
+clear_cells :: (doc: *Document, text_place: *Arena, made_place: *Arena) {
+    cursor, anchor := place_now(doc)
+    range := range_of(cursor, anchor)
+    empty := [1] string⟦""⟧
+    _ := put_block(doc, text_place, made_place, ⟨range.first_row, range.first_column⟩, range.last_row - range.first_row + 1, range.last_column - range.first_column + 1, ⟨1, empty⟩)
+    place_cells(doc, cursor, anchor)
+}
+
+////////////////////////////////
+// The clipboard
+
+// The cells selected, as spreadsheets give them to each other: tabs between a
+// row's, a line a row, a cell with either in it in quotes. One cell alone is
+// what it says. In the current arena.
+copied_cells :: (doc: Document -> string) {
+    range := selected_range(doc)
+    last := Math.max(Math.min(range.last_row, last_grid_row(doc)), range.first_row)
+    if range.first_row == last and range.first_column == range.last_column {
+        value := `scratch cell_value(doc, range.first_row, range.first_column)
+        plain := !String.contains(value, "\t") and !String.contains(value, "\n") and !String.starts_with(value, "\"")
+        if plain
+            return String.copy(value)
+    }
+
+    *b: String.Builder
+    for row: range.first_row <= last {
+        if row > range.first_row then b.add_byte("\n")
+        for column: range.first_column <= range.last_column {
+            if column > range.first_column then b.add_byte("\t")
+            b.add(`scratch encoded_cell(`scratch cell_value(doc, row, column), "\t", false))
+        }
+    }
+
+    return b.build_and_reset()
+}
+
+// What's on the clipboard, read as cells so (each row as many as the widest
+// has), in the current arena.
+cells_pasted :: (pasted: string -> block: Cell_Block) {
+    block = ⟨⟩
+    *text := `scratch String.replace(pasted, "\r\n", "\n")
+    if String.ends_with(text, "\n") then text = text[:# - 1]
+    *cells: [..] i64
+    *rows: [..] i64
+    `scratch read_cells(text, "\t", cells, rows)
+    for row, i: rows {
+        next := if i + 1 < rows.count then rows[i + 1] else cells.count
+        block.width = Math.max(block.width, next - row)
+    }
+
+    *values: [rows.count * block.width] string in #arena
+    for row, i: rows {
+        next := if i + 1 < rows.count then rows[i + 1] else cells.count
+        for cell: row < next {
+            from := cells[cell]
+            values[i * block.width + cell - row] = String.copy(`scratch Csv.decoded(text[from:cell_end(text, from, "\t")]))
+        }
+    }
+
+    block.values = values
+}
+
+// Cells put in from the first selected on (one alone, in every one selected),
+// and selected.
+paste_cells :: (doc: *Document, text_place: *Arena, made_place: *Arena, pasted: string) {
+    with scratch.rewind() {
+        block := `scratch cells_pasted(pasted)
+        range := selected_range(doc)
+        fills := block.values.count == 1
+        height := if fills then range.last_row - range.first_row + 1 else block.values.count / block.width
+        width := if fills then range.last_column - range.first_column + 1 else block.width
+        first: Cell_Place = ⟨range.first_row, range.first_column⟩
+        _ := put_block(doc, text_place, made_place, first, height, width, block)
+        place_cells(doc, first, ⟨first.row + height - 1, first.column + width - 1⟩)
+    }
+}
+
+////////////////////////////////
+// Rows and columns
+
+// A row with nothing in it put in above the rows selected, or below them.
+insert_row :: (doc: *Document, text_place: *Arena, made_place: *Arena, above: bool) {
+    if doc.read_only then return
+
+    with scratch.rewind() {
+        cursor, anchor := place_now(doc)
+        range := range_of(cursor, anchor)
+        row := if above then range.first_row else range.last_row
+        *b: String.Builder
+        for 1 < column_count(doc) { b.add_byte(doc.grid.delimiter) }
+        blank := `scratch b.build_and_reset()
+
+        // (below the blank last row: there's only above it)
+        goes_above := above or is_blank_end(doc, row)
+        at := if goes_above then grid_row_start(doc, row) else grid_row_end(doc, row)
+        inserted := `scratch(if goes_above then "«blank»\n" else "\n«blank»")
+        change_grid(doc, text_place, made_place, ⟦⟨at, at, inserted⟩⟧)
+        to: Cell_Place = ⟨if goes_above then row else row + 1, cursor.column⟩
+        place_cells(doc, to, to)
+    }
+}
+
+// The rows selected deleted, line breaks and all.
+delete_rows :: (doc: *Document, text_place: *Arena, made_place: *Arena) {
+    if doc.read_only then return
+
+    cursor, anchor := place_now(doc)
+    range := range_of(cursor, anchor)
+    first := range.first_row
+    last := Math.min(range.last_row, last_grid_row(doc))
+    if last < first then return
+
+    *from := grid_row_start(doc, first)
+    *to := doc.text.count
+    if last + 1 < doc.grid.rows.count { to = grid_row_start(doc, last + 1) } else if first > 0 { from = grid_row_end(doc, first - 1) }
+    change_grid(doc, text_place, made_place, ⟦⟨from, to, ""⟩⟧)
+    left: Cell_Place = ⟨first, cursor.column⟩
+    place_cells(doc, left, left)
+}
+
+// The rows selected moved past the one above them (`by` -1) or below (1).
+move_rows :: (doc: *Document, text_place: *Arena, made_place: *Arena, by: i64) {
+    if doc.read_only then return
+
+    with scratch.rewind() {
+        cursor, anchor := place_now(doc)
+        range := range_of(cursor, anchor)
+        beside := if by < 0 then range.first_row - 1 else range.last_row + 1
+        if beside < 0 or beside > last_grid_row(doc) or range.last_row > last_grid_row(doc)
+            return
+
+        rows := string'doc.text[grid_row_start(doc, range.first_row):grid_row_end(doc, range.last_row)]
+        past := string'doc.text[grid_row_start(doc, beside):grid_row_end(doc, beside)]
+        from := Math.min(grid_row_start(doc, beside), grid_row_start(doc, range.first_row))
+        to := Math.max(grid_row_end(doc, beside), grid_row_end(doc, range.last_row))
+        inserted := `scratch(if by < 0 then "«rows»\n«past»" else "«past»\n«rows»")
+        change_grid(doc, text_place, made_place, ⟦⟨from, to, inserted⟩⟧)
+        place_cells(doc, ⟨cursor.row + by, cursor.column⟩, ⟨anchor.row + by, anchor.column⟩)
+    }
+}
+
+// The rows selected copied below themselves, the copy selected (`by` 1), or
+// what was there (-1), as copying lines up does.
+duplicate_rows :: (doc: *Document, text_place: *Arena, made_place: *Arena, by: i64) {
+    if doc.read_only then return
+
+    with scratch.rewind() {
+        cursor, anchor := place_now(doc)
+        range := range_of(cursor, anchor)
+        last := Math.min(range.last_row, last_grid_row(doc))
+        if last < range.first_row then return
+
+        end := grid_row_end(doc, last)
+        inserted := `scratch "\n«string'doc.text[grid_row_start(doc, range.first_row):end]»"
+        change_grid(doc, text_place, made_place, ⟦⟨end, end, inserted⟩⟧)
+        down := if by > 0 then last - range.first_row + 1 else 0
+        place_cells(doc, ⟨cursor.row + down, cursor.column⟩, ⟨anchor.row + down, anchor.column⟩)
+    }
+}
+
+// An empty column put in before the columns selected, or after them.
+insert_column :: (doc: *Document, text_place: *Arena, made_place: *Arena, on_left: bool) {
+    if doc.read_only then return
+
+    with scratch.rewind() {
+        cursor, anchor := place_now(doc)
+        range := range_of(cursor, anchor)
+        column := if on_left then range.first_column else range.last_column + 1
+        *b: String.Builder
+        b.add_byte(doc.grid.delimiter)
+        one := `scratch b.build_and_reset()
+        *changes: [..] Change
+        for row: 0 <= last_grid_row(doc) {
+            // (a row short of it has none to part)
+            count := cell_count(doc, row)
+            if column > count then continue row
+
+            from, _ := cell_bytes(doc, row, column)
+            `scratch changes.add(⟨from, from, one⟩)
+        }
+
+        if changes.count == 0 then return
+
+        // (the widths given to the columns after it go with them)
+        if column < doc.grid.fitted.count {
+            `text_place doc.grid.fitted.add(0)
+            *k := doc.grid.fitted.count - 1
+            while k > column { doc.grid.fitted[k] = doc.grid.fitted[k - 1]; k -= 1 }
+            doc.grid.fitted[column] = 0
+        }
+
+        change_grid(doc, text_place, made_place, changes)
+        to: Cell_Place = ⟨cursor.row, column⟩
+        place_cells(doc, to, to)
+    }
+}
+
+// The columns selected deleted from every row (not all there are: a row is a
+// cell at least).
+delete_columns :: (doc: *Document, text_place: *Arena, made_place: *Arena) {
+    if doc.read_only then return
+
+    with scratch.rewind() {
+        cursor, anchor := place_now(doc)
+        range := range_of(cursor, anchor)
+        first := range.first_column
+        last := Math.min(range.last_column, column_count(doc) - 1)
+        if last < first then return
+
+        *changes: [..] Change
+        for row: 0 <= last_grid_row(doc) {
+            count := cell_count(doc, row)
+            if first >= count then continue row
+
+            *from, _ := cell_bytes(doc, row, first)
+            *to := grid_row_end(doc, row)
+
+            // (with the delimiter after them, or at a row's end, before them)
+            if last + 1 < count { to, _ = cell_bytes(doc, row, last + 1) } else if first > 0 { from -= 1 }
+            if to > from then `scratch changes.add(⟨from, to, ""⟩)
+        }
+
+        for 1 <= last - first + 1 {
+            if first >= doc.grid.fitted.count then break
+
+            for k: first + 1 < doc.grid.fitted.count { doc.grid.fitted[k - 1] = doc.grid.fitted[k] }
+            _ := doc.grid.fitted.pop()
+        }
+
+        if changes.count == 0 then return
+
+        change_grid(doc, text_place, made_place, changes)
+        to_cell: Cell_Place = ⟨cursor.row, Math.min(first, column_count(doc) - 1)⟩
+        place_cells(doc, to_cell, to_cell)
+    }
+}
+
+// A row as it's sorted by a cell of its own: numbers by their values, then
+// text (numbers in it by theirs), then those with nothing there.
+Sorted_Row :: struct {
+    text: string
+    key: string
+    number: f64
+    kind: Sorted_Kind
+}
+
+Sorted_Kind :: enum u8 {
+    NUMBER
+    TEXT
+    NONE
+}
+
+sorts_before :: (a: Sorted_Row, b: Sorted_Row -> bool) {
+    if a.kind != b.kind
+        return u8'a.kind < u8'b.kind
+
+    return if a.kind is {
+        case .NUMBER: a.number < b.number
+        case .TEXT: natural_before(a.key, b.key)
+        case .NONE: false
+    }
+}
+
+// The other way, but those with nothing there last still.
+sorts_after :: (a: Sorted_Row, b: Sorted_Row -> bool) {
+    if a.kind == .NONE or b.kind == .NONE
+        return a.kind != .NONE and b.kind == .NONE
+
+    return sorts_before(b, a)
+}
+
+// Rows sorted by the column the cursor's in: those selected, if there are
+// several, else every one (under the first, if it names the columns). Rows
+// alike there stay in their order.
+sort_rows :: (doc: *Document, text_place: *Arena, made_place: *Arena, order: Sort) {
+    if doc.read_only then return
+
+    with scratch.rewind() {
+        cursor, anchor := place_now(doc)
+        range := range_of(cursor, anchor)
+        several := range.last_row > range.first_row
+        *first := range.first_row
+        *last := Math.min(range.last_row, last_grid_row(doc))
+        if !several {
+            first = if doc.grid.header then 1 else 0
+            last = last_grid_row(doc)
+        }
+
+        if last <= first then return
+
+        *rows: [last - first + 1] Sorted_Row in scratch
+        for row: first <= last {
+            key := `scratch cell_value(doc, row, cursor.column)
+            *made: Sorted_Row = ⟨string'doc.text[grid_row_start(doc, row):grid_row_end(doc, row)], key, 0, .TEXT⟩
+            if number := number_of(key) is not absent { made.number = number; made.kind = .NUMBER }
+            if String.trim(key).count == 0 then made.kind = .NONE
+            rows[row - first] = made
+        }
+
+        *in_order := true
+        for k: 1 < rows.count { if sorts_before(rows[k], rows[k - 1]) then in_order = false }
+        descending := order == .DESCENDING or (order == .TOGGLE and in_order)
+        places := `scratch(if descending then rows.sorted_order(sorts_after) else rows.sorted_order(sorts_before))
+        *b: String.Builder
+        for place, k: places {
+            if k > 0 then b.add_byte("\n")
+            b.add(rows[place].text)
+        }
+
+        from := grid_row_start(doc, first)
+        to := grid_row_end(doc, last)
+        sorted := `scratch b.build_and_reset()
+        if sorted != string'doc.text[from:to] then change_grid(doc, text_place, made_place, ⟦⟨from, to, sorted⟩⟧)
+        place_cells(doc, cursor, anchor)
+    }
+}
+
+////////////////////////////////
+// The keys
+
+// The next cell along by where there's something: from one with something,
+// the last of its run, or past its end the next with something, as a
+// spreadsheet's Control and an arrow go.
+run_end :: (doc: Document, from: Cell_Place, by: i64 -> column: i64) {
+    last := column_count(doc) - 1
+    column = from.column
+
+    filled :: (k: i64 -> bool) {
+        a, b := cell_bytes(doc, from.row, k)
+        return b > a
+    }
+
+    in_row :: (k: i64 -> bool) { return k >= 0 and k <= last }
+
+    in_run := in_row(column + by) and filled(column) and filled(column + by)
+    column += by
+    if in_run {
+        while in_row(column + by) and filled(column + by) { column += by }
+    }
+    else {
+        while in_row(column) and !filled(column) { column += by }
+    }
+
+    column = Math.clamp(column, 0, last)
+}
+
+// Where a command that moves goes from a cell, a page `page` rows, the last
+// column it goes to `most`: if it's one that does, and whether it's one that
+// selects on the way.
+cell_move :: (doc: Document, command: Command, from: Cell_Place, page: i64, most: i64 -> to: Cell_Place, extend: bool) [absent] {
+    to = from
+    extend = false
+    rows := doc.grid.rows.count
+    if command is {
+        case .CURSOR_LEFT, .SELECT_LEFT, .OUTDENT: to.column -= 1
+        case .CURSOR_RIGHT, .SELECT_RIGHT, .INDENT: to.column += 1
+        case .CURSOR_UP, .SELECT_UP, .CLOSE_SCOPE: to.row -= 1
+        case .CURSOR_DOWN, .SELECT_DOWN, .NEW_LINE: to.row += 1
+        case .PAGE_UP, .SELECT_PAGE_UP: to.row = page_row(doc, from.row, 0 - page)
+        case .PAGE_DOWN, .SELECT_PAGE_DOWN: to.row = page_row(doc, from.row, page)
+        case .WORD_LEFT, .SELECT_WORD_LEFT: to.column = run_end(doc, from, -1)
+        case .WORD_RIGHT, .SELECT_WORD_RIGHT: to.column = run_end(doc, from, 1)
+        case .LINE_START, .SELECT_LINE_START: to.column = 0
+        case .LINE_END, .SELECT_LINE_END: to.column = column_count(doc) - 1
+        case .FILE_START, .SELECT_FILE_START: to = ⟨0, 0⟩
+        case .FILE_END, .SELECT_FILE_END: to = ⟨last_grid_row(doc), column_count(doc) - 1⟩
+        case: fail: absent
+    }
+
+    extend = if command is {
+        case .SELECT_LEFT, .SELECT_RIGHT, .SELECT_UP, .SELECT_DOWN, .SELECT_PAGE_UP, .SELECT_PAGE_DOWN, .SELECT_WORD_LEFT, .SELECT_WORD_RIGHT, .SELECT_LINE_START, .SELECT_LINE_END, .SELECT_FILE_START, .SELECT_FILE_END: true
+        case: false
+    }
+
+    to.row = Math.clamp(to.row, 0, rows - 1)
+    to.column = Math.clamp(to.column, 0, Math.max(most, from.column))
+}
+
+// A command done to a file shown as a grid: whether it's done (or means
+// nothing to cells, so isn't done to the text under them either).
+grid_command :: (doc: *Document, command: Command, page: i64, text_place: *Arena, made_place: *Arena -> bool) {
+    keep_grid(doc, made_place)
+    cursor, anchor := place_now(doc)
+
+    // (past the last column too, to type a new one)
+    if to, extend := cell_move(doc, command, cursor, page, column_count(doc)) is not absent {
+        go_to_cell(doc, to, extend)
+        return true
+    }
+
+    last: Cell_Place = ⟨last_grid_row(doc), column_count(doc) - 1⟩
+    if command is {
+        case .COPY, .CUT:
+            with scratch.rewind() {
+                if copied_out(`scratch copied_cells(doc)) and command == .CUT then clear_cells(doc, text_place, made_place)
+            }
+        case .PASTE:
+            with scratch.rewind() {
+                // (a picture, if there's no text: pictures.rain)
+                if pasted := `scratch Window.clipboard_text() { paste_cells(doc, text_place, made_place, pasted) }
+                else if absent or os_error { _ := paste_picture(doc, text_place, made_place) }
+            }
+        case .DELETE_LEFT, .DELETE_RIGHT:
+            clear_cells(doc, text_place, made_place)
+        case .SELECT_ALL:
+            place_cells(doc, last, ⟨0, 0⟩)
+
+            // (the view left where it is)
+            doc.follow = false
+        case .SELECT_LINE:
+            place_cells(doc, ⟨cursor.row, last.column⟩, ⟨anchor.row, 0⟩)
+            doc.follow = false
+        case .CLEAR_SELECTION:
+            place_cells(doc, cursor, cursor)
+        case .INSERT_LINE_ABOVE, .INSERT_LINE_BELOW:
+            insert_row(doc, text_place, made_place, command == .INSERT_LINE_ABOVE)
+        case .DELETE_LINES:
+            delete_rows(doc, text_place, made_place)
+        case .MOVE_LINES_UP, .MOVE_LINES_DOWN:
+            move_rows(doc, text_place, made_place, if command == .MOVE_LINES_UP then -1 else 1)
+        case .DUPLICATE_LINES_UP, .DUPLICATE_LINES_DOWN:
+            duplicate_rows(doc, text_place, made_place, if command == .DUPLICATE_LINES_UP then -1 else 1)
+        case .SORT_LINES:
+            sort_rows(doc, text_place, made_place, .TOGGLE)
+        case .SORT_LINES_ASCENDING:
+            sort_rows(doc, text_place, made_place, .ASCENDING)
+        case .SORT_LINES_DESCENDING:
+            sort_rows(doc, text_place, made_place, .DESCENDING)
+        case .CSV_COLUMN_BEFORE, .CSV_COLUMN_AFTER:
+            insert_column(doc, text_place, made_place, command == .CSV_COLUMN_BEFORE)
+        case .CSV_DELETE_COLUMNS:
+            delete_columns(doc, text_place, made_place)
+        case .CSV_FIT_COLUMNS:
+            for column: 0 < column_count(doc) { fit_column(doc, text_place, column) }
+        case .ADD_CURSOR_ABOVE, .ADD_CURSOR_BELOW, .ADD_NEXT_OCCURRENCE, .SELECT_ALL_OCCURRENCES, .CURSOR_UNDO, .CURSORS_TO_LINE_ENDS, .CURSORS_AROUND, .WORD_PART_LEFT, .SELECT_WORD_PART_LEFT, .WORD_PART_RIGHT, .SELECT_WORD_PART_RIGHT, .PARAGRAPH_UP, .SELECT_PARAGRAPH_UP, .PARAGRAPH_DOWN, .SELECT_PARAGRAPH_DOWN, .MATCHING_BRACKET, .CURSOR_TO_MIDDLE, .SELECT_WORD, .EXPAND_SELECTION, .SHRINK_SELECTION, .DELETE_WORD_LEFT, .DELETE_WORD_RIGHT, .DELETE_WORD_PART_LEFT, .DELETE_WORD_PART_RIGHT, .DELETE_TO_LINE_START, .DELETE_TO_LINE_END, .TOGGLE_LINE_COMMENT, .TOGGLE_BLOCK_COMMENT, .CYCLE_CASE, .UPPER_CASE, .LOWER_CASE, .CAPITALIZE, .CAMEL_CASE, .SNAKE_CASE, .CYCLE_STRING_FORMAT, .FOLD, .UNFOLD, .FOLD_ALL, .UNFOLD_ALL, .COMPLETE, .TYPE_LITERAL_OPEN, .TYPE_LITERAL_CLOSE, .TYPE_ARRAY_OPEN, .TYPE_ARRAY_CLOSE, .TYPE_NOTES_OPEN, .TYPE_NOTES_CLOSE, .TYPE_INTERPOLATION_OPEN, .TYPE_INTERPOLATION_CLOSE: _
+        case:
+            return false
+    }
+
+    return true
+}
+
+// A column made as wide as its widest cell, in every row.
+FITTED_MOST :: 200
+
+fit_column :: (doc: *Document, text_place: *Arena, column: i64) {
+    *width: i64 = COLUMN_LEAST
+    for row: 0 < doc.grid.rows.count {
+        with scratch.rewind()
+
+        from, to := cell_bytes(doc, row, column)
+        if binary := binary_in(string'doc.text[from:to]) is not absent {
+            width = Math.max(width, if binary.kind.picture then PICTURE_COLUMN else columns_of(`scratch binary_label(binary)))
+            continue row
+        }
+
+        value := `scratch cell_value(doc, row, column)
+        shown := value[:whole_to(value, Math.min(value.count, 4 * FITTED_MOST))]
+
+        // (wrapped, its line breaks are kept: its widest line)
+        if cells_wrap(doc) { for s: cell_lines(shown, 0, 1) { width = Math.max(width, columns_of(shown[s.start:s.end])) } }
+        else { width = Math.max(width, columns_of(shown)) }
+    }
+
+    set_column_width(doc, text_place, column, Math.min(width, FITTED_MOST))
+}
+
+// A column's width, as the user's given it.
+set_column_width :: (doc: *Document, text_place: *Arena, column: i64, width: i64) {
+    `text_place { while doc.grid.fitted.count <= column { doc.grid.fitted.add(0) } }
+    doc.grid.fitted[column] = Math.max(width, 1)
+    if column < doc.grid.widths.count and doc.grid.widths[column] != Math.max(width, 1) {
+        doc.grid.widths[column] = Math.max(width, 1)
+        doc.rewrap = true
+    }
+}
+
+// The file shown as a grid, or as its text: whether it can be (a file of text
+// alone).
+toggle_grid :: (doc: *Document, made_place: *Arena -> bool) {
+    if doc.language != .PLAIN or doc.stands_in
+        return false
+
+    doc.grid.shown = !doc.grid.shown
+    doc.grid.version = -1
+    doc.grid.cursor_byte = -1
+    only_main(doc)
+    doc.anchor = doc.cursor
+    doc.left = 0
+    doc.follow = true
+    doc.rewrap = true
+    doc.rehide = true
+    keep_grid(doc, made_place)
+    remake_rows(doc, made_place)
+
+    return true
+}
+
+// The lines that are in a row but not its first, hidden as folded ones are.
+grid_hidden :: (doc: Document -> ranges: [..] Line_Range) {
+    ranges = ⟨⟩
+    if doc.grid.rows.count >= doc.lines.count then return
+
+    *row: i64 = 0
+    for start, line: doc.lines {
+        if row < doc.grid.rows.count and grid_row_start(doc, row) == start {
+            row += 1
+            continue
+        }
+
+        if ranges.count > 0 and ranges[# - 1].to == line - 1 { ranges[# - 1].to = line } else { ranges.add(⟨line, line⟩) }
+    }
+}
+
+// A column's letters: A to Z, then AA, AB; in the current arena.
+column_letters :: (column: i64 -> string) {
+    *letters: [8] u8
+    *at: i64 = letters.count
+    *left := column + 1
+    while left > 0 and at > 0 {
+        at -= 1
+        letters[at] = u8'(65 + (left - 1) % 26)
+        left = (left - 1) / 26
+    }
+
+    return String.copy(string'letters[at:])
+}
+
+// Where the cursor is in the grid, as the status bar says it: C12, or B2:D9
+// (8 × 3); in the current arena.
+grid_position :: (doc: Document -> string) {
+    cursor, anchor := place_now(doc)
+    if cursor == anchor then return "«`scratch column_letters(cursor.column)»«cursor.row + 1»"
+
+    range := range_of(cursor, anchor)
+    from := `scratch column_letters(range.first_column)
+    to := `scratch column_letters(range.last_column)
+
+    return "«from»«range.first_row + 1»:«to»«range.last_row + 1» («range.last_row - range.first_row + 1» × «range.last_column - range.first_column + 1»)"
+}

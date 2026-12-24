@@ -1,0 +1,2149 @@
+// Tests and benchmarks for Render_Graph (rain -test:Render_Graph,
+// rain -bench:Render_Graph -release).
+
+#import Atomics
+#import Math
+
+#if #program.os != .WEB {
+    #import Render_Graph_Vulkan
+}
+
+// - Test shaders
+
+fill_kernel :: (dst: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    dst[i] = i + 1
+}
+
+Fill_Shader :: shader { compute: fill_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+FILL_CODE :: Fill_Shader(TARGET)
+FILL_SPIRV :: Fill_Shader(.SPIRV)
+
+double_kernel :: (src: Shader.Storage(u32), dst: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    dst[i] = src[i] * 2
+}
+
+Double_Shader :: shader { compute: double_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+DOUBLE_CODE :: Double_Shader(TARGET)
+DOUBLE_SPIRV :: Double_Shader(.SPIRV)
+
+add_ten_kernel :: (src: Shader.Storage(u32), dst: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    dst[i] = src[i] + 10
+}
+
+Add_Ten_Shader :: shader { compute: add_ten_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+ADD_TEN_CODE :: Add_Ten_Shader(TARGET)
+ADD_TEN_SPIRV :: Add_Ten_Shader(.SPIRV)
+
+make_indirect_kernel :: (args: *Shader.Storage(u32)) {
+    args[0] = 8
+    args[1] = 1
+    args[2] = 1
+}
+
+Make_Indirect_Shader :: shader { compute: make_indirect_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+MAKE_INDIRECT_CODE :: Make_Indirect_Shader(TARGET)
+MAKE_INDIRECT_SPIRV :: Make_Indirect_Shader(.SPIRV)
+
+Quad_Vertex :: struct {
+    position: Math.Vector2(f32)
+    colour: Math.Vector4(f32)
+}
+
+quad_place :: (v: Quad_Vertex -> position: Shader.Clip_Position, colour: Math.Vector4(f32)) {
+    position = ⟨v.position, 0, 1⟩
+    colour = v.colour
+}
+
+quad_shade :: (colour: Math.Vector4(f32) -> out: Shader.Colour) {
+    out = colour
+}
+
+Quad_Shader :: shader { vertex: quad_place; fragment: quad_shade }
+
+QUAD_CODE :: Quad_Shader(TARGET)
+QUAD_SPIRV :: Quad_Shader(.SPIRV)
+
+sample_tex_kernel :: (tex: Shader.Texture_2D, samp: Shader.Sampler, out_buf: *Shader.Storage(f32)) {
+    i := i32'Shader.global_id().x
+    c := Shader.sample_level(tex, samp, ⟨0.5, 0.5⟩, 0)
+    out_buf[i] = c.x
+}
+
+Sample_Tex_Shader :: shader { compute: sample_tex_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+SAMPLE_TEX_CODE :: Sample_Tex_Shader(TARGET)
+SAMPLE_TEX_SPIRV :: Sample_Tex_Shader(.SPIRV)
+
+Scale_Params :: struct {
+    mul: u32
+    add: u32
+    _pad0: u32
+    _pad1: u32
+}
+
+uniform_scale_kernel :: (params: Shader.Uniforms(Scale_Params), dst: *Shader.Storage(u32)) {
+    i := Shader.global_id().x
+    dst[i] = i * params.mul + params.add
+}
+
+Uniform_Scale_Shader :: shader { compute: uniform_scale_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+UNIFORM_SCALE_CODE :: Uniform_Scale_Shader(TARGET)
+
+sample_level_one_kernel :: (tex: Shader.Texture_2D, samp: Shader.Sampler, out_buf: *Shader.Storage(f32)) {
+    c := Shader.sample_level(tex, samp, ⟨0.5, 0.5⟩, 1)
+    out_buf[0] = c.y
+}
+
+Sample_Level_One_Shader :: shader { compute: sample_level_one_kernel; workgroup: ⟨1, 1, 1⟩ }
+
+SAMPLE_LEVEL_ONE_CODE :: Sample_Level_One_Shader(TARGET)
+
+// - Pure DAG compiler tests
+
+dead_pass_culling_and_war_precision :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    t1 := g.create_buffer(⟨name: "t1", bytes: 64⟩)
+    t2 := g.create_buffer(⟨name: "t2", bytes: 64⟩)
+    dead_buf := g.create_buffer(⟨name: "dead", bytes: 64⟩)
+    out := g.import_buffer(⟨name: "out", bytes: 64⟩)
+
+    p0 := g.add_pass("p0", .COMPUTE)
+    g.write_buffer(p0, t1)
+
+    p1 := g.add_pass("p1_dead", .COMPUTE)
+    g.read_buffer(p1, t1)
+    g.write_buffer(p1, dead_buf)
+
+    p2 := g.add_pass("p2", .COMPUTE)
+    g.read_buffer(p2, t1)
+    g.write_buffer(p2, t2)
+
+    p3 := g.add_pass("p3_out", .COMPUTE)
+    g.read_buffer(p3, t2)
+    g.write_buffer(p3, out)
+
+    if compiled := `scratch g.compile() {
+        assert(compiled.stats.total_passes == 4)
+        assert(compiled.stats.live_passes == 3)
+        assert(compiled.stats.culled_passes == 1)
+        assert(compiled.culled[1])
+        assert(!compiled.culled[0] and !compiled.culled[2] and !compiled.culled[3])
+        assert(compiled.execution_order[0] == 0)
+        assert(compiled.execution_order[1] == 2)
+        assert(compiled.execution_order[2] == 3)
+    }
+    else if cycle {
+        assert(false)
+    }
+}
+
+// LOAD keeps the first pass alive even when only the composite is read.
+attachment_load_dependencies :: () #test {
+    with scratch.rewind()
+
+    for clear: [] bool⟦false, true⟧ {
+        *g: Graph
+        colour := `scratch g.create_texture(⟨⟩)
+        depth := `scratch g.create_texture(⟨format: .D32F⟩)
+        base := `scratch g.add_pass("base", .GRAPHICS)
+        z := `scratch g.add_pass("depth", .GRAPHICS)
+        layer := `scratch g.add_pass("layer", .GRAPHICS, side_effect: true)
+        `scratch g.color_target(base, colour, clear: true)
+        `scratch g.depth_target(z, depth, clear: true)
+        `scratch g.color_target(layer, colour, clear: clear)
+        `scratch g.depth_target(layer, depth, clear: clear)
+        if c := `scratch g.compile() is cycle { assert(false); return }
+        assert(c.culled[0] == clear and c.culled[1] == clear)
+    }
+}
+
+// A manual edge orders passes against their order in the graph, and passes
+// nothing orders keep theirs.
+manual_edges_order_passes :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    a := g.add_pass("a", .COMPUTE, side_effect: true)
+    _ := g.add_pass("b", .COMPUTE, side_effect: true)
+    c := g.add_pass("c", .COMPUTE, side_effect: true)
+    g.add_dependency(c, a)
+    g.add_dependency(c, a)
+    if compiled := `scratch g.compile() {
+        assert(compiled.execution_order.count == 3)
+        assert(compiled.execution_order[0] == 1 and compiled.execution_order[1] == 2 and compiled.execution_order[2] == 0, "b, c, a: «compiled.execution_order[0]», «compiled.execution_order[1]», «compiled.execution_order[2]»")
+    }
+    else if cycle {
+        assert(false)
+    }
+}
+
+// A culled pass's resources have no lifetime and no place.
+culled_resources_have_no_place :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    unused := g.create_buffer(⟨name: "unused", bytes: 64⟩)
+    texture := g.create_texture(⟨name: "texture"⟩)
+    p := g.add_pass("dead", .COMPUTE)
+    g.write_buffer(p, unused)
+    g.write_texture(p, texture)
+    if compiled := `scratch g.compile() {
+        assert(compiled.culled[0])
+        assert(!compiled.buffer_lifetimes[0].live and compiled.buffer_lifetimes[0].first_step == -1 and compiled.buffer_lifetimes[0].alias_slot == -1)
+        assert(!compiled.texture_lifetimes[0].live and compiled.texture_lifetimes[0].alias_slot == -1)
+        assert(compiled.texture_pool.count == 0 and compiled.transient_buffer_heap_bytes == 0)
+    }
+    else if cycle {
+        assert(false)
+    }
+}
+
+// Every level of a texture has its bytes, level after level.
+texture_byte_size_counts_every_level :: () #test {
+    assert(Render_Graph_Backend.texture_byte_size(⟨width: 4, height: 4, levels: 3⟩) == (16 + 4 + 1) * 4)
+    assert(Render_Graph_Backend.texture_byte_size(⟨width: 8, height: 2, levels: 4, layers: 2⟩) == (16 + 4 + 2 + 1) * 2 * 4)
+    assert(Render_Graph_Backend.align_up(0, BUFFER_ALIGNMENT) == 0 and Render_Graph_Backend.align_up(1, BUFFER_ALIGNMENT) == 256)
+}
+
+cycle_detection_fails_cleanly :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    a := g.add_pass("a", .COMPUTE, side_effect: true)
+    b := g.add_pass("b", .COMPUTE, side_effect: true)
+    g.add_dependency(a, b)
+    g.add_dependency(b, a)
+
+    *caught := false
+    if _ := `scratch g.compile() is cycle {
+        caught = true
+    }
+
+    assert(caught)
+}
+
+transient_memory_aliasing_packs_non_overlapping_resources :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    b1 := g.create_buffer(⟨name: "b1", bytes: 512⟩)
+    b2 := g.create_buffer(⟨name: "b2", bytes: 512⟩)
+    b3 := g.create_buffer(⟨name: "b3", bytes: 512⟩)
+    out := g.import_buffer(⟨name: "out", bytes: 512⟩)
+
+    tex1 := g.create_texture(⟨name: "tex1", format: .RGBA8, width: 16, height: 16⟩)
+    tex2 := g.create_texture(⟨name: "tex2", format: .RGBA8, width: 16, height: 16⟩)
+    tex3 := g.create_texture(⟨name: "tex3", format: .RGBA8, width: 16, height: 16⟩)
+    tex_out := g.import_texture(⟨name: "tex_out", format: .RGBA8, width: 16, height: 16⟩)
+
+    p0 := g.add_pass("p0", .COMPUTE)
+    g.write_buffer(p0, b1)
+    g.write_texture(p0, tex1)
+
+    p1 := g.add_pass("p1", .COMPUTE)
+    g.read_buffer(p1, b1)
+    g.write_buffer(p1, b2)
+    g.read_texture(p1, tex1)
+    g.write_texture(p1, tex2)
+
+    p2 := g.add_pass("p2", .COMPUTE)
+    g.read_buffer(p2, b2)
+    g.write_buffer(p2, b3)
+    g.read_texture(p2, tex2)
+    g.write_texture(p2, tex3)
+
+    p3 := g.add_pass("p3", .TRANSFER)
+    g.set_copy_buffer(p3, b3, out, 512)
+    g.read_texture(p3, tex3)
+    g.write_texture(p3, tex_out)
+
+    if compiled := `scratch g.compile() {
+        assert(compiled.stats.transient_buffer_bytes_raw == 1536)
+        assert(compiled.stats.transient_buffer_bytes_aliased == 1024)
+        assert(compiled.buffer_lifetimes[0].alias_offset == 0)
+        assert(compiled.buffer_lifetimes[1].alias_offset == 512)
+        assert(compiled.buffer_lifetimes[2].alias_offset == 0)
+
+        assert(compiled.stats.transient_texture_slots_raw == 3)
+        assert(compiled.stats.transient_texture_slots_aliased == 2)
+        assert(compiled.texture_lifetimes[0].alias_slot == 0)
+        assert(compiled.texture_lifetimes[1].alias_slot == 1)
+        assert(compiled.texture_lifetimes[2].alias_slot == 0)
+        *buffer_ordered := false
+        *texture_ordered := false
+        for b: compiled.barriers {
+            if b.pass_step != 2 or b.before != .SHADER_READ
+                continue
+
+            if b.resource is {
+                case buffer: if buffer == b3 then buffer_ordered = true
+                case texture: if texture == tex3 then texture_ordered = true
+            }
+        }
+
+        assert(buffer_ordered and texture_ordered)
+    }
+    else if cycle {
+        assert(false)
+    }
+}
+
+barrier_synthesis_skips_redundant_reads :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    buf := g.create_buffer(⟨name: "buf", bytes: 64⟩)
+    out1 := g.import_buffer(⟨name: "out1", bytes: 64⟩)
+    out2 := g.import_buffer(⟨name: "out2", bytes: 64⟩)
+
+    p0 := g.add_pass("produce_async", .ASYNC_COMPUTE)
+    g.write_buffer(p0, buf)
+
+    p1 := g.add_pass("read_1", .COMPUTE)
+    g.read_buffer(p1, buf)
+    g.write_buffer(p1, out1)
+
+    p2 := g.add_pass("read_2", .COMPUTE)
+    g.read_buffer(p2, buf)
+    g.write_buffer(p2, out2)
+
+    if compiled := `scratch g.compile() {
+        // (the async queue's write handed to the graphics queue: released
+        // after it, acquired before the first read, and the second read
+        // needing nothing)
+        *buf_barriers := 0
+        for b: compiled.barriers {
+            if b.transfer == .RELEASE then continue b
+
+            if b.resource is {
+                case buffer: if buffer == buf then buf_barriers += 1
+                case texture: _
+            }
+        }
+
+        assert(buf_barriers == 1)
+        assert(has_transfer(compiled, buf, 0, .RELEASE) and has_transfer(compiled, buf, 1, .ACQUIRE))
+    }
+    else if cycle {
+        assert(false)
+    }
+}
+
+// A buffer a pass reads both ways, in its shader and as its dispatch's
+// arguments, after another wrote it: a barrier from the write to each, as a
+// dispatch's arguments are read before its shader runs (Virtual_Geometry's
+// raster read its stale counts, and a GPU ran a dispatch of garbage's size
+// until the system reset it).
+reads_of_two_kinds_each_wait_for_the_write :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    arguments := g.create_buffer(⟨name: "arguments", bytes: 12⟩)
+    out := g.import_buffer(⟨name: "out", bytes: 64⟩)
+    counting := g.add_pass("count", .COMPUTE)
+    g.write_buffer(counting, arguments)
+    dispatching := g.add_pass("dispatch", .COMPUTE)
+    g.read_buffer(dispatching, arguments)
+    g.write_buffer(dispatching, out)
+    g.set_compute_indirect(dispatching, ⟨⟩, arguments)
+    if compiled := `scratch g.compile() {
+        *to_shader := false
+        *to_arguments := false
+        for b: compiled.barriers {
+            if b.resource is {
+                case buffer: {
+                    if buffer == arguments and b.pass_step == 1 and b.before == .SHADER_WRITE {
+                        if b.after == .SHADER_READ then to_shader = true
+                        if b.after == .INDIRECT_READ then to_arguments = true
+                    }
+                }
+
+                case texture: _
+            }
+        }
+
+        assert(to_shader and to_arguments, "a barrier from the write to the shader's read («to_shader») and to the arguments' («to_arguments»)")
+    }
+    else if cycle {
+        assert(false)
+    }
+}
+
+// Whether `compiled` has a barrier of the buffer's at the step, handing it
+// between the queues as `transfer` says.
+has_transfer :: (compiled: Compiled_Graph, handle: Buffer_Handle, step: i32, transfer: Queue_Transfer -> bool) {
+    for b: compiled.barriers {
+        if b.pass_step != step or b.transfer != transfer
+            continue b
+
+        if b.resource is {
+            case buffer: if buffer == handle then return true
+            case texture: _
+        }
+    }
+
+    return false
+}
+
+// An async pass waits for the graphics pass that wrote what it reads (its
+// fork), and the graphics pass that reads what it wrote waits for it (its
+// join); each buffer that moves between the queues holding what was written
+// is released by one and acquired by the other; and what the async pass uses
+// lives from its fork to its join, so a graphics pass that may run beside it
+// shares none of its memory. Compiled with async_compute false, the graph is
+// all on the graphics queue, and that pass takes its memory.
+async_passes_fork_and_join :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    a := g.create_buffer(⟨name: "a", bytes: 512⟩)
+    b := g.create_buffer(⟨name: "b", bytes: 512⟩)
+    c := g.create_buffer(⟨name: "c", bytes: 512⟩)
+    out := g.import_buffer(⟨name: "out", bytes: 512⟩)
+    produce := g.add_pass("produce", .COMPUTE)
+    g.write_buffer(produce, a)
+    blur := g.add_pass("blur", .ASYNC_COMPUTE)
+    g.read_buffer(blur, a)
+    g.write_buffer(blur, b)
+    beside := g.add_pass("beside", .COMPUTE)
+    g.write_buffer(beside, c)
+    combine := g.add_pass("combine", .COMPUTE)
+    g.read_buffer(combine, b)
+    g.read_buffer(combine, c)
+    g.write_buffer(combine, out)
+    if compiled := `scratch g.compile() is cycle {
+        assert(false, "a cycle")
+        return
+    }
+
+    assert(compiled.step_queues[0] == .GRAPHICS and compiled.step_queues[1] == .ASYNC_COMPUTE and compiled.step_queues[2] == .GRAPHICS)
+    assert(compiled.forks.count == 1 and compiled.forks[0] == ⟨graphics_step: 0, async_step: 1⟩, "blur waits for produce")
+    assert(compiled.joins.count == 1 and compiled.joins[0] == ⟨async_step: 1, graphics_step: 3⟩, "combine waits for blur")
+    assert(compiled.stats.async_passes == 1 and compiled.stats.queue_transfers == 2)
+    assert(has_transfer(compiled, a, 0, .RELEASE) and has_transfer(compiled, a, 1, .ACQUIRE))
+    assert(has_transfer(compiled, b, 1, .RELEASE) and has_transfer(compiled, b, 3, .ACQUIRE))
+    for barrier, k: compiled.barriers {
+        if k > 0 then assert(barrier_place(compiled.barriers[k - 1]) <= barrier_place(barrier), "the barriers are in their steps' order")
+    }
+
+    first := compiled.buffer_lifetimes[0]
+    assert(first.first_step == 0 and first.last_step == 2, "a lives to the step before combine: «first.first_step» to «first.last_step»")
+    assert(compiled.buffer_lifetimes[2].alias_offset != first.alias_offset, "c, beside blur, shares none of a's memory")
+
+    if serial := `scratch g.compile(async_compute: false) is cycle {
+        assert(false, "a cycle")
+        return
+    }
+
+    assert(serial.forks.count == 0 and serial.joins.count == 0 and serial.stats.async_passes == 0 and serial.stats.queue_transfers == 0)
+    for q: serial.step_queues { assert(q == .GRAPHICS) }
+    assert(serial.buffer_lifetimes[2].alias_offset == serial.buffer_lifetimes[0].alias_offset, "on one queue, c takes a's place")
+}
+
+// An external buffer an async pass reads is released at the run's start and
+// acquired before it, and one it writes whole isn't (what it held isn't
+// kept); each is handed back to the graphics queue at the run's end. A
+// pooled texture the async queue takes unwritten drops what it held.
+async_externals_are_handed_back :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    input := g.import_buffer(⟨name: "input", bytes: 64⟩)
+    output := g.import_buffer(⟨name: "output", bytes: 64⟩)
+    work := g.create_texture(⟨name: "work", width: 4, height: 4⟩)
+    solve := g.add_pass("solve", .ASYNC_COMPUTE)
+    g.read_buffer(solve, input)
+    g.write_buffer(solve, output, discards: true)
+    g.write_texture(solve, work)
+    if compiled := `scratch g.compile() is cycle {
+        assert(false, "a cycle")
+        return
+    }
+
+    assert(compiled.forks.count == 1 and compiled.forks[0] == ⟨graphics_step: -1, async_step: 0⟩, "the run's start is its fork")
+    assert(compiled.joins.count == 1 and compiled.joins[0] == ⟨async_step: 0, graphics_step: 1⟩, "the run's end is its join")
+    assert(has_transfer(compiled, input, -1, .RELEASE) and has_transfer(compiled, input, 0, .ACQUIRE))
+    assert(has_transfer(compiled, input, 0, .RELEASE) and has_transfer(compiled, input, 1, .ACQUIRE))
+    assert(!has_transfer(compiled, output, 0, .ACQUIRE), "a buffer written whole isn't handed over")
+    assert(has_transfer(compiled, output, 0, .RELEASE) and has_transfer(compiled, output, 1, .ACQUIRE))
+    assert(compiled.stats.queue_transfers == 3)
+    assert(compiled.barriers[0].pass_step == -1 and compiled.barriers[0].transfer == .RELEASE)
+    *dropped := false
+    for barrier: compiled.barriers {
+        if barrier.resource is {
+            case texture: if texture == work and barrier.pass_step == 0 and barrier.before == .NONE and barrier.discards then dropped = true
+            case buffer: _
+        }
+    }
+
+    assert(dropped, "the texture's barrier drops what it held")
+}
+
+// A manual edge between the queues orders them as a shared resource does.
+manual_edges_fork_and_join :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    before := g.add_pass("before", .COMPUTE, side_effect: true)
+    side := g.add_pass("side", .ASYNC_COMPUTE, side_effect: true)
+    after := g.add_pass("after", .COMPUTE, side_effect: true)
+    g.add_dependency(before, side)
+    g.add_dependency(side, after)
+    if compiled := `scratch g.compile() is cycle {
+        assert(false, "a cycle")
+        return
+    }
+
+    assert(compiled.forks.count == 1 and compiled.forks[0] == ⟨graphics_step: 0, async_step: 1⟩)
+    assert(compiled.joins.count == 1 and compiled.joins[0] == ⟨async_step: 1, graphics_step: 2⟩)
+}
+
+// - End-to-end execution on Render_Graph_Software (CPU)
+
+must_compute :: (device: *Device, code: Code -> Pipeline) {
+    if p := create_compute_pipeline(device, code) { return p }
+    else if compile_error or os_error { assert(false); return ⟨⟩ }
+}
+
+must_graphics :: (device: *Device, code: Code -> Pipeline) {
+    if p := create_graphics_pipeline(device, code) { return p }
+    else if compile_error or os_error { assert(false); return ⟨⟩ }
+}
+
+must_buffer :: (device: *Device, bytes: i64 -> External_Buffer) {
+    if b := create_buffer(device, bytes) { return b }
+    else if os_error { assert(false); return ⟨⟩ }
+}
+
+software_aliased_compute_chain_and_culling :: () #test {
+    with scratch.rewind()
+
+    if *device := create_device() {
+        defer destroy(device)
+        fill_pipe := must_compute(device, FILL_CODE.code)
+        dbl_pipe := must_compute(device, DOUBLE_CODE.code)
+        add_pipe := must_compute(device, ADD_TEN_CODE.code)
+        gpu_out := `scratch must_buffer(device, 32)
+
+        *g: Graph
+        `scratch {
+            b1 := g.create_buffer(⟨name: "b1", bytes: 32⟩)
+            b2 := g.create_buffer(⟨name: "b2", bytes: 32⟩)
+            b3 := g.create_buffer(⟨name: "b3", bytes: 32⟩)
+            dead_b := g.create_buffer(⟨name: "dead", bytes: 32⟩)
+            out := g.import_buffer(⟨name: "out", bytes: 32⟩)
+
+            p0 := g.add_pass("fill", .COMPUTE)
+            g.write_buffer(p0, b1, FILL_CODE.bindings.dst)
+            g.set_compute(p0, fill_pipe, ⟦8, 1, 1⟧)
+
+            p_dead := g.add_pass("dead", .COMPUTE)
+            g.write_buffer(p_dead, dead_b, FILL_CODE.bindings.dst)
+            g.set_compute(p_dead, fill_pipe, ⟦8, 1, 1⟧)
+
+            p1 := g.add_pass("double", .COMPUTE)
+            g.read_buffer(p1, b1, DOUBLE_CODE.bindings.src)
+            g.write_buffer(p1, b2, DOUBLE_CODE.bindings.dst)
+            g.set_compute(p1, dbl_pipe, ⟦8, 1, 1⟧)
+
+            p2 := g.add_pass("add_ten", .COMPUTE)
+            g.read_buffer(p2, b2, ADD_TEN_CODE.bindings.src)
+            g.write_buffer(p2, b3, ADD_TEN_CODE.bindings.dst)
+            g.set_compute(p2, add_pipe, ⟦8, 1, 1⟧)
+
+            p3 := g.add_pass("copy_out", .TRANSFER)
+            g.set_copy_buffer(p3, b3, out, 32)
+
+            if compiled := g.compile() {
+                assert(compiled.stats.culled_passes == 1)
+                assert(compiled.buffer_lifetimes[2].alias_offset == compiled.buffer_lifetimes[0].alias_offset)
+                if _ := submit(device, compiled, ⟨buffers: ⟦⟨out, gpu_out⟩⟧⟩) {
+                    if timings := finish(device) { assert(timings.passes.count == 4) } else if os_error { assert(false) }
+                    if by_number := run_timings(device, runs_submitted(device)) { assert(by_number.passes.count == 4) } else if pending or gone { assert(false, "a finished run's timings are kept") }
+                    if _ := run_timings(device, runs_submitted(device) + 1) is not gone or pending then assert(false, "a run not submitted has none")
+                    if only := run_timings(device, runs_submitted(device)) is not pending or gone then assert(device.busy == only.total, "the one run's time is all the device has been busy")
+                    assert(device.max_buffer_bytes >= 128 * 1024 * 1024, "Vulkan has every device read this much of a buffer")
+                    *got: [8] u32
+                    if read_values(device, gpu_out, 0, got) is os_error then assert(false)
+                    for i: 0 < 8 { assert(got[i] == u32'((i + 1) * 2 + 10)) }
+                }
+                else if unbound or os_error {
+                    assert(false)
+                }
+            }
+            else if cycle {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+software_indirect_compute_dispatch :: () #test {
+    with scratch.rewind()
+
+    if *device := create_device() {
+        defer destroy(device)
+        ind_pipe := must_compute(device, MAKE_INDIRECT_CODE.code)
+        fill_pipe := must_compute(device, FILL_CODE.code)
+        gpu_out := `scratch must_buffer(device, 32)
+
+        *g: Graph
+        `scratch {
+            args_buf := g.create_buffer(⟨name: "indirect", bytes: 12⟩)
+            out := g.import_buffer(⟨name: "out", bytes: 32⟩)
+
+            p0 := g.add_pass("build_indirect", .COMPUTE)
+            g.write_buffer(p0, args_buf, MAKE_INDIRECT_CODE.bindings.args)
+            g.set_compute(p0, ind_pipe, ⟦1, 1, 1⟧)
+
+            p1 := g.add_pass("indirect_fill", .COMPUTE)
+            g.write_buffer(p1, out, FILL_CODE.bindings.dst)
+            g.set_compute_indirect(p1, fill_pipe, args_buf)
+
+            if compiled := g.compile() {
+                if _ := submit(device, compiled, ⟨buffers: ⟦⟨out, gpu_out⟩⟧⟩) {
+                    *got: [8] u32
+                    if read_values(device, gpu_out, 0, got) is os_error then assert(false)
+                    for i: 0 < 8 { assert(got[i] == u32'(i + 1)) }
+                }
+                else if unbound or os_error {
+                    assert(false)
+                }
+            }
+            else if cycle {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+software_graphics_to_compute_pipeline :: () #test {
+    with scratch.rewind()
+
+    if *device := create_device() {
+        defer destroy(device)
+        gfx_pipe := must_graphics(device, QUAD_CODE.code)
+        assert(gfx_pipe.vertex_stride == #size_of(Quad_Vertex), "a vertex's bytes are its code's: «gfx_pipe.vertex_stride»")
+        samp_pipe := must_compute(device, SAMPLE_TEX_CODE.code)
+
+        verts := [3] Quad_Vertex⟦
+            ⟨⟨-1, -1⟩, ⟨0.8, 0.2, 0.1, 1⟩⟩,
+            ⟨⟨3, -1⟩, ⟨0.8, 0.2, 0.1, 1⟩⟩,
+            ⟨⟨-1, 3⟩, ⟨0.8, 0.2, 0.1, 1⟩⟩,
+        ⟧
+        gpu_vb := `scratch must_buffer(device, #size_of(#type_of(verts)))
+        gpu_out := `scratch must_buffer(device, 4)
+        if write_values(device, gpu_vb, 0, verts) is os_error then assert(false)
+
+        *g: Graph
+        `scratch {
+            vb := g.import_buffer(⟨name: "vb", bytes: #size_of(#type_of(verts))⟩)
+            rt := g.create_texture(⟨name: "rt", format: .RGBA8, width: 8, height: 8⟩)
+            out := g.import_buffer(⟨name: "out", bytes: 4⟩)
+
+            p0 := g.add_pass("draw_fullscreen", .GRAPHICS)
+            g.color_target(p0, rt, clear: true, color: ⟨0, 0, 0, 1⟩)
+            g.set_draw(p0, gfx_pipe, vb, 3)
+
+            p1 := g.add_pass("sample_center", .COMPUTE)
+            g.read_texture(p1, rt, SAMPLE_TEX_CODE.bindings.tex, SAMPLE_TEX_CODE.bindings.samp)
+            g.write_buffer(p1, out, SAMPLE_TEX_CODE.bindings.out_buf)
+            g.set_compute(p1, samp_pipe, ⟦1, 1, 1⟧)
+
+            if compiled := g.compile() {
+                if _ := submit(device, compiled, ⟨buffers: ⟦⟨vb, gpu_vb⟩, ⟨out, gpu_out⟩⟧⟩) {
+                    *got: [1] f32
+                    if read_values(device, gpu_out, 0, got) is os_error then assert(false)
+                    assert(Math.abs(got[0] - 0.8) < 0.02)
+                }
+                else if unbound or os_error {
+                    assert(false)
+                }
+            }
+            else if cycle {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// Uniforms given as a value are the graph's own copy: changing the value
+// after changes nothing.
+software_uniforms_copied_into_the_graph :: () #test {
+    with scratch.rewind()
+
+    with *device := create_device() {
+        with pipe := create_compute_pipeline(device, UNIFORM_SCALE_CODE.code) {
+            with gpu_out := create_buffer(device, 16) {
+                *g: Graph
+                `scratch {
+                    out := g.import_buffer(⟨name: "out", bytes: 16⟩)
+                    p := g.add_pass("scale", .COMPUTE)
+                    g.write_buffer(p, out, UNIFORM_SCALE_CODE.bindings.dst)
+                    *params := Scale_Params⟨mul: 3, add: 7⟩
+                    g.set_uniforms(p, UNIFORM_SCALE_CODE.bindings.params, params)
+                    params = ⟨mul: 100, add: 100⟩
+                    g.set_compute(p, pipe, ⟦4, 1, 1⟧)
+                    if compiled := g.compile() {
+                        if _ := submit(device, compiled, ⟨buffers: ⟦⟨out, gpu_out⟩⟧⟩) is unbound or os_error then assert(false)
+
+                        *got: [4] u32
+                        if read_values(device, gpu_out, 0, got) is os_error then assert(false)
+                        for value, i: got { assert(value == u32'(i * 3 + 7), "«i»: «value»") }
+                    }
+                    else if cycle {
+                        assert(false)
+                    }
+                }
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+        else if compile_error or os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+two_uniforms_kernel :: (first: Shader.Uniforms(Scale_Params), second: Shader.Uniforms(Scale_Params), dst: *Shader.Storage(u32)) {
+    i := i32'Shader.global_id().x
+    if i < i32'dst.count then dst[i] = (u32'i * first.mul + first.add) * second.mul + second.add
+}
+
+
+Two_Uniforms :: shader {
+    compute: two_uniforms_kernel
+    workgroup: ⟨1, 1, 1⟩
+}
+
+
+TWO_UNIFORMS_CODE :: Two_Uniforms(TARGET)
+
+// A pass has a block of uniforms for each binding given one, each pass its
+// own, and a binding given one again has the last.
+uniforms_at_several_bindings :: () #test {
+    with scratch.rewind()
+
+    with *device := create_device() {
+        pipe := must_compute(device, TWO_UNIFORMS_CODE.code)
+        gpu_a := `scratch must_buffer(device, 16)
+        gpu_b := `scratch must_buffer(device, 16)
+        *g: Graph
+        `scratch {
+            a := g.import_buffer(⟨name: "a", bytes: 16⟩)
+            b := g.import_buffer(⟨name: "b", bytes: 16⟩)
+            p := g.add_pass("p", .COMPUTE)
+            q := g.add_pass("q", .COMPUTE)
+            g.write_buffer(p, a, TWO_UNIFORMS_CODE.bindings.dst)
+            g.write_buffer(q, b, TWO_UNIFORMS_CODE.bindings.dst)
+            g.set_uniforms(p, TWO_UNIFORMS_CODE.bindings.first, Scale_Params⟨mul: 90, add: 90⟩)
+            g.set_uniforms(q, TWO_UNIFORMS_CODE.bindings.second, Scale_Params⟨mul: 11, add: 13⟩)
+            g.set_uniforms(p, TWO_UNIFORMS_CODE.bindings.second, Scale_Params⟨mul: 5, add: 7⟩)
+            g.set_uniforms(p, TWO_UNIFORMS_CODE.bindings.first, Scale_Params⟨mul: 2, add: 3⟩)
+            g.set_uniforms(q, TWO_UNIFORMS_CODE.bindings.first, Scale_Params⟨mul: 1, add: 1⟩)
+            g.set_compute(p, pipe, ⟦4, 1, 1⟧)
+            g.set_compute(q, pipe, ⟦4, 1, 1⟧)
+            if compiled := g.compile() {
+                if _ := submit(device, compiled, ⟨buffers: ⟦⟨a, gpu_a⟩, ⟨b, gpu_b⟩⟧⟩) is unbound or os_error then assert(false)
+
+                *got: [4] u32
+                if read_values(device, gpu_a, 0, got) is os_error then assert(false)
+                for value, i: got { assert(value == u32'((i * 2 + 3) * 5 + 7), "p's «i»: «value»") }
+                if read_values(device, gpu_b, 0, got) is os_error then assert(false)
+                for value, i: got { assert(value == u32'((i + 1) * 11 + 13), "q's «i»: «value»") }
+            }
+            else if cycle {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+Given_Lamp :: struct { weights: [4] Math.Vector4(f32); colour: Math.Vector4(f32) }
+
+Given_Street :: struct {
+    near: Given_Lamp
+    far: [2] Given_Lamp
+    chosen: i32
+    _: [3] i32
+}
+
+given_lamp :: (lamp: Given_Lamp, i: i32 -> f32) { return Math.dot(lamp.colour, lamp.weights[i]) }
+
+given_sum :: (weights: [4] Math.Vector4(f32) -> sum: f32) {
+    sum = 0
+    for w: weights { sum += w.x }
+}
+
+given_street :: (street: Given_Street, i: i32 -> f32) {
+    return given_lamp(street.near, i) + given_lamp(street.far[1], i) * 100 + given_sum(street.near.weights) * 10000
+}
+
+given_kernel :: (street: Shader.Uniforms(Given_Street), dst: *Shader.Storage(f32)) {
+    i := i32'Shader.global_id().x
+    local := Given_Lamp⟨colour: ⟨1, 0, 0, 0⟩, weights: street.far[0].weights⟩
+    if i < 4 {
+        dst[i] = given_street(street.value, i)
+        dst[i + 4] = given_lamp(street.far[street.chosen], i) + given_lamp(local, i) * 100
+    }
+}
+
+
+Given :: shader {
+    compute: given_kernel
+    workgroup: ⟨1, 1, 1⟩
+}
+
+
+GIVEN_CODE :: Given(TARGET)
+
+// A helper given what lies in a uniform block (the block whole, a field, an
+// element, and what it was given itself) reads there what the CPU's is given.
+uniforms_given_to_helpers :: () #test {
+    with scratch.rewind()
+
+    // (lamp n's weight i is n * 4 + i + 1, and its colour takes its x alone)
+    lamp_of :: (n: i64 -> lamp: Given_Lamp) {
+        lamp = ⟨colour: ⟨1, 0, 0, 0⟩⟩
+        for *w, i: lamp.weights { w = ⟨f32'(n * 4 + i + 1), 50, 50, 50⟩ }
+    }
+
+    with *device := create_device() {
+        pipe := must_compute(device, GIVEN_CODE.code)
+        gpu := `scratch must_buffer(device, 32)
+        *g: Graph
+        `scratch {
+            out := g.import_buffer(⟨name: "out", bytes: 32⟩)
+            p := g.add_pass("p", .COMPUTE)
+            g.write_buffer(p, out, GIVEN_CODE.bindings.dst)
+            g.set_uniforms(p, GIVEN_CODE.bindings.street, Given_Street⟨near: lamp_of(0), far: ⟦lamp_of(1), lamp_of(2)⟧, chosen: 1⟩)
+            g.set_compute(p, pipe, ⟦4, 1, 1⟧)
+            if compiled := g.compile() {
+                if _ := submit(device, compiled, ⟨buffers: ⟦⟨out, gpu⟩⟧⟩) is unbound or os_error then assert(false)
+
+                *got: [8] f32
+                if read_values(device, gpu, 0, got) is os_error then assert(false)
+                for i: 0 < 4 {
+                    k := f32'i
+                    assert(got[i] == k + 1 + (k + 9) * 100 + 10 * 10000, "given «i»: «got[i]»")
+                    assert(got[i + 4] == k + 9 + (k + 5) * 100, "copied «i»: «got[i + 4]»")
+                }
+            }
+            else if cycle {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// An external resource a kept pass uses with no binding fails, by its name,
+// with nothing run.
+software_unbound_external_resource_fails :: () #test {
+    with scratch.rewind()
+
+    with *device := create_device() {
+        fill_pipe := must_compute(device, FILL_CODE.code)
+        *g: Graph
+        `scratch {
+            out := g.import_buffer(⟨name: "results", bytes: 32⟩)
+            p := g.add_pass("fill", .COMPUTE)
+            g.write_buffer(p, out, FILL_CODE.bindings.dst)
+            g.set_compute(p, fill_pipe, ⟦8, 1, 1⟧)
+            if compiled := g.compile() {
+                *named := ""
+                if _ := submit(device, compiled) is unbound { named = unbound }
+                else if os_error { assert(false) }
+
+                assert(named == "results", "unbound: «named»")
+            }
+            else if cycle {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// A destroyed buffer's handle is stale: using it is an error, not a write to
+// whatever holds its slot now.
+software_destroyed_buffer_is_an_error :: () #test {
+    with scratch.rewind()
+
+    with *device := create_device() {
+        *old := must_buffer(device, 16)
+        kept := old
+        destroy_buffer(device, old)
+        replacement := must_buffer(device, 16)
+        assert(replacement.resource.index == kept.resource.index, "the slot taken again")
+        *failed := false
+        if write_values(device, kept, 0, [4] u32⟦1, 2, 3, 4⟧) is os_error then failed = true
+
+        assert(failed)
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// What's made new holds zeros on every backend, whatever the memory it's
+// given held before: buffers and textures written full, destroyed, and made
+// again the same size.
+new_buffers_and_textures_hold_zeros :: () #test {
+    with scratch.rewind()
+
+    with *device := create_device() {
+        *full: [64 * 1024] u32 in scratch
+        for *word: full { word = 0xABABABAB }
+        bytes := full.count * 4
+        desc := Texture_Desc⟨name: "made", format: .RGBA32F, width: 64, height: 64⟩
+        for 1 <= 8 {
+            *buffer := must_buffer(device, bytes)
+            if write_values(device, buffer, 0, full[:]) is os_error then assert(false)
+            destroy_buffer(device, buffer)
+            with texture := create_texture(device, desc) {
+                if write_texture(device, texture, [] u8''full[:64 * 64 * 4]) is os_error then assert(false)
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+
+        *got: [64 * 1024] u32 in scratch
+        for 1 <= 8 {
+            *again := must_buffer(device, bytes)
+            for *word: got { word = 1 }
+            if read_values(device, again, 0, got[:]) is os_error then assert(false)
+            assert(got.all((word) { word == 0 }), "a new buffer's words are 0")
+            destroy_buffer(device, again)
+            with fresh := create_texture(device, desc) {
+                for *word: got { word = 1 }
+                if read_texture(device, fresh, [] *u8''got[:64 * 64 * 4]) is os_error then assert(false)
+                assert(got[:64 * 64 * 4].all((word) { word == 0 }), "a new texture's texels are 0")
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// A texture's levels each have their texels: level 1 is sampled from its
+// own, not past the texture's bytes.
+software_texture_levels_sampled :: () #test {
+    with scratch.rewind()
+
+    with *device := create_device() {
+        pipe := must_compute(device, SAMPLE_LEVEL_ONE_CODE.code)
+        desc := Texture_Desc⟨name: "levels", width: 2, height: 2, levels: 2⟩
+        with texture := create_texture(device, desc) {
+            texels := [5] u32⟦0xFF0000FF, 0xFF0000FF, 0xFF0000FF, 0xFF0000FF, 0xFF00FF00⟧
+            if write_texture(device, texture, [] u8''texels) is os_error then assert(false)
+
+            gpu_out := must_buffer(device, 4)
+            *g: Graph
+            `scratch {
+                t := g.import_texture(desc)
+                out := g.import_buffer(⟨name: "out", bytes: 4⟩)
+                p := g.add_pass("sample", .COMPUTE)
+                g.read_texture(p, t, SAMPLE_LEVEL_ONE_CODE.bindings.tex, SAMPLE_LEVEL_ONE_CODE.bindings.samp, sampler: ⟨mag_filter: .NEAREST, min_filter: .NEAREST, mip_filter: .NEAREST⟩)
+                g.write_buffer(p, out, SAMPLE_LEVEL_ONE_CODE.bindings.out_buf)
+                g.set_compute(p, pipe, ⟦1, 1, 1⟧)
+                if compiled := g.compile() {
+                    if _ := submit(device, compiled, ⟨textures: ⟦⟨t, texture⟩⟧, buffers: ⟦⟨out, gpu_out⟩⟧⟩) is unbound or os_error then assert(false)
+
+                    *got: [1] f32
+                    if read_values(device, gpu_out, 0, got) is os_error then assert(false)
+                    assert(Math.abs(got[0] - 1) < 0.02, "level 1's green: «got[0]»")
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// What a pass would read past a buffer's end is the builder's assert, the
+// same for every backend (a GPU would read past it, into what the transient
+// heap holds beside it): a draw of more vertices than its buffer holds (each
+// its pipeline's vertex_stride bytes)...
+draw_past_vertex_buffer_asserts :: () #test(.ASSERT) {
+    with scratch.rewind()
+
+    *g: Graph
+    `scratch {
+        vb := g.create_buffer(⟨name: "vb", bytes: 3 * #size_of(Quad_Vertex)⟩)
+        p := g.add_pass("draw", .GRAPHICS, side_effect: true)
+        g.set_draw(p, ⟨vertex_stride: #size_of(Quad_Vertex)⟩, vb, 4)
+    }
+}
+
+// ...indirect arguments past their buffer's end...
+indirect_arguments_past_buffer_assert :: () #test(.ASSERT) {
+    with scratch.rewind()
+
+    *g: Graph
+    `scratch {
+        args := g.create_buffer(⟨name: "args", bytes: 16⟩)
+        p := g.add_pass("indirect", .COMPUTE, side_effect: true)
+        g.set_compute_indirect(p, ⟨⟩, args, offset: 8)
+    }
+}
+
+// ...and a copy of more bytes than either buffer holds.
+copy_past_buffer_asserts :: () #test(.ASSERT) {
+    with scratch.rewind()
+
+    *g: Graph
+    `scratch {
+        big := g.create_buffer(⟨name: "big", bytes: 64⟩)
+        small := g.import_buffer(⟨name: "small", bytes: 32⟩)
+        p := g.add_pass("copy", .TRANSFER)
+        g.set_copy_buffer(p, big, small, 0)
+    }
+}
+
+// What fits passes them: the vertices to the buffer's last byte, the
+// arguments at its end, a copy of the whole.
+what_fits_passes_the_builders :: () #test {
+    with scratch.rewind()
+
+    *g: Graph
+    `scratch {
+        vb := g.create_buffer(⟨name: "vb", bytes: 3 * #size_of(Quad_Vertex)⟩)
+        draw := g.add_pass("draw", .GRAPHICS, side_effect: true)
+        g.set_draw(draw, ⟨vertex_stride: #size_of(Quad_Vertex)⟩, vb, 3)
+        args := g.create_buffer(⟨name: "args", bytes: 16⟩)
+        indirect := g.add_pass("indirect", .COMPUTE, side_effect: true)
+        g.set_compute_indirect(indirect, ⟨⟩, args, offset: 4)
+        small := g.create_buffer(⟨name: "small", bytes: 32⟩)
+        big := g.import_buffer(⟨name: "big", bytes: 64⟩)
+        copy := g.add_pass("copy", .TRANSFER)
+        g.set_copy_buffer(copy, small, big, 0)
+    }
+}
+
+// An instance's id past 2^24 is an assert, as Vulkan's instances hold 24
+// bits of it (and the CPU's would hold all).
+instance_id_past_24_bits_asserts :: () #test(.ASSERT) {
+    with scratch.rewind()
+
+    *device: Device
+    if _ := create_acceleration_structure(device, ⟦Ray_Instance⟨id: 0x100_0000⟩⟧) is os_error then assert(false)
+}
+
+// A write that leaves part of a buffer keeps the passes that wrote the rest
+// (as Unreal's RDG keeps them), unless it discards: it writes all of it.
+partial_writes_keep_earlier_writers :: () #test {
+    with scratch.rewind()
+
+    for discards: [] bool⟦false, true⟧ {
+        *g: Graph
+        `scratch {
+            shared := g.create_buffer(⟨name: "shared", bytes: 64⟩)
+            out := g.import_buffer(⟨name: "out", bytes: 64⟩)
+            first := g.add_pass("first half", .COMPUTE)
+            g.write_buffer(first, shared)
+            second := g.add_pass("second half", .COMPUTE)
+            g.write_buffer(second, shared, discards: discards)
+            reader := g.add_pass("read", .COMPUTE)
+            g.read_buffer(reader, shared)
+            g.write_buffer(reader, out)
+            if c := g.compile() {
+                assert(c.culled[0] == discards, "the first writer, kept unless the second discards: discards «discards», culled «c.culled[0]»")
+                assert(!c.culled[1] and !c.culled[2])
+            }
+            else if cycle {
+                assert(false)
+            }
+        }
+    }
+}
+
+// The software backend's own checks: a buffer's bytes written or read past
+// its end, or a texture's past its texels, fail as Vulkan's do, not cut short.
+#if BACKEND == .SOFTWARE or (BACKEND == .GPU and #program.os == .WEB) {
+    software_writes_past_the_end_fail :: () #test {
+        with scratch.rewind()
+
+        with *device := create_device() {
+            buffer := must_buffer(device, 16)
+            *refused: i64 = 0
+            if write_values(device, buffer, 8, [4] u32⟦1, 2, 3, 4⟧) is os_error {
+                assert(os_error == .OUT_OF_RANGE)
+                refused += 1
+            }
+
+            *read: [4] u32
+            if read_values(device, buffer, 4, read) is os_error then refused += 1
+            if read_values(device, buffer, -4, read[:1]) is os_error then refused += 1
+            with texture := create_texture(device, ⟨width: 2, height: 2⟩) {
+                five := [5] u32⟦1, 2, 3, 4, 5⟧
+                if write_texture(device, texture, [] u8''five) is os_error then refused += 1
+                *texels: [5] u32
+                if read_texture(device, texture, [] *u8''texels) is os_error then refused += 1
+            }
+            else if os_error {
+                assert(false)
+            }
+
+            assert(refused == 5, "«refused» of 5 refused")
+        }
+        else if unsupported or os_error {
+            assert(false)
+        }
+    }
+
+    // A structure updated each frame is built again in the memory it had,
+    // not more of it each time, and one destroyed gives its memory to the
+    // next made.
+    software_structure_updates_reuse_memory :: () #test {
+        with scratch.rewind()
+
+        with *device := create_device() {
+            with *mesh := create_ray_mesh(device, SQUARE) {
+                instances_at :: (x: f32 -> [3] Ray_Instance) {
+                    return ⟦
+                        ⟨mesh: mesh, world_from_mesh: Math.translation(Math.Vector3(f32)⟨x, 0, -5⟩), id: 1⟩,
+                        ⟨mesh: mesh, world_from_mesh: Math.translation(Math.Vector3(f32)⟨x + 2, 0, -5⟩), id: 2⟩,
+                        ⟨mesh: mesh, world_from_mesh: Math.translation(Math.Vector3(f32)⟨x + 4, 0, -5⟩), id: 3⟩,
+                    ⟧
+                }
+
+                // (where its instances are kept)
+                kept_at :: (accel: External_Acceleration_Structure -> ^Shader.Cpu_Ray_Instance) {
+                    if a: in device.accels[Handle(B.Sw_Accel)'accel.resource] is not stale
+                        return a.room.instances.data
+
+                    return null
+                }
+
+                if *accel := create_acceleration_structure(device, instances_at(0)) is os_error {
+                    assert(false)
+                    return
+                }
+
+                first := kept_at(accel)
+                for f: 1 <= 20 {
+                    if update_acceleration_structure(device, accel, instances_at(f32'f)) is os_error then assert(false)
+                    assert(kept_at(accel) == first, "update «f» made more")
+                }
+
+                destroy_acceleration_structure(device, accel)
+                if again := create_acceleration_structure(device, instances_at(0)) is os_error {
+                    assert(false)
+                    return
+                }
+
+                assert(kept_at(again) == first, "the next made takes the destroyed one's")
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+        else if unsupported or os_error {
+            assert(false)
+        }
+    }
+
+    // A graphics pass with a depth target alone draws its depth (a D32F
+    // texture), with no colour target to fault on.
+    software_depth_only_pass_draws_depth :: () #test {
+        with scratch.rewind()
+
+        verts := [3] Quad_Vertex⟦⟨⟨-1, -1⟩, ⟨1, 1, 1, 1⟩⟩, ⟨⟨3, -1⟩, ⟨1, 1, 1, 1⟩⟩, ⟨⟨-1, 3⟩, ⟨1, 1, 1, 1⟩⟩⟧
+        desc := Texture_Desc⟨name: "depth", format: .D32F, width: 4, height: 4⟩
+        with *device := create_device() {
+            pipe := must_graphics(device, QUAD_CODE.code)
+            vb := must_buffer(device, #size_of(#type_of(verts)))
+            if write_values(device, vb, 0, verts) is os_error then assert(false)
+            with depth := create_texture(device, desc) {
+                *g: Graph
+                `scratch {
+                    hv := g.import_buffer(⟨name: "vb", bytes: vb.bytes⟩)
+                    hd := g.import_texture(desc)
+                    p := g.add_pass("depth", .GRAPHICS)
+                    g.depth_target(p, hd, clear: true)
+                    g.set_draw(p, pipe, hv, 3)
+                    if compiled := g.compile() {
+                        if _ := submit(device, compiled, ⟨textures: ⟦⟨hd, depth⟩⟧, buffers: ⟦⟨hv, vb⟩⟧⟩) is unbound or os_error then assert(false)
+                    }
+                    else if cycle {
+                        assert(false)
+                    }
+                }
+
+                *depths: [16] f32
+                if read_texture(device, depth, [] *u8''depths) is os_error then assert(false)
+                for z, i: depths { assert(z == 0, "pixel «i»'s depth: «z»") }
+            }
+            else if os_error {
+                assert(false)
+            }
+        }
+        else if unsupported or os_error {
+            assert(false)
+        }
+    }
+}
+
+// No GPU's shader writes an sRGB texture as an image: the graph says so as
+// the pass is given it.
+srgb_image_write_asserts :: () #test(.ASSERT) {
+    with scratch.rewind()
+
+    *g: Graph
+    `scratch {
+        texture := g.create_texture(⟨name: "srgb", format: .RGBA8_SRGB, width: 4, height: 4⟩)
+        pass := g.add_pass("write", .COMPUTE)
+        g.use_texture(pass, texture, .SHADER_WRITE, slot: 0)
+    }
+}
+
+// An sRGB colour target holds its colours encoded, as a GPU's does: one
+// cleared and one drawn over, each read back as their sRGB bytes, by the
+// backend and by Vulkan's (where there's a Vulkan 1.3 GPU) alike.
+srgb_targets_hold_encoded_colours :: () #test {
+    with scratch.rewind()
+
+    cleared := Color.RGBA⟨0.25, 0.5, 0.75, 1⟩
+    drawn := Color.RGBA⟨0.5, 0.2, 0.05, 1⟩
+    verts := [3] Quad_Vertex⟦⟨⟨-1, -1⟩, ⟨drawn.r, drawn.g, drawn.b, 1⟩⟩, ⟨⟨3, -1⟩, ⟨drawn.r, drawn.g, drawn.b, 1⟩⟩, ⟨⟨-1, 3⟩, ⟨drawn.r, drawn.g, drawn.b, 1⟩⟩⟧
+    desc := Texture_Desc⟨name: "srgb", format: .RGBA8_SRGB, width: 4, height: 4⟩
+
+    // Whether every texel is the colour's sRGB bytes (within one).
+    holds :: (texels: [] u8, colour: Color.RGBA -> bool) {
+        wanted := [4] f32⟦Color.srgb_of(colour.r), Color.srgb_of(colour.g), Color.srgb_of(colour.b), colour.a⟧
+        for t, i: texels {
+            if Math.abs(f32't - wanted[i % 4] * 255) > 1.01
+                return false
+        }
+
+        return true
+    }
+
+    // The graph: one pass clearing a target, another drawing over another.
+    graph_of :: (g: *Graph, pipeline: Pipeline -> vertices: Buffer_Handle, clear_target: Texture_Handle, draw_target: Texture_Handle) {
+        vertices = g.import_buffer(⟨name: "vb", bytes: #size_of(#type_of(verts))⟩)
+        clear_target = g.import_texture(desc)
+        draw_target = g.import_texture(desc)
+        clear := g.add_pass("clear", .GRAPHICS)
+        g.color_target(clear, clear_target, clear: true, color: cleared)
+        draw := g.add_pass("draw", .GRAPHICS)
+        g.color_target(draw, draw_target, clear: true)
+        g.set_draw(draw, pipeline, vertices, 3)
+    }
+
+    with *device := create_device() {
+        if pipe := create_graphics_pipeline(device, QUAD_CODE.code, color_format: .RGBA8_SRGB) is compile_error or os_error {
+            assert(false)
+            return
+        }
+
+        vb := must_buffer(device, #size_of(#type_of(verts)))
+        if write_values(device, vb, 0, verts) is os_error then assert(false)
+        with a := create_texture(device, desc), b := create_texture(device, desc) {
+            *g: Graph
+            `scratch {
+                hv, ha, hb := graph_of(g, pipe)
+                if compiled := g.compile() {
+                    if _ := submit(device, compiled, ⟨textures: ⟦⟨ha, a⟩, ⟨hb, b⟩⟧, buffers: ⟦⟨hv, vb⟩⟧⟩) is unbound or os_error then assert(false)
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            *texels: [64] u8
+            if read_texture(device, a, texels) is os_error then assert(false)
+            assert(holds(texels, cleared), "the cleared target: «texels[0]», «texels[1]», «texels[2]»")
+            if read_texture(device, b, texels) is os_error then assert(false)
+            assert(holds(texels, drawn), "the drawn target: «texels[0]», «texels[1]», «texels[2]»")
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+
+    #if #program.os != .WEB {
+        if *vk := Render_Graph_Vulkan.create_device() is not unsupported or os_error {
+            defer Render_Graph_Vulkan.destroy(vk)
+            if pipe := Render_Graph_Vulkan.create_graphics_pipeline(vk, QUAD_SPIRV.code, color_format: .RGBA8_SRGB) is compile_error or os_error {
+                assert(false)
+                return
+            }
+
+            vb := vk_must_buffer(vk, #size_of(#type_of(verts)))
+            if Render_Graph_Vulkan.write_buffer(vk, vb, 0, [] u8''verts) is os_error then assert(false)
+            if a := Render_Graph_Vulkan.create_texture(vk, desc) is os_error { assert(false); return }
+            if b := Render_Graph_Vulkan.create_texture(vk, desc) is os_error { assert(false); return }
+            *g: Graph
+            `scratch {
+                hv, ha, hb := graph_of(g, pipe)
+                if compiled := g.compile() {
+                    if _ := Render_Graph_Vulkan.submit(vk, compiled, ⟨textures: ⟦⟨ha, a⟩, ⟨hb, b⟩⟧, buffers: ⟦⟨hv, vb⟩⟧⟩) is unbound or os_error then assert(false)
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            *texels: [64] u8
+            if Render_Graph_Vulkan.read_texture(vk, a, texels) is os_error then assert(false)
+            assert(holds(texels, cleared), "Vulkan's cleared target: «texels[0]», «texels[1]», «texels[2]»")
+            if Render_Graph_Vulkan.read_texture(vk, b, texels) is os_error then assert(false)
+            assert(holds(texels, drawn), "Vulkan's drawn target: «texels[0]», «texels[1]», «texels[2]»")
+        }
+    }
+}
+
+// A corner of a mark, moved to its instance's place (from a storage buffer
+// the vertex stage reads), its colour which instance and which of the
+// buffer's triangles it is, a byte each.
+Mark_Vertex :: struct { at: Math.Vector2(f32) }
+
+mark_place :: (v: Mark_Vertex, places: Shader.Storage(Math.Vector4(f32)) -> position: Shader.Clip_Position, which: Math.Vector2(i32)) {
+    at := places[Shader.instance_index()]
+    position = ⟨v.at + at.xy, at.z, 1⟩
+    which = ⟨Shader.instance_index(), Shader.vertex_index() / 3⟩
+}
+
+mark_shade :: (which: Math.Vector2(i32) -> out: Shader.Colour) {
+    out = ⟨f32'which.x / 255, f32'which.y / 255, 0, 1⟩
+}
+
+Mark_Shader :: shader { vertex: mark_place; fragment: mark_shade }
+
+MARK_CODE :: Mark_Shader(TARGET)
+MARK_SPIRV :: Mark_Shader(.SPIRV)
+
+// Ranges of one buffer drawn in one pass, each its instance's place and its
+// own vertices' numbers, into a texture whose rows are from the top: the same
+// by the backend and by Vulkan's.
+ranges_are_drawn_in_one_pass :: () #test {
+    with scratch.rewind()
+
+    // Two marks of two triangles, each a quarter of the target, their low
+    // left corner at the origin.
+    *corners: [12] Mark_Vertex
+    for mark: 0 < 2 {
+        square := [6] Math.Vector2(f32)⟦⟨0, 0⟩, ⟨1, 0⟩, ⟨1, 1⟩, ⟨0, 0⟩, ⟨1, 1⟩, ⟨0, 1⟩⟧
+        for at, k: square { corners[mark * 6 + k] = ⟨at⟩ }
+    }
+
+    // Instance 1 at the top left, 2 at the bottom right, and 3 over 2, but
+    // further, so it isn't seen.
+    places := [4] Math.Vector4(f32)⟦⟨0, 0, 0, 0⟩, ⟨-1, 0, 0.5, 0⟩, ⟨0, -1, 0.5, 0⟩, ⟨0, -1, 0.75, 0⟩⟧
+    ranges := [2] Draw_Range⟦⟨first: 6, count: 6, first_instance: 1⟩, ⟨first: 0, count: 6, first_instance: 2, instances: 2⟩⟧
+    desc := Texture_Desc⟨name: "marks", width: 4, height: 4⟩
+
+    graph_of :: (g: *Graph, pipeline: Pipeline, slot: Shader.Slot($T) -> vertices: Buffer_Handle, placed: Buffer_Handle, target: Texture_Handle) {
+        vertices = g.import_buffer(⟨name: "corners", bytes: #size_of(#type_of(corners))⟩)
+        placed = g.import_buffer(⟨name: "places", bytes: #size_of(#type_of(places))⟩)
+        target = g.import_texture(desc)
+        depth := g.create_texture(⟨name: "depth", format: .D32F, width: 4, height: 4⟩)
+        pass := g.add_pass("marks", .GRAPHICS)
+        g.color_target(pass, target, clear: true, color: ⟨0, 0, 0, 0⟩)
+        g.depth_target(pass, depth, clear: true)
+        g.read_buffer(pass, placed, slot)
+        g.set_draws(pass, pipeline, vertices, ranges)
+    }
+
+    // Each texel: which instance and triangle, or nothing (its alpha 0).
+    check :: (texels: [64] u8, what: string) {
+        for y: 0 < 4 {
+            for x: 0 < 4 {
+                at := (y * 4 + x) * 4
+                want: i32 = if x < 2 and y < 2 then 1 else if x >= 2 and y >= 2 then 2 else 0
+                assert(i32'texels[at] == want and (texels[at + 3] == 255) == (want != 0), "«what»: instance «texels[at]» at «x», «y» from the top, not «want»")
+                if want == 0 then continue x
+
+                first := if want == 1 then 2 else 0
+                assert(i64'texels[at + 1] / 2 * 2 == first, "«what»: triangle «texels[at + 1]», not one of the two from «first»")
+            }
+        }
+    }
+
+    with *device := create_device() {
+        if pipe := create_graphics_pipeline(device, MARK_CODE.code, has_depth: true) is compile_error or os_error { assert(false); return }
+
+        vb := must_buffer(device, #size_of(#type_of(corners)))
+        pb := must_buffer(device, #size_of(#type_of(places)))
+        if write_values(device, vb, 0, corners) is os_error then assert(false)
+        if write_values(device, pb, 0, places) is os_error then assert(false)
+        with target := create_texture(device, desc) {
+            *g: Graph
+            `scratch {
+                hv, hp, ht := graph_of(g, pipe, MARK_CODE.bindings.places)
+                if compiled := g.compile() {
+                    if _ := submit(device, compiled, ⟨textures: ⟦⟨ht, target⟩⟧, buffers: ⟦⟨hv, vb⟩, ⟨hp, pb⟩⟧⟩) is unbound or os_error then assert(false)
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            *texels: [64] u8
+            if read_texture(device, target, texels) is os_error then assert(false)
+            check(texels, "the backend")
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+
+    #if #program.os != .WEB {
+        if *vk := Render_Graph_Vulkan.create_device() is not unsupported or os_error {
+            defer Render_Graph_Vulkan.destroy(vk)
+            if pipe := Render_Graph_Vulkan.create_graphics_pipeline(vk, MARK_SPIRV.code, has_depth: true) is compile_error or os_error { assert(false); return }
+
+            vb := vk_must_buffer(vk, #size_of(#type_of(corners)))
+            pb := vk_must_buffer(vk, #size_of(#type_of(places)))
+            if Render_Graph_Vulkan.write_buffer(vk, vb, 0, [] u8''corners) is os_error then assert(false)
+            if Render_Graph_Vulkan.write_buffer(vk, pb, 0, [] u8''places) is os_error then assert(false)
+            if target := Render_Graph_Vulkan.create_texture(vk, desc) is os_error { assert(false); return }
+
+            *g: Graph
+            `scratch {
+                hv, hp, ht := graph_of(g, pipe, MARK_SPIRV.bindings.places)
+                if compiled := g.compile() {
+                    if _ := Render_Graph_Vulkan.submit(vk, compiled, ⟨textures: ⟦⟨ht, target⟩⟧, buffers: ⟦⟨hv, vb⟩, ⟨hp, pb⟩⟧⟩) is unbound or os_error then assert(false)
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            *texels: [64] u8
+            if Render_Graph_Vulkan.read_texture(vk, target, texels) is os_error then assert(false)
+            check(texels, "Vulkan")
+        }
+    }
+}
+
+// A shadow map's kind of pass: a depth target and no colour one, by a
+// depth_only pipeline, the depth of what's drawn left in it, by the backend
+// and by Vulkan's.
+depth_is_drawn_alone :: () #test {
+    with scratch.rewind()
+
+    corners := [3] Mark_Vertex⟦⟨⟨-1, -1⟩⟩, ⟨⟨1, -1⟩⟩, ⟨⟨-1, 1⟩⟩⟧
+    places := [1] Math.Vector4(f32)⟦⟨0, 0, 0.25, 0⟩⟧
+    desc := Texture_Desc⟨name: "depth", format: .D32F, width: 4, height: 4⟩
+
+    graph_of :: (g: *Graph, pipeline: Pipeline, slot: Shader.Slot($T) -> vertices: Buffer_Handle, placed: Buffer_Handle, target: Texture_Handle) {
+        vertices = g.import_buffer(⟨name: "corners", bytes: #size_of(#type_of(corners))⟩)
+        placed = g.import_buffer(⟨name: "places", bytes: #size_of(#type_of(places))⟩)
+        target = g.import_texture(desc)
+        pass := g.add_pass("shadow", .GRAPHICS)
+        g.depth_target(pass, target, clear: true)
+        g.read_buffer(pass, placed, slot)
+        g.set_draw(pass, pipeline, vertices, 3)
+    }
+
+    // The bottom left half is the triangle's, rows from the top.
+    check :: (texels: [16] f32, what: string) {
+        assert(texels[12] == 0.25 and texels[3] == 1, "«what»: «texels»")
+    }
+
+    with *device := create_device() {
+        if pipe := create_graphics_pipeline(device, MARK_CODE.code, depth_only: true) is compile_error or os_error { assert(false); return }
+
+        vb := must_buffer(device, #size_of(#type_of(corners)))
+        pb := must_buffer(device, #size_of(#type_of(places)))
+        if write_values(device, vb, 0, corners) is os_error then assert(false)
+        if write_values(device, pb, 0, places) is os_error then assert(false)
+        with target := create_texture(device, desc) {
+            *g: Graph
+            `scratch {
+                hv, hp, ht := graph_of(g, pipe, MARK_CODE.bindings.places)
+                if compiled := g.compile() {
+                    if _ := submit(device, compiled, ⟨textures: ⟦⟨ht, target⟩⟧, buffers: ⟦⟨hv, vb⟩, ⟨hp, pb⟩⟧⟩) is unbound or os_error then assert(false)
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            *texels: [16] f32
+            if read_texture(device, target, [] *u8''texels) is os_error then assert(false)
+            check(texels, "the backend")
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+
+    #if #program.os != .WEB {
+        if *vk := Render_Graph_Vulkan.create_device() is not unsupported or os_error {
+            defer Render_Graph_Vulkan.destroy(vk)
+            if pipe := Render_Graph_Vulkan.create_graphics_pipeline(vk, MARK_SPIRV.code, depth_only: true) is compile_error or os_error { assert(false); return }
+
+            vb := vk_must_buffer(vk, #size_of(#type_of(corners)))
+            pb := vk_must_buffer(vk, #size_of(#type_of(places)))
+            if Render_Graph_Vulkan.write_buffer(vk, vb, 0, [] u8''corners) is os_error then assert(false)
+            if Render_Graph_Vulkan.write_buffer(vk, pb, 0, [] u8''places) is os_error then assert(false)
+            if target := Render_Graph_Vulkan.create_texture(vk, desc) is os_error { assert(false); return }
+
+            *g: Graph
+            `scratch {
+                hv, hp, ht := graph_of(g, pipe, MARK_SPIRV.bindings.places)
+                if compiled := g.compile() {
+                    if _ := Render_Graph_Vulkan.submit(vk, compiled, ⟨textures: ⟦⟨ht, target⟩⟧, buffers: ⟦⟨hv, vb⟩, ⟨hp, pb⟩⟧⟩) is unbound or os_error then assert(false)
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+
+            *texels: [16] f32
+            if Render_Graph_Vulkan.read_texture(vk, target, [] *u8''texels) is os_error then assert(false)
+            check(texels, "Vulkan")
+        }
+    }
+}
+
+// A range past the vertices' end is the builder's assert.
+range_past_vertex_buffer_asserts :: () #test(.ASSERT) {
+    with scratch.rewind()
+
+    *g: Graph
+    `scratch {
+        vb := g.create_buffer(⟨name: "vb", bytes: 6 * #size_of(Quad_Vertex)⟩)
+        p := g.add_pass("draw", .GRAPHICS, side_effect: true)
+        g.set_draws(p, ⟨vertex_stride: #size_of(Quad_Vertex)⟩, vb, ⟦⟨first: 0, count: 3⟩, ⟨first: 4, count: 3⟩⟧)
+    }
+}
+
+// - End-to-end execution on Render_Graph_Vulkan (skipped cleanly if no Vulkan
+// 1.3 GPU)
+
+#if #program.os != .WEB {
+    vk_must_compute :: (device: *Render_Graph_Vulkan.Device, code: Shader.Code -> Pipeline) {
+        if p := Render_Graph_Vulkan.create_compute_pipeline(device, code) { return p }
+        else if compile_error or os_error { assert(false); return ⟨⟩ }
+    }
+
+    vk_must_graphics :: (device: *Render_Graph_Vulkan.Device, code: Shader.Code -> Pipeline) {
+        if p := Render_Graph_Vulkan.create_graphics_pipeline(device, code) { return p }
+        else if compile_error or os_error { assert(false); return ⟨⟩ }
+    }
+
+    vk_must_buffer :: (device: *Render_Graph_Vulkan.Device, bytes: i64 -> External_Buffer) {
+        if b := Render_Graph_Vulkan.create_buffer(device, bytes) { return b }
+        else if os_error { assert(false); return ⟨⟩ }
+    }
+}
+
+vulkan_backend_aliased_compute_and_graphics :: () #test {
+    #if #program.os != .WEB {
+        with scratch.rewind()
+
+        if *vk_dev := Render_Graph_Vulkan.create_device() is {
+            case unsupported: _
+            case os_error: assert(false)
+        }
+        else {
+            defer Render_Graph_Vulkan.destroy(vk_dev)
+            fill_p := vk_must_compute(vk_dev, FILL_SPIRV.code)
+            dbl_p := vk_must_compute(vk_dev, DOUBLE_SPIRV.code)
+            add_p := vk_must_compute(vk_dev, ADD_TEN_SPIRV.code)
+            gfx_p := vk_must_graphics(vk_dev, QUAD_SPIRV.code)
+            samp_p := vk_must_compute(vk_dev, SAMPLE_TEX_SPIRV.code)
+
+            verts := [3] Quad_Vertex⟦
+                ⟨⟨-1, -1⟩, ⟨0.8, 0.2, 0.1, 1⟩⟩,
+                ⟨⟨3, -1⟩, ⟨0.8, 0.2, 0.1, 1⟩⟩,
+                ⟨⟨-1, 3⟩, ⟨0.8, 0.2, 0.1, 1⟩⟩,
+            ⟧
+            gpu_out := vk_must_buffer(vk_dev, 32)
+            gpu_vb := vk_must_buffer(vk_dev, #size_of(#type_of(verts)))
+            gpu_px := vk_must_buffer(vk_dev, 4)
+            if Render_Graph_Vulkan.write_buffer(vk_dev, gpu_vb, 0, [] u8''verts) is os_error then assert(false)
+
+            *g: Graph
+            `scratch {
+                b1 := g.create_buffer(⟨name: "b1", bytes: 32⟩)
+                b2 := g.create_buffer(⟨name: "b2", bytes: 32⟩)
+                b3 := g.create_buffer(⟨name: "b3", bytes: 32⟩)
+                out := g.import_buffer(⟨name: "out", bytes: 32⟩)
+                vb := g.import_buffer(⟨name: "vb", bytes: #size_of(#type_of(verts))⟩)
+                rt := g.create_texture(⟨name: "rt", format: .RGBA8, width: 8, height: 8⟩)
+                px := g.import_buffer(⟨name: "px", bytes: 4⟩)
+
+                p0 := g.add_pass("fill", .COMPUTE)
+                g.write_buffer(p0, b1, FILL_SPIRV.bindings.dst)
+                g.set_compute(p0, fill_p, ⟦8, 1, 1⟧)
+
+                p1 := g.add_pass("double", .COMPUTE)
+                g.read_buffer(p1, b1, DOUBLE_SPIRV.bindings.src)
+                g.write_buffer(p1, b2, DOUBLE_SPIRV.bindings.dst)
+                g.set_compute(p1, dbl_p, ⟦8, 1, 1⟧)
+
+                p2 := g.add_pass("add_ten", .COMPUTE)
+                g.read_buffer(p2, b2, ADD_TEN_SPIRV.bindings.src)
+                g.write_buffer(p2, b3, ADD_TEN_SPIRV.bindings.dst)
+                g.set_compute(p2, add_p, ⟦8, 1, 1⟧)
+
+                p3 := g.add_pass("copy", .TRANSFER)
+                g.set_copy_buffer(p3, b3, out, 32)
+
+                p4 := g.add_pass("draw", .GRAPHICS)
+                g.color_target(p4, rt, clear: true, color: ⟨0, 0, 0, 1⟩)
+                g.set_draw(p4, gfx_p, vb, 3)
+
+                p5 := g.add_pass("sample", .COMPUTE)
+                g.read_texture(p5, rt, SAMPLE_TEX_SPIRV.bindings.tex, SAMPLE_TEX_SPIRV.bindings.samp)
+                g.write_buffer(p5, px, SAMPLE_TEX_SPIRV.bindings.out_buf)
+                g.set_compute(p5, samp_p, ⟦1, 1, 1⟧)
+
+                if compiled := g.compile() {
+                    if _ := Render_Graph_Vulkan.submit(vk_dev, compiled, ⟨buffers: ⟦⟨out, gpu_out⟩, ⟨vb, gpu_vb⟩, ⟨px, gpu_px⟩⟧⟩) {
+                        *got: [8] u32
+                        if Render_Graph_Vulkan.read_buffer(vk_dev, gpu_out, 0, [] *u8''got) is os_error then assert(false)
+                        for i: 0 < 8 { assert(got[i] == u32'((i + 1) * 2 + 10)) }
+
+                        *got_px: [1] f32
+                        if Render_Graph_Vulkan.read_buffer(vk_dev, gpu_px, 0, [] *u8''got_px) is os_error then assert(false)
+                        assert(Math.abs(got_px[0] - 0.8) < 0.02)
+                    }
+                    else if unbound or os_error {
+                        assert(false)
+                    }
+                }
+                else if cycle {
+                    assert(false)
+                }
+            }
+        }
+    }
+}
+
+Push_Set_Params :: struct {
+    mul: u32
+    add: u32
+    _pad0: u32
+    _pad1: u32
+}
+
+push_and_multi_set_kernel :: (
+    pc: Shader.Push_Constants(Push_Set_Params),
+    src0: Shader.Storage(u32) ⌈set: 0⌋,
+    src1: Shader.Storage(u32) ⌈set: 1⌋,
+    dst: *Shader.Storage(u32) ⌈set: 1⌋,
+) {
+    i := i32'Shader.global_id().x
+    if i < i32'dst.count {
+        dst[i] = (src0[i] + src1[i]) * pc.mul + pc.add
+    }
+}
+
+
+Push_Multi_Set :: shader {
+    compute: push_and_multi_set_kernel
+    workgroup: ⟨1, 1, 1⟩
+}
+
+
+PUSH_MULTI_SET_CODE :: Push_Multi_Set(TARGET)
+
+push_constants_and_multiple_descriptor_sets :: () #test {
+    if *dev := create_device() {
+        defer destroy(dev)
+        if pipe := create_compute_pipeline(dev, PUSH_MULTI_SET_CODE.code) {
+            if gpu_a := create_buffer(dev, 16) is os_error { assert(false); return }
+            if gpu_b := create_buffer(dev, 16) is os_error { assert(false); return }
+            if gpu_out := create_buffer(dev, 16) is os_error { assert(false); return }
+            a_vals := [4] u32⟦1, 2, 3, 4⟧
+            b_vals := [4] u32⟦10, 20, 30, 40⟧
+            if write_values(dev, gpu_a, 0, a_vals) is os_error then assert(false)
+            if write_values(dev, gpu_b, 0, b_vals) is os_error then assert(false)
+
+            with scratch.rewind() {
+                *g: Graph
+                `scratch {
+                    ha := g.import_buffer(⟨name: "a", bytes: 16⟩)
+                    hb := g.import_buffer(⟨name: "b", bytes: 16⟩)
+                    ho := g.import_buffer(⟨name: "out", bytes: 16⟩)
+                    p := g.add_pass("push_multi_set", .COMPUTE)
+                    g.read_buffer(p, ha, PUSH_MULTI_SET_CODE.bindings.src0)
+                    g.read_buffer(p, hb, PUSH_MULTI_SET_CODE.bindings.src1)
+                    g.write_buffer(p, ho, PUSH_MULTI_SET_CODE.bindings.dst)
+                    g.set_push_constants(p, PUSH_MULTI_SET_CODE.bindings.pc, Push_Set_Params⟨mul: 3, add: 7⟩)
+                    g.set_compute(p, pipe, ⟦4, 1, 1⟧)
+
+                    if compiled := g.compile() {
+                        if _ := submit(dev, compiled, ⟨buffers: ⟦⟨ha, gpu_a⟩, ⟨hb, gpu_b⟩, ⟨ho, gpu_out⟩⟧⟩) {
+                            *got: [4] u32
+                            if read_values(dev, gpu_out, 0, got) is os_error then assert(false)
+                            for i: 0 < 4 {
+                                expected := (a_vals[i] + b_vals[i]) * 3 + 7
+                                assert(got[i] == expected, "push constants + multi-set output mismatch")
+                            }
+                        }
+                        else if unbound or os_error {
+                            assert(false)
+                        }
+                    }
+                    else if cycle {
+                        assert(false)
+                    }
+                }
+            }
+        }
+        else if compile_error or os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+Bindless_Params :: struct {
+    gain: f32
+    _p0: f32
+    _p1: f32
+    _p2: f32
+}
+
+bindless_table_kernel :: (
+    pc: Shader.Push_Constants(Bindless_Params),
+    textures: Shader.Texture_2D_Table(f32) ⌈set: 1⌋,
+    samp: Shader.Sampler ⌈set: 1⌋,
+    dst: *Shader.Storage(Math.Vector4(f32)) ⌈set: 0⌋,
+) {
+    i := Shader.global_id().x
+    if i < u32'dst.count {
+        c := Shader.sample_level(textures, samp, i % 4, ⟨0.5, 0.5⟩, 0)
+        dst[i] = ⟨c.x * pc.gain, c.y * pc.gain, c.z * pc.gain, c.w⟩
+    }
+}
+
+
+Bindless_Table_Shader :: shader {
+    compute: bindless_table_kernel
+    workgroup: ⟨1, 1, 1⟩
+    targets: .SPIRV
+}
+
+
+BINDLESS_CODE :: Bindless_Table_Shader(TARGET)
+BINDLESS_SPIRV :: Bindless_Table_Shader(.SPIRV)
+
+bindless_texture_table_dynamic_indexing :: () #test {
+    px0 := [4] u32⟦0xFF0000FF, 0xFF0000FF, 0xFF0000FF, 0xFF0000FF⟧
+    px1 := [4] u32⟦0xFF00FF00, 0xFF00FF00, 0xFF00FF00, 0xFF00FF00⟧
+    px2 := [4] u32⟦0xFFFF0000, 0xFFFF0000, 0xFFFF0000, 0xFFFF0000⟧
+    px3 := [4] u32⟦0xFF00FFFF, 0xFF00FFFF, 0xFF00FFFF, 0xFF00FFFF⟧
+
+    if *dev := create_device() {
+        defer destroy(dev)
+        if pipe := create_compute_pipeline(dev, BINDLESS_CODE.code) {
+            tex_desc := Texture_Desc⟨name: "t", format: .RGBA8, width: 2, height: 2⟩
+            if t0 := create_texture(dev, tex_desc) is os_error { assert(false); return }
+            if t1 := create_texture(dev, tex_desc) is os_error { assert(false); return }
+            if t2 := create_texture(dev, tex_desc) is os_error { assert(false); return }
+            if t3 := create_texture(dev, tex_desc) is os_error { assert(false); return }
+            if write_texture(dev, t0, [] u8''px0) is os_error then assert(false)
+            if write_texture(dev, t1, [] u8''px1) is os_error then assert(false)
+            if write_texture(dev, t2, [] u8''px2) is os_error then assert(false)
+            if write_texture(dev, t3, [] u8''px3) is os_error then assert(false)
+            if gpu_out := create_buffer(dev, 4 * #size_of(Math.Vector4(f32))) is os_error { assert(false); return }
+
+            with scratch.rewind() {
+                *g: Graph
+                `scratch {
+                    h0 := g.import_texture(tex_desc)
+                    h1 := g.import_texture(tex_desc)
+                    h2 := g.import_texture(tex_desc)
+                    h3 := g.import_texture(tex_desc)
+                    ho := g.import_buffer(⟨name: "out", bytes: 4 * #size_of(Math.Vector4(f32))⟩)
+                    p := g.add_pass("bindless", .COMPUTE)
+                    g.read_texture_table(p, ⟦h0, h1, h2, h3⟧, BINDLESS_CODE.bindings.textures, BINDLESS_CODE.bindings.samp, ⟨mag_filter: .NEAREST, min_filter: .NEAREST⟩)
+                    g.write_buffer(p, ho, BINDLESS_CODE.bindings.dst)
+                    g.set_push_constants(p, BINDLESS_CODE.bindings.pc, Bindless_Params⟨gain: 0.5⟩)
+                    g.set_compute(p, pipe, ⟦4, 1, 1⟧)
+
+                    if compiled := g.compile() {
+                        eb := Execution_Bindings⟨
+                            textures: ⟦⟨h0, t0⟩, ⟨h1, t1⟩, ⟨h2, t2⟩, ⟨h3, t3⟩⟧,
+                            buffers: ⟦⟨ho, gpu_out⟩⟧,
+                        ⟩
+                        if _ := submit(dev, compiled, eb) {
+                            *got: [4] Math.Vector4(f32)
+                            if read_values(dev, gpu_out, 0, got) is os_error then assert(false)
+                            assert(Math.abs(got[0].x - 0.5) < 0.02 and got[0].y < 0.02 and got[0].z < 0.02)
+                            assert(got[1].x < 0.02 and Math.abs(got[1].y - 0.5) < 0.02 and got[1].z < 0.02)
+                            assert(got[2].x < 0.02 and got[2].y < 0.02 and Math.abs(got[2].z - 0.5) < 0.02)
+                            assert(Math.abs(got[3].x - 0.5) < 0.02 and Math.abs(got[3].y - 0.5) < 0.02 and got[3].z < 0.02)
+                        }
+                        else if unbound or os_error {
+                            assert(false)
+                        }
+                    }
+                    else if cycle {
+                        assert(false)
+                    }
+                }
+            }
+        }
+        else if compile_error or os_error {
+            assert(false)
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+
+    // Live Vulkan 1.2/1.3 GPU bindless validation
+    #if #program.os != .WEB {
+        if *vk_dev := Render_Graph_Vulkan.create_device() is not unsupported or os_error {
+            defer Render_Graph_Vulkan.destroy(vk_dev)
+            if pipe := Render_Graph_Vulkan.create_compute_pipeline(vk_dev, BINDLESS_SPIRV.code) {
+                tex_desc := Texture_Desc⟨name: "t", format: .RGBA8, width: 2, height: 2⟩
+                if t0 := Render_Graph_Vulkan.create_texture(vk_dev, tex_desc) is os_error { assert(false); return }
+                if t1 := Render_Graph_Vulkan.create_texture(vk_dev, tex_desc) is os_error { assert(false); return }
+                if t2 := Render_Graph_Vulkan.create_texture(vk_dev, tex_desc) is os_error { assert(false); return }
+                if t3 := Render_Graph_Vulkan.create_texture(vk_dev, tex_desc) is os_error { assert(false); return }
+                if Render_Graph_Vulkan.write_texture(vk_dev, t0, [] u8''px0) is os_error then assert(false)
+                if Render_Graph_Vulkan.write_texture(vk_dev, t1, [] u8''px1) is os_error then assert(false)
+                if Render_Graph_Vulkan.write_texture(vk_dev, t2, [] u8''px2) is os_error then assert(false)
+                if Render_Graph_Vulkan.write_texture(vk_dev, t3, [] u8''px3) is os_error then assert(false)
+                if gpu_out := Render_Graph_Vulkan.create_buffer(vk_dev, 4 * #size_of(Math.Vector4(f32))) is os_error { assert(false); return }
+
+                with scratch.rewind() {
+                    *g: Graph
+                    `scratch {
+                        h0 := g.import_texture(tex_desc)
+                        h1 := g.import_texture(tex_desc)
+                        h2 := g.import_texture(tex_desc)
+                        h3 := g.import_texture(tex_desc)
+                        ho := g.import_buffer(⟨name: "out", bytes: 4 * #size_of(Math.Vector4(f32))⟩)
+                        p := g.add_pass("bindless_vk", .COMPUTE)
+                        g.read_texture_table(p, ⟦h0, h1, h2, h3⟧, BINDLESS_SPIRV.bindings.textures, BINDLESS_SPIRV.bindings.samp, ⟨mag_filter: .NEAREST, min_filter: .NEAREST⟩)
+                        g.write_buffer(p, ho, BINDLESS_SPIRV.bindings.dst)
+                        g.set_push_constants(p, BINDLESS_SPIRV.bindings.pc, Bindless_Params⟨gain: 0.5⟩)
+                        g.set_compute(p, pipe, ⟦4, 1, 1⟧)
+
+                        if compiled := g.compile() {
+                            eb := Execution_Bindings⟨
+                                textures: ⟦⟨h0, t0⟩, ⟨h1, t1⟩, ⟨h2, t2⟩, ⟨h3, t3⟩⟧,
+                                buffers: ⟦⟨ho, gpu_out⟩⟧,
+                            ⟩
+                            if _ := Render_Graph_Vulkan.submit(vk_dev, compiled, eb) {
+                                *got: [4] Math.Vector4(f32)
+                                if Render_Graph_Vulkan.read_buffer(vk_dev, gpu_out, 0, [] *u8''got) is os_error then assert(false)
+                                assert(Math.abs(got[0].x - 0.5) < 0.02 and got[0].y < 0.02 and got[0].z < 0.02)
+                                assert(got[1].x < 0.02 and Math.abs(got[1].y - 0.5) < 0.02 and got[1].z < 0.02)
+                                assert(got[2].x < 0.02 and got[2].y < 0.02 and Math.abs(got[2].z - 0.5) < 0.02)
+                                assert(Math.abs(got[3].x - 0.5) < 0.02 and Math.abs(got[3].y - 0.5) < 0.02 and got[3].z < 0.02)
+                            }
+                            else if unbound or os_error {
+                                assert(false)
+                            }
+                        }
+                        else if cycle {
+                            assert(false)
+                        }
+                    }
+                }
+            }
+            else if compile_error or os_error {
+                assert(false)
+            }
+        }
+    }
+}
+
+// - Acceleration structures: meshes and their instances
+
+// A ray traced by the probe: from `origin` along `direction`, hitting what
+// its cull mask shares a bit with.
+Probe_Ray :: struct {
+    origin: Math.Vector3(f32)
+    cull: u32
+    direction: Math.Vector3(f32)
+    flags: Shader.Ray_Flags
+}
+
+// What a probe's ray hit (`hit` 0: nothing).
+Probe_Hit :: struct {
+    hit: u32
+    instance: u32
+    primitive: u32
+    t: f32
+}
+
+probe_kernel :: (scene: Shader.Acceleration_Structure, rays: Shader.Storage(Probe_Ray), hits: *Shader.Storage(Probe_Hit)) {
+    i := Shader.global_id().x
+    if i >= u32'rays.count
+        return
+
+    r := rays[i]
+    *q: Shader.Ray_Query
+    q.initialize(scene, r.flags, r.cull, r.origin, 0.001, r.direction, 100)
+    while q.proceed() { }
+
+    if q.committed_hit() {
+        hits[i] = ⟨hit: 1, instance: q.committed_instance(), primitive: q.committed_primitive(), t: q.committed_t()⟩
+    }
+    else {
+        hits[i] = ⟨⟩
+    }
+}
+
+
+Probe_Shader :: shader {
+    compute: probe_kernel
+    workgroup: ⟨8, 1, 1⟩
+    targets: .SPIRV
+}
+
+
+PROBE_CODE :: Probe_Shader(TARGET)
+
+// A unit square in the mesh's z = 0, facing +z: its lower right triangle
+// (x above y) first.
+SQUARE :: [2] Shader.Ray_Triangle⟦
+    ⟨⟨0, 0, 0⟩, ⟨1, 0, 0⟩, ⟨1, 1, 0⟩⟩,
+    ⟨⟨0, 0, 0⟩, ⟨1, 1, 0⟩, ⟨0, 1, 0⟩⟩,
+⟧
+
+// A ray down -z from the camera's plane through (x, y).
+probe_at :: (x: f32, y: f32, cull: u32 = 0xFF -> Probe_Ray) #pure {
+    return ⟨origin: ⟨x, y, 0⟩, cull: cull, direction: ⟨0, 0, -1⟩⟩
+}
+
+// The probe's rays traced through `accel` on the device: what each hit.
+probe :: (device: *Device, pipeline: Pipeline, accel: External_Acceleration_Structure, rays: [] Probe_Ray -> hits: [] Probe_Hit) [unbound: string, os_error: Graph_Error] {
+    *found: [rays.count] Probe_Hit in #arena
+    hits = found
+    with ray_buffer := create_buffer(device, rays.count * #size_of(Probe_Ray)), hit_buffer := create_buffer(device, rays.count * #size_of(Probe_Hit)) {
+        if write_values(device, ray_buffer, 0, rays) is os_error
+            fail: os_error
+
+        *g: Graph
+        `scratch {
+            scene := g.import_acceleration_structure()
+            in_rays := g.import_buffer(⟨name: "rays", bytes: ray_buffer.bytes⟩)
+            out_hits := g.import_buffer(⟨name: "hits", bytes: hit_buffer.bytes⟩)
+            p := g.add_pass("probe", .COMPUTE)
+            g.read_acceleration_structure(p, scene, PROBE_CODE.bindings.scene)
+            g.read_buffer(p, in_rays, PROBE_CODE.bindings.rays)
+            g.write_buffer(p, out_hits, PROBE_CODE.bindings.hits)
+            g.set_compute(p, pipeline, ⟦i32'(rays.count + 7) / 8, 1, 1⟧)
+            if compiled := g.compile() is cycle {
+                unreachable "one pass makes no cycle"
+            }
+
+            bindings: Execution_Bindings = ⟨
+                buffers: ⟦⟨in_rays, ray_buffer⟩, ⟨out_hits, hit_buffer⟩⟧,
+                acceleration_structures: ⟦⟨scene, accel⟩⟧,
+            ⟩
+            if _ := submit(device, compiled, bindings) is unbound { fail: unbound }
+            else if os_error { fail: os_error }
+        }
+
+        if read_values(device, hit_buffer, 0, found) is os_error
+            fail: os_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+}
+
+// Whether the hit is of that instance's triangle at that distance.
+hit_is :: (hit: Probe_Hit, instance: u32, primitive: u32, t: f32 -> bool) #pure {
+    return hit.hit == 1 and hit.instance == instance and hit.primitive == primitive and Math.abs(hit.t - t) < 0.002
+}
+
+// One mesh placed three times, moved each frame: each frame's rays hit each
+// instance where it is now, its own id, while the mesh is built once; an
+// instance whose mask a ray's cull mask leaves out is passed through; and
+// once the mesh's triangles change it's built again, the structure that
+// placed it unbound until it's updated.
+mesh_instances_move_but_the_mesh_is_built_once :: () #test {
+    with scratch.rewind()
+
+    with *device := create_device() {
+        #if BACKEND != .SOFTWARE and #program.os != .WEB {
+            if !device.has_ray_query then return
+        }
+
+        pipeline := must_compute(device, PROBE_CODE.code)
+        with *mesh := create_ray_mesh(device, SQUARE) {
+            assert(mesh.triangle_count == 2)
+
+            // The instances of frame f: three across, each a step further
+            // right each frame (the third turned to face -z), and a fourth
+            // only rays of mask 0x02 see.
+            instances_at :: (f: i32 -> [4] Ray_Instance) {
+                step := f32'f
+                return ⟦
+                    ⟨mesh: mesh, world_from_mesh: Math.translation(Math.Vector3(f32)⟨step, 0, -5⟩), id: 10⟩,
+                    ⟨mesh: mesh, world_from_mesh: Math.translation(Math.Vector3(f32)⟨10 + step, 0, -5⟩) * Math.scaling(Math.Vector3(f32)⟨2, 2, 2⟩), id: 11⟩,
+                    ⟨mesh: mesh, world_from_mesh: Math.translation(Math.Vector3(f32)⟨21 + step, 0, -5⟩) * Math.rotation(Math.Vector3(f32)⟨0, 1, 0⟩, f32'Math.PI), id: 12⟩,
+                    ⟨mesh: mesh, world_from_mesh: Math.translation(Math.Vector3(f32)⟨30 + step, 0, -5⟩), id: 13, mask: 0x02⟩,
+                ⟧
+            }
+
+            *accel: External_Acceleration_Structure
+            for f: 0 < 3 {
+                instances := instances_at(i32'f)
+                if f == 0 {
+                    if made := create_acceleration_structure(device, instances) is os_error {
+                        assert(false, "no acceleration structure: «os_error»")
+                        return
+                    }
+
+                    accel = made
+                }
+                else if update_acceleration_structure(device, accel, instances) is os_error {
+                    assert(false)
+                    return
+                }
+
+                assert(accel.instance_count == 4)
+                assert(ray_mesh_builds(device, mesh) == 1, "built once, in frame «f»: «ray_mesh_builds(device, mesh)»")
+                step := f32'f
+                rays := [6] Probe_Ray⟦
+                    probe_at(step + 0.75, 0.25),
+                    probe_at(10 + step + 0.5, 1.5),
+                    probe_at(21 + step - 0.25, 0.5),
+                    probe_at(30 + step + 0.5, 0.25, cull: 0x01),
+                    probe_at(30 + step + 0.5, 0.25, cull: 0x02),
+                    probe_at(step - 0.5, 0.5),
+                ⟧
+                if hits := `scratch probe(device, pipeline, accel, rays) is unbound or os_error {
+                    assert(false)
+                    return
+                }
+
+                assert(hit_is(hits[0], 10, 0, 5), "frame «f», the first: «hits[0]»")
+                assert(hit_is(hits[1], 11, 1, 5), "frame «f», the scaled one's upper left: «hits[1]»")
+                assert(hit_is(hits[2], 12, 1, 5), "frame «f», the turned one: «hits[2]»")
+                assert(hits[3].hit == 0, "frame «f»: a ray of mask 0x01 passes the fourth: «hits[3]»")
+                assert(hit_is(hits[4], 13, 0, 5), "frame «f», the fourth, to a ray of its mask: «hits[4]»")
+                assert(hits[5].hit == 0, "frame «f»: where the first was before, nothing: «hits[5]»")
+            }
+
+            // Its triangles changed (one, twice the size): built again once
+            // placed again, the structure unbound until then.
+            bigger := [1] Shader.Ray_Triangle⟦⟨⟨0, 0, 0⟩, ⟨2, 0, 0⟩, ⟨2, 2, 0⟩⟩⟧
+            if update_ray_mesh(device, mesh, bigger) is os_error {
+                assert(false)
+                return
+            }
+
+            assert(mesh.triangle_count == 1)
+            ray := [1] Probe_Ray⟦probe_at(1.75, 0.25)⟧
+            *refused := false
+            if _ := `scratch probe(device, pipeline, accel, ray) is unbound or os_error then refused = true
+
+            assert(refused, "a structure placing a mesh changed since is unbound")
+            if update_acceleration_structure(device, accel, instances_at(0)) is os_error {
+                assert(false)
+                return
+            }
+
+            assert(ray_mesh_builds(device, mesh) == 2)
+            if hits := `scratch probe(device, pipeline, accel, ray) is unbound or os_error {
+                assert(false)
+                return
+            }
+
+            assert(hit_is(hits[0], 10, 0, 5), "the bigger triangle: «hits[0]»")
+            destroy_acceleration_structure(device, accel)
+        }
+        else if os_error {
+            assert(false, "no mesh: «os_error»")
+        }
+    }
+    else if unsupported or os_error {
+        assert(false)
+    }
+}
+
+// - Benchmark: compiling a 32-pass frame graph
+
+bench_sink: u64 = 0
+
+bench_compile_32_pass_graph :: () #benchmark {
+    with scratch.rewind()
+
+    *g: Graph
+    `scratch {
+        *prev := g.create_buffer(⟨name: "b0", bytes: 4096⟩)
+        p0 := g.add_pass("p0", .COMPUTE)
+        g.write_buffer(p0, prev)
+
+        for 1 <= 30 {
+            next := g.create_buffer(⟨name: "b", bytes: 4096⟩)
+            p := g.add_pass("stage", .COMPUTE)
+            g.read_buffer(p, prev)
+            g.write_buffer(p, next)
+            prev = next
+        }
+
+        out := g.import_buffer(⟨name: "out", bytes: 4096⟩)
+        pf := g.add_pass("final", .TRANSFER)
+        g.set_copy_buffer(pf, prev, out, 4096)
+
+        if compiled := g.compile() {
+            Atomics.store(^bench_sink, u64'compiled.stats.barrier_count)
+        }
+        else if cycle {
+            assert(false)
+        }
+    }
+}

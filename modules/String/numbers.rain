@@ -1,0 +1,496 @@
+// Parsing numbers.
+
+// - Integers
+
+integer_fits :: (n: i128, bits: i64, signed: bool -> bool) #pure {
+    if bits >= 128
+        return signed or n >= 0
+
+    if signed
+        return n >= -(i128'1 << i128'(bits - 1)) and n < (i128'1 << i128'(bits - 1))
+
+    return n >= 0 and n < (i128'1 << i128'bits)
+}
+
+to_i64 :: (text: string, base: i64 = 10 -> n: i64) [invalid, too_big] {
+    if base < 2 or base > 36
+        fail: invalid
+
+    *at: i64 = 0
+    *negative := false
+    if at < text.count and (text[at] == "+" or text[at] == "-") {
+        negative = text[at] == "-"
+        at += 1
+    }
+
+    if at >= text.count then fail: invalid
+
+    // The size, in a u64; the most is 2^63 for a negative one, 2^63 - 1
+    // otherwise.
+    *value: u64 = 0
+    limit: u64 = 0x8000_0000_0000_0000
+    while at < text.count {
+        b := text[at]
+        d := {
+            if b >= "0" and b <= "9" then i64'(b - "0")
+            if b >= "a" and b <= "z" then i64'(b - "a") + 10
+            if b >= "A" and b <= "Z" then i64'(b - "A") + 10
+            36
+        }
+
+        if d >= base then fail: invalid
+
+        if value > (limit - u64'd) / u64'base
+            fail: too_big
+
+        value = value * u64'base + u64'd
+        at += 1
+    }
+
+    if !negative and value == limit
+        fail: too_big
+
+    n = {
+        if negative and value == limit then i64''value // 2^63's bits are the least i64
+        if negative then -i64'value
+        i64'value
+    }
+}
+
+// The integer a text is, as far as an i128 goes, so that the greatest u64 is
+// read too.
+wide_integer :: (text: string -> n: i128) [invalid, too_big] #pure {
+    n = 0
+    signed := text.count > 0 and (text[0] == "-" or text[0] == "+")
+    digits := if signed then text[1:] else text
+    if digits.count == 0 then fail: invalid
+
+    *over := false
+    for c: digits {
+        if !is_digit(c) then fail: invalid
+
+        if n > (i128'1 << 120) { over = true } else { n = n * 10 + i128'(c - "0") }
+    }
+
+    if over then fail: too_big
+
+    if signed and text[0] == "-" then n = -n
+}
+
+// - A value of any type
+
+parse_value :: (text: string, to: *$T) [bad: string] {
+    t: Type = T
+    #if #type_kind(T) == .STRING {
+        to = T'copy(text)
+    }
+    #elseif #type_kind(T) == .INTEGER {
+        if n := wide_integer(text) is invalid {
+            fail: bad = "isn't an integer («t.name»)"
+        }
+        else if too_big {
+            fail: bad = "is out of «t.name»'s range"
+        }
+
+        if !integer_fits(n, #size_of(T) * 8, (^Type_Info_Integer't).signed)
+            fail: bad = "is out of «t.name»'s range"
+
+        to = T'n
+    }
+    #elseif #type_kind(T) == .FLOAT {
+        if x := to_f64(text) is invalid
+            fail: bad = "isn't a number («t.name»)"
+
+        to = T''x
+
+        // (infinite, though it wasn't asked for: more than the type holds)
+        if to - to != 0 and !text.contains("n", .IGNORING_CASE)
+            fail: bad = "is out of «t.name»'s range"
+    }
+    #elseif #type_kind(T) == .BOOL {
+        if text == "1" or text.equals("true", .IGNORING_CASE) { to = true }
+        else if text == "0" or text.equals("false", .IGNORING_CASE) { to = false }
+        else { fail: bad = "isn't true or false" }
+    }
+    #elseif #type_kind(T) == .ENUM {
+        // (Through its description: a flags enum of [N] u64s has no integer.)
+        info := ^Type_Info_Enum't
+        to = ⟨⟩
+        if !info.flags {
+            if k := value_named(info, text) is absent
+                fail: bad = "isn't one of «t.name»'s values («join(info.names, ", ")»)"
+
+            enum_put(info, ^to, k)
+
+            return
+        }
+
+        if text.count == 0 then return
+
+        for name: text.split("|") {
+            if k := value_named(info, name.trim()) is absent
+                fail: bad = "isn't «t.name»'s values' names with | between («join(info.names, ", ")»)"
+
+            enum_put(info, ^to, k)
+        }
+    }
+    #else {
+        #assert(false, "a value read from text is a string, an integer, a float, a bool or an enum: note a field of any other type ⌈skip⌋")
+    }
+}
+
+value_named :: (info: ^Type_Info_Enum, name: string -> i64) [absent] {
+    for n, i: info.names { if n == name then return i }
+
+    fail: absent
+}
+
+// - Floats, correctly rounded
+//
+// The digits (as many as 800 significant ones; past them, whether any
+// that's left isn't 0 still breaks a tie) make D = M 10^E exactly. A first
+// guess comes from f64 arithmetic; then it's moved an ulp at a time while D
+// is past the halfway point to a neighbour, compared exactly as big
+// integers.
+
+Big :: struct {
+    count: i64 // limbs used
+    limbs: [140] u32 // least significant first: 4480 bits
+}
+
+big_of :: (value: u64 -> b: Big) {
+    b = ⟨⟩
+    if value != 0 {
+        b.limbs[0] = u32'(value & 0xFFFF_FFFF)
+        b.limbs[1] = u32'(value >> 32)
+        b.count = if b.limbs[1] != 0 then 2 else 1
+    }
+}
+
+// b = b factor + addend.
+big_multiply_add :: (b: *Big, factor: u32, addend: u32) {
+    *carry := u64'addend
+    for i: 0 < b.count {
+        t := u64'b.limbs[i] * u64'factor + carry
+        b.limbs[i] = u32'(t & 0xFFFF_FFFF)
+        carry = t >> 32
+    }
+
+    if carry != 0 and b.count < b.limbs.count {
+        b.limbs[b.count] = u32'carry
+        b.count += 1
+    }
+}
+
+// b = b 10^n.
+big_times_ten_to :: (b: *Big, n: i64) {
+    *left := n
+    while left >= 9 {
+        big_multiply_add(b, 1_000_000_000, 0)
+        left -= 9
+    }
+
+    *power: u32 = 1
+    for 1 <= left { power *= 10 }
+    if power > 1 then big_multiply_add(b, power, 0)
+}
+
+// b = b 2^bits.
+big_shift_left :: (b: *Big, bits: i64) {
+    if b.count == 0 or bits <= 0
+        return
+
+    words := bits / 32
+    shift := u32'(bits % 32)
+    high: u32 = if shift > 0 then b.limbs[b.count - 1] >> (32 - shift) else 0
+    *new_count := b.count + words
+    if high != 0 {
+        b.limbs[new_count] = high
+        new_count += 1
+    }
+
+    // From the top down, so nothing's read after it's written.
+    for < limb, i: b.limbs[:b.count] {
+        *value := limb << shift
+        if shift > 0 and i > 0 then value |= b.limbs[i - 1] >> (32 - shift)
+        b.limbs[i + words] = value
+    }
+
+    for k: 0 < words { b.limbs[k] = 0 }
+    b.count = new_count
+}
+
+big_compare :: (a: Big, b: Big -> i64) {
+    if a.count != b.count {
+        if a.count < b.count then return -1
+
+        return 1
+    }
+
+    for < limb, i: a.limbs[:a.count] {
+        if limb != b.limbs[i] {
+            if limb < b.limbs[i] then return -1
+
+            return 1
+        }
+    }
+
+    return 0
+}
+
+// D (M 10^exponent, and whether digits past M weren't all 0) against
+// mantissa 2^power: -1, 0 or 1.
+compare_exactly :: (digits: Big, exponent: i64, sticky: bool, mantissa: u64, power: i64 -> i64) {
+    *left := digits
+    *right := big_of(mantissa)
+    if exponent >= 0 {
+        big_times_ten_to(left, exponent)
+    }
+    else {
+        big_times_ten_to(right, -exponent)
+    }
+
+    if power >= 0 {
+        big_shift_left(right, power)
+    }
+    else {
+        big_shift_left(left, -power)
+    }
+
+    c := big_compare(left, right)
+    if c == 0 and sticky
+        return 1
+
+    return c
+}
+
+float_bits :: (x: f64 -> u64) {
+    *own := x // (a parameter's address can't be taken)
+    return (^u64'^own)^
+}
+
+bits_float :: (b: u64 -> f64) {
+    *own := b
+    return (^f64'^own)^
+}
+
+// The powers of ten that are exact as f64s.
+TENS :: [23] f64⟦
+    1e0,
+    1e1,
+    1e2,
+    1e3,
+    1e4,
+    1e5,
+    1e6,
+    1e7,
+    1e8,
+    1e9,
+    1e10,
+    1e11,
+    1e12,
+    1e13,
+    1e14,
+    1e15,
+    1e16,
+    1e17,
+    1e18,
+    1e19,
+    1e20,
+    1e21,
+    1e22,
+⟧
+
+// Ten to a power of 0 or more, near enough for a first guess (powers to 22
+// are exact).
+ten_to :: (power: i64 -> f64) {
+    *x := 1.0
+    *p := power
+    while p >= 22 {
+        x *= 1e22
+        p -= 22
+    }
+
+    return x * TENS[p]
+}
+
+to_f64 :: (text: string -> x: f64) [invalid] {
+    *at: i64 = 0
+    *negative := false
+    if at < text.count and (text[at] == "+" or text[at] == "-") {
+        negative = text[at] == "-"
+        at += 1
+    }
+
+    rest := text[at:]
+    *special := false
+    *value := 0.0
+    if rest.equals("inf", .IGNORING_CASE) or rest.equals("infinity", .IGNORING_CASE) {
+        special = true
+        value = bits_float(0x7FF0_0000_0000_0000)
+    }
+    else if rest.equals("nan", .IGNORING_CASE) {
+        special = true
+        value = bits_float(0x7FF8_0000_0000_0000)
+    }
+
+    if special {
+        x = if negative then -value else value
+        return
+    }
+
+    // The digits: M (the significant ones, as many as 800), and E.
+    *digits := big_of(0)
+    *first_19: u64 = 0 // M's first 19 digits, for the guess
+    *taken: i64 = 0 // significant digits in M
+    *sticky := false
+    *exponent: i64 = 0
+    *any_digit := false
+    *seen_point := false
+    while at < text.count {
+        b := text[at]
+        if b == "." {
+            if seen_point then fail: invalid
+
+            seen_point = true
+        }
+        else if b >= "0" and b <= "9" {
+            any_digit = true
+            d := u32'(b - "0")
+            if taken == 0 and d == 0 {
+                // A leading zero: only where the point is.
+                if seen_point then exponent -= 1
+            }
+            else if taken < 800 {
+                big_multiply_add(digits, 10, d)
+                if taken < 19 then first_19 = first_19 * 10 + u64'd
+                taken += 1
+                if seen_point then exponent -= 1
+            }
+            else {
+                if d != 0 then sticky = true
+                if !seen_point then exponent += 1
+            }
+        }
+        else {
+            break
+        }
+
+        at += 1
+    }
+
+    if !any_digit then fail: invalid
+
+    if at < text.count and (text[at] == "e" or text[at] == "E") {
+        at += 1
+        *exponent_negative := false
+        if at < text.count and (text[at] == "+" or text[at] == "-") {
+            exponent_negative = text[at] == "-"
+            at += 1
+        }
+
+        if at >= text.count then fail: invalid
+
+        *e: i64 = 0
+        while at < text.count {
+            b := text[at]
+            if b < "0" or b > "9"
+                fail: invalid
+
+            if e < 100_000 then e = e * 10 + i64'(b - "0")
+            at += 1
+        }
+
+        if exponent_negative {
+            exponent -= e
+        }
+        else {
+            exponent += e
+        }
+    }
+
+    if at != text.count then fail: invalid
+
+    if taken == 0 {
+        x = if negative then -0.0 else 0.0
+        return
+    }
+
+    // Far past either end.
+    magnitude := taken + exponent // D is about 10^(magnitude - 1)
+    if magnitude > 310 {
+        infinity := bits_float(0x7FF0_0000_0000_0000)
+        x = if negative then -infinity else infinity
+
+        return
+    }
+
+    if magnitude < -330 {
+        x = if negative then -0.0 else 0.0
+        return
+    }
+
+    // The guess, exact when the digits and power are small enough.
+    guess_exponent := if taken > 19 then exponent + (taken - 19) else exponent
+    *guess := f64'first_19
+    if guess_exponent >= 0 {
+        guess *= ten_to(guess_exponent)
+    }
+    else if guess_exponent >= -300 {
+        guess /= ten_to(-guess_exponent)
+    }
+    else {
+        // In two steps, so ten to the power doesn't overflow.
+        guess /= ten_to(300)
+        guess /= ten_to(-guess_exponent - 300)
+    }
+
+    if taken <= 15 and !sticky and exponent >= -22 and exponent <= 22 {
+        // Both exact, so one rounding: correct already.
+        x = if negative then -guess else guess
+
+        return
+    }
+
+    *bits := float_bits(guess)
+    if bits >= 0x7FF0_0000_0000_0000 then bits = 0x7FEF_FFFF_FFFF_FFFF // the largest
+    if bits == 0 then bits = 1 // the least
+
+    // Move it to the nearest, comparing D with the halfway points.
+    for 1 <= 2000 {
+        field := i64'(bits >> 52)
+        *mantissa := bits & 0x000F_FFFF_FFFF_FFFF
+        *power: i64 = -1074
+        if field > 0 {
+            mantissa |= 0x0010_0000_0000_0000
+            power = field - 1075
+        }
+
+        above := compare_exactly(digits, exponent, sticky, 2 * mantissa + 1, power - 1)
+        if above > 0 or (above == 0 and (mantissa & 1) == 1) {
+            bits += 1
+            if bits >= 0x7FF0_0000_0000_0000 then break // infinity
+
+            continue
+        }
+
+        below := if mantissa == 0x0010_0000_0000_0000 and field > 1 {
+            compare_exactly(digits, exponent, sticky, 4 * mantissa - 1, power - 2)
+        }
+        else {
+            compare_exactly(digits, exponent, sticky, 2 * mantissa - 1, power - 1)
+        }
+
+        if below < 0 or (below == 0 and (mantissa & 1) == 1) {
+            bits -= 1
+            if bits == 0 then break // zero
+
+            continue
+        }
+
+        break
+    }
+
+    found := bits_float(bits)
+    x = if negative then -found else found
+}

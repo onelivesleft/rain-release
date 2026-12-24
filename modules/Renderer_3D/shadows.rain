@@ -1,0 +1,1331 @@
+// The sun's shadows, as the profile has them: cascaded shadow maps drawn
+// and read each frame (by a compute shader, or by the GPU as triangles),
+// Virtual_Shadows' virtual shadow maps, or none (traced.rain has the traced
+// ones). Each
+// gives a mask the lighting reads: a pixel's visibility of the sun (x).
+// Virtual geometry's clusters cast into either, as Unreal's Nanite draws
+// them into a virtual shadow map's pages: each view's (a cascade's, a
+// level's) clusters listed once by Virtual_Geometry's texel cut for its
+// texels, each listed cluster passed by where its sphere doesn't cover a
+// texel.
+
+////////////////////////////////
+// Virtual geometry's casters
+
+#if GEOMETRY == .VIRTUAL and SHADOWS != .NONE {
+    // The casters' pass's settings: virtual geometry's instances and
+    // clusters, the most clusters a view's cut lists (its list's room), and
+    // (a virtual shadow map's) the dirty pages, the atlas's pages across and
+    // a page's texels.
+    Geometry_Caster_Params :: struct {
+        instance_count: u32
+        cluster_count: u32
+        capacity: u32
+        page_count: u32
+        atlas_pages_x: u32
+        page_size: u32
+        pad_a: u32
+        pad_b: u32
+    }
+
+    // The casters' pass's settings of the frame's virtual geometry, its
+    // views' lists `capacity` clusters each.
+    geometry_caster_params :: (inputs: Frame_Inputs, capacity: u32 -> Geometry_Caster_Params) #pure {
+        geometry := inputs.virtual_geometry
+
+        return ⟨instance_count: geometry.instance_count, cluster_count: geometry.cluster_count, capacity: capacity⟩
+    }
+
+    // The views' texel cut: each view's clusters (of instances that cast
+    // shadows), listed in `lists` from the view's place times `capacity`,
+    // and counted in `counts`.
+    Geometry_Cut :: struct {
+        lists: Render_Graph.Buffer_Handle
+        counts: Render_Graph.Buffer_Handle
+        capacity: u32
+    }
+
+    // Virtual geometry's clusters cut for each view's texels (a cascade's or
+    // a level's, `texel_sizes` across, written to the renderer's buffer of
+    // them), each view's listed once for the casters' pass to read, so it
+    // reads only a view's clusters at each texel, not every instance's
+    // every cluster, each cut again.
+    add_geometry_cut :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, geometry: Geometry_Output, texel_sizes: [] f32 -> cut: Geometry_Cut) [os_error: Render_Graph.Graph_Error] {
+        given := inputs.virtual_geometry
+        capacity := i64'given.instance_count * i64'given.cluster_count
+        views := texel_sizes.count
+        if Render_Graph.write_values(renderer.device, renderer.geometry.texel_sizes, 0, texel_sizes) is os_error
+            fail: os_error
+
+        sizes := frame.bind_buffer("geometry_texel_sizes", renderer.geometry.texel_sizes)
+        lists := frame.g.create_buffer(⟨name: "geometry_cut_lists", bytes: views * capacity * #size_of(Virtual_Geometry.Visible_Cluster)⟩)
+        counts := frame.g.create_buffer(⟨name: "geometry_cut_counts", bytes: views * 4⟩)
+        frame.clear_words(renderer, "geometry_clear_cut_counts", counts, views)
+        params := Virtual_Geometry.Texel_Cut_Params⟨
+            cluster_count: given.cluster_count,
+            instance_count: given.instance_count,
+            view_count: u32'views,
+            capacity: u32'capacity,
+            threshold_texels: given.error_threshold_px,
+        ⟩
+        _ := Virtual_Geometry.add_texel_cut_pass(frame.g, renderer.geometry.pipelines, params, geometry.instances, geometry.clusters, sizes, lists, counts)
+        cut = ⟨lists, counts, u32'capacity⟩
+    }
+
+    // The nearest to the light of virtual geometry's clusters at `at` (x
+    // and y -1 to 1) in the shadow space `shadow_from_world` of view `view`
+    // (a cascade, a level), as Virtual_Shadows.caster_depth gives a caster's
+    // depth (1 where none is): of the static instances', and of the moving
+    // ones'. The clusters are those the view's texel cut listed; one whose
+    // bounding sphere doesn't cover `at`, or lies past the far end, is
+    // passed by.
+    geometry_caster_depth :: (
+        p: Geometry_Caster_Params,
+        instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+        clusters: Shader.Storage(Virtual_Geometry.Gpu_Cluster),
+        vertices: Shader.Storage(Virtual_Geometry.Gpu_Vertex),
+        indices: Shader.Storage(u32),
+        lists: Shader.Storage(Virtual_Geometry.Visible_Cluster),
+        counts: Shader.Storage(u32),
+        view: u32,
+        shadow_from_world: M4,
+        at: V2,
+        -> nearest_static: f32, nearest_dynamic: f32) {
+        nearest_static = 1
+        nearest_dynamic = 1
+
+        // How far a length in the world reaches across the view and along
+        // it: an orthographic view's rows' lengths.
+        m := shadow_from_world.columns
+        across := V2⟨Math.length(V3⟨m[0].x, m[1].x, m[2].x⟩), Math.length(V3⟨m[0].y, m[1].y, m[2].y⟩)⟩
+        along := Math.length(V3⟨m[0].z, m[1].z, m[2].z⟩)
+        listed := Math.min(counts[i32'view], p.capacity)
+        for k: u32'0 < listed {
+            item := lists[i32'(view * p.capacity + k)]
+            instance := instances[i32'item.instance_id]
+            cluster := clusters[i32'item.cluster_id]
+            placed := instance.world_from_local
+            scale := Virtual_Geometry.max_scale(placed)
+            moving := (instance.flags & u32'Scene_GPU.Instance_Flags.STATIC) == 0
+            centre := (shadow_from_world * (placed * V4⟨cluster.bounds_center_radius.xyz, 1⟩)).xyz
+            radius := cluster.bounds_center_radius.w * scale
+            if Math.abs(centre.x - at.x) > radius * across.x or Math.abs(centre.y - at.y) > radius * across.y or centre.z - radius * along > 1
+                continue k
+
+            for t: u32'0 < cluster.triangle_count {
+                base := cluster.triangle_offset + t * 3
+                a := (placed * V4⟨vertices[i32'(indices[i32'base] + cluster.vertex_offset)].pos_u.xyz, 1⟩).xyz
+                b := (placed * V4⟨vertices[i32'(indices[i32'(base + 1)] + cluster.vertex_offset)].pos_u.xyz, 1⟩).xyz
+                c := (placed * V4⟨vertices[i32'(indices[i32'(base + 2)] + cluster.vertex_offset)].pos_u.xyz, 1⟩).xyz
+                depth := Virtual_Shadows.caster_depth(shadow_from_world, a, b, c, at)
+                if moving {
+                    nearest_dynamic = Math.min(nearest_dynamic, depth)
+                }
+                else {
+                    nearest_static = Math.min(nearest_static, depth)
+                }
+            }
+        }
+    }
+
+    // A pass that reads virtual geometry's buffers, and the views' cut.
+    read_geometry :: (frame: *Frame_Graph, pass: Render_Graph.Pass_Handle, geometry: Geometry_Output, cut: Geometry_Cut) {
+        b := GEOMETRY_CASTERS_CODE.bindings
+        frame.g.read_buffer(pass, geometry.instances, b.instances)
+        frame.g.read_buffer(pass, geometry.clusters, b.clusters)
+        frame.g.read_buffer(pass, geometry.vertices, b.vertices)
+        frame.g.read_buffer(pass, geometry.indices, b.indices)
+        frame.g.read_buffer(pass, cut.lists, b.lists)
+        frame.g.read_buffer(pass, cut.counts, b.counts)
+    }
+}
+
+////////////////////////////////
+// Cascade radius quantisation & hysteresis (profile-independent pure helpers)
+
+quantize_cascade_step :: (radius: f32, steps_per_octave: i32 -> i32) #pure {
+    steps := f32'Math.max(steps_per_octave, 1)
+
+    return i32'Math.ceil(Math.log2(Math.max(radius, 0.0625)) * steps)
+}
+
+cascade_step_radius :: (step: i32, steps_per_octave: i32 -> f32) #pure {
+    steps := f32'Math.max(steps_per_octave, 1)
+
+    return Math.pow(f32'2, f32'step / steps)
+}
+
+update_cascade_hold :: (hold: *Cascade_Hold, raw_radius: f32, steps_per_octave: i32, hold_limit: f32, frame_seconds: f32, reset: bool -> f32) {
+    wanted := quantize_cascade_step(raw_radius, steps_per_octave)
+    if !hold.valid or reset {
+        hold.step = wanted
+        hold.hold_seconds = 0
+        hold.valid = true
+
+        return cascade_step_radius(hold.step, steps_per_octave)
+    }
+
+    if wanted > hold.step {
+        hold.step = wanted
+        hold.hold_seconds = 0
+    }
+    else if wanted <= hold.step - 2 {
+        hold.hold_seconds += Math.max(frame_seconds, 0)
+        if hold.hold_seconds >= Math.max(hold_limit, 0) {
+            // Step down to wanted + 1 to preserve one full quantisation step
+            // of margin against immediate re-expansion.
+            hold.step = wanted + 1
+            hold.hold_seconds = 0
+        }
+    }
+    else {
+        hold.hold_seconds = 0
+    }
+
+    return cascade_step_radius(hold.step, steps_per_octave)
+}
+
+////////////////////////////////
+// Cascaded shadow maps: their places, and reading them
+
+#if SHADOWS == .CASCADED or SHADOWS == .DRAWN or GI == .SKY_DRAWN {
+    // Bit flags in Cascade_Uniforms.flags.
+    CASCADE_SLOPE_BIAS : u32 : 1 << 0
+
+    // A cascade: the light's orthographic view of its part of the view's
+    // depth (frame-relative to shadow space: x and y -1 to 1, depth 0 toward
+    // the light to 1), its far end in the view's linear depth, its texel's
+    // width in the world, its depth bias (in depth's units), and the linear
+    // depth where blending into the next cascade begins.
+    Cascade :: struct {
+        shadow_from_world: M4
+        far_depth: f32
+        texel_size: f32
+        depth_bias: f32
+        blend_start: f32
+    }
+
+    // The cascades' uniforms: each cascade, how many, a cascade's texels a
+    // side (side by side in one atlas), the casters, the PCF filter's
+    // radius, the image's size, the normal bias in texels, and feature flags.
+    Cascade_Uniforms :: struct {
+        cascades: [MAX_CASCADES] Cascade
+        count: u32
+        size: u32
+        caster_count: u32
+        pcf_radius: u32
+        width: u32
+        height: u32
+        normal_bias: f32
+        flags: u32
+    }
+
+    // Computes cascade uniforms with optional temporal hysteresis and returns
+    // per-cascade placement telemetry for diagnostics.
+    cascades_for_frame :: (
+        settings: Shadow_Settings,
+        camera: Camera_Desc,
+        view: Frame_View,
+        aspect: f32,
+        sun_direction: V3,
+        holds: *[MAX_CASCADES] Cascade_Hold,
+        frame_seconds: f32,
+        reset_history: bool,
+        -> uniforms: Cascade_Uniforms, infos: [MAX_CASCADES] Cascade_Info) {
+        count := Math.clamp(settings.cascade_count, 1, MAX_CASCADES)
+        size := Math.max(settings.cascade_size, 1)
+        flags := if settings.slope_normal_bias then CASCADE_SLOPE_BIAS else u32'0
+        uniforms = ⟨count: u32'count, size: u32'size, pcf_radius: u32'Math.max(settings.pcf_radius, 0), normal_bias: settings.normal_bias, flags: flags⟩
+        infos = ⟨⟩
+        near := camera.near_plane
+        far := Math.max(Math.min(camera.far_plane, settings.max_distance), near * 1.001)
+        tan_y := Math.tan(camera.fov_y_radians * 0.5)
+        tan_x := tan_y * aspect
+        spread := tan_x * tan_x + tan_y * tan_y
+        blend_frac := Math.clamp(settings.split_blend, 0, 0.25)
+
+        // The light's view, looking along it; the f64 one places the frame's
+        // origin in the world's light space.
+        toward := Math.normalize(sun_direction)
+        up := if Math.abs(toward.y) < 0.99 then V3⟨0, 1, 0⟩ else V3⟨1, 0, 0⟩
+        light_from_world := Math.look_at(V3⟨0, 0, 0⟩, toward, up)
+        light_64 := Math.look_at(LWC.World_Point⟨0, 0, 0⟩, LWC.to_double(toward), LWC.to_double(up))
+        origin_light := (light_64 * Math.Vector4(f64)⟨view.origin.origin, 1⟩).xyz
+
+        *from := near
+        *prev_blend_start := near
+        for i: 0 < count {
+            part := f32'(i + 1) / f32'count
+            to := Math.mix(near + (far - near) * part, near * Math.pow(far / near, part), settings.split_lambda)
+            slice_from := if i > 0 and blend_frac > 0 then prev_blend_start else from
+            blend_start := if i + 1 < count and blend_frac > 0 then to - (to - from) * blend_frac else to
+
+            // The sphere about the frustum's part from `slice_from` to `to`:
+            // its middle as far along as puts both ends' corners on it, or the
+            // far end's middle where that's past it.
+            middle_at := Math.min((slice_from + to) * (1 + spread) * 0.5, to)
+            raw_radius := Math.sqrt((to - middle_at) * (to - middle_at) + to * to * spread)
+            *radius: f32 = 0
+            if settings.fixed_radii[i] > 0 {
+                radius = settings.fixed_radii[i]
+            }
+            else if settings.quantize_octaves > 0 {
+                // Pad by 1 texel margin on each side so texel-grid snapping of
+                // the light-space centre never clips receiver corners.
+                padded := raw_radius * (f32'size / f32'Math.max(size - 2, 1))
+                radius = update_cascade_hold(holds[i], padded, settings.quantize_octaves, settings.contraction_hold_seconds, frame_seconds, reset_history)
+            }
+            else {
+                radius = Math.ceil(raw_radius * 16) / 16
+            }
+
+            texel := 2 * radius / f32'size
+            middle := view.camera + view.forward * middle_at
+            middle_light := (light_64 * Math.Vector4(f64)⟨LWC.to_world(middle, view.origin), 1⟩).xyz
+            snapped := Math.floor(middle_light.xy / f64'texel) * f64'texel
+            centre := V3⟨f32'(snapped.x - origin_light.x), f32'(snapped.y - origin_light.y), (light_from_world * V4⟨middle, 1⟩).z⟩
+            projection := Math.orthographic(-radius, radius, -radius, radius, -(radius + settings.caster_reach), radius)
+            uniforms.cascades[i] = ⟨
+                shadow_from_world: projection * Math.translation(-centre) * light_from_world,
+                far_depth: to,
+                texel_size: texel,
+                depth_bias: settings.depth_bias * texel / (2 * radius + settings.caster_reach),
+                blend_start: blend_start,
+            ⟩
+            infos[i] = ⟨
+                far_depth: to,
+                blend_start: blend_start,
+                radius: radius,
+                raw_radius: raw_radius,
+                texel_size: texel,
+                centre_light: ⟨f32'snapped.x, f32'snapped.y⟩,
+            ⟩
+            prev_blend_start = blend_start
+            from = to
+        }
+    }
+
+    // Pure legacy/stateless wrapper used by sky_map and pure tests.
+    cascades_for :: (settings: Shadow_Settings, camera: Camera_Desc, view: Frame_View, aspect: f32, sun_direction: V3 -> uniforms: Cascade_Uniforms) #pure {
+        count := Math.clamp(settings.cascade_count, 1, MAX_CASCADES)
+        size := Math.max(settings.cascade_size, 1)
+        flags := if settings.slope_normal_bias then CASCADE_SLOPE_BIAS else u32'0
+        uniforms = ⟨count: u32'count, size: u32'size, pcf_radius: u32'Math.max(settings.pcf_radius, 0), normal_bias: settings.normal_bias, flags: flags⟩
+        near := camera.near_plane
+        far := Math.max(Math.min(camera.far_plane, settings.max_distance), near * 1.001)
+        tan_y := Math.tan(camera.fov_y_radians * 0.5)
+        tan_x := tan_y * aspect
+        spread := tan_x * tan_x + tan_y * tan_y
+        blend_frac := Math.clamp(settings.split_blend, 0, 0.25)
+
+        toward := Math.normalize(sun_direction)
+        up := if Math.abs(toward.y) < 0.99 then V3⟨0, 1, 0⟩ else V3⟨1, 0, 0⟩
+        light_from_world := Math.look_at(V3⟨0, 0, 0⟩, toward, up)
+        light_64 := Math.look_at(LWC.World_Point⟨0, 0, 0⟩, LWC.to_double(toward), LWC.to_double(up))
+        origin_light := (light_64 * Math.Vector4(f64)⟨view.origin.origin, 1⟩).xyz
+
+        *from := near
+        *prev_blend_start := near
+        for i: 0 < count {
+            part := f32'(i + 1) / f32'count
+            to := Math.mix(near + (far - near) * part, near * Math.pow(far / near, part), settings.split_lambda)
+            slice_from := if i > 0 and blend_frac > 0 then prev_blend_start else from
+            blend_start := if i + 1 < count and blend_frac > 0 then to - (to - from) * blend_frac else to
+
+            middle_at := Math.min((slice_from + to) * (1 + spread) * 0.5, to)
+            raw_radius := Math.sqrt((to - middle_at) * (to - middle_at) + to * to * spread)
+            *radius: f32 = 0
+            if settings.fixed_radii[i] > 0 {
+                radius = settings.fixed_radii[i]
+            }
+            else if settings.quantize_octaves > 0 {
+                padded := raw_radius * (f32'size / f32'Math.max(size - 2, 1))
+                radius = cascade_step_radius(quantize_cascade_step(padded, settings.quantize_octaves), settings.quantize_octaves)
+            }
+            else {
+                radius = Math.ceil(raw_radius * 16) / 16
+            }
+
+            texel := 2 * radius / f32'size
+            middle := view.camera + view.forward * middle_at
+            middle_light := (light_64 * Math.Vector4(f64)⟨LWC.to_world(middle, view.origin), 1⟩).xyz
+            snapped := Math.floor(middle_light.xy / f64'texel) * f64'texel
+            centre := V3⟨f32'(snapped.x - origin_light.x), f32'(snapped.y - origin_light.y), (light_from_world * V4⟨middle, 1⟩).z⟩
+            projection := Math.orthographic(-radius, radius, -radius, radius, -(radius + settings.caster_reach), radius)
+            uniforms.cascades[i] = ⟨
+                shadow_from_world: projection * Math.translation(-centre) * light_from_world,
+                far_depth: to,
+                texel_size: texel,
+                depth_bias: settings.depth_bias * texel / (2 * radius + settings.caster_reach),
+                blend_start: blend_start,
+            ⟩
+            prev_blend_start = blend_start
+            from = to
+        }
+    }
+
+    // Where a pixel's surface (its place, and in w its depth) falls in the
+    // cascades: the first whose part of the view's depth holds it, the texel
+    // whose middle is the last before it each way (from the low x and y of its
+    // shadow space), how far it is from there to the next, the depth it's
+    // compared at, and how much deeper its surface lies a texel on each way.
+    // Its place is moved along its normal, so it doesn't shadow itself. Lit
+    // whatever's drawn where `cascade` is -1 (the sky, or past the shadows'
+    // reach), or it's outside its cascade's map.
+    Cascade_Place :: struct {
+        cascade: i32
+        x: i32
+        y: i32
+        inside: bool
+        part: V2
+        depth: f32
+        slope: V2
+    }
+
+    cascade_place_one :: (cascade: Cascade, cascade_index: i32, size_u: u32, normal_bias: f32, flags: u32, at: V4, normal: V3 -> Cascade_Place) #pure {
+        *found := Cascade_Place⟨cascade: cascade_index⟩
+        if cascade_index < 0 or at.w <= 0
+            return ⟨cascade: -1⟩
+
+        m := cascade.shadow_from_world.columns
+        along := V3⟨m[0].z, m[1].z, m[2].z⟩
+        sun_dir := Math.normalize(along)
+        ndotl := Math.clamp(-Math.dot(normal, sun_dir), 0, 1)
+        *n_scale: f32 = 1
+        if (flags & CASCADE_SLOPE_BIAS) != 0 {
+            sin_theta := Math.sqrt(Math.max(0, 1 - ndotl * ndotl))
+            n_scale = 0.25 + 0.75 * sin_theta
+        }
+
+        place := (cascade.shadow_from_world * V4⟨at.xyz + normal * (normal_bias * n_scale * cascade.texel_size), 1⟩).xyz
+        size := i32'size_u
+        texel := (place.xy * 0.5 + 0.5) * f32'size_u - 0.5
+        first := Math.floor(texel)
+        found.inside = Math.abs(place.x) <= 1 and Math.abs(place.y) <= 1 and place.z <= 1
+        found.x = Math.clamp(i32'first.x, -1, size - 1)
+        found.y = Math.clamp(i32'first.y, -1, size - 1)
+        found.part = texel - first
+        found.depth = place.z - cascade.depth_bias
+
+        toward_sun := Math.max(ndotl, 0.1)
+        right := Math.dot(normal, Math.normalize(V3⟨m[0].x, m[1].x, m[2].x⟩))
+        up := Math.dot(normal, Math.normalize(V3⟨m[0].y, m[1].y, m[2].y⟩))
+        found.slope = V2⟨right, up⟩ * (cascade.texel_size * Math.length(along) / toward_sun)
+
+        return found
+    }
+
+    cascade_place_at :: (u: Cascade_Uniforms, cascade_index: i32, at: V4, normal: V3 -> Cascade_Place) #pure {
+        if cascade_index < 0 or cascade_index >= i32'u.count or at.w <= 0
+            return ⟨cascade: -1⟩
+
+        return cascade_place_one(u.cascades[cascade_index], cascade_index, u.size, u.normal_bias, u.flags, at, normal)
+    }
+
+    cascade_place :: (u: Cascade_Uniforms, at: V4, normal: V3 -> Cascade_Place) #pure {
+        *chosen: i32 = -1
+        if at.w > 0 {
+            for i: 0 < i32'u.count {
+                if at.w <= u.cascades[i].far_depth {
+                    chosen = i
+                    break
+                }
+            }
+        }
+
+        return cascade_place_at(u, chosen, at, normal)
+    }
+
+    // The depth a pixel's compared at with the texel `dx` and `dy` on from its
+    // `Cascade_Place`'s: its own, or its surface's there where that's nearer
+    // the sun, so ground under a low sun isn't in the shadow of the ground a
+    // texel away.
+    tap_depth :: (place: Cascade_Place, dx: i32, dy: i32 -> f32) #pure {
+        rise := (f32'dx - place.part.x) * place.slope.x + (f32'dy - place.part.y) * place.slope.y
+
+        return place.depth + Math.min(rise, 0)
+    }
+
+    // How much of a texel is under the PCF filter's square, 2r + 1 texels
+    // across and centred on a pixel's place, `step` texels on from its
+    // `Cascade_Place`'s: so a shadow's edge moves smoothly across the pixels,
+    // not a texel at a time.
+    filter_share :: (step: i32, radius: i32, part: f32 -> f32) #pure {
+        if step == -radius
+            return 1 - part
+
+        if step == radius + 1
+            return part
+
+        return 1
+    }
+}
+
+////////////////////////////////
+// Cascaded shadow maps, drawn by a compute shader
+
+#if SHADOWS == .CASCADED {
+    // A cascade's texels are binned in tiles of CASTER_TILE a side, each
+    // tile listing the casters whose box in shadow space meets it (a texel
+    // wider each way), MAX_TILE_CASTERS at most (a tile with more reads them
+    // all): a texel reads only its tile's, not every caster.
+    CASTER_TILE : u32 : 16
+    MAX_TILE_CASTERS : u32 : 128
+
+    // How many tiles a cascade's texels make each way.
+    tiles_across :: (size: u32 -> u32) #pure {
+        return (size + CASTER_TILE - 1) / CASTER_TILE
+    }
+
+    // The tiles' lists: each tile (`gid.x` the cascade's tiles side by side,
+    // as their texels are, `gid.y` down) its casters' places, and how many
+    // met it (past MAX_TILE_CASTERS, more than its list holds).
+    cascade_bin_kernel :: (u: Shader.Uniforms(Cascade_Uniforms), casters: Shader.Storage(Shadow_Caster), lists: *Shader.Storage(u32), counts: *Shader.Storage(u32)) {
+        gid := Shader.global_id()
+        across := tiles_across(u.size)
+        if gid.x >= across * u.count or gid.y >= across
+            return
+
+        // The tile's square in its cascade's shadow space, a texel wider
+        // each way.
+        cascade := u.cascades[i32'(gid.x / across)]
+        first := V2⟨f32'((gid.x % across) * CASTER_TILE), f32'(gid.y * CASTER_TILE)⟩
+        last := Math.min(first + f32'CASTER_TILE, f32'u.size)
+        texel := 2 / f32'u.size
+        low := first * texel - 1 - texel
+        high := last * texel - 1 + texel
+        tile := gid.y * across * u.count + gid.x
+        *count: u32 = 0
+        for i: 0 < i32'u.caster_count {
+            caster := casters[i]
+            a := (cascade.shadow_from_world * V4⟨caster.a, 1⟩).xy
+            b := (cascade.shadow_from_world * V4⟨caster.b, 1⟩).xy
+            c := (cascade.shadow_from_world * V4⟨caster.c, 1⟩).xy
+            least := Math.min(Math.min(a, b), c)
+            most := Math.max(Math.max(a, b), c)
+            if most.x < low.x or least.x > high.x or most.y < low.y or least.y > high.y
+                continue
+
+            if count < MAX_TILE_CASTERS then lists[i32'(tile * MAX_TILE_CASTERS + count)] = u32'i
+            count += 1
+        }
+
+        counts[i32'tile] = count
+    }
+
+
+    Cascade_Bin_Shader :: shader {
+        compute: cascade_bin_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    CASCADE_BIN_CODE :: Cascade_Bin_Shader(Render_Graph.TARGET)
+
+    cascade_render_kernel :: (u: Shader.Uniforms(Cascade_Uniforms), casters: Shader.Storage(Shadow_Caster), lists: Shader.Storage(u32), counts: Shader.Storage(u32), atlas: *Shader.Image_2D(.RGBA32F)) {
+        gid := Shader.global_id()
+        if gid.x >= u.size * u.count or gid.y >= u.size
+            return
+
+        // The texel's middle in its cascade's shadow space, -1 to 1 each
+        // way, and the casters of its tile's list (all of them, where the
+        // list overflowed).
+        view := gid.x / u.size
+        cascade := u.cascades[i32'view]
+        at := (V2⟨f32'(gid.x % u.size), f32'gid.y⟩ + 0.5) / f32'u.size * 2 - 1
+        across := tiles_across(u.size)
+        tile := (gid.y / CASTER_TILE) * across * u.count + view * across + (gid.x % u.size) / CASTER_TILE
+        listed := counts[i32'tile]
+        *nearest: f32 = 1
+        if listed <= MAX_TILE_CASTERS {
+            for k: u32'0 < listed {
+                caster := casters[i32'lists[i32'(tile * MAX_TILE_CASTERS + k)]]
+                nearest = Math.min(nearest, Virtual_Shadows.caster_depth(cascade.shadow_from_world, caster.a, caster.b, caster.c, at))
+            }
+        }
+        else {
+            for i: 0 < i32'u.caster_count {
+                caster := casters[i]
+                nearest = Math.min(nearest, Virtual_Shadows.caster_depth(cascade.shadow_from_world, caster.a, caster.b, caster.c, at))
+            }
+        }
+
+        Shader.store(atlas, ⟨i32'gid.x, i32'gid.y⟩, ⟨nearest, 0, 0, 1⟩)
+    }
+
+
+    Cascade_Render_Shader :: shader {
+        compute: cascade_render_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    CASCADE_RENDER_CODE :: Cascade_Render_Shader(Render_Graph.TARGET)
+
+    #if GEOMETRY == .VIRTUAL {
+        geometry_cascades_kernel :: (
+            u: Shader.Uniforms(Cascade_Uniforms),
+            p: Shader.Push_Constants(Geometry_Caster_Params),
+            instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+            clusters: Shader.Storage(Virtual_Geometry.Gpu_Cluster),
+            vertices: Shader.Storage(Virtual_Geometry.Gpu_Vertex),
+            indices: Shader.Storage(u32),
+            lists: Shader.Storage(Virtual_Geometry.Visible_Cluster),
+            counts: Shader.Storage(u32),
+            atlas: *Shader.Image_2D(.RGBA32F),
+        ) {
+            gid := Shader.global_id()
+            if gid.x >= u.size * u.count or gid.y >= u.size
+                return
+
+            // The texel's middle in its cascade's shadow space, and the
+            // nearer of the casters' depth there and its cut's clusters'.
+            view := gid.x / u.size
+            cascade := u.cascades[i32'view]
+            at := (V2⟨f32'(gid.x % u.size), f32'gid.y⟩ + 0.5) / f32'u.size * 2 - 1
+            nearest_static, nearest_dynamic := geometry_caster_depth(p.value, instances, clusters, vertices, indices, lists, counts, view, cascade.shadow_from_world, at)
+            coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+            was := Shader.load(atlas, coord)
+            Shader.store(atlas, coord, ⟨Math.min(was.x, Math.min(nearest_static, nearest_dynamic)), 0, 0, 1⟩)
+        }
+
+
+        Geometry_Casters_Shader :: shader {
+            compute: geometry_cascades_kernel
+            workgroup: ⟨8, 8, 1⟩
+        }
+
+
+        GEOMETRY_CASTERS_CODE :: Geometry_Casters_Shader(Render_Graph.TARGET)
+    }
+
+    sample_cascade_atlas :: (size: i32, radius: i32, atlas: Shader.Texture_2D(f32), place: Cascade_Place -> f32) {
+        across := f32'(2 * radius + 1)
+        *lit: f32 = 0
+        for dy: -radius <= radius + 1 {
+            down := filter_share(dy, radius, place.part.y)
+            for dx: -radius <= radius + 1 {
+                tap_x := Math.clamp(place.x + dx, 0, size - 1)
+                tap_y := Math.clamp(place.y + dy, 0, size - 1)
+                nearest := Shader.load(atlas, ⟨place.cascade * size + tap_x, tap_y⟩, 0).x
+                if tap_depth(place, dx, dy) <= nearest then lit += down * filter_share(dx, radius, place.part.x)
+            }
+        }
+
+        return lit / (across * across)
+    }
+
+    cascade_project_kernel :: (
+        u: Shader.Uniforms(Cascade_Uniforms),
+        world_pos_tex: Shader.Texture_2D(f32),
+        normals: Shader.Texture_2D(f32),
+        atlas: Shader.Texture_2D(f32),
+        out_mask: *Shader.Image_2D(.RGBA32F),
+    ) {
+        gid := Shader.global_id()
+        if gid.x >= u.width or gid.y >= u.height
+            return
+
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        at := Shader.load(world_pos_tex, coord, 0)
+        *chosen: i32 = -1
+        if at.w > 0 {
+            for i: 0 < i32'u.count {
+                if at.w <= u.cascades[i].far_depth {
+                    chosen = i
+                    break
+                }
+            }
+        }
+
+        if chosen < 0 {
+            Shader.store(out_mask, coord, ⟨1, -1, 0, 1⟩)
+            return
+        }
+
+        normal := Shader.load(normals, coord, 0).xyz
+        blend_start := u.cascades[chosen].blend_start
+        far_depth := u.cascades[chosen].far_depth
+        can_blend := chosen + 1 < i32'u.count and far_depth > blend_start and at.w > blend_start
+        passes := if can_blend then i32'2 else i32'1
+
+        *vis: f32 = 1
+        *out_cascade := chosen
+        *blend_w: f32 = 0
+        *has_vis := false
+        size := i32'u.size
+        radius := i32'u.pcf_radius
+        for pass: 0 < passes {
+            ci := chosen + pass
+            place := cascade_place_one(u.cascades[ci], ci, u.size, u.normal_bias, u.flags, at, normal)
+            if place.inside {
+                sample_vis := sample_cascade_atlas(size, radius, atlas, place)
+                if pass == 0 {
+                    vis = sample_vis
+                    has_vis = true
+                }
+                else if has_vis {
+                    t := Math.smoothstep(blend_start, far_depth, at.w)
+                    vis = Math.mix(vis, sample_vis, t)
+                    blend_w = t
+                }
+                else {
+                    vis = sample_vis
+                    out_cascade = ci
+                    blend_w = 1
+                    has_vis = true
+                }
+            }
+        }
+
+        if !has_vis {
+            Shader.store(out_mask, coord, ⟨1, f32'out_cascade, 0, 1⟩)
+            return
+        }
+
+        Shader.store(out_mask, coord, ⟨vis, f32'out_cascade, blend_w, 1⟩)
+    }
+
+
+    Cascade_Project_Shader :: shader {
+        compute: cascade_project_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    CASCADE_PROJECT_CODE :: Cascade_Project_Shader(Render_Graph.TARGET)
+
+    create_shadow_state :: (renderer: *Renderer) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        if bin := Render_Graph.create_compute_pipeline(renderer.device, CASCADE_BIN_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.bin = bin
+
+        if render := Render_Graph.create_compute_pipeline(renderer.device, CASCADE_RENDER_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.render = render
+
+        if project := Render_Graph.create_compute_pipeline(renderer.device, CASCADE_PROJECT_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.project = project
+    }
+
+    destroy_shadow_state :: (renderer: *Renderer) {
+        Render_Graph.destroy_pipeline(renderer.device, renderer.shadows.bin)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.shadows.render)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.shadows.project)
+    }
+
+    // The cascades drawn this frame (each texel the nearest caster along the
+    // sun, virtual geometry's clusters among them), then each pixel's
+    // visibility from its cascade, PCF-filtered.
+    add_shadow_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, geometry: Geometry_Output -> Stage_Output) [bad_frame: string, cycle, os_error: Render_Graph.Graph_Error] {
+        cfg := inputs.config
+        aspect := f32'cfg.display_width / f32'cfg.display_height
+        *uniforms, infos := cascades_for_frame(renderer.settings.shadows, inputs.camera, view, aspect, cfg.sun_direction, renderer.shadows.holds, cfg.frame_seconds, cfg.reset_history)
+        frame.cascades = infos
+        frame.cascade_count = i32'uniforms.count
+        uniforms.width = u32'cfg.render_width
+        uniforms.height = u32'cfg.render_height
+
+        // With no casters, the lights' buffer stands in for theirs, never
+        // read.
+        *casters := surfaces.lights
+        if is_given(inputs.shadow_casters.resource) and inputs.shadow_caster_count > 0 {
+            casters = frame.bind_buffer("shadow_casters", inputs.shadow_casters)
+            uniforms.caster_count = inputs.shadow_caster_count
+        }
+
+        size := i32'uniforms.size
+        count := i32'uniforms.count
+        across := i32'tiles_across(uniforms.size)
+        tiles := i64'across * i64'across * i64'count
+        lists := frame.g.create_buffer(⟨name: "cascade_tile_casters", bytes: tiles * i64'MAX_TILE_CASTERS * 4⟩)
+        counts := frame.g.create_buffer(⟨name: "cascade_tile_counts", bytes: tiles * 4⟩)
+        bin := frame.g.add_pass("cascades_bin", .COMPUTE)
+        frame.g.set_uniforms(bin, CASCADE_BIN_CODE.bindings.u, uniforms)
+        frame.g.read_buffer(bin, casters, CASCADE_BIN_CODE.bindings.casters)
+        frame.g.write_buffer(bin, lists, CASCADE_BIN_CODE.bindings.lists)
+        frame.g.write_buffer(bin, counts, CASCADE_BIN_CODE.bindings.counts, discards: true)
+        frame.g.set_compute(bin, renderer.shadows.bin, ⟦Scene_GPU.div_up_i32(across * count, 8), Scene_GPU.div_up_i32(across, 8), 1⟧)
+
+        atlas := frame.g.create_texture(⟨name: "cascades", format: .RGBA32F, width: size * count, height: size⟩)
+        render := frame.g.add_pass("cascades_render", .COMPUTE)
+        frame.g.set_uniforms(render, CASCADE_RENDER_CODE.bindings.u, uniforms)
+        frame.g.read_buffer(render, casters, CASCADE_RENDER_CODE.bindings.casters)
+        frame.g.read_buffer(render, lists, CASCADE_RENDER_CODE.bindings.lists)
+        frame.g.read_buffer(render, counts, CASCADE_RENDER_CODE.bindings.counts)
+        frame.g.write_texture(render, atlas, CASCADE_RENDER_CODE.bindings.atlas)
+        frame.g.set_compute(render, renderer.shadows.render, ⟦Scene_GPU.div_up_i32(size * count, 8), Scene_GPU.div_up_i32(size, 8), 1⟧)
+
+        // Virtual geometry's clusters drawn into them too, the nearer kept.
+        #if GEOMETRY == .VIRTUAL {
+            if geometry.ran {
+                *texel_sizes: [MAX_CASCADES] f32
+                for i: 0 < count { texel_sizes[i] = uniforms.cascades[i].texel_size }
+                if cut := add_geometry_cut(frame, renderer, inputs, geometry, texel_sizes[:count]) is os_error
+                    fail: os_error
+
+                b := GEOMETRY_CASTERS_CODE.bindings
+                casting := frame.g.add_pass("cascades_geometry", .COMPUTE)
+                frame.g.set_uniforms(casting, b.u, uniforms)
+                frame.g.set_push_constants(casting, b.p, geometry_caster_params(inputs, cut.capacity))
+                frame.read_geometry(casting, geometry, cut)
+                frame.g.read_write_texture(casting, atlas, b.atlas)
+                frame.g.set_compute(casting, renderer.geometry.casters, ⟦Scene_GPU.div_up_i32(size * count, 8), Scene_GPU.div_up_i32(size, 8), 1⟧)
+            }
+        }
+
+        mask := frame.g.create_texture(⟨name: "shadow_mask", format: .RGBA32F, width: cfg.render_width, height: cfg.render_height⟩)
+        project := frame.g.add_pass("cascades_project", .COMPUTE)
+        frame.g.set_uniforms(project, CASCADE_PROJECT_CODE.bindings.u, uniforms)
+        frame.read_texels(project, surfaces.world_pos, CASCADE_PROJECT_CODE.bindings.world_pos_tex)
+        frame.read_texels(project, surfaces.normal_rough, CASCADE_PROJECT_CODE.bindings.normals)
+        frame.read_texels(project, atlas, CASCADE_PROJECT_CODE.bindings.atlas)
+        frame.g.write_texture(project, mask, CASCADE_PROJECT_CODE.bindings.out_mask)
+        frame.g.set_compute(project, renderer.shadows.project, ⟦Scene_GPU.div_up_i32(cfg.render_width, 8), Scene_GPU.div_up_i32(cfg.render_height, 8), 1⟧)
+
+        return ⟨image: mask, ran: true⟩
+
+        #if GEOMETRY == .VIRTUAL {
+            unreachable bad_frame, cycle
+        }
+        #else {
+            unreachable bad_frame, cycle, os_error
+        }
+    }
+
+    // The cascades keep nothing from frame to frame.
+    finish_shadow_frame :: (renderer: *Renderer -> pages_rendered: i64) {
+        pages_rendered = 0
+    }
+}
+
+////////////////////////////////
+// Cascaded shadow maps, drawn as triangles
+
+#if SHADOWS == .DRAWN or GI == .SKY_DRAWN {
+    #assert(GEOMETRY == .STANDARD, "virtual geometry casts into cascaded and virtual shadow maps, not SHADOWS: .DRAWN's or GI: .SKY_DRAWN's")
+
+    // A model's corner as it casts: its place alone.
+    Caster_Vertex :: struct { at: V3 }
+
+    // A cascade's view, for the pass that draws it.
+    Caster_View :: struct { shadow_from_world: M4 }
+
+    caster_place :: (v: Caster_Vertex, view: Shader.Push_Constants(Caster_View), placed: Shader.Storage(Scene_GPU.Placed_Model) -> position: Shader.Clip_Position, lit: f32) {
+        *at := view.shadow_from_world * (placed[Shader.instance_index()].world_from_model * V4⟨v.at, 1⟩)
+
+        // (the part of a model that's nearer the sun than the map reaches
+        // casts from its near side)
+        at.z = Math.max(at.z, 0)
+        position = Shader.Clip_Position'at
+        lit = 1
+    }
+
+    caster_shade :: (lit: f32 -> colour: Shader.Colour) { colour = ⟨lit, lit, lit, 1⟩ }
+
+    Caster_Shader :: shader { vertex: caster_place; fragment: caster_shade }
+
+    CASTER_CODE :: Caster_Shader(Render_Graph.TARGET)
+}
+
+#if SHADOWS == .DRAWN {
+    // A texel of the cascades' maps, x and y from the low ends of its
+    // cascade's shadow space: a map's rows are from the top.
+    map_depth :: (map_0: Shader.Texture_2D(f32), map_1: Shader.Texture_2D(f32), map_2: Shader.Texture_2D(f32), map_3: Shader.Texture_2D(f32), cascade: i32, x: i32, row: i32 -> f32) {
+        if cascade is {
+            case 0: return Shader.load(map_0, ⟨x, row⟩, 0).x
+            case 1: return Shader.load(map_1, ⟨x, row⟩, 0).x
+            case 2: return Shader.load(map_2, ⟨x, row⟩, 0).x
+            case: _
+        }
+
+        return Shader.load(map_3, ⟨x, row⟩, 0).x
+    }
+
+    sample_drawn_map :: (
+        size: i32,
+        radius: i32,
+        map_0: Shader.Texture_2D(f32),
+        map_1: Shader.Texture_2D(f32),
+        map_2: Shader.Texture_2D(f32),
+        map_3: Shader.Texture_2D(f32),
+        place: Cascade_Place,
+        -> f32) {
+        across := f32'(2 * radius + 1)
+        *lit: f32 = 0
+        for dy: -radius <= radius + 1 {
+            down := filter_share(dy, radius, place.part.y)
+            for dx: -radius <= radius + 1 {
+                x := Math.clamp(place.x + dx, 0, size - 1)
+                y := Math.clamp(place.y + dy, 0, size - 1)
+                if tap_depth(place, dx, dy) <= map_depth(map_0, map_1, map_2, map_3, place.cascade, x, size - 1 - y) then lit += down * filter_share(dx, radius, place.part.x)
+            }
+        }
+
+        return lit / (across * across)
+    }
+
+    drawn_project_kernel :: (
+        u: Shader.Uniforms(Cascade_Uniforms),
+        world_pos_tex: Shader.Texture_2D(f32),
+        normals: Shader.Texture_2D(f32),
+        map_0: Shader.Texture_2D(f32),
+        map_1: Shader.Texture_2D(f32),
+        map_2: Shader.Texture_2D(f32),
+        map_3: Shader.Texture_2D(f32),
+        out_mask: *Shader.Image_2D(.RGBA8),
+    ) {
+        gid := Shader.global_id()
+        if gid.x >= u.width or gid.y >= u.height
+            return
+
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        at := Shader.load(world_pos_tex, coord, 0)
+        *chosen: i32 = -1
+        if at.w > 0 {
+            for i: 0 < i32'u.count {
+                if at.w <= u.cascades[i].far_depth {
+                    chosen = i
+                    break
+                }
+            }
+        }
+
+        if chosen < 0 {
+            Shader.store(out_mask, coord, ⟨1, 0, 0, 1⟩)
+            return
+        }
+
+        normal := Shader.load(normals, coord, 0).xyz
+        blend_start := u.cascades[chosen].blend_start
+        far_depth := u.cascades[chosen].far_depth
+        can_blend := chosen + 1 < i32'u.count and far_depth > blend_start and at.w > blend_start
+        passes := if can_blend then i32'2 else i32'1
+
+        *vis: f32 = 1
+        *out_cascade := chosen
+        *blend_w: f32 = 0
+        *has_vis := false
+        size := i32'u.size
+        radius := i32'u.pcf_radius
+        for pass: 0 < passes {
+            ci := chosen + pass
+            place := cascade_place_one(u.cascades[ci], ci, u.size, u.normal_bias, u.flags, at, normal)
+            if place.inside {
+                sample_vis := sample_drawn_map(size, radius, map_0, map_1, map_2, map_3, place)
+                if pass == 0 {
+                    vis = sample_vis
+                    has_vis = true
+                }
+                else if has_vis {
+                    t := Math.smoothstep(blend_start, far_depth, at.w)
+                    vis = Math.mix(vis, sample_vis, t)
+                    blend_w = t
+                }
+                else {
+                    vis = sample_vis
+                    out_cascade = ci
+                    blend_w = 1
+                    has_vis = true
+                }
+            }
+        }
+
+        if !has_vis {
+            Shader.store(out_mask, coord, ⟨1, 0, 0, 1⟩)
+            return
+        }
+
+        // Preserve winning cascade in green (0 = outside) and blend weight in
+        // blue.
+        Shader.store(out_mask, coord, ⟨vis, f32'(out_cascade + 1) / 255, blend_w, 1⟩)
+    }
+
+
+    Drawn_Project_Shader :: shader {
+        compute: drawn_project_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    DRAWN_PROJECT_CODE :: Drawn_Project_Shader(Render_Graph.TARGET)
+
+    create_shadow_state :: (renderer: *Renderer) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        if draw := Render_Graph.create_graphics_pipeline(renderer.device, CASTER_CODE.code, depth_only: true) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.draw = draw
+
+        if project := Render_Graph.create_compute_pipeline(renderer.device, DRAWN_PROJECT_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.project = project
+
+        if spot_draw := Render_Graph.create_graphics_pipeline(renderer.device, SPOT_CASTER_CODE.code, depth_only: true) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.spot_draw = spot_draw
+
+        if spot_id_draw := Render_Graph.create_graphics_pipeline(renderer.device, SPOT_CASTER_ID_CODE.code, color_format: .RGBA8, has_depth: true) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.spot_id_draw = spot_id_draw
+    }
+
+    destroy_shadow_state :: (renderer: *Renderer) {
+        Render_Graph.destroy_pipeline(renderer.device, renderer.shadows.draw)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.shadows.project)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.shadows.spot_draw)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.shadows.spot_id_draw)
+    }
+
+    // Each cascade's map, a pass of its own that draws the depth of the
+    // models its view sees, then each pixel's visibility from its cascade,
+    // PCF-filtered.
+    add_shadow_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, geometry: Geometry_Output -> Stage_Output) [bad_frame: string, cycle, os_error: Render_Graph.Graph_Error] {
+        models := inputs.models
+        if !is_given(models.places.resource) or !is_given(models.placed.resource)
+            fail: bad_frame = "drawn shadows are cast by the frame's models (Model_Scene.drawn_models), which aren't given"
+
+        cfg := inputs.config
+        settings := renderer.settings.shadows
+        aspect := f32'cfg.display_width / f32'cfg.display_height
+        *uniforms, infos := cascades_for_frame(settings, inputs.camera, view, aspect, cfg.sun_direction, renderer.shadows.holds, cfg.frame_seconds, cfg.reset_history)
+        frame.cascades = infos
+        frame.cascade_count = i32'uniforms.count
+        uniforms.width = u32'cfg.render_width
+        uniforms.height = u32'cfg.render_height
+
+        places := frame.bind_buffer("model_places", models.places)
+        placed := frame.bind_buffer("placed_models", models.placed)
+        size := i32'uniforms.size
+        c := CASTER_CODE.bindings
+        *maps: [MAX_CASCADES] Render_Graph.Texture_Handle
+        for i: 0 < i64'uniforms.count {
+            shadow_from_world := uniforms.cascades[i].shadow_from_world
+            map := frame.g.create_texture(⟨name: "cascade", format: .D32F, width: size, height: size⟩)
+            draw := frame.g.add_pass("cascade_draw", .GRAPHICS)
+            frame.g.depth_target(draw, map, clear: true)
+            frame.g.set_push_constants(draw, c.view, Caster_View⟨shadow_from_world⟩)
+            frame.g.read_buffer(draw, placed, c.placed)
+            ranges := `scratch Scene_GPU.ranges_in_view(models.draws, shadow_from_world, mask: settings.ray_mask, casters: true)
+            frame.caster_draws[i] = ranges.count
+            frame.g.set_draws(draw, renderer.shadows.draw, places, ranges)
+            maps[i] = map
+        }
+
+        // (a cascade there isn't is never read: the first stands in)
+        for i: i64'uniforms.count < MAX_CASCADES { maps[i] = maps[0] }
+        mask := frame.g.create_texture(⟨name: "shadow_mask", format: .RGBA8, width: cfg.render_width, height: cfg.render_height⟩)
+        p := DRAWN_PROJECT_CODE.bindings
+        project := frame.g.add_pass("cascades_project", .COMPUTE)
+        frame.g.set_uniforms(project, p.u, uniforms)
+        frame.read_texels(project, surfaces.world_pos, p.world_pos_tex)
+        frame.read_texels(project, surfaces.normal_rough, p.normals)
+        frame.read_texels(project, maps[0], p.map_0)
+        frame.read_texels(project, maps[1], p.map_1)
+        frame.read_texels(project, maps[2], p.map_2)
+        frame.read_texels(project, maps[3], p.map_3)
+        frame.g.write_texture(project, mask, p.out_mask)
+        frame.g.set_compute(project, renderer.shadows.project, ⟦Scene_GPU.div_up_i32(cfg.render_width, 8), Scene_GPU.div_up_i32(cfg.render_height, 8), 1⟧)
+
+        return ⟨image: mask, ran: true, cascade_maps: maps, cascades: uniforms⟩
+
+        unreachable cycle, os_error
+    }
+
+    // The cascades keep nothing from frame to frame.
+    finish_shadow_frame :: (renderer: *Renderer -> pages_rendered: i64) {
+        pages_rendered = 0
+    }
+}
+
+////////////////////////////////
+// Virtual shadow maps
+
+#if SHADOWS == .VIRTUAL {
+    #if GEOMETRY == .VIRTUAL {
+        geometry_pages_kernel :: (
+            p: Shader.Push_Constants(Geometry_Caster_Params),
+            clipmaps: Shader.Storage(Virtual_Shadows.Clipmap_Level),
+            pages: Shader.Storage(Virtual_Shadows.Dirty_Page),
+            instances: Shader.Storage(Scene_GPU.Gpu_Instance),
+            clusters: Shader.Storage(Virtual_Geometry.Gpu_Cluster),
+            vertices: Shader.Storage(Virtual_Geometry.Gpu_Vertex),
+            indices: Shader.Storage(u32),
+            lists: Shader.Storage(Virtual_Geometry.Visible_Cluster),
+            counts: Shader.Storage(u32),
+            physical_atlas: *Shader.Image_2D(.RGBA32F),
+        ) {
+            gid := Shader.global_id()
+            if gid.x >= p.page_size or gid.y >= p.page_size or gid.z >= p.page_count
+                return
+
+            // The texel's middle in its level's shadow space and its place in
+            // the atlas, as Virtual_Shadows' render pass has them; the
+            // nearer of the casters' depth there and its level's cut's
+            // clusters'.
+            page := pages[i32'gid.z]
+            clip := clipmaps[i32'page.map_id]
+            at, place := Virtual_Shadows.page_texel(page, i32'gid.x, i32'gid.y, p.page_size, p.atlas_pages_x)
+            nearest_static, nearest_dynamic := geometry_caster_depth(p.value, instances, clusters, vertices, indices, lists, counts, page.map_id, clip.shadow_from_world, at)
+
+            // Each layer drawn this frame keeps the nearer of the casters'
+            // depth (just drawn) and the clusters'.
+            was := Shader.load(physical_atlas, place)
+            static_depth := if (page.layers & Virtual_Shadows.STATIC_LAYER) != 0 then Math.min(was.x, nearest_static) else was.x
+            dynamic_depth := if (page.layers & Virtual_Shadows.DYNAMIC_LAYER) != 0 then Math.min(was.y, nearest_dynamic) else was.y
+            Shader.store(physical_atlas, place, ⟨static_depth, dynamic_depth, 0, 1⟩)
+        }
+
+
+        Geometry_Casters_Shader :: shader {
+            compute: geometry_pages_kernel
+            workgroup: ⟨8, 8, 1⟩
+        }
+
+
+        GEOMETRY_CASTERS_CODE :: Geometry_Casters_Shader(Render_Graph.TARGET)
+
+        // The pages a moving instance of virtual geometry was over last
+        // frame and is over now made dirty (its layer's), so they're drawn
+        // again: those of each of the frame's that moved, as the CPU has
+        // them.
+        invalidate_moving_geometry :: (renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, clips: [] Virtual_Shadows.Clipmap_Level) {
+            if !inputs.virtual_geometry.enabled then return
+
+            for world: inputs.virtual_geometry.worlds {
+                if world.transform == world.prev_transform then continue world
+
+                *before := world
+                before.transform = world.prev_transform
+                now := Scene_GPU.rebase_instance(world, view.origin)
+                was := Scene_GPU.rebase_instance(before, view.origin)
+                renderer.shadows.pool.invalidate_instance(clips, now, ⟨min: was.bounds_min_pad.xyz, max: was.bounds_max_pad.xyz⟩)
+            }
+        }
+    }
+    #else {
+        // No virtual geometry in this profile: nothing moves over the pages
+        // but the program's casters.
+        invalidate_moving_geometry :: (renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, clips: [] Virtual_Shadows.Clipmap_Level) { }
+    }
+
+    create_shadow_state :: (renderer: *Renderer) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        if made := Virtual_Shadows.create_pipelines(renderer.device) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.shadows.pipelines = made
+
+        settings := renderer.settings.shadows
+        levels := u32'Math.clamp(settings.virtual_levels, 1, Virtual_Shadows.MAX_CLIPMAP_LEVELS)
+        pages := settings.virtual_atlas_pages
+        renderer.shadows.memory = arena()
+        renderer.shadows.pool = `renderer.shadows.memory Virtual_Shadows.create_page_pool(levels, u32'pages.x, u32'pages.y)
+
+        table_bytes := i64'levels * Virtual_Shadows.VIRTUAL_PAGE_TABLE_DIM * Virtual_Shadows.VIRTUAL_PAGE_TABLE_DIM * #size_of(u32)
+        if clipmaps := Render_Graph.create_buffer(renderer.device, i64'levels * #size_of(Virtual_Shadows.Clipmap_Level)) is os_error
+            fail: os_error
+
+        renderer.shadows.clipmaps = clipmaps
+        for *requests: renderer.shadows.requests {
+            if asked := Render_Graph.create_buffer(renderer.device, table_bytes) is os_error
+                fail: os_error
+
+            requests = asked
+        }
+
+        if page_table := Render_Graph.create_buffer(renderer.device, table_bytes) is os_error
+            fail: os_error
+
+        renderer.shadows.page_table = page_table
+        if dirty := Render_Graph.create_buffer(renderer.device, i64'pages.x * i64'pages.y * #size_of(Virtual_Shadows.Dirty_Page)) is os_error
+            fail: os_error
+
+        renderer.shadows.pages = dirty
+        atlas_desc := Render_Graph.Texture_Desc⟨name: "shadow_atlas", format: .RGBA32F, width: pages.x * settings.virtual_page_size, height: pages.y * settings.virtual_page_size⟩
+        if atlas := Render_Graph.create_texture(renderer.device, atlas_desc) is os_error
+            fail: os_error
+
+        renderer.shadows.atlas = atlas
+
+        // Nothing casts until a page is drawn: every texel at the far end.
+        with scratch.rewind() {
+            *far: [i64'atlas_desc.width * i64'atlas_desc.height] V4 in scratch
+            for *texel: far { texel = ⟨1, 1, 0, 1⟩ }
+            if Render_Graph.write_texture(renderer.device, renderer.shadows.atlas, [] u8''far) is os_error
+                fail: os_error
+        }
+    }
+
+    destroy_shadow_state :: (renderer: *Renderer) {
+        Virtual_Shadows.destroy_pipelines(renderer.device, renderer.shadows.pipelines)
+        Render_Graph.destroy_buffer(renderer.device, renderer.shadows.clipmaps)
+        for *requests: renderer.shadows.requests { Render_Graph.destroy_buffer(renderer.device, requests) }
+        Render_Graph.destroy_buffer(renderer.device, renderer.shadows.page_table)
+        Render_Graph.destroy_buffer(renderer.device, renderer.shadows.pages)
+        Render_Graph.destroy_texture(renderer.device, renderer.shadows.atlas)
+    }
+
+    // The virtual shadow map's frame: its clipmap placed about the camera
+    // (its pool's begin_frame); the pages the last frame's pixels asked for
+    // read back (once that frame's run, as this one starts: nothing waits
+    // mid-frame) and mapped (each mapped anew drawn dirty, and those a moving
+    // instance of virtual geometry is over), a frame behind as Unreal's are,
+    // so the first frame maps none; then in the frame's graph the pages this
+    // frame's pixels need marked for the next (virtual geometry's among
+    // them), the dirty pages' casters drawn (virtual geometry's clusters
+    // among them) and each pixel's visibility worked out from the finest
+    // page mapped.
+    add_shadow_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, geometry: Geometry_Output -> Stage_Output) [bad_frame: string, cycle, os_error: Render_Graph.Graph_Error] {
+        settings := renderer.settings.shadows
+        cfg := inputs.config
+        levels := Math.clamp(settings.virtual_levels, 1, Virtual_Shadows.MAX_CLIPMAP_LEVELS)
+        clips := Virtual_Shadows.build_directional_clipmaps(cfg.sun_direction, view.camera, page_size: settings.virtual_page_size, base_world_radius: settings.virtual_base_radius, level_count: levels, depth_range: settings.virtual_depth_range, frame: view.origin)
+        `renderer.shadows.memory renderer.shadows.pool.begin_frame(clips[:levels])
+        invalidate_moving_geometry(renderer, inputs, view, clips[:levels])
+        if Render_Graph.write_values(renderer.device, renderer.shadows.clipmaps, 0, clips[:levels]) is os_error
+            fail: os_error
+
+        // The last frame's requests mapped, where it marked them.
+        now := i64'(renderer.frame_index % 2)
+        last := 1 - now
+        *requests: [renderer.shadows.requests[last].bytes / 4] u32 in scratch
+        if renderer.shadows.marked[last] {
+            if Render_Graph.read_values(renderer.device, renderer.shadows.requests[last], 0, requests) is os_error
+                fail: os_error
+
+            renderer.shadows.marked[last] = false
+            _ := `renderer.shadows.memory Virtual_Shadows.process_page_requests(renderer.shadows.pool, requests)
+        }
+
+        // This frame's, every word cleared first, then marked in its graph
+        // by the pixels that receive the sun's shadow: the G-buffer's, with
+        // virtual geometry's among them where it draws.
+        for *word: requests { word = 0 }
+        if Render_Graph.write_values(renderer.device, renderer.shadows.requests[now], 0, requests) is os_error
+            fail: os_error
+
+        frame_clipmaps := frame.bind_buffer("shadow_clipmaps", renderer.shadows.clipmaps)
+        asked := frame.bind_buffer("shadow_requests", renderer.shadows.requests[now])
+        mark := Virtual_Shadows.Mark_Pages_Params⟨
+            camera: view.camera,
+            base_world_radius: settings.virtual_base_radius,
+            width: u32'cfg.render_width,
+            height: u32'cfg.render_height,
+            level_count: u32'levels,
+            normal_bias: settings.normal_bias,
+        ⟩
+        Virtual_Shadows.add_mark_pages_pass(frame.g, renderer.shadows.pipelines, surfaces.world_pos, surfaces.normal_rough, frame_clipmaps, asked, mark)
+        renderer.shadows.marked[now] = true
+        pages := `scratch renderer.shadows.pool.dirty_pages()
+        if Render_Graph.write_values(renderer.device, renderer.shadows.page_table, 0, renderer.shadows.pool.virtual_tables) is os_error
+            fail: os_error
+
+        if pages.count > 0 {
+            if Render_Graph.write_values(renderer.device, renderer.shadows.pages, 0, pages) is os_error
+                fail: os_error
+        }
+
+        // In the frame's graph: the dirty pages' depth drawn, then each
+        // pixel's visibility.
+        page_table := frame.bind_buffer("shadow_page_table", renderer.shadows.page_table)
+        atlas := frame.bind_texture("shadow_atlas", renderer.shadows.atlas)
+        page_size := u32'settings.virtual_page_size
+        atlas_pages := settings.virtual_atlas_pages
+        if pages.count > 0 {
+            dirty := frame.bind_buffer("shadow_pages", renderer.shadows.pages)
+
+            // With no casters, the pages' buffer stands in for theirs, never
+            // read: the pages are drawn empty.
+            *casters := dirty
+            *caster_count: u32 = 0
+            if is_given(inputs.shadow_casters.resource) and inputs.shadow_caster_count > 0 {
+                casters = frame.bind_buffer("shadow_casters", inputs.shadow_casters)
+                caster_count = inputs.shadow_caster_count
+            }
+
+            draw := Virtual_Shadows.Render_Pages_Params⟨
+                page_count: u32'pages.count,
+                caster_count: caster_count,
+                atlas_pages_x: u32'atlas_pages.x,
+                page_size: page_size,
+            ⟩
+            Virtual_Shadows.add_render_pages_pass(frame.g, renderer.shadows.pipelines, frame_clipmaps, dirty, casters, atlas, draw)
+
+            // Virtual geometry's clusters drawn into the same layers, the
+            // nearer kept.
+            #if GEOMETRY == .VIRTUAL {
+                if geometry.ran {
+                    *texel_sizes: [Virtual_Shadows.MAX_CLIPMAP_LEVELS] f32
+                    for i: 0 < levels { texel_sizes[i] = clips[i].texel_world_size }
+                    if cut := add_geometry_cut(frame, renderer, inputs, geometry, texel_sizes[:levels]) is os_error
+                        fail: os_error
+
+                    *params := geometry_caster_params(inputs, cut.capacity)
+                    params.page_count = u32'pages.count
+                    params.atlas_pages_x = u32'atlas_pages.x
+                    params.page_size = page_size
+                    b := GEOMETRY_CASTERS_CODE.bindings
+                    casting := frame.g.add_pass("vsm_geometry_pages", .COMPUTE)
+                    frame.g.set_push_constants(casting, b.p, params)
+                    frame.g.read_buffer(casting, frame_clipmaps, b.clipmaps)
+                    frame.g.read_buffer(casting, dirty, b.pages)
+                    frame.read_geometry(casting, geometry, cut)
+                    frame.g.read_write_texture(casting, atlas, b.physical_atlas)
+                    groups := Scene_GPU.div_up_i32(i32'page_size, 8)
+                    frame.g.set_compute(casting, renderer.geometry.casters, ⟦groups, groups, i32'pages.count⟧)
+                }
+            }
+        }
+
+        project := Virtual_Shadows.Project_Shadow_Params⟨
+            camera: view.camera,
+            base_world_radius: settings.virtual_base_radius,
+            width: u32'cfg.render_width,
+            height: u32'cfg.render_height,
+            level_count: u32'levels,
+            page_size: page_size,
+            atlas_pages_x: u32'atlas_pages.x,
+            atlas_pages_y: u32'atlas_pages.y,
+            pcf_radius: u32'Math.clamp(settings.pcf_radius, 0, Virtual_Shadows.MAX_PCF_RADIUS),
+            normal_bias: settings.normal_bias,
+        ⟩
+        mask := Virtual_Shadows.add_project_shadow_pass(frame.g, renderer.shadows.pipelines, surfaces.world_pos, surfaces.normal_rough, frame_clipmaps, page_table, atlas, project)
+
+        return ⟨image: mask, ran: true⟩
+
+        unreachable bad_frame, cycle
+    }
+
+    // The pages the frame drew made clean (the pool's dirty pages are those
+    // `add_shadow_passes` drew, nothing having changed it since), and how
+    // many.
+    finish_shadow_frame :: (renderer: *Renderer -> pages_rendered: i64) {
+        with scratch.rewind()
+
+        pages := `scratch renderer.shadows.pool.dirty_pages()
+        renderer.shadows.pool.mark_pages_rendered(pages)
+        pages_rendered = pages.count
+    }
+}
+
+////////////////////////////////
+// No shadows
+
+#if SHADOWS == .NONE {
+    create_shadow_state :: (renderer: *Renderer) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        return
+
+        unreachable compile_error, os_error
+    }
+
+    destroy_shadow_state :: (renderer: *Renderer) { }
+
+    // No shadows: the lighting reads no mask.
+    add_shadow_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, geometry: Geometry_Output -> Stage_Output) [bad_frame: string, cycle, os_error: Render_Graph.Graph_Error] {
+        return stand_in(surfaces)
+
+        unreachable bad_frame, cycle, os_error
+    }
+
+    finish_shadow_frame :: (renderer: *Renderer -> pages_rendered: i64) {
+        pages_rendered = 0
+    }
+}

@@ -1,0 +1,584 @@
+// Tests of Stochastic_Lighting: importance weights, the mean of the estimate
+// the sample pass makes (its megalights_draw and megalights_ray, run on the
+// CPU) against what the lights give (64 point lights, and rectangles over
+// their area, one whose middle doesn't light the surface), its random
+// numbers, the guide, the denoiser's arithmetic, and the three passes with
+// shadows from 64 lights.
+
+#import Bvh
+#import Materials
+#import Math
+#import Render_Graph
+#import Scene_GPU
+#import Shader
+
+make_64_lights :: (-> [64] Scene_GPU.Gpu_Light) {
+    *lights: [64] Scene_GPU.Gpu_Light
+    for i: 0 < 64 {
+        ix := i % 8
+        iz := i / 8
+        fx := -3.5 + f32'ix * 1.0
+        fz := -1.5 - f32'iz * 1.0
+
+        // Intensities and warm and cool tints varied across the lights.
+        inten := 1.2 + f32'(i % 5) * 0.65
+        cr := 0.7 + 0.3 * f32'((i * 3) % 4) / 3.0
+        cg := 0.6 + 0.4 * f32'((i * 5) % 4) / 3.0
+        cb := 0.5 + 0.5 * f32'((i * 7) % 4) / 3.0
+        lights[i] = ⟨
+            position_radius: ⟨fx, 2.2, fz, 10.0⟩,
+            direction: ⟨0, -1, 0⟩,
+            kind: .POINT,
+            color_intensity: ⟨cr, cg, cb, inten⟩,
+            right_and_source: ⟨1, 0, 0, 0.12⟩,
+        ⟩
+    }
+
+    return lights
+}
+
+// What every light gives the surface where nothing's in the way, summed:
+// each as its shade_sample's average (a rectangle's over a 32 × 32 grid of
+// its points). The estimate's expected value.
+evaluate_reference_lighting_cpu :: (lights: [] Scene_GPU.Gpu_Light, surface: Materials.Surface, pos: V3, normal: V3, view: V3 -> V3) #pure {
+    GRID :: 32
+    *sum := V3⟨0, 0, 0⟩
+    for light: lights {
+        if light.kind != .RECT {
+            given, _, _ := shade_sample(light, surface, pos, normal, view, ⟨0.5, 0.5⟩)
+            sum = sum + given
+            continue light
+        }
+
+        *over_area := V3⟨0, 0, 0⟩
+        for j: 0 < GRID {
+            for i: 0 < GRID {
+                given, _, _ := shade_sample(light, surface, pos, normal, view, (V2⟨f32'i, f32'j⟩ + 0.5) / f32'GRID)
+                over_area = over_area + given
+            }
+        }
+
+        sum = sum + over_area / f32'(GRID * GRID)
+    }
+
+    return sum
+}
+
+// The estimate the sample pass makes at one pixel (its megalights_draw and
+// megalights_ray, on the CPU, nothing in the way), its mean over `frames`
+// frames of 4 shadow rays: the pixel at `pos`, facing `normal`, of
+// `surface`, seen from along `view`, each guide bucket weighing its lights
+// by `guides` (1 where there's none).
+mean_estimate :: (lights: [] Scene_GPU.Gpu_Light, guides: [] f32, surface: Materials.Surface, pos: V3, normal: V3, view: V3, frames: u32 -> V3) {
+    with scratch.rewind()
+
+    pixel := [1] V4⟦⟨pos, 1⟩⟧
+    facing := [1] V4⟦⟨normal, surface.roughness⟩⟧
+    albedo := [1] V4⟦⟨surface.base_color, surface.metallic⟩⟧
+
+    texture :: (texel: [1] V4 #reference -> Shader.Texture_2D(f32)) {
+        return ⟨image: ⟨format: .RGBA32F, width: 1, height: 1, bytes: [] u8''texel[:]⟩⟩
+    }
+
+    *given_lights: [lights.count] Scene_GPU.Gpu_Light in scratch
+    for light, i: lights { given_lights[i] = light }
+
+    *cells: [GUIDE_SLOTS_PER_TILE] Gpu_Guide_Cell
+    for *cell, slot: cells { cell = ⟨vis_ema: if slot < guides.count then guides[slot] else 1⟩ }
+
+    u := MegaLights_Uniforms⟨camera_pos_pad: ⟨pos + view * 2, 0⟩⟩
+    *p := MegaLights_Pass_Params⟨width: 1, height: 1, light_count: u32'lights.count, samples_per_pixel: 4⟩
+    *sum := V3⟨0, 0, 0⟩
+    *guide := Shader.Storage(Gpu_Guide_Cell)⟨cells[:]⟩
+    for frame: 0 < frames {
+        p.frame_index = frame
+        draw := megalights_draw(u, p, texture(pixel), texture(facing), texture(albedo), ⟨given_lights⟩, ⟨⟩, ⟨⟩, guide, ⟨0, 0, 0⟩)
+        if !draw.traced then continue frame
+
+        for k: 0 < draw.count {
+            given, _, _, _ := megalights_ray(⟨given_lights⟩, draw, k)
+            sum = sum + given / f32'draw.count
+        }
+    }
+
+    return sum / f32'frames
+}
+
+// The estimate's mean over `frames` frames, and its largest relative error
+// against the reference.
+mean_error :: (lights: [] Scene_GPU.Gpu_Light, guides: [] f32, surface: Materials.Surface, pos: V3, normal: V3, view: V3, frames: u32 -> f32) {
+    reference := evaluate_reference_lighting_cpu(lights, surface, pos, normal, view)
+    mean := mean_estimate(lights, guides, surface, pos, normal, view, frames)
+    error := Math.abs(mean - reference) / reference
+
+    return Math.max(error.x, Math.max(error.y, error.z))
+}
+
+importance_weights_and_spot_cone :: () #test {
+    spot := Scene_GPU.Gpu_Light⟨
+        position_radius: ⟨0, 3, -3, 12⟩,
+        direction: ⟨0, -1, 0⟩,
+        kind: .SPOT,
+        color_intensity: ⟨1, 1, 1, 10⟩,
+        spot_and_rect: ⟨0.92, 0.75, 0, 0⟩,
+    ⟩
+    grey := Materials.Surface⟨base_color: ⟨0.5, 0.5, 0.5⟩, metallic: 0, roughness: 1⟩
+    up := V3⟨0, 1, 0⟩
+    w_center := light_importance_weight(spot, grey, ⟨0, 0, -3⟩, up, up)
+    w_edge := light_importance_weight(spot, grey, ⟨1.2, 0, -3⟩, up, up)
+    w_outside := light_importance_weight(spot, grey, ⟨5.0, 0, -3⟩, up, up)
+    assert(w_center > w_edge and w_edge > 0.0, "a spot's cone should fade toward its edge: «w_center», «w_edge»")
+    assert(w_outside == 0.0, "outside a spot's cone should be nothing")
+
+    // The guide's floor: a light occluded lately is still drawn now and
+    // then.
+    w_guided_zero := light_importance_weight(spot, grey, ⟨0, 0, -3⟩, up, up, guide_weight: 0.0)
+    assert(w_guided_zero >= w_center * GUIDE_MIN_WEIGHT * 0.99, "guide floor must hold")
+}
+
+unbiased_monte_carlo_convergence :: () #test {
+    lights := make_64_lights()
+    surface := Materials.Surface⟨base_color: ⟨0.75, 0.7, 0.65⟩, metallic: 0.1, roughness: 0.4⟩
+    pos := V3⟨0.2, 0.0, -4.5⟩
+    normal := V3⟨0.0, 1.0, 0.0⟩
+    view := Math.normalize(V3⟨0, 2.0, 0⟩ - pos)
+
+    reference := evaluate_reference_lighting_cpu(lights[:], surface, pos, normal, view)
+    assert(reference.x > 1.0 and reference.y > 1.0 and reference.z > 1.0, "64-light reference must be bright")
+
+    // However the guide skews the weights (a bucket a light's index modulo
+    // 16), the mean is the reference.
+    *skewed: [GUIDE_SLOTS_PER_TILE] f32
+    for *g, i: skewed { g = if i % 2 == 0 then 0.2 else 1.0 }
+    error := mean_error(lights[:], skewed[:], surface, pos, normal, view, 1024)
+    assert(error < 0.04, "the estimate's mean is «error» from the 64 lights' whole")
+}
+
+rect_lights_over_their_area :: () #test {
+    // Two big rectangles near the surface, facing down: lit from a point
+    // drawn over each, the mean is the light over the whole area, not the
+    // light from the centre.
+    lights := [2] Scene_GPU.Gpu_Light⟦
+        ⟨
+            position_radius: ⟨0, 0.6, 0, 8⟩,
+            direction: ⟨0, -1, 0⟩,
+            kind: .RECT,
+            color_intensity: ⟨1, 0.9, 0.8, 4⟩,
+            spot_and_rect: ⟨0, 0, 1.5, 0.8⟩,
+            right_and_source: ⟨1, 0, 0, 0⟩,
+        ⟩,
+        ⟨
+            position_radius: ⟨1.2, 0.9, -0.5, 8⟩,
+            direction: ⟨0, -1, 0⟩,
+            kind: .RECT,
+            color_intensity: ⟨0.6, 0.8, 1, 3⟩,
+            spot_and_rect: ⟨0, 0, 0.5, 1.2⟩,
+            right_and_source: ⟨0, 0, 1, 0⟩,
+        ⟩,
+    ⟧
+    surface := Materials.Surface⟨base_color: ⟨0.8, 0.8, 0.8⟩, metallic: 0, roughness: 0.6⟩
+    pos := V3⟨0.3, 0, 0.1⟩
+    normal := V3⟨0, 1, 0⟩
+    view := Math.normalize(V3⟨0, 2, 2⟩ - pos)
+
+    error := mean_error(lights[:], ⟦⟧, surface, pos, normal, view, 2048)
+    assert(error < 0.04, "the estimate's mean is «error» from the rectangles' integral")
+
+    // Over its area a near rectangle gives less than its centre would (its
+    // edges are farther and lean away).
+    reference := evaluate_reference_lighting_cpu(lights[:1], surface, pos, normal, view)
+    centre, _, _ := shade_sample(lights[0], surface, pos, normal, view, ⟨0.5, 0.5⟩)
+    assert(reference.x < centre.x * 0.95, "a rectangle's whole («reference.x») should be less than its centre's light («centre.x»)")
+
+    // The shadow ray goes to the point drawn.
+    _, toward, distance := shade_sample(lights[0], surface, pos, normal, view, ⟨1, 1⟩)
+    corner := V3⟨1.5, 0.6, 0.8⟩
+    assert(Math.length(pos + toward * distance - corner) < 0.001)
+}
+
+a_rectangle_whose_middle_lights_nothing :: () #test {
+    // A wall light standing at x = 1, facing -x, from y -0.5 to 4.5, beside a
+    // floor point at the origin facing up: its middle (where the floor's
+    // normal meets its plane, at y 0) lies on the floor's horizon, giving it
+    // nothing, but its upper part lights it. It's weighed by that part, and
+    // drawn, so the mean is its whole.
+    wall := Scene_GPU.Gpu_Light⟨
+        position_radius: ⟨1, 2, 0, 10⟩,
+        direction: ⟨-1, 0, 0⟩,
+        kind: .RECT,
+        color_intensity: ⟨1, 1, 1, 6⟩,
+        spot_and_rect: ⟨0, 0, 1, 2.5⟩,
+        right_and_source: ⟨0, 0, 1, 0⟩,
+    ⟩
+    surface := Materials.Surface⟨base_color: ⟨0.8, 0.8, 0.8⟩, metallic: 0, roughness: 0.6⟩
+    pos := V3⟨0, 0, 0⟩
+    normal := V3⟨0, 1, 0⟩
+    view := Math.normalize(V3⟨-1, 2, 1⟩)
+    lights := [1] Scene_GPU.Gpu_Light⟦wall⟧
+    reference := evaluate_reference_lighting_cpu(lights[:], surface, pos, normal, view)
+    assert(reference.x > 0.01, "the wall light gives the floor «reference»")
+    assert(light_importance_weight(wall, surface, pos, normal, view) > 0, "the wall light is weighed 0")
+    error := mean_error(lights[:], ⟦⟧, surface, pos, normal, view, 2048)
+    assert(error < 0.04, "the estimate's mean is «error» from the wall light's whole")
+
+    // Behind it, or wholly below the surface's horizon: weighed 0.
+    assert(light_importance_weight(wall, surface, ⟨2, 0, 0⟩, normal, view) == 0)
+    assert(light_importance_weight(wall, surface, ⟨0, 5, 0⟩, normal, view) == 0)
+}
+
+// A polished metal floor under 16 lamps, seen where one of them's mirrored:
+// that lamp, which gives nearly all the light there, is the one mostly drawn.
+// Weighed by the light arriving alone it'd be one of 16, and what it gives
+// counted some 16 times over when it's drawn: a bright speck.
+a_mirrored_lamp_is_the_one_drawn :: () #test {
+    metal := Materials.Surface⟨base_color: ⟨0.9, 0.9, 0.9⟩, metallic: 1, roughness: 0.15⟩
+    up := V3⟨0, 1, 0⟩
+    view := Math.normalize(V3⟨-1, 1, 0⟩)
+    *mirrored: f32 = 0
+    *others: f32 = 0
+    *most: f32 = 0
+    *whole: f32 = 0
+    for i: 0 < 16 {
+        // (the 8th is where the view's mirrored, a lamp's width from the next)
+        light := Scene_GPU.Gpu_Light⟨
+            position_radius: ⟨V3⟨2, 2, (f32'i - 8) * 0.8⟩, 20⟩,
+            direction: ⟨0, -1, 0⟩,
+            kind: .POINT,
+            color_intensity: ⟨1, 1, 1, 4⟩,
+        ⟩
+        w := light_importance_weight(light, metal, ⟨0, 0, 0⟩, up, view)
+        if i == 8 { mirrored = w } else { others += w }
+        toward, _, arriving := Scene_GPU.light_at(light, ⟨0, 0, 0⟩, up)
+        given := Color.luminance(Materials.brdf(metal, up, view, toward) * arriving) * Math.max(toward.y, 0)
+        whole += given
+        most = Math.max(most, given / w)
+    }
+
+    sum := mirrored + others
+    assert(mirrored > 0.5 * sum, "the mirrored lamp has «mirrored / sum» of the draws")
+    assert(most * sum < 2 * whole, "one lamp drawn gives as much as «most * sum», where they all give «whole»")
+}
+
+// Textures of `texels` (`width` by `height`) for the denoiser.
+texels_of :: (texels: [] V4, width: i32, height: i32 -> Shader.Texture_2D(f32)) {
+    return ⟨image: ⟨format: .RGBA32F, width: width, height: height, bytes: [] u8''texels⟩⟩
+}
+
+denoising_keeps_the_albedo_out :: () #test {
+    // A checkerboard of bright and dark albedo, all lit alike: the 3 × 3
+    // filter averages the light over the albedo, which is even, so each
+    // pixel keeps its own albedo's share, the board as sharp as it was.
+    W :: 4
+    H :: 4
+    *pos: [W * H] V4
+    *norm: [W * H] V4
+    *albedo: [W * H] V4
+    *raw: [W * H] V4
+    *none: [W * H] V4
+    for y: 0 < H {
+        for x: 0 < W {
+            i := y * W + x
+            shade: f32 = if (x + y) % 2 == 0 then 0.9 else 0.1
+            pos[i] = ⟨f32'x, 0, -3, 3⟩
+            norm[i] = ⟨0, 1, 0, 0.5⟩
+            albedo[i] = ⟨shade, shade, shade, 0⟩
+            raw[i] = ⟨shade * 2, shade * 2, shade * 2, 1⟩
+        }
+    }
+
+    p := MegaLights_Pass_Params⟨width: W, height: H, temporal_alpha: 1, spatial_radius: 1⟩
+    for y: 0 < u32'H {
+        for x: 0 < u32'W {
+            out := megalights_denoise_pixel(p, texels_of(pos, W, H), texels_of(norm, W, H), texels_of(albedo, W, H), texels_of(raw, W, H), texels_of(none, W, H), ⟨none[:]⟩, x, y)
+            want := raw[y * W + x]
+            assert(Math.abs(out.x - want.x) < 0.0001 and out.w == 3, "pixel («x», «y») denoised to «out», not «want»")
+        }
+    }
+}
+
+history_clamp_scales_with_the_light :: () #pure #test {
+    // A bright history over a dim neighbourhood is a ghost, clamped near
+    // the neighbourhood's range, at any scale of light.
+    for scale: [3] f32⟦0.001, 1, 1000⟧ {
+        dim := V3⟨1, 1, 1⟩ * scale
+        held := clamp_history(dim * 50, dim, dim)
+        assert(held.x < dim.x * 1.5, "at «scale», a history 50 times the light was kept at «held.x / scale» times it")
+        kept := clamp_history(dim * 1.1, dim, dim)
+        assert(Math.abs(kept.x - dim.x * 1.1) < 0.0001 * scale, "at «scale», a history a tenth over the light was cut to «kept.x / scale» times it")
+    }
+}
+
+random_numbers :: () #pure #test {
+    seed := pixel_seed(3, 4, 5)
+    assert(seed == pixel_seed(3, 4, 5) and seed != pixel_seed(4, 4, 5) and seed != pixel_seed(3, 4, 6))
+
+    // A stream's numbers spread evenly: no bucket of ten far from a tenth.
+    *buckets: [10] i64
+    for i: 0 < u32'10_000 {
+        x := random_at(seed, i)
+        assert(x >= 0 and x < 1)
+        buckets[i64'(x * 10)] += 1
+    }
+
+    for b: buckets { assert(b > 850 and b < 1150, "a bucket of «b» in 10000") }
+}
+
+ray_guiding_occluded_suppression :: () #test {
+    *ema_occ: f32 = 1.0
+    *ema_vis: f32 = 1.0
+    for 1 <= 16 {
+        ema_occ = update_guide_ema(ema_occ, visible_hits: 0, traced_rays: 8, blend: 0.25)
+        ema_vis = update_guide_ema(ema_vis, visible_hits: 8, traced_rays: 8, blend: 0.25)
+    }
+
+    assert(ema_occ <= 0.12 and ema_occ >= GUIDE_MIN_WEIGHT, "occluded light should decay to unbiased floor")
+    assert(ema_vis >= 0.99, "visible light should remain at 1.0")
+}
+
+megalights_64_lights_gpu_pipeline :: () #test {
+    megalights_64_lights(.HARDWARE)
+}
+
+// The same scene, its shadow rays traced in software: through the
+// instances' tree to the canopy's cards' box, with no acceleration
+// structure.
+megalights_64_lights_software_trace :: () #test {
+    megalights_64_lights(.SOFTWARE)
+}
+
+// 64 lights over a floor half under a canopy, their shadow rays traced as
+// `trace` says: the shadowed half darker, and its tiles' guide lower.
+megalights_64_lights :: (trace: Global_Illumination.Trace) {
+    *memory := arena()
+    `memory {
+        lights := make_64_lights()
+
+        // A canopy over the left half of the floor (x from -4.5 to -0.3, y =
+        // 1.1, z from -9 to -0.5): the left pixels are shadowed from the
+        // lights overhead, the right ones lit. In software it's the box its
+        // instance's cards make, a slab about y = 1.1.
+        *atlas := Global_Illumination.init_surface_cache(max_tiles: 8, tile_res: 2)
+        Global_Illumination.begin_frame(atlas)
+        *canopy_cards: [..] Global_Illumination.Gpu_Mesh_Card
+        canopy_low := V3⟨-4.5, 1.05, -9.0⟩
+        canopy_high := V3⟨-0.3, 1.15, -0.5⟩
+        instance_cards := [1] Global_Illumination.Gpu_Instance_Cards⟦Global_Illumination.generate_instance_cards(atlas, 0, canopy_low, canopy_high, ⟨0.5, 0.5, 0.5⟩, out_cards: canopy_cards)⟧
+        instances := [1] Scene_GPU.Gpu_Instance⟦⟨bounds_min_pad: ⟨canopy_low, 0⟩, bounds_max_pad: ⟨canopy_high, 0⟩⟩⟧
+        tree_nodes, tree_indices := Scene_GPU.build_instance_bvh(instances[:])
+        occluder := [2] Shader.Ray_Triangle⟦
+            ⟨⟨-4.5, 1.1, -0.5⟩, ⟨-0.3, 1.1, -0.5⟩, ⟨-0.3, 1.1, -9.0⟩⟩,
+            ⟨⟨-4.5, 1.1, -0.5⟩, ⟨-0.3, 1.1, -9.0⟩, ⟨-4.5, 1.1, -9.0⟩⟩,
+        ⟧
+
+        W :: 32
+        H :: 16
+        TILES_X :: W / GUIDE_TILE_SIZE
+        *g_pos: [W * H] V4
+        *g_norm: [W * H] V4
+        *g_alb: [W * H] V4
+        *g_hist: [W * H] V4
+        *g_motion: [W * H] V4
+        for y: 0 < H {
+            for x: 0 < W {
+                idx := y * W + x
+                fx := -3.0 + 6.0 * ((f32'x + 0.5) / f32'W)
+                fz := -2.5 - 4.0 * ((f32'y + 0.5) / f32'H)
+                g_pos[idx] = ⟨fx, 0.0, fz, -fz⟩
+                g_norm[idx] = ⟨0, 1, 0, 0.45⟩
+                g_alb[idx] = ⟨0.75, 0.75, 0.75, 0.05⟩
+            }
+        }
+
+        if *dev := Render_Graph.create_device() {
+            defer dev.destroy()
+
+            *pipes: Pipelines
+            if p := create_pipelines(dev, trace) { pipes = p }
+            else if compile_error { assert(false, compile_error) }
+            else if os_error { assert(false, "create_pipelines failed") }
+            defer destroy_pipelines(dev, pipes)
+
+            tex_desc := Render_Graph.Texture_Desc⟨name: "g", format: .RGBA32F, width: W, height: H⟩
+            *t_pos: Render_Graph.External_Texture
+            if t1 := dev.create_texture(tex_desc) { t_pos = t1 } else if os_error { assert(false) }
+            if dev.write_texture(t_pos, [] u8''g_pos[:]) is os_error then assert(false)
+
+            *t_norm: Render_Graph.External_Texture
+            if t2 := dev.create_texture(tex_desc) { t_norm = t2 } else if os_error { assert(false) }
+            if dev.write_texture(t_norm, [] u8''g_norm[:]) is os_error then assert(false)
+
+            *t_alb: Render_Graph.External_Texture
+            if t3 := dev.create_texture(tex_desc) { t_alb = t3 } else if os_error { assert(false) }
+            if dev.write_texture(t_alb, [] u8''g_alb[:]) is os_error then assert(false)
+
+            *t_hist: Render_Graph.External_Texture
+            if t4 := dev.create_texture(tex_desc) { t_hist = t4 } else if os_error { assert(false) }
+            if dev.write_texture(t_hist, [] u8''g_hist[:]) is os_error then assert(false)
+
+            *t_out: Render_Graph.External_Texture
+            if t5 := dev.create_texture(tex_desc) { t_out = t5 } else if os_error { assert(false) }
+
+            lights_bytes := i64'64 * #size_of(Scene_GPU.Gpu_Light)
+            *b_lights: Render_Graph.External_Buffer
+            if b1 := dev.create_buffer(lights_bytes) { b_lights = b1 } else if os_error { assert(false) }
+            if dev.write_values(b_lights, 0, lights[:]) is os_error then assert(false)
+
+            *b_hdrs: Render_Graph.External_Buffer
+            if b2 := dev.create_buffer(#size_of(Scene_GPU.Light_Cluster_Header)) { b_hdrs = b2 } else if os_error { assert(false) }
+
+            *b_inds: Render_Graph.External_Buffer
+            if b3 := dev.create_buffer(4) { b_inds = b3 } else if os_error { assert(false) }
+
+            guide_n := guide_buffer_cell_count(W, H)
+            guide_bytes := guide_n * #size_of(Gpu_Guide_Cell)
+            *guide_init: [guide_n] Gpu_Guide_Cell in #arena
+            init_guide_cells(guide_init[:])
+            *b_guide: Render_Graph.External_Buffer
+            if b4 := dev.create_buffer(guide_bytes) { b_guide = b4 } else if os_error { assert(false) }
+            if dev.write_values(b_guide, 0, guide_init[:]) is os_error then assert(false)
+
+            // A still camera: no motion.
+            motion_bytes := i64'(W * H) * #size_of(V4)
+            *b_motion: Render_Graph.External_Buffer
+            if b5 := dev.create_buffer(motion_bytes) { b_motion = b5 } else if os_error { assert(false) }
+            if dev.write_values(b_motion, 0, g_motion[:]) is os_error then assert(false)
+
+            // (the canopy's mesh where it is, instance 0)
+            *canopy: Render_Graph.External_Ray_Mesh
+            if m := dev.create_ray_mesh(occluder) { canopy = m } else if os_error { assert(false) }
+            defer dev.destroy_ray_mesh(canopy)
+            *tlas: Render_Graph.External_Acceleration_Structure
+            placed := [1] Render_Graph.Ray_Instance⟦⟨mesh: canopy, world_from_mesh: Math.identity(Math.Matrix4(f32)), id: 0⟩⟧
+            if a := dev.create_acceleration_structure(placed) { tlas = a } else if os_error { assert(false) }
+            defer dev.destroy_acceleration_structure(tlas)
+
+            nodes_bytes := tree_nodes.count * #size_of(Scene_GPU.Bvh_Node)
+            indices_bytes := tree_indices.count * #size_of(u32)
+            cards_bytes := canopy_cards.count * #size_of(Global_Illumination.Gpu_Mesh_Card)
+            instance_cards_bytes := #size_of(Global_Illumination.Gpu_Instance_Cards)
+            *b_nodes: Render_Graph.External_Buffer
+            if b6 := dev.create_buffer(nodes_bytes) { b_nodes = b6 } else if os_error { assert(false) }
+            if dev.write_values(b_nodes, 0, tree_nodes) is os_error then assert(false)
+
+            *b_indices: Render_Graph.External_Buffer
+            if b7 := dev.create_buffer(indices_bytes) { b_indices = b7 } else if os_error { assert(false) }
+            if dev.write_values(b_indices, 0, tree_indices) is os_error then assert(false)
+
+            *b_cards: Render_Graph.External_Buffer
+            if b8 := dev.create_buffer(cards_bytes) { b_cards = b8 } else if os_error { assert(false) }
+            if dev.write_values(b_cards, 0, canopy_cards[:]) is os_error then assert(false)
+
+            *b_instance_cards: Render_Graph.External_Buffer
+            if b9 := dev.create_buffer(instance_cards_bytes) { b_instance_cards = b9 } else if os_error { assert(false) }
+            if dev.write_values(b_instance_cards, 0, instance_cards[:]) is os_error then assert(false)
+
+            uniforms := MegaLights_Uniforms⟨
+                grid: Scene_GPU.make_light_grid_params(W, H, 0.1, 100.0, 1.0, 64),
+                camera_pos_pad: ⟨0, 2.5, 1.0, 0⟩,
+            ⟩
+
+            *pixels: [W * H] V4
+            for frame: 0 < u32'8 {
+                with scratch.rewind()
+
+                params := MegaLights_Pass_Params⟨
+                    width: u32'W,
+                    height: u32'H,
+                    light_count: 64,
+                    samples_per_pixel: 2, // 2 shadow rays a pixel for 64 lights
+                    frame_index: frame,
+                    use_light_grid: 0,
+                    temporal_alpha: if frame == 0 then 1.0 else 1.0 / f32'(frame + 1),
+                    guide_blend: 0.35,
+                    spatial_radius: 1,
+                    card_count: u32'canopy_cards.count,
+                ⟩
+
+                *g: Render_Graph.Graph
+                h_pos := g.import_texture(⟨name: "pos", format: .RGBA32F, width: W, height: H⟩)
+                h_norm := g.import_texture(⟨name: "norm", format: .RGBA32F, width: W, height: H⟩)
+                h_alb := g.import_texture(⟨name: "alb", format: .RGBA32F, width: W, height: H⟩)
+                h_hist := g.import_texture(⟨name: "hist", format: .RGBA32F, width: W, height: H⟩)
+                h_motion := g.import_buffer(⟨name: "motion", bytes: motion_bytes⟩)
+                h_lights := g.import_buffer(⟨name: "lights", bytes: lights_bytes⟩)
+                h_hdrs := g.import_buffer(⟨name: "hdrs", bytes: #size_of(Scene_GPU.Light_Cluster_Header)⟩)
+                h_inds := g.import_buffer(⟨name: "inds", bytes: 4⟩)
+                h_guide := g.import_buffer(⟨name: "guide", bytes: guide_bytes⟩)
+                h_tlas := g.import_acceleration_structure()
+                h_nodes := g.import_buffer(⟨name: "bvh_nodes", bytes: nodes_bytes⟩)
+                h_indices := g.import_buffer(⟨name: "bvh_indices", bytes: indices_bytes⟩)
+                h_cards := g.import_buffer(⟨name: "cards", bytes: cards_bytes⟩)
+                h_instance_cards := g.import_buffer(⟨name: "instance_cards", bytes: instance_cards_bytes⟩)
+
+                outs := add_megalights_passes(g, pipes, uniforms, params, ⟨
+                    gbuf_pos_depth: h_pos,
+                    gbuf_normal_rough: h_norm,
+                    gbuf_albedo_metal: h_alb,
+                    history_lighting: h_hist,
+                    motion: h_motion,
+                    lights: h_lights,
+                    cluster_headers: h_hdrs,
+                    cluster_indices: h_inds,
+                    guide_cells: h_guide,
+                    tlas: h_tlas,
+                    bvh_nodes: h_nodes,
+                    bvh_indices: h_indices,
+                    cards: h_cards,
+                    instance_cards: h_instance_cards,
+                ⟩)
+
+                h_exp := g.import_texture(⟨name: "exp", format: .RGBA32F, width: W, height: H⟩)
+                cp := g.add_pass("copy_out", .TRANSFER)
+                g.set_copy_texture(cp, outs.denoised_lighting, h_exp)
+
+                if compiled := g.compile() {
+                    if _ := `scratch dev.submit(compiled, ⟨
+                        textures: ⟦⟨h_pos, t_pos⟩, ⟨h_norm, t_norm⟩, ⟨h_alb, t_alb⟩, ⟨h_hist, t_hist⟩, ⟨h_exp, t_out⟩⟧,
+                        buffers: ⟦⟨h_motion, b_motion⟩, ⟨h_lights, b_lights⟩, ⟨h_hdrs, b_hdrs⟩, ⟨h_inds, b_inds⟩, ⟨h_guide, b_guide⟩, ⟨h_nodes, b_nodes⟩, ⟨h_indices, b_indices⟩, ⟨h_cards, b_cards⟩, ⟨h_instance_cards, b_instance_cards⟩⟧,
+                        acceleration_structures: ⟦⟨h_tlas, tlas⟩⟧,
+                    ⟩) is {
+                        case unbound: assert(false, unbound)
+                        case os_error: assert(false, "megalights' submit failed")
+                    }
+                }
+                else if cycle {
+                    assert(false, "unexpected megalights graph cycle")
+                }
+
+                if dev.read_texture(t_out, [] *u8''pixels[:]) is os_error then assert(false)
+                if dev.write_texture(t_hist, [] u8''pixels[:]) is os_error then assert(false)
+            }
+
+            // A shadowed pixel on the left (x = 4, y = 8) against a lit one
+            // on the right (x = 26, y = 8).
+            shadowed := pixels[8 * W + 4]
+            lit := pixels[8 * W + 26]
+            shadow_lum := shadowed.x + shadowed.y + shadowed.z
+            lit_lum := lit.x + lit.y + lit.z
+            assert(lit_lum > 3.0, "unoccluded 64-light region should be brightly lit")
+            assert(shadow_lum < lit_lum * 0.45, "occluded region under canopy should be clearly shadowed")
+            assert(lit.w == g_pos[8 * W + 26].w, "the denoised result's w is its depth")
+
+            // The guide weighs the occluded tile's lights less than the lit
+            // tile's.
+            *guide_after: [guide_n] Gpu_Guide_Cell in #arena
+            if dev.read_values(b_guide, 0, guide_after[:]) is os_error then assert(false)
+            *left_ema_sum: f32 = 0.0
+            *right_ema_sum: f32 = 0.0
+            left_tile_base := (1 * TILES_X + 0) * GUIDE_SLOTS_PER_TILE
+            right_tile_base := (1 * TILES_X + 3) * GUIDE_SLOTS_PER_TILE
+            for s: 0 < GUIDE_SLOTS_PER_TILE {
+                left_ema_sum += guide_after[left_tile_base + s].vis_ema
+                right_ema_sum += guide_after[right_tile_base + s].vis_ema
+            }
+
+            assert(left_ema_sum < right_ema_sum * 0.85, "temporal ray guiding should downweight occluded tile")
+        }
+        else if unsupported {
+            assert(false)
+        }
+        else if os_error {
+            assert(false)
+        }
+    }
+}

@@ -1,0 +1,266 @@
+// Windows' surfaces: each a handle, and the shared-memory buffers its
+// pixels are presented in.
+
+// Every surface added, in the global arena; one removed keeps its place
+// (handle 0), so what points at a surface (its buffers' dispatchers) stays
+// right. A handle is HANDLE_BASE + its place + 1, in its low bits, under how
+// many surfaces have been added: so one added in the place of one removed
+// has another handle, and what's kept by the old one (GL's EGL surface, a
+// renderer's swapchain) isn't taken for the new window's.
+surfaces: [..] Window_Surface
+added: u32
+
+PLACE_BITS :: 12
+MOST_SURFACES :: (1 << PLACE_BITS) - 1
+TURNS : u32 : HANDLE_BASE >> PLACE_BITS // before the count of surfaces starts again
+
+add_surface :: (c: ^Connection, surface: Wl_Surface -> ^Window_Surface) {
+    *place := -1
+    for s, i: surfaces { if s.handle == 0 { place = i; break } }
+    if place < 0 {
+        `global surfaces.add(⟨⟩)
+        place = surfaces.count - 1
+        assert(place < MOST_SURFACES, "more than «MOST_SURFACES» windows at once")
+    }
+
+    added = (added + 1) % TURNS
+    turn := added << PLACE_BITS
+    s := ^surfaces[place]
+    s^ = ⟨handle: HANDLE_BASE | turn | u32'(place + 1), surface: surface, buffer_scale: 1⟩
+
+    return s
+}
+
+surface_of :: (handle: u32 -> ^Window_Surface) {
+    if handle <= HANDLE_BASE then return null
+
+    place := i64'(handle & MOST_SURFACES) - 1
+    if place < 0 or place >= surfaces.count
+        return null
+
+    s := ^surfaces[place]
+    if s.handle != handle then return null
+
+    return s
+}
+
+remove_surface :: (c: ^Connection, s: ^Window_Surface) {
+    for *b: s.buffers { free_buffer(b) }
+    if s.frame != null then s.frame.destroy()
+    if s.viewport != null then s.viewport.destroy()
+    s^ = ⟨⟩
+}
+
+free_buffer :: (b: *Shm_Buffer) {
+    if b.buffer == null then return
+
+    b.buffer.destroy()
+    b.pool.destroy()
+    OS_Linux.free_memory(^void'b.pixels, i64'b.size[0] * i64'b.size[1] * 4)
+    OS_Linux.close(i64'b.descriptor)
+    b = ⟨⟩
+}
+
+// A buffer of size, in a memory file of its own the compositor maps.
+make_buffer :: (c: ^Connection, b: *Shm_Buffer, size: [2] i32) [os_error: OS_Linux.Linux_Error] {
+    bytes := i64'size[0] * i64'size[1] * 4
+    *descriptor: i64 = -1
+    if made := OS_Linux.create_memory_file("rain-window") is os_error
+        fail: os_error
+
+    descriptor = made
+    if OS_Linux.set_file_size(descriptor, bytes) is os_error {
+        OS_Linux.close(descriptor)
+        fail: os_error
+    }
+
+    *pixels: ^void = null
+    if mapped := OS_Linux.map_shared(descriptor, bytes) is os_error {
+        OS_Linux.close(descriptor)
+        fail: os_error
+    }
+
+    pixels = mapped
+
+    pool := c.shm.create_pool(i32'descriptor, i32'bytes)
+    buffer := pool.create_buffer(0, size[0], size[1], size[0] * 4, .XRGB8888)
+    b = ⟨buffer: buffer, pool: pool, descriptor: i32'descriptor, pixels: ^u32'pixels, size: size⟩
+    buffer.listen(on_buffer, ^void'^b)
+}
+
+// The compositor has let a buffer go: it can be drawn into again.
+on_buffer :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wl_Message, arguments: ^u64 -> i32) #c {
+    b := ^Shm_Buffer'user_data(target)
+    if opcode == u32'Wl_Buffer_Event.RELEASE and b != null then b.busy = false
+
+    return 0
+}
+
+// The compositor has shown the surface's last present.
+on_frame :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wl_Message, arguments: ^u64 -> i32) #c {
+    s := ^Window_Surface'user_data(target)
+    if opcode == u32'Wl_Callback_Event.DONE and s != null and ^void's.frame == target {
+        s.frame.destroy()
+        s.frame = null
+    }
+
+    return 0
+}
+
+present_pixels :: (c: ^Connection, s: ^Window_Surface, pixels: ^u32, size: [2] i32 -> shown: bool) [os_error: OS_Linux.Linux_Error] {
+    shown = false
+    if s.hidden then return
+
+    // A free buffer of the size, or a free one made that size.
+    *chosen: i64 = -1
+    for b, i: s.buffers {
+        if b.buffer != null and !b.busy and b.size == size { chosen = i; break }
+    }
+
+    if chosen < 0 {
+        for b, i: s.buffers {
+            if b.buffer == null or !b.busy { chosen = i; break }
+        }
+
+        if chosen < 0 then return
+
+        free_buffer(s.buffers[chosen])
+        if make_buffer(c, s.buffers[chosen], size) is os_error
+            fail: os_error
+    }
+
+    b := ^s.buffers[chosen]
+    count := i64'size[0] * i64'size[1]
+    for i: 0 < count { (b.pixels ++ i)^ = (pixels ++ i)^ }
+    b.busy = true
+    if s.viewport != null {
+        shown_size := if s.shown_size[0] > 0 then s.shown_size else size
+        s.viewport.set_destination(shown_size[0], shown_size[1])
+    }
+    else {
+        s.surface.set_buffer_scale(s.buffer_scale)
+    }
+
+    s.surface.attach(b.buffer, 0, 0)
+    s.surface.damage_buffer(0, 0, size[0], size[1])
+    ask_frame(c, s)
+    s.surface.commit()
+    s.presented = true
+    if flush(c) is os_error
+        fail: os_error
+
+    shown = true
+}
+
+ask_frame :: (c: ^Connection, s: ^Window_Surface) {
+    if s.frame != null then return
+
+    // (On a queue of its own: wait_for_frame dispatches only that, so input
+    // stays for the window's next update.)
+    s.frame = s.surface.frame()
+    wl_proxy_set_queue(^void's.frame, frame_queue(c))
+    s.frame.listen(on_frame, ^void's)
+}
+
+set_shown_size :: (s: ^Window_Surface, shown: [2] i32, pixels: [2] i32) {
+    s.shown_size = shown
+    s.pixel_size = pixels
+    if s.viewport != null {
+        s.viewport.set_destination(shown[0], shown[1])
+    }
+    else {
+        s.surface.set_buffer_scale(s.buffer_scale)
+    }
+}
+
+wait_for_frame :: (c: ^Connection, milliseconds: i64 -> shown: bool) [os_error: OS_Linux.Linux_Error] {
+    shown = false
+    if !surfaces.any((s) { s.handle != 0 and s.frame != null })
+        return
+
+    deadline := OS_Linux.clock_milliseconds() + milliseconds
+    loop {
+        if !surfaces.any((s) { s.handle != 0 and s.frame != null }) {
+            shown = true
+            return
+        }
+
+        left := deadline - OS_Linux.clock_milliseconds()
+        if left <= 0 then return
+
+        if wait_on_queue(c, frame_queue(c), left) is os_error
+            fail: os_error
+    }
+}
+
+wait_and_dispatch :: (c: ^Connection, milliseconds: i64) [os_error: OS_Linux.Linux_Error] {
+    if flush(c) is os_error
+        fail: os_error
+
+    // (what's been read already, by a wait for a frame, the socket can't say)
+    if !has_events(c) {
+        if _ := OS_Linux.wait_readable(i64'c.socket, milliseconds) is os_error
+            fail: os_error
+    }
+
+    if dispatch(c) is os_error
+        fail: os_error
+}
+
+has_events :: (c: ^Connection -> bool) {
+    display := ^void'c.display
+    if wl_display_prepare_read(display) != 0
+        return true
+
+    wl_display_cancel_read(display)
+
+    return false
+}
+
+////////////////////////////////
+// Frame callbacks' queue
+
+wl_display_create_queue :: (display: ^void -> ^void) #foreign wayland_client
+wl_proxy_set_queue :: (proxy: ^void, queue: ^void) #foreign wayland_client
+wl_display_prepare_read_queue :: (display: ^void, queue: ^void -> i32) #foreign wayland_client
+wl_display_dispatch_queue_pending :: (display: ^void, queue: ^void -> i32) #foreign wayland_client
+
+frame_events: ^void
+
+frame_queue :: (c: ^Connection -> ^void) {
+    if frame_events == null then frame_events = wl_display_create_queue(^void'c.display)
+    return frame_events
+}
+
+// Waits up to milliseconds for the queue's events, and dispatches them alone
+// (what's read for the default queue waits there for dispatch).
+wait_on_queue :: (c: ^Connection, queue: ^void, milliseconds: i64) [os_error: OS_Linux.Linux_Error] {
+    display := ^void'c.display
+    if wl_display_prepare_read_queue(display, queue) != 0 {
+        if wl_display_dispatch_queue_pending(display, queue) < 0
+            fail: os_error = ended(display)
+
+        return
+    }
+
+    if flush(c) is os_error {
+        wl_display_cancel_read(display)
+        fail: os_error
+    }
+
+    if ready := OS_Linux.wait_readable(i64'c.socket, milliseconds) is os_error {
+        wl_display_cancel_read(display)
+        fail: os_error
+    }
+
+    if ready {
+        if wl_display_read_events(display) < 0
+            fail: os_error = ended(display)
+    }
+    else {
+        wl_display_cancel_read(display)
+    }
+
+    if wl_display_dispatch_queue_pending(display, queue) < 0
+        fail: os_error = ended(display)
+}

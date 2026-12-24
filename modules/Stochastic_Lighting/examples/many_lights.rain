@@ -1,0 +1,211 @@
+// Stochastic_Lighting (MegaLights) on Vulkan's hardware ray queries: a
+// 128 × 64 view lit by 128 overlapping local lights at a fixed budget of 2
+// soft-shadow rays a pixel, with the guide and the denoiser.
+
+#import Console
+#import Math
+#import Render_Graph(BACKEND: .VULKAN)
+#import Scene_GPU
+#import Shader
+#import Stochastic_Lighting
+#import Time
+
+V4 :: #alias Math.Vector4(f32)
+
+main :: () {
+    if *dev := Render_Graph.create_device() {
+        defer dev.destroy()
+        if !dev.has_ray_query {
+            Console.write("MegaLights demo: GPU does not advertise VK_KHR_ray_query; skipped.\n")
+            return
+        }
+
+        LIGHT_COUNT :: 128
+        *lights: [LIGHT_COUNT] Scene_GPU.Gpu_Light in #arena
+        for i: 0 < LIGHT_COUNT {
+            ix := i % 16
+            iz := i / 16
+            fx := -4.5 + f32'ix * 0.6
+            fz := -1.5 - f32'iz * 0.9
+            inten := 0.9 + f32'(i % 5) * 0.4
+            cr := 0.6 + 0.4 * f32'((i * 3) % 5) / 4.0
+            cg := 0.5 + 0.5 * f32'((i * 7) % 5) / 4.0
+            cb := 0.5 + 0.5 * f32'((i * 11) % 5) / 4.0
+            lights[i] = ⟨
+                position_radius: ⟨fx, 2.3, fz, 10.0⟩,
+                direction: ⟨0, -1, 0⟩,
+                kind: .POINT,
+                color_intensity: ⟨cr, cg, cb, inten⟩,
+                right_and_source: ⟨1, 0, 0, 0.15⟩,
+            ⟩
+        }
+
+        // A canopy over half the floor: a unit square, 0 to 1 in x and z,
+        // placed there.
+        square := [2] Shader.Ray_Triangle⟦
+            ⟨⟨0, 0, 1⟩, ⟨1, 0, 1⟩, ⟨1, 0, 0⟩⟩,
+            ⟨⟨0, 0, 1⟩, ⟨1, 0, 0⟩, ⟨0, 0, 0⟩⟩,
+        ⟧
+        canopy_place := Math.translation(Math.Vector3(f32)⟨-5.0, 1.1, -10.0⟩) * Math.scaling(Math.Vector3(f32)⟨4.7, 1, 9.5⟩)
+
+        W :: 128
+        H :: 64
+        *g_pos: [W * H] V4 in #arena
+        *g_norm: [W * H] V4 in #arena
+        *g_alb: [W * H] V4 in #arena
+        *g_hist: [W * H] V4 in #arena
+        *g_motion: [W * H] V4 in #arena
+        for y: 0 < H {
+            for x: 0 < W {
+                idx := y * W + x
+                fx := -3.5 + 7.0 * ((f32'x + 0.5) / f32'W)
+                fz := -2.0 - 5.5 * ((f32'y + 0.5) / f32'H)
+                g_pos[idx] = ⟨fx, 0.0, fz, -fz⟩
+                g_norm[idx] = ⟨0, 1, 0, 0.4⟩
+                g_alb[idx] = ⟨0.75, 0.75, 0.75, 0.05⟩
+            }
+        }
+
+        *pipes: Stochastic_Lighting.Pipelines
+        if p := Stochastic_Lighting.create_pipelines(dev, .HARDWARE) { pipes = p }
+        else if compile_error { assert(false, compile_error) }
+        else if os_error { assert(false, "create_pipelines failed") }
+        defer Stochastic_Lighting.destroy_pipelines(dev, pipes)
+
+        tex_desc := Render_Graph.Texture_Desc⟨name: "g", format: .RGBA32F, width: W, height: H⟩
+        *t_pos: Render_Graph.External_Texture
+        if t1 := dev.create_texture(tex_desc) { t_pos = t1 } else if os_error { assert(false) }
+        if dev.write_texture(t_pos, [] u8''g_pos[:]) is os_error then assert(false)
+
+        *t_norm: Render_Graph.External_Texture
+        if t2 := dev.create_texture(tex_desc) { t_norm = t2 } else if os_error { assert(false) }
+        if dev.write_texture(t_norm, [] u8''g_norm[:]) is os_error then assert(false)
+
+        *t_alb: Render_Graph.External_Texture
+        if t3 := dev.create_texture(tex_desc) { t_alb = t3 } else if os_error { assert(false) }
+        if dev.write_texture(t_alb, [] u8''g_alb[:]) is os_error then assert(false)
+
+        *t_hist: Render_Graph.External_Texture
+        if t4 := dev.create_texture(tex_desc) { t_hist = t4 } else if os_error { assert(false) }
+        if dev.write_texture(t_hist, [] u8''g_hist[:]) is os_error then assert(false)
+
+        *t_out: Render_Graph.External_Texture
+        if t5 := dev.create_texture(tex_desc) { t_out = t5 } else if os_error { assert(false) }
+
+        lights_bytes := i64'LIGHT_COUNT * #size_of(Scene_GPU.Gpu_Light)
+        *b_lights: Render_Graph.External_Buffer
+        if b1 := dev.create_buffer(lights_bytes) { b_lights = b1 } else if os_error { assert(false) }
+        if dev.write_values(b_lights, 0, lights[:]) is os_error then assert(false)
+
+        *b_hdrs: Render_Graph.External_Buffer
+        if b2 := dev.create_buffer(#size_of(Scene_GPU.Light_Cluster_Header)) { b_hdrs = b2 } else if os_error { assert(false) }
+
+        *b_inds: Render_Graph.External_Buffer
+        if b3 := dev.create_buffer(4) { b_inds = b3 } else if os_error { assert(false) }
+
+        guide_n := Stochastic_Lighting.guide_buffer_cell_count(W, H)
+        guide_bytes := guide_n * #size_of(Stochastic_Lighting.Gpu_Guide_Cell)
+        *guide_init: [guide_n] Stochastic_Lighting.Gpu_Guide_Cell in #arena
+        Stochastic_Lighting.init_guide_cells(guide_init[:])
+        *b_guide: Render_Graph.External_Buffer
+        if b4 := dev.create_buffer(guide_bytes) { b_guide = b4 } else if os_error { assert(false) }
+        if dev.write_values(b_guide, 0, guide_init[:]) is os_error then assert(false)
+
+        // A still camera: no motion.
+        motion_bytes := i64'(W * H) * #size_of(V4)
+        *b_motion: Render_Graph.External_Buffer
+        if b5 := dev.create_buffer(motion_bytes) { b_motion = b5 } else if os_error { assert(false) }
+        if dev.write_values(b_motion, 0, g_motion[:]) is os_error then assert(false)
+
+        *canopy: Render_Graph.External_Ray_Mesh
+        if m := dev.create_ray_mesh(square) { canopy = m } else if os_error { assert(false) }
+        defer dev.destroy_ray_mesh(canopy)
+        *tlas: Render_Graph.External_Acceleration_Structure
+        placed := [1] Render_Graph.Ray_Instance⟦⟨mesh: canopy, world_from_mesh: canopy_place, id: 0⟩⟧
+        if a := dev.create_acceleration_structure(placed) { tlas = a } else if os_error { assert(false) }
+        defer dev.destroy_acceleration_structure(tlas)
+
+        uniforms := Stochastic_Lighting.MegaLights_Uniforms⟨
+            grid: Scene_GPU.make_light_grid_params(W, H, 0.1, 100.0, 1.0, u32'LIGHT_COUNT),
+            camera_pos_pad: ⟨0, 2.5, 1.0, 0⟩,
+        ⟩
+
+        *pixels: [W * H] V4 in #arena
+        t0 := Time.instant()
+        for frame: 0 < u32'8 {
+            with scratch.rewind()
+
+            params := Stochastic_Lighting.MegaLights_Pass_Params⟨
+                width: u32'W,
+                height: u32'H,
+                light_count: u32'LIGHT_COUNT,
+                samples_per_pixel: 2,
+                frame_index: frame,
+                use_light_grid: 0,
+                temporal_alpha: if frame == 0 then 1.0 else 1.0 / f32'(frame + 1),
+                guide_blend: 0.35,
+                spatial_radius: 1,
+            ⟩
+
+            *g: Render_Graph.Graph
+            h_pos := g.import_texture(⟨name: "pos", format: .RGBA32F, width: W, height: H⟩)
+            h_norm := g.import_texture(⟨name: "norm", format: .RGBA32F, width: W, height: H⟩)
+            h_alb := g.import_texture(⟨name: "alb", format: .RGBA32F, width: W, height: H⟩)
+            h_hist := g.import_texture(⟨name: "hist", format: .RGBA32F, width: W, height: H⟩)
+            h_motion := g.import_buffer(⟨name: "motion", bytes: motion_bytes⟩)
+            h_lights := g.import_buffer(⟨name: "lights", bytes: lights_bytes⟩)
+            h_hdrs := g.import_buffer(⟨name: "hdrs", bytes: #size_of(Scene_GPU.Light_Cluster_Header)⟩)
+            h_inds := g.import_buffer(⟨name: "inds", bytes: 4⟩)
+            h_guide := g.import_buffer(⟨name: "guide", bytes: guide_bytes⟩)
+            h_tlas := g.import_acceleration_structure()
+
+            outs := Stochastic_Lighting.add_megalights_passes(g, pipes, uniforms, params, ⟨
+                gbuf_pos_depth: h_pos,
+                gbuf_normal_rough: h_norm,
+                gbuf_albedo_metal: h_alb,
+                history_lighting: h_hist,
+                motion: h_motion,
+                lights: h_lights,
+                cluster_headers: h_hdrs,
+                cluster_indices: h_inds,
+                guide_cells: h_guide,
+                tlas: h_tlas,
+            ⟩)
+
+            h_exp := g.import_texture(⟨name: "exp", format: .RGBA32F, width: W, height: H⟩)
+            cp := g.add_pass("copy_out", .TRANSFER)
+            g.set_copy_texture(cp, outs.denoised_lighting, h_exp)
+
+            if compiled := `scratch g.compile() {
+                if _ := `scratch dev.submit(compiled, ⟨
+                    textures: ⟦⟨h_pos, t_pos⟩, ⟨h_norm, t_norm⟩, ⟨h_alb, t_alb⟩, ⟨h_hist, t_hist⟩, ⟨h_exp, t_out⟩⟧,
+                    buffers: ⟦⟨h_motion, b_motion⟩, ⟨h_lights, b_lights⟩, ⟨h_hdrs, b_hdrs⟩, ⟨h_inds, b_inds⟩, ⟨h_guide, b_guide⟩⟧,
+                    acceleration_structures: ⟦⟨h_tlas, tlas⟩⟧,
+                ⟩) is {
+                    case unbound: assert(false, "megalights' «unbound» was unbound")
+                    case os_error: assert(false, "megalights' Vulkan submit failed")
+                }
+            }
+            else if cycle {
+                assert(false)
+            }
+
+            if dev.read_texture(t_out, [] *u8''pixels[:]) is os_error then assert(false)
+            if dev.write_texture(t_hist, [] u8''pixels[:]) is os_error then assert(false)
+        }
+
+        ms := (Time.instant() - t0).in_milliseconds()
+        shadowed := pixels[(H / 2) * W + 16]
+        lit := pixels[(H / 2) * W + (W - 16)]
+        s_lum := shadowed.x + shadowed.y + shadowed.z
+        l_lum := lit.x + lit.y + lit.z
+        assert(l_lum > 4.0 and s_lum < l_lum * 0.45, "MegaLights Vulkan shadow contrast failed")
+        Console.write("MegaLights Vulkan HWRT demo: PASS (128 lights, 2 rays/px, 8 frames in «ms» ms, lit lum=«l_lum», shadowed lum=«s_lum»)\n")
+    }
+    else if unsupported {
+        Console.write("Vulkan unavailable\n")
+    }
+    else if os_error {
+        assert(false, "Vulkan device creation failed")
+    }
+}

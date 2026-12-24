@@ -1,0 +1,2497 @@
+// Window on Wayland: a program that imports Window(BACKEND: .WAYLAND) and
+// runs under a compositor (WAYLAND_DISPLAY set) gets Wayland windows, an
+// xdg_toplevel on a surface of the Wayland module's connection, unless
+// the window asks for what Wayland can't give (ALWAYS_ON_TOP,
+// ABOVE_EVERYTHING, NO_ACTIVATE: those are X11's, under Xwayland).
+// linux.rain includes this where Wayland.USED, and each of its procedures
+// that a Wayland window does otherwise starts by passing it here.
+//
+// A window's handle is its surface's (Wayland.Window_Surface's, from
+// Wayland.HANDLE_BASE up), which Draw presents to. Sizes are pixels, as on
+// X11 and Windows: a window is shown at its size over its scale, the
+// compositor's preferred (wp_fractional_scale_v1's, through a viewport; or
+// an integer one, wl_surface's preferred_buffer_scale or its output's). A
+// window has no position to read or set: a compositor places it.
+//
+// Where the compositor won't decorate a window (GNOME's never does, and
+// one without xdg-decoration), Window draws its title bar itself, with
+// Draw, on a subsurface above it: the title, minimise, maximise and close,
+// dragged to move it, a double click maximising it, a right click the
+// compositor's window menu; and four borders around it, invisible, to
+// resize it by. The window's geometry (xdg_surface's) is the title bar
+// with the client area, so the borders aren't counted.
+//
+// The keyboard is libxkbcommon's: the compositor gives the keymap, xkb
+// reads it and keeps the modifiers' state, so typed text is the layout's
+// (and Compose's, X11.compose with xkb's keysyms). Keys repeat at the
+// compositor's rate (repeat_info), timed here, as Wayland sends no repeats.
+// The cursor is wp_cursor_shape_v1's where the compositor has it.
+
+#import File
+#import Math
+
+////////////////////////////////
+// libxkbcommon's own (xkbcommon.h's)
+
+xkbcommon :: #system_library "libxkbcommon.so.0"
+
+xkb_context_new :: (flags: i32 -> ^void) #foreign xkbcommon
+xkb_keymap_new_from_string :: (context: ^void, text: ^u8, format: i32, flags: i32 -> ^void) #foreign xkbcommon
+xkb_keymap_unref :: (keymap: ^void) #foreign xkbcommon
+xkb_keymap_key_repeats :: (keymap: ^void, key: u32 -> i32) #foreign xkbcommon
+xkb_keymap_key_get_syms_by_level :: (keymap: ^void, key: u32, layout: u32, level: u32, syms: ^^u32 -> i32) #foreign xkbcommon
+xkb_state_new :: (keymap: ^void -> ^void) #foreign xkbcommon
+xkb_state_unref :: (state: ^void) #foreign xkbcommon
+xkb_state_update_mask :: (state: ^void, depressed: u32, latched: u32, locked: u32, depressed_layout: u32, latched_layout: u32, locked_layout: u32 -> i32) #foreign xkbcommon
+xkb_state_key_get_layout :: (state: ^void, key: u32 -> u32) #foreign xkbcommon // (0xFFFF_FFFF: the keymap hasn't the key)
+xkb_state_key_get_one_sym :: (state: ^void, key: u32 -> u32) #foreign xkbcommon
+xkb_state_key_get_utf32 :: (state: ^void, key: u32 -> u32) #foreign xkbcommon
+xkb_state_mod_name_is_active :: (state: ^void, name: ^u8, type: i32 -> i32) #foreign xkbcommon
+
+XKB_KEYMAP_FORMAT_TEXT_V1 :: 1
+XKB_STATE_MODS_EFFECTIVE :: 8
+
+////////////////////////////////
+// The windows
+
+// The title bar's height and the borders' width, in the compositor's units.
+TITLE_HEIGHT :: 34
+BORDER :: 8 // outside the window's geometry (where the compositor shows it: GNOME does, WSLg's doesn't)
+INSIDE :: 6 // ...and inside it, over the title bar and the client area's edges
+CORNER :: 16 // how far along a border its corner reaches
+BUTTON_WIDTH :: 42 // each of the title bar's buttons
+
+TITLE_ACTIVE : u32 : 0x2E2E33
+TITLE_INACTIVE : u32 : 0x242428
+TITLE_TEXT : u32 : 0xF2F2F2
+TITLE_FADED : u32 : 0x8E8E94
+TITLE_HOVER : u32 : 0x45454C
+TITLE_CLOSE : u32 : 0xC42B1C // the close button, hovered
+
+// A part of a Wayland window the mouse can be over.
+Part :: enum u8 {
+    NONE
+    CLIENT
+    TITLE // the title bar, not a button
+    BAR // the menu bar
+    MINIMIZE
+    MAXIMIZE
+    CLOSE
+    TOP // a border (each a surface of its own)
+    BOTTOM
+    LEFT
+    RIGHT
+}
+
+Border :: struct {
+    surface: Wayland.Wl_Surface
+    subsurface: Wayland.Wl_Subsurface
+    viewport: Wayland.Wp_Viewport
+}
+
+Wayland_Window :: struct {
+    window: ^Window // null: a place free
+    surface: ^Wayland.Window_Surface
+    xdg: Wayland.Xdg_Surface
+    toplevel: Wayland.Xdg_Toplevel
+    fractional: Wayland.Wp_Fractional_Scale_V1
+    decoration: Wayland.Zxdg_Toplevel_Decoration_V1
+    server_decorated: bool // the compositor draws the frame
+    configured: bool // a configure's been acked since it was (last) made or shown
+    asked: Wide.i32x2 // the last configure's size (the geometry's), 0: the window's choice
+    maximized: bool
+    activated: bool
+    logical: Wide.i32x2 // the client area's size, in the compositor's units
+    floating: Wide.i32x2 // ...and the last it had neither maximized nor fullscreen, to go back to
+    requested: Wide.i32x2 // the size in pixels the program asked for, until it's shown
+    scale120: u32 // wp_fractional_scale_v1's preferred, scale × 120 (0: none)
+    integer_scale: i32 // otherwise, the compositor's integer scale
+    title: [..] u8 // what's shown in the title bar
+    title_surface: ^Wayland.Window_Surface // the title bar's (null without one)
+    title_subsurface: Wayland.Wl_Subsurface
+    title_canvas: Draw.Canvas
+    title_dirty: bool // drawn again at the next update
+    bar_surface: ^Wayland.Window_Surface // the menu bar's (null without one)
+    bar_subsurface: Wayland.Wl_Subsurface
+    bar_canvas: Draw.Canvas
+    borders: [4] Border // top, bottom, left, right (none without a viewporter)
+    hovered: Part // the title bar's part the mouse is over
+    pressed: Part // the title bar's button the left button went down on
+    title_pressed: u32 // when the title bar was last pressed, for a double click there (0: not since the last)
+}
+
+// Each Wayland window, in the global arena; a window gone keeps its place
+// (window null), so the dispatchers' data (a ^Wayland_Window) stays right.
+// A Window's native.wayland is its place + 1.
+wayland_windows: [..] Wayland_Window
+
+// The seat's devices, as one: the pointer and keyboard (when it has them),
+// where the pointer is (over which surface of the program's), and the
+// keyboard's map and state.
+Seat_State :: struct {
+    pointer: Wayland.Wl_Pointer
+    keyboard: Wayland.Wl_Keyboard
+    cursor_device: Wayland.Wp_Cursor_Shape_Device_V1
+    pointer_window: ^Wayland_Window // the window the pointer's over, or null
+    pointer_part: Part
+    pointer_at: [2] f64 // in that part's surface's units
+    enter_serial: u32
+    press_serial: u32
+    input_serial: u32 // the last input event's (a key, a button, an enter), for the clipboard
+    press_or_key: u32 // the last button press's or key press's, for a popup's grab (a compositor takes only those)
+    cursor_shape: u32 // the shape last set (0: none since the pointer entered)
+    keyboard_window: ^Wayland_Window
+    xkb_context: ^void
+    xkb_keymap: ^void
+    xkb_state: ^void
+    repeat_rate: i32 // a second
+    repeat_delay: i32 // milliseconds before the first
+    repeat_key: u32 // the evdev code repeating, or 0
+    repeat_at: i64 // its next repeat, on the monotonic clock in milliseconds
+    wheel_value: f64 // this pointer frame's vertical scrolling, in the compositor's units
+    wheel_value120: i32 // ...and in 120ths of a notch, where a wheel says
+    wheel_discrete: bool
+    sideways_value: f64 // this pointer frame's horizontal scrolling, likewise
+    sideways_value120: i32
+    sideways_discrete: bool
+}
+
+seat: Seat_State
+
+// The connection, or null: a program that's never tried Wayland, or isn't
+// under a compositor.
+wayland_connection :: (-> ^Wayland.Connection) {
+    if c := Wayland.shared() { return c }
+    else if absent or os_error { return null }
+}
+
+// The Wayland window behind w, or null for an X window.
+wayland_of :: (w: ^Window -> ^Wayland_Window) {
+    if w.native.wayland == 0 then return null
+
+    return ^wayland_windows[i64'w.native.wayland - 1]
+}
+
+// The window's scale: its fractional one, or the integer one.
+scale_of :: (ww: ^Wayland_Window -> f32) {
+    if ww.scale120 != 0
+        return f32'ww.scale120 / 120
+
+    return f32'ww.integer_scale
+}
+
+// A length in the compositor's units, in pixels at a scale.
+to_units :: (n: i32, scale: f32 -> i32) {
+    units := i32'(f32'n / scale + 0.5)
+    return if units < 1 then 1 else units
+}
+
+// A size in the compositor's units, in pixels at the window's scale (at an
+// integer one, a whole multiple of it, as its buffers must be).
+pixels_of :: (ww: ^Wayland_Window, units: Wide.i32x2 -> Wide.i32x2) {
+    if ww.scale120 == 0
+        return ⟨units[0] * ww.integer_scale, units[1] * ww.integer_scale⟩
+
+    scale := f32'ww.scale120 / 120
+
+    return ⟨scaled_pixels(units[0], scale), scaled_pixels(units[1], scale)⟩
+}
+
+// Whether a window draws its own title bar and borders: decorated, and the
+// compositor won't.
+draws_frame :: (ww: ^Wayland_Window -> bool) {
+    return ww.window.flags.DECORATIONS and !ww.server_decorated and !ww.window.is_fullscreen
+}
+
+title_height :: (ww: ^Wayland_Window -> i32) {
+    if ww.title_surface == null or !draws_frame(ww) or !ww.window.flags.TITLE_BAR
+        return 0
+
+    return TITLE_HEIGHT
+}
+
+// The menu bar's height, in the compositor's units, and what's above the
+// client area in all.
+bar_units :: (ww: ^Wayland_Window -> i32) { return if ww.bar_surface != null then BAR_HEIGHT else 0 }
+
+above_client :: (ww: ^Wayland_Window -> i32) { return title_height(ww) + bar_units(ww) }
+
+// A window Wayland can make: one that asks for nothing only X11 can do.
+wants_wayland :: (flags: Window_Flags -> bool) {
+    return !(flags.ALWAYS_ON_TOP or flags.ABOVE_EVERYTHING or flags.NO_ACTIVATE)
+}
+
+wayland_create_window :: (c: ^Wayland.Connection, title: string, size: Wide.i32x2, flags: Window_Flags, background: u32 -> window: ^Window) [os_error: Window_Error] {
+    window = null
+    update_seat(c)
+    window = new_window(flags)
+    w := window
+
+    // Its place in wayland_windows: a free one, or a new one.
+    *place := -1
+    for ww, i: wayland_windows { if ww.window == null { place = i; break } }
+    if place < 0 {
+        `global wayland_windows.add(⟨⟩)
+        place = wayland_windows.count - 1
+    }
+
+    ww := ^wayland_windows[place]
+    ww^ = ⟨window: window, integer_scale: 1, requested: size⟩
+    w.native.wayland = i32'place + 1
+    w.native.background = background
+    `global {
+        if title.count > 0 then ww.title.append([] u8'title) else ww.title.append_program_title()
+    }
+
+    surface := c.compositor.create_surface()
+    surface.listen(on_wl_surface, ^void'ww)
+    ww.surface = Wayland.add_surface(c, surface)
+    w.handle = X11.Resource'ww.surface.handle
+    if c.viewporter != null then ww.surface.viewport = c.viewporter.get_viewport(surface)
+    if c.fractional != null and c.viewporter != null {
+        ww.fractional = c.fractional.get_fractional_scale(surface)
+        ww.fractional.listen(on_fractional, ^void'ww)
+    }
+
+    // Until the compositor says, the outputs' largest integer scale.
+    for o: c.outputs { if o.scale > ww.integer_scale then ww.integer_scale = o.scale }
+    ww.surface.buffer_scale = ww.integer_scale
+
+    ww.xdg = c.wm_base.get_xdg_surface(surface)
+    ww.xdg.listen(on_xdg_surface, ^void'ww)
+    ww.toplevel = ww.xdg.get_toplevel()
+    ww.toplevel.listen(on_toplevel, ^void'ww)
+    ww.name_toplevel()
+    ww.surface.hidden = true // (until it's configured and shown)
+    if flags.START_MAXIMIZED then ww.toplevel.set_maximized()
+    if c.decorations != null {
+        ww.decoration = c.decorations.get_toplevel_decoration(ww.toplevel)
+        ww.decoration.listen(on_decoration, ^void'ww)
+        mode := if flags.DECORATIONS then Wayland.Zxdg_Toplevel_Decoration_V1_Mode.SERVER_SIDE else .CLIENT_SIDE
+        ww.decoration.set_mode(mode)
+    }
+
+    ww.logical = ⟨to_units(size[0], scale_of(ww)), to_units(size[1], scale_of(ww))⟩
+    ww.floating = ww.logical
+    w.scale = scale_of(ww)
+    w.size = size
+    ww.size_limits()
+    if ww.configure_first(c) is os_error
+        fail: os_error
+
+    w.is_open = true
+    `global windows.add(window)
+}
+
+// What the compositor knows the window by: its title, and its app id, which
+// finds its .desktop file: the program's identifier (com.example.game, the
+// file's name), or with none, its name in lower case.
+name_toplevel :: (ww: ^Wayland_Window) {
+    with scratch.rewind()
+
+    ww.write_title()
+    if #program.identifier.count > 0 {
+        ww.toplevel.set_app_id(#program.identifier)
+
+        return
+    }
+
+    *app_id: [#program.name.count] u8 in scratch
+    for b, i: #program.name { app_id[i] = if b >= 65 and b <= 90 then b + 32 else b }
+    ww.toplevel.set_app_id(string'app_id[:])
+}
+
+// The first commit, and the compositor's first configure waited for: the
+// window's size and scale are its from then.
+configure_first :: (ww: ^Wayland_Window, c: ^Wayland.Connection) [os_error: Window_Error] {
+    ww.configured = false
+    ww.surface.surface.commit()
+    *tries := 0
+    while !ww.configured and tries < 20 {
+        if Wayland.roundtrip(c) is os_error
+            fail: os_error
+
+        tries += 1
+    }
+}
+
+// The title, as the toplevel's (the compositor's taskbar shows it) and the
+// title bar's.
+write_title :: (ww: ^Wayland_Window) {
+    ww.toplevel.set_title(string'ww.title)
+    ww.title_dirty = true
+}
+
+// Fixed in size, for a window that can't be resized (the geometry's, with
+// the title bar).
+size_limits :: (ww: ^Wayland_Window) {
+    if ww.window.flags.RESIZE then return
+
+    height := ww.floating[1] + above_client(ww)
+    ww.toplevel.set_min_size(ww.floating[0], height)
+    ww.toplevel.set_max_size(ww.floating[0], height)
+}
+
+wayland_destroy :: (w: ^Window, ww: ^Wayland_Window) {
+    c := wayland_connection()
+    if c == null then return
+
+    if seat.pointer_window == ww then seat.pointer_window = null
+    if seat.keyboard_window == ww {
+        seat.keyboard_window = null
+        seat.repeat_key = 0
+    }
+
+    ww.remove_frame(c)
+    ww.remove_bar(c)
+    if ww.decoration != null then ww.decoration.destroy()
+    ww.toplevel.destroy()
+    ww.xdg.destroy()
+    if ww.fractional != null then ww.fractional.destroy()
+    surface := ww.surface.surface
+    Wayland.remove_surface(c, ww.surface)
+    surface.destroy()
+    if Wayland.flush(c) is { case os_error: _ }
+    ww^ = ⟨⟩
+    w.native.wayland = 0
+}
+
+////////////////////////////////
+// The frame Window draws: the title bar and the borders
+
+// The title bar and the borders made, where the window draws them.
+make_frame :: (ww: ^Wayland_Window, c: ^Wayland.Connection) {
+    if ww.title_surface != null or !ww.window.flags.DECORATIONS or ww.server_decorated or c.subcompositor == null
+        return
+
+    main := ww.surface.surface
+    if ww.window.flags.TITLE_BAR {
+        surface := c.compositor.create_surface()
+        surface.listen(on_wl_surface, ^void'ww)
+        ww.title_surface = Wayland.add_surface(c, surface)
+        if c.viewporter != null then ww.title_surface.viewport = c.viewporter.get_viewport(surface)
+        ww.title_surface.buffer_scale = ww.surface.buffer_scale
+        ww.title_subsurface = c.subcompositor.get_subsurface(surface, main)
+        ww.title_dirty = true
+    }
+
+    // The borders: 1 x 1 of nothing, stretched by a viewport (so without
+    // one, there are none).
+    if c.viewporter != null and ww.window.flags.RESIZE {
+        clear := clear_buffer(c)
+        for *b: ww.borders {
+            b.surface = c.compositor.create_surface()
+            b.surface.listen(on_wl_surface, ^void'ww)
+
+            // (above the window and its title bar, as each new subsurface is)
+            b.subsurface = c.subcompositor.get_subsurface(b.surface, main)
+            b.viewport = c.viewporter.get_viewport(b.surface)
+            if clear != null {
+                b.surface.attach(clear, 0, 0)
+                b.surface.damage_buffer(0, 0, 1, 1)
+            }
+        }
+    }
+
+    ww.place_frame()
+}
+
+remove_frame :: (ww: ^Wayland_Window, c: ^Wayland.Connection) {
+    if ww.title_surface != null {
+        surface := ww.title_surface.surface
+        Draw.destroy(ww.title_canvas)
+        ww.title_canvas = ⟨⟩
+        ww.title_subsurface.destroy()
+        Wayland.remove_surface(c, ww.title_surface)
+        surface.destroy()
+        ww.title_surface = null
+    }
+
+    for *b: ww.borders {
+        if b.surface == null then continue
+
+        b.viewport.destroy()
+        b.subsurface.destroy()
+        b.surface.destroy()
+        b = ⟨⟩
+    }
+}
+
+// A buffer of one clear pixel, for the borders, made the first time.
+clear_pixel: Wayland.Wl_Buffer
+
+clear_buffer :: (c: ^Wayland.Connection -> Wayland.Wl_Buffer) {
+    if clear_pixel != null then return clear_pixel
+
+    if made := OS_Linux.create_memory_file("rain-clear") is not os_error {
+        if OS_Linux.set_file_size(made, 4) is os_error {
+            OS_Linux.close(made)
+            return null
+        }
+
+        pool := c.shm.create_pool(i32'made, 4)
+        clear_pixel = pool.create_buffer(0, 1, 1, 4, .ARGB8888) // (a new file is zeros: clear)
+        pool.destroy()
+        OS_Linux.close(made)
+    }
+
+    return clear_pixel
+}
+
+// The title bar and borders where the window's size puts them, and the
+// window's geometry (the title bar with the client area).
+place_frame :: (ww: ^Wayland_Window) {
+    t := above_client(ww)
+    size := ww.logical
+    if ww.bar_surface != null {
+        ww.bar_subsurface.set_position(0, -BAR_HEIGHT)
+        bar := pixels_of(ww, ⟨size[0], BAR_HEIGHT⟩)
+        Wayland.set_shown_size(ww.bar_surface, ⟦size[0], BAR_HEIGHT⟧, ⟦bar[0], bar[1]⟧)
+        ww.window.native.bar_dirty = true
+    }
+
+    if ww.title_surface != null and title_height(ww) == 0 {
+        // (fullscreen has none: its surface would be left over the window's
+        // top; drawn again as it's back)
+        ww.title_surface.surface.attach(null, 0, 0)
+        ww.title_surface.surface.commit()
+        ww.title_surface.presented = false
+    }
+    else if ww.title_surface != null {
+        ww.title_subsurface.set_position(0, -t)
+        title := pixels_of(ww, ⟨size[0], TITLE_HEIGHT⟩)
+        Wayland.set_shown_size(ww.title_surface, ⟦size[0], TITLE_HEIGHT⟧, ⟦title[0], title[1]⟧)
+    }
+
+    if ww.borders[0].surface != null {
+        shown := draws_frame(ww) and !ww.maximized
+        *places: [4] [2] Wide.i32x2
+
+        // (each `BORDER` outside the window and `INSIDE` in, over its edge: a
+        // compositor that shows only the window's geometry, as WSLg's does,
+        // still gives the inside part the pointer)
+        places[0] = ⟦⟨-BORDER, -t - BORDER⟩, ⟨size[0] + 2 * BORDER, BORDER + INSIDE⟩⟧
+        places[1] = ⟦⟨-BORDER, size[1] - INSIDE⟩, ⟨size[0] + 2 * BORDER, BORDER + INSIDE⟩⟧
+        places[2] = ⟦⟨-BORDER, -t⟩, ⟨BORDER + INSIDE, size[1] + t⟩⟧
+        places[3] = ⟦⟨size[0] - INSIDE, -t⟩, ⟨BORDER + INSIDE, size[1] + t⟩⟧
+        for *b, i: ww.borders {
+            at := places[i][0]
+            extent := places[i][1]
+            b.subsurface.set_position(at[0], at[1])
+            if shown {
+                b.viewport.set_destination(extent[0], extent[1])
+                b.surface.attach(clear_pixel, 0, 0)
+            }
+            else {
+                b.surface.attach(null, 0, 0)
+            }
+
+            b.surface.commit()
+        }
+    }
+
+    ww.xdg.set_window_geometry(0, -t, size[0], size[1] + t)
+}
+
+// The title bar's buttons, from the right: close, then maximise and
+// minimise if the window has them.
+button_at :: (ww: ^Wayland_Window, x: f64 -> Part) {
+    width := f64'ww.logical[0]
+    if x >= width - f64'BUTTON_WIDTH
+        return .CLOSE
+
+    *right := width - f64'BUTTON_WIDTH
+    if ww.window.flags.MAXIMIZE and ww.window.flags.RESIZE {
+        if x >= right - f64'BUTTON_WIDTH
+            return .MAXIMIZE
+
+        right -= f64'BUTTON_WIDTH
+    }
+
+    if ww.window.flags.MINIMIZE and x >= right - f64'BUTTON_WIDTH
+        return .MINIMIZE
+
+    return .TITLE
+}
+
+// Where a button is drawn, from the title bar's left, in its units.
+button_left :: (ww: ^Wayland_Window, button: Part -> i32) {
+    *right := ww.logical[0] - BUTTON_WIDTH
+    if button == .CLOSE then return right
+
+    if ww.window.flags.MAXIMIZE and ww.window.flags.RESIZE {
+        right -= BUTTON_WIDTH
+        if button == .MAXIMIZE then return right
+    }
+
+    return right - BUTTON_WIDTH
+}
+
+// The title bar's font, loaded for a size in pixels (again when the scale
+// changes it).
+title_font: Draw.Font
+title_font_pixels: i32
+
+draw_title_bar :: (ww: ^Wayland_Window) {
+    ww.title_dirty = false
+    s := ww.title_surface
+    if s == null or title_height(ww) == 0
+        return
+
+    scale := scale_of(ww)
+    size := pixels_of(ww, ⟨ww.logical[0], TITLE_HEIGHT⟩)
+    pixels := scaled_pixels(13, scale)
+    if title_font_pixels != pixels {
+        if font := Draw.load_font(MENU_FACE, pixels) is not os_error {
+            if title_font_pixels != 0 then Draw.destroy(title_font)
+            title_font = font
+            title_font_pixels = pixels
+        }
+    }
+
+    if ww.title_canvas.size != size {
+        if ww.title_canvas.size[0] == 0 {
+            if canvas := Draw.create_canvas(size, ww.window.handle) is os_error
+                return
+
+            ww.title_canvas = canvas
+        }
+        else if Draw.resize(ww.title_canvas, size) is os_error {
+            return
+        }
+    }
+
+    background := if ww.activated then TITLE_ACTIVE else TITLE_INACTIVE
+    text := if ww.activated then TITLE_TEXT else TITLE_FADED
+    Draw.clear(ww.title_canvas, Draw.rgb(background))
+    u := scale
+    middle := f32'size[1] / 2
+    if title_font_pixels != 0 {
+        title := string'ww.title
+        width := f32'Draw.text_width(title_font, title)
+        x := (f32'size[0] - width) / 2
+        Draw.draw_text(ww.title_canvas, title_font, ⟨x, middle + f32'title_font.cap_height / 2⟩, title, Draw.rgb(text))
+    }
+
+    for button: [] Part⟦.MINIMIZE, .MAXIMIZE, .CLOSE⟧ {
+        if button == .MAXIMIZE and !(ww.window.flags.MAXIMIZE and ww.window.flags.RESIZE)
+            continue
+
+        if button == .MINIMIZE and !ww.window.flags.MINIMIZE
+            continue
+
+        left := f32'scaled_pixels(button_left(ww, button), scale)
+        width := f32'scaled_pixels(BUTTON_WIDTH, scale)
+        centre := left + width / 2
+        if ww.hovered == button {
+            hover_colour := if button == .CLOSE then TITLE_CLOSE else TITLE_HOVER
+            Draw.fill_rounded_rect(ww.title_canvas, ⟨left + 5 * u, 5 * u⟩, ⟨width - 10 * u, f32'size[1] - 10 * u⟩, 6 * u, Draw.rgb(hover_colour))
+        }
+
+        colour := Draw.rgb(text)
+        if button is {
+            case .CLOSE:
+                Draw.draw_line(ww.title_canvas, ⟨centre - 5 * u, middle - 5 * u⟩, ⟨centre + 5 * u, middle + 5 * u⟩, 1.4 * u, colour)
+                Draw.draw_line(ww.title_canvas, ⟨centre + 5 * u, middle - 5 * u⟩, ⟨centre - 5 * u, middle + 5 * u⟩, 1.4 * u, colour)
+            case .MAXIMIZE:
+                if ww.maximized {
+                    outline(ww.title_canvas, ⟨centre - 5 * u, middle - 3 * u⟩, ⟨8 * u, 8 * u⟩, 1.2 * u, colour)
+                    Draw.draw_line(ww.title_canvas, ⟨centre - 3 * u, middle - 5 * u⟩, ⟨centre + 5 * u, middle - 5 * u⟩, 1.2 * u, colour)
+                    Draw.draw_line(ww.title_canvas, ⟨centre + 5 * u, middle - 5 * u⟩, ⟨centre + 5 * u, middle + 3 * u⟩, 1.2 * u, colour)
+                }
+                else {
+                    outline(ww.title_canvas, ⟨centre - 5 * u, middle - 5 * u⟩, ⟨10 * u, 10 * u⟩, 1.2 * u, colour)
+                }
+            case .MINIMIZE:
+                Draw.draw_line(ww.title_canvas, ⟨centre - 5 * u, middle + 0.5 * u⟩, ⟨centre + 5 * u, middle + 0.5 * u⟩, 1.4 * u, colour)
+            case .NONE, .CLIENT, .TITLE, .BAR, .TOP, .BOTTOM, .LEFT, .RIGHT: _
+        }
+    }
+
+    Draw.present(ww.title_canvas, X11.Resource'(s.handle))
+
+    // (The title bar's a synchronised subsurface: what it's given shows when
+    // the window commits.)
+    ww.surface.surface.commit()
+}
+
+// A rectangle's outline, as four lines.
+outline :: (canvas: *Draw.Canvas, at: Math.Vector2(f32), size: Math.Vector2(f32), width: f32, colour: Draw.RGBA) {
+    a := at
+    b := Math.Vector2(f32)⟨at.x + size.x, at.y⟩
+    c := at + size
+    d := Math.Vector2(f32)⟨at.x, at.y + size.y⟩
+    Draw.draw_line(canvas, a, b, width, colour)
+    Draw.draw_line(canvas, b, c, width, colour)
+    Draw.draw_line(canvas, c, d, width, colour)
+    Draw.draw_line(canvas, d, a, width, colour)
+}
+
+////////////////////////////////
+// Configures and scales
+
+// What the toplevel's configure says, applied when its xdg_surface's comes.
+on_toplevel :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    ww := ^Wayland_Window'Wayland.user_data(target)
+    if ww == null or ww.window == null
+        return 0
+
+    if opcode == u32'Wayland.Xdg_Toplevel_Event.CONFIGURE {
+        ww.asked = ⟨Wayland.argument_i32(arguments, 0), Wayland.argument_i32(arguments, 1)⟩
+        states := Wayland.argument_array(arguments, 2)
+        *maximized := false
+        *fullscreen := false
+        *activated := false
+        *i := 0
+        while i + 4 <= states.count {
+            state := Bytes.load_u32_le(states, i)
+            if state == u32'Wayland.Xdg_Toplevel_State.MAXIMIZED then maximized = true
+            if state == u32'Wayland.Xdg_Toplevel_State.FULLSCREEN then fullscreen = true
+            if state == u32'Wayland.Xdg_Toplevel_State.ACTIVATED then activated = true
+            i += 4
+        }
+
+        if maximized != ww.maximized or activated != ww.activated then ww.title_dirty = true
+        ww.maximized = maximized
+        ww.activated = activated
+        ww.window.is_fullscreen = fullscreen
+    }
+    else if opcode == u32'Wayland.Xdg_Toplevel_Event.CLOSE {
+        ww.window.request_close()
+    }
+
+    return 0
+}
+
+on_xdg_surface :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    ww := ^Wayland_Window'Wayland.user_data(target)
+    if ww == null or ww.window == null or opcode != u32'Wayland.Xdg_Surface_Event.CONFIGURE
+        return 0
+
+    ww.xdg.ack_configure(Wayland.argument_u32(arguments, 0))
+    if c := Wayland.shared() is not absent or os_error {
+        ww.make_frame(c)
+    }
+
+    // (0: the size's the window's to choose, the one it had before it was
+    // maximized or fullscreen)
+    *logical := ww.floating
+    t := above_client(ww)
+    if ww.asked[0] > 0 then logical[0] = ww.asked[0]
+    if ww.asked[1] > 0 then logical[1] = if ww.asked[1] - t > 1 then ww.asked[1] - t else 1
+    ww.configured = true
+    ww.resize_to(logical)
+
+    return 0
+}
+
+// The decoration's mode: the compositor's frame, or the window's own.
+on_decoration :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    ww := ^Wayland_Window'Wayland.user_data(target)
+    if ww == null or ww.window == null
+        return 0
+
+    if opcode == u32'Wayland.Zxdg_Toplevel_Decoration_V1_Event.CONFIGURE {
+        ww.server_decorated = Wayland.argument_u32(arguments, 0) == u32'Wayland.Zxdg_Toplevel_Decoration_V1_Mode.SERVER_SIDE
+        if ww.server_decorated {
+            if c := Wayland.shared() is not absent or os_error then ww.remove_frame(c)
+        }
+    }
+
+    return 0
+}
+
+on_fractional :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    ww := ^Wayland_Window'Wayland.user_data(target)
+    if ww == null or ww.window == null
+        return 0
+
+    if opcode == u32'Wayland.Wp_Fractional_Scale_V1_Event.PREFERRED_SCALE {
+        ww.scale120 = Wayland.argument_u32(arguments, 0)
+        ww.rescale_window()
+    }
+
+    return 0
+}
+
+// A surface's integer scale (wl_surface 6's preferred_buffer_scale, or the
+// output it's entered's), for a window with no fractional scale.
+on_wl_surface :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    ww := ^Wayland_Window'Wayland.user_data(target)
+    if ww == null or ww.window == null or ^void'ww.surface.surface != target
+        return 0
+
+    *scale := ww.integer_scale
+    if opcode == u32'Wayland.Wl_Surface_Event.PREFERRED_BUFFER_SCALE {
+        scale = Wayland.argument_i32(arguments, 0)
+    }
+    else if opcode == u32'Wayland.Wl_Surface_Event.ENTER {
+        if c := Wayland.shared() is not absent or os_error {
+            o := Wayland.output_of(c, Wayland.argument_object(arguments, 0))
+            if o != null and c.compositor_version < 6 then scale = o.scale
+        }
+    }
+
+    if scale >= 1 and scale != ww.integer_scale {
+        ww.integer_scale = scale
+        if ww.scale120 == 0 then ww.rescale_window()
+    }
+
+    return 0
+}
+
+// The scale changed: until the window's shown, its size in pixels is what
+// the program asked for; after, its size in the compositor's units stays.
+rescale_window :: (ww: ^Wayland_Window) {
+    w := ww.window
+    scale := scale_of(ww)
+    if scale == w.scale then return
+
+    ww.surface.buffer_scale = ww.integer_scale
+    if ww.title_surface != null then ww.title_surface.buffer_scale = ww.integer_scale
+    if ww.bar_surface != null then ww.bar_surface.buffer_scale = ww.integer_scale
+    if !ww.surface.presented {
+        ww.logical = ⟨to_units(ww.requested[0], scale), to_units(ww.requested[1], scale)⟩
+        ww.floating = ww.logical
+    }
+
+    w.scale_changed(scale)
+    ww.title_dirty = true
+    ww.resize_to(ww.logical)
+}
+
+// The client area at a size in the compositor's units: its size in pixels,
+// the frame placed, and resized if that changed.
+resize_to :: (ww: ^Wayland_Window, logical: Wide.i32x2) {
+    w := ww.window
+    ww.logical = logical
+    if !ww.maximized and !w.is_fullscreen then ww.floating = logical
+    ww.size_limits()
+    size := pixels_of(ww, logical)
+    Wayland.set_shown_size(ww.surface, ⟦logical[0], logical[1]⟧, ⟦size[0], size[1]⟧)
+    ww.place_frame()
+    ww.title_dirty = true
+    w.size_changed(size)
+}
+
+////////////////////////////////
+// Showing, hiding and changing
+
+wayland_show :: (w: ^Window, ww: ^Wayland_Window) {
+    w.show_when_updated = false
+    c := wayland_connection()
+    if c == null then return
+
+    // (hidden, the compositor has forgotten all it knew of it: told again)
+    if !ww.configured {
+        ww.name_toplevel()
+        ww.size_limits()
+        if ww.maximized then ww.toplevel.set_maximized()
+        if w.is_fullscreen then ww.toplevel.set_fullscreen(null)
+        if ww.configure_first(c) is os_error
+            return
+    }
+
+    ww.surface.hidden = false
+
+    // Shown once it has a buffer: the background's, if the program hasn't
+    // presented one.
+    if !ww.surface.presented {
+        with scratch.rewind()
+
+        count := i64'w.size[0] * i64'w.size[1]
+        *pixels: [count] u32 in scratch
+        for *p: pixels { p = w.native.background & 0xFF_FFFF }
+        if _ := Wayland.present_pixels(c, ww.surface, pixels.data, ⟦w.size[0], w.size[1]⟧) is { case os_error: _ }
+        if w.flags.START_MINIMIZED and !w.has_been_shown then ww.toplevel.set_minimized()
+    }
+
+    w.has_been_shown = true
+    w.native.mapped = true // (on the screen, as an X window mapped is: minimised too, as Wayland can't say)
+    if ww.title_dirty then ww.draw_title_bar()
+    if Wayland.flush(c) is { case os_error: _ }
+}
+
+wayland_hide :: (w: ^Window, ww: ^Wayland_Window) {
+    w.show_when_updated = false
+    c := wayland_connection()
+    if c == null then return
+
+    // A null buffer unmaps it; shown again, it starts as a new one does.
+    ww.surface.surface.attach(null, 0, 0)
+    ww.surface.surface.commit()
+    ww.surface.presented = false
+    ww.surface.hidden = true
+    ww.configured = false
+    w.native.mapped = false
+    if Wayland.flush(c) is { case os_error: _ }
+}
+
+wayland_set_title :: (ww: ^Wayland_Window, title: string) {
+    ww.title.clear()
+    `global ww.title.append([] u8'title)
+    ww.write_title()
+}
+
+wayland_set_size :: (w: ^Window, ww: ^Wayland_Window, size: Wide.i32x2) {
+    ww.requested = size
+    ww.resize_to(⟨to_units(size[0], w.scale), to_units(size[1], w.scale)⟩)
+}
+
+wayland_set_fullscreen :: (ww: ^Wayland_Window, on: bool) {
+    if on then ww.toplevel.set_fullscreen(null) else ww.toplevel.unset_fullscreen()
+    if c := Wayland.shared() is not absent or os_error {
+        if Wayland.flush(c) is { case os_error: _ }
+    }
+}
+
+////////////////////////////////
+// The seat: the pointer and the keyboard
+
+// The seat's pointer and keyboard, as the seat says it has them (the
+// Wayland module keeps what it says): each made when it comes, and let go
+// when it goes.
+update_seat :: (c: ^Wayland.Connection) {
+    if c.seat == null then return
+
+    capabilities := c.seat_capabilities
+    has_pointer := capabilities & Wayland.WL_SEAT_CAPABILITY_POINTER != 0
+    has_keyboard := capabilities & Wayland.WL_SEAT_CAPABILITY_KEYBOARD != 0
+    if has_pointer and seat.pointer == null {
+        seat.pointer = c.seat.get_pointer()
+        seat.pointer.listen(on_pointer)
+        if c.cursor_shape != null then seat.cursor_device = c.cursor_shape.get_pointer(seat.pointer)
+    }
+    else if !has_pointer and seat.pointer != null {
+        if seat.cursor_device != null then seat.cursor_device.destroy()
+        seat.cursor_device = null
+        if Wayland.version_of(^void'seat.pointer) >= 3 { seat.pointer.release() } else { seat.pointer.destroy() }
+        seat.pointer = null
+        seat.pointer_window = null
+    }
+
+    if c.data_devices != null and clipboard.device == null {
+        clipboard.device = c.data_devices.get_data_device(c.seat)
+        clipboard.device.listen(on_data_device)
+    }
+
+    if has_keyboard and seat.keyboard == null {
+        seat.keyboard = c.seat.get_keyboard()
+        seat.keyboard.listen(on_keyboard)
+    }
+    else if !has_keyboard and seat.keyboard != null {
+        if Wayland.version_of(^void'seat.keyboard) >= 3 { seat.keyboard.release() } else { seat.keyboard.destroy() }
+        seat.keyboard = null
+        seat.keyboard_window = null
+    }
+}
+
+// The window and part a surface of the program's is.
+part_of :: (surface: ^void -> ww: ^Wayland_Window, part: Part) {
+    ww = null
+    part = .NONE
+    for *candidate: wayland_windows {
+        if candidate.window == null then continue
+
+        if ^void'candidate.surface.surface == surface {
+            ww = ^candidate
+            part = .CLIENT
+
+            return
+        }
+
+        if candidate.title_surface != null and ^void'candidate.title_surface.surface == surface {
+            ww = ^candidate
+            part = .TITLE
+
+            return
+        }
+
+        if candidate.bar_surface != null and ^void'candidate.bar_surface.surface == surface {
+            ww = ^candidate
+            part = .BAR
+
+            return
+        }
+
+        for b, i: candidate.borders {
+            if b.surface != null and ^void'b.surface == surface {
+                ww = ^candidate
+                part = if i is { case 0: .TOP; case 1: .BOTTOM; case 2: .LEFT; case: .RIGHT }
+
+                return
+            }
+        }
+    }
+}
+
+// Where the pointer is over a border: the edge it resizes.
+edge_at :: (ww: ^Wayland_Window, part: Part, at: [2] f64 -> Wayland.Xdg_Toplevel_Resize_Edge) {
+    t := f64'above_client(ww)
+    width := f64'(ww.logical[0] + 2 * BORDER)
+    height := f64'ww.logical[1] + t
+
+    return if part is {
+        case .TOP: if at[0] < f64'CORNER then .TOP_LEFT else if at[0] > width - f64'CORNER then .TOP_RIGHT else .TOP
+        case .BOTTOM: if at[0] < f64'CORNER then .BOTTOM_LEFT else if at[0] > width - f64'CORNER then .BOTTOM_RIGHT else .BOTTOM
+        case .LEFT: if at[1] < f64'CORNER then .TOP_LEFT else if at[1] > height - f64'CORNER then .BOTTOM_LEFT else .LEFT
+        case .RIGHT: if at[1] < f64'CORNER then .TOP_RIGHT else if at[1] > height - f64'CORNER then .BOTTOM_RIGHT else .RIGHT
+        case .NONE, .CLIENT, .TITLE, .BAR, .MINIMIZE, .MAXIMIZE, .CLOSE: .NONE
+    }
+}
+
+edge_cursor :: (edge: Wayland.Xdg_Toplevel_Resize_Edge -> Wayland.Wp_Cursor_Shape_Device_V1_Shape) {
+    return if edge is {
+        case .TOP: .N_RESIZE
+        case .BOTTOM: .S_RESIZE
+        case .LEFT: .W_RESIZE
+        case .RIGHT: .E_RESIZE
+        case .TOP_LEFT: .NW_RESIZE
+        case .TOP_RIGHT: .NE_RESIZE
+        case .BOTTOM_LEFT: .SW_RESIZE
+        case .BOTTOM_RIGHT: .SE_RESIZE
+        case .NONE: .DEFAULT
+    }
+}
+
+window_cursor :: (cursor: Cursor -> Wayland.Wp_Cursor_Shape_Device_V1_Shape) {
+    return if cursor is {
+        case .HAND: .POINTER
+        case .TEXT: .TEXT
+        case .SIZE_WE: .EW_RESIZE
+        case .SIZE_NS: .NS_RESIZE
+        case .SIZE_ALL: .ALL_SCROLL
+        case .ARROW, .HIDDEN: .DEFAULT
+    }
+}
+
+// The cursor for where the pointer is: the window's own over its client
+// area, an edge's over a border, the arrow over the title bar.
+update_cursor :: () {
+    ww := seat.pointer_window
+    if ww == null or seat.pointer == null
+        return
+
+    if seat.pointer_part == .CLIENT and ww.window.cursor == .HIDDEN {
+        if seat.cursor_shape != 0xFFFF_FFFF {
+            seat.pointer.set_cursor(seat.enter_serial, null, 0, 0)
+            seat.cursor_shape = 0xFFFF_FFFF
+        }
+
+        ww.window.native.cursor_set = .HIDDEN
+
+        return
+    }
+
+    shape := if seat.pointer_part is {
+        case .CLIENT: window_cursor(ww.window.cursor)
+        case .TOP, .BOTTOM, .LEFT, .RIGHT: edge_cursor(edge_at(ww, seat.pointer_part, seat.pointer_at))
+        case .NONE, .TITLE, .BAR, .MINIMIZE, .MAXIMIZE, .CLOSE: .DEFAULT
+    }
+
+    if u32'shape != seat.cursor_shape {
+        if seat.cursor_device != null {
+            seat.cursor_device.set_shape(seat.enter_serial, shape)
+        }
+        else {
+            // (no wp_cursor_shape_v1: the theme's own, from its files)
+            show_theme_cursor(shape, ww.window.scale)
+        }
+
+        seat.cursor_shape = u32'shape
+    }
+
+    if seat.pointer_part == .CLIENT then ww.window.native.cursor_set = ww.window.cursor
+}
+
+////////////////////////////////
+// The cursor theme's cursors (Xcursor's files), where the compositor has
+// no wp_cursor_shape_v1: XCURSOR_THEME's theme (or "default", which
+// inherits the desktop's) at XCURSOR_SIZE (or 24) times the scale, found in
+// XCURSOR_PATH's folders (or ~/.local/share/icons, ~/.icons,
+// /usr/share/icons and /usr/share/pixmaps), through each theme's
+// index.theme's Inherits. Each shape's is made once, a surface of its own
+// with its buffer, and shown by wl_pointer's set_cursor.
+
+// A shape's file names, as themes name them: its CSS name, then X's.
+// (Two, by value: a view of a literal here would be of this procedure's
+// own, gone once it returns.)
+cursor_names :: (shape: Wayland.Wp_Cursor_Shape_Device_V1_Shape -> [2] string) {
+    return if shape is {
+        case .POINTER: [2] string⟦"pointer", "hand2"⟧
+        case .TEXT: [2] string⟦"text", "xterm"⟧
+        case .EW_RESIZE: [2] string⟦"ew-resize", "sb_h_double_arrow"⟧
+        case .NS_RESIZE: [2] string⟦"ns-resize", "sb_v_double_arrow"⟧
+        case .ALL_SCROLL: [2] string⟦"all-scroll", "fleur"⟧
+        case .N_RESIZE: [2] string⟦"n-resize", "top_side"⟧
+        case .S_RESIZE: [2] string⟦"s-resize", "bottom_side"⟧
+        case .W_RESIZE: [2] string⟦"w-resize", "left_side"⟧
+        case .E_RESIZE: [2] string⟦"e-resize", "right_side"⟧
+        case .NW_RESIZE: [2] string⟦"nw-resize", "top_left_corner"⟧
+        case .NE_RESIZE: [2] string⟦"ne-resize", "top_right_corner"⟧
+        case .SW_RESIZE: [2] string⟦"sw-resize", "bottom_left_corner"⟧
+        case .SE_RESIZE: [2] string⟦"se-resize", "bottom_right_corner"⟧
+        case: [2] string⟦"default", "left_ptr"⟧
+    }
+}
+
+// A cursor made from the theme: its surface (with its buffer), its hot spot
+// in the compositor's units, and the integer scale it's drawn at.
+Theme_Cursor :: struct {
+    shape: u32
+    scale: i32
+    surface: Wayland.Wl_Surface
+    buffer: Wayland.Wl_Buffer
+    hot: [2] i32
+}
+
+theme_cursors: [..] Theme_Cursor
+theme_cursor_failed: bool // no theme to read: the compositor's own stays
+
+show_theme_cursor :: (shape: Wayland.Wp_Cursor_Shape_Device_V1_Shape, window_scale: f32) {
+    if theme_cursor_failed or seat.pointer == null
+        return
+
+    c := wayland_connection()
+    if c == null then return
+
+    // (The window's scale, as the protocol has a cursor's buffer: but WSLg's
+    // remote desktop shows a cursor's buffer at its own size and reads its
+    // hot spot in its pixels, so there it's the theme's size, unscaled.)
+    scale := if c.remote_desktop then 1 else i32'Math.ceil(window_scale)
+    *found: ^Theme_Cursor = null
+    for *t: theme_cursors { if t.shape == u32'shape and t.scale == scale then found = ^t }
+    if found == null {
+        if made := load_theme_cursor(c, shape, scale) is absent {
+            if shape == .DEFAULT then theme_cursor_failed = true
+            return
+        }
+
+        `global theme_cursors.add(made)
+        found = ^theme_cursors[theme_cursors.count - 1]
+    }
+
+    // (WSLg's scales the image up by its output's scale, but not the hot
+    // spot, which it takes in its own pixels: so there it's scaled here.)
+    hot_scale := if c.remote_desktop then i32'Math.ceil(window_scale) else 1
+    seat.pointer.set_cursor(seat.enter_serial, found.surface, found.hot[0] * hot_scale, found.hot[1] * hot_scale)
+
+    // Its buffer committed again: a compositor that shows a cursor as its
+    // surface commits (WSLg's) otherwise keeps the one before when this was
+    // already set once.
+    found.surface.attach(found.buffer, 0, 0)
+    found.surface.damage_buffer(0, 0, 0x7FFF_FFFF, 0x7FFF_FFFF)
+    found.surface.commit()
+}
+
+// The theme's file of a name: in each folder, the theme's own, then those
+// it inherits (as far as four deep).
+find_cursor_file :: (folders: [] string, theme: string, name: string, depth: i64 -> path: string) [absent] {
+    path = ""
+    if depth > 4 then fail: absent
+
+    for folder: folders {
+        candidate := "«folder»/«theme»/cursors/«name»"
+        if File.file_exists(candidate) {
+            path = candidate
+            return
+        }
+    }
+
+    *inherits: [..] string
+    for folder: folders {
+        if index := `scratch File.read_file("«folder»/«theme»/index.theme") is not absent or os_error {
+            for line: `scratch String.split(index, "\n") {
+                if !String.starts_with(line, "Inherits") then continue line
+
+                if equals := String.first_index(line, "=") is not absent {
+                    for parent: `scratch String.split_any(line[equals + 1:], ", ;") {
+                        inherited := String.trim(parent)
+                        if inherited != "" and inherited != theme then `scratch inherits.add(inherited)
+                    }
+                }
+            }
+        }
+    }
+
+    for inherited: inherits {
+        if got := find_cursor_file(folders, inherited, name, depth + 1) is not absent {
+            path = got
+            return
+        }
+    }
+
+    fail: absent
+}
+
+// An Xcursor file's image nearest a size: its width, height, hot spot and
+// pixels (premultiplied ARGB, rows from the top).
+Cursor_Image :: struct {
+    size: [2] i32
+    hot: [2] i32
+    pixels: [] u32
+}
+
+XCURSOR_IMAGE : u32 : 0xFFFD_0002
+
+read_xcursor :: (bytes: [] u8, wanted: u32 -> image: Cursor_Image) [absent] {
+    image = ⟨⟩
+    if bytes.count < 16 or Bytes.load_u32_le_or_zero(bytes, 0) != 0x7275_6358
+        fail: absent // "Xcur"
+
+    header := i64'Bytes.load_u32_le_or_zero(bytes, 4)
+    count := i64'Bytes.load_u32_le_or_zero(bytes, 12)
+
+    // The nominal size nearest the one wanted (its first image: an animated
+    // cursor's later ones are left).
+    *best: i64 = -1
+    *best_size: u32 = 0
+    for k: 0 < count {
+        at := header + 12 * k
+        if Bytes.load_u32_le_or_zero(bytes, at) != XCURSOR_IMAGE
+            continue
+
+        nominal := Bytes.load_u32_le_or_zero(bytes, at + 4)
+        distance := if nominal > wanted then nominal - wanted else wanted - nominal
+        best_distance := if best_size > wanted then best_size - wanted else wanted - best_size
+        if best < 0 or distance < best_distance {
+            best = i64'Bytes.load_u32_le_or_zero(bytes, at + 8)
+            best_size = nominal
+        }
+    }
+
+    if best < 0 or best + 36 > bytes.count
+        fail: absent
+
+    width := i64'Bytes.load_u32_le_or_zero(bytes, best + 16)
+    height := i64'Bytes.load_u32_le_or_zero(bytes, best + 20)
+    if width <= 0 or height <= 0 or width > 1024 or height > 1024 or best + 36 + width * height * 4 > bytes.count
+        fail: absent
+
+    *pixels: [width * height] u32 in #arena
+    for i: 0 < width * height { pixels[i] = Bytes.load_u32_le_or_zero(bytes, best + 36 + 4 * i) }
+    image = ⟨⟦i32'width, i32'height⟧, ⟦i32''Bytes.load_u32_le_or_zero(bytes, best + 24), i32''Bytes.load_u32_le_or_zero(bytes, best + 28)⟧, pixels[:]⟩
+}
+
+load_theme_cursor :: (c: ^Wayland.Connection, shape: Wayland.Wp_Cursor_Shape_Device_V1_Shape, scale: i32 -> cursor: Theme_Cursor) [absent] {
+    cursor = ⟨⟩
+    with scratch.rewind() {
+        *theme := "default"
+        *size: u32 = 24
+        `scratch {
+            if named := OS_Linux.environment("XCURSOR_THEME") is not absent { if named != "" then theme = named }
+            if text := OS_Linux.environment("XCURSOR_SIZE") is not absent {
+                if n := String.to_i64(text) is not invalid or too_big { if n > 0 and n < 512 then size = u32'n }
+            }
+        }
+
+        *folders: [..] string
+        if paths := `scratch OS_Linux.environment("XCURSOR_PATH") {
+            for p: `scratch String.split(paths, ":") { if p != "" then `scratch folders.add(p) }
+        }
+        else if absent {
+            if home := `scratch OS_Linux.environment("HOME") is not absent {
+                `scratch folders.add("«home»/.local/share/icons")
+                `scratch folders.add("«home»/.icons")
+            }
+
+            `scratch folders.add("/usr/share/icons")
+            `scratch folders.add("/usr/share/pixmaps")
+        }
+
+        *image: Cursor_Image = ⟨⟩
+        *found := false
+        for name: cursor_names(shape) {
+            if path := `scratch find_cursor_file(folders[:], theme, name, 0) is not absent {
+                if bytes := `scratch File.read_file(path) is not absent or os_error {
+                    if got := `scratch read_xcursor([] u8'bytes, size * u32'scale) is not absent {
+                        image = got
+                        found = true
+                    }
+                }
+            }
+
+            if found then break
+        }
+
+        if !found then fail: absent
+
+        // Its buffer, in a memory file the compositor maps, at the integer
+        // scale.
+        bytes := i64'image.size[0] * i64'image.size[1] * 4
+        *descriptor: i64 = -1
+        if made := OS_Linux.create_memory_file("rain-cursor") is os_error
+            fail: absent
+
+        descriptor = made
+        *memory: ^void = null
+        if OS_Linux.set_file_size(descriptor, bytes) is os_error {
+            OS_Linux.close(descriptor)
+            fail: absent
+        }
+
+        if mapped := OS_Linux.map_shared(descriptor, bytes) is os_error {
+            OS_Linux.close(descriptor)
+            fail: absent
+        }
+
+        memory = mapped
+
+        for p, i: image.pixels { (^u32'memory ++ i)^ = p }
+        pool := c.shm.create_pool(i32'descriptor, i32'bytes)
+        buffer := pool.create_buffer(0, image.size[0], image.size[1], image.size[0] * 4, .ARGB8888)
+        pool.destroy()
+        OS_Linux.free_memory(memory, bytes)
+        OS_Linux.close(descriptor)
+        surface := c.compositor.create_surface()
+        surface.set_buffer_scale(scale)
+        surface.attach(buffer, 0, 0)
+        surface.damage_buffer(0, 0, image.size[0], image.size[1])
+        surface.commit()
+        cursor = ⟨u32'shape, scale, surface, buffer, ⟦image.hot[0] / scale, image.hot[1] / scale⟧⟩
+    }
+}
+
+// The pointer's place, in pixels in the client area.
+client_at :: (ww: ^Wayland_Window -> Wide.i32x2) {
+    scale := ww.window.scale
+    return ⟨i32'(seat.pointer_at[0] * f64'scale), i32'(seat.pointer_at[1] * f64'scale)⟩
+}
+
+on_pointer :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    if popup_menu.active and popup_pointer(opcode, arguments)
+        return 0
+
+    if opcode is {
+        case u32'Wayland.Wl_Pointer_Event.ENTER:
+            ww, part := part_of(Wayland.argument_object(arguments, 1))
+            seat.enter_serial = Wayland.argument_u32(arguments, 0)
+            seat.input_serial = seat.enter_serial
+            seat.cursor_shape = 0
+            seat.pointer_window = ww
+            seat.pointer_part = part
+            seat.pointer_at = ⟦Wayland.argument_fixed(arguments, 2), Wayland.argument_fixed(arguments, 3)⟧
+            if ww != null {
+                if part is {
+                    case .CLIENT: ww.window.move_mouse(client_at(ww))
+                    case .TITLE: ww.hover(button_at(ww, seat.pointer_at[0]))
+                    case .BAR: ww.hover_bar(true)
+                    case .NONE, .MINIMIZE, .MAXIMIZE, .CLOSE, .TOP, .BOTTOM, .LEFT, .RIGHT: _
+                }
+
+                update_cursor()
+            }
+        case u32'Wayland.Wl_Pointer_Event.LEAVE:
+            ww := seat.pointer_window
+            if ww != null and ww.window != null {
+                if seat.pointer_part is {
+                    case .CLIENT: ww.window.add_event(.mouse_left)
+                    case .TITLE: ww.hover(.NONE)
+                    case .BAR: ww.hover_bar(false)
+                    case .NONE, .MINIMIZE, .MAXIMIZE, .CLOSE, .TOP, .BOTTOM, .LEFT, .RIGHT: _
+                }
+            }
+
+            seat.pointer_window = null
+            seat.pointer_part = .NONE
+        case u32'Wayland.Wl_Pointer_Event.MOTION:
+            seat.pointer_at = ⟦Wayland.argument_fixed(arguments, 1), Wayland.argument_fixed(arguments, 2)⟧
+            ww := seat.pointer_window
+            if ww != null {
+                if seat.pointer_part is {
+                    case .CLIENT: ww.window.move_mouse(client_at(ww))
+                    case .TITLE: ww.hover(button_at(ww, seat.pointer_at[0]))
+                    case .BAR: ww.hover_bar(true)
+                    case .NONE, .MINIMIZE, .MAXIMIZE, .CLOSE, .TOP, .BOTTOM, .LEFT, .RIGHT: _
+                }
+
+                update_cursor()
+            }
+        case u32'Wayland.Wl_Pointer_Event.BUTTON:
+            ww := seat.pointer_window
+            if ww != null {
+                serial := Wayland.argument_u32(arguments, 0)
+                time := Wayland.argument_u32(arguments, 1)
+                button := Wayland.argument_u32(arguments, 2)
+                down := Wayland.argument_u32(arguments, 3) == u32'Wayland.Wl_Pointer_Button_State.PRESSED
+                if down {
+                    seat.press_serial = serial
+                    seat.press_or_key = serial
+                }
+
+                seat.input_serial = serial
+                ww.pointer_button(button, time, down, serial)
+            }
+        case u32'Wayland.Wl_Pointer_Event.AXIS:
+            axis := Wayland.argument_u32(arguments, 1)
+            if axis == u32'Wayland.Wl_Pointer_Axis.VERTICAL_SCROLL {
+                seat.wheel_value += Wayland.argument_fixed(arguments, 2)
+            }
+            else if axis == u32'Wayland.Wl_Pointer_Axis.HORIZONTAL_SCROLL {
+                seat.sideways_value += Wayland.argument_fixed(arguments, 2)
+            }
+        case u32'Wayland.Wl_Pointer_Event.AXIS_VALUE120:
+            axis := Wayland.argument_u32(arguments, 0)
+            if axis == u32'Wayland.Wl_Pointer_Axis.VERTICAL_SCROLL {
+                seat.wheel_value120 += Wayland.argument_i32(arguments, 1)
+                seat.wheel_discrete = true
+            }
+            else if axis == u32'Wayland.Wl_Pointer_Axis.HORIZONTAL_SCROLL {
+                seat.sideways_value120 += Wayland.argument_i32(arguments, 1)
+                seat.sideways_discrete = true
+            }
+        case u32'Wayland.Wl_Pointer_Event.FRAME:
+            // A frame's scrolling, as notches (a wheel's in 120ths; a
+            // touchpad's continuous, ten units a notch): vertically away
+            // from the user positive (the compositor's is down positive),
+            // sideways to the right positive (as the compositor's is).
+            ww := seat.pointer_window
+            if ww != null and seat.pointer_part == .CLIENT {
+                notches := if seat.wheel_discrete then -f32'seat.wheel_value120 / 120 else -f32'(seat.wheel_value / 10.0)
+                if notches != 0 {
+                    ww.window.mouse.wheel += notches
+                    ww.window.add_event(.wheel(notches))
+                }
+
+                sideways := if seat.sideways_discrete then f32'seat.sideways_value120 / 120 else f32'(seat.sideways_value / 10.0)
+                if sideways != 0 {
+                    ww.window.mouse.wheel_sideways += sideways
+                    ww.window.add_event(.wheel_sideways(sideways))
+                }
+            }
+
+            seat.wheel_value = 0
+            seat.wheel_value120 = 0
+            seat.wheel_discrete = false
+            seat.sideways_value = 0
+            seat.sideways_value120 = 0
+            seat.sideways_discrete = false
+        case: _
+    }
+
+    return 0
+}
+
+// A title bar's button the mouse is over, drawn so.
+hover :: (ww: ^Wayland_Window, part: Part) {
+    if part == ww.hovered then return
+
+    ww.hovered = part
+    ww.title_dirty = true
+}
+
+// Linux's button codes (linux/input-event-codes.h).
+BTN_LEFT :: 0x110
+BTN_RIGHT :: 0x111
+BTN_MIDDLE :: 0x112
+BTN_SIDE :: 0x113
+BTN_EXTRA :: 0x114
+
+pointer_button :: (ww: ^Wayland_Window, code: u32, time: u32, down: bool, serial: u32) {
+    w := ww.window
+    c := wayland_connection()
+    if c == null then return
+
+    part := seat.pointer_part
+
+    // The frame's own parts: the title bar and the borders.
+    if part == .TITLE {
+        under := button_at(ww, seat.pointer_at[0])
+        if code == BTN_LEFT and down {
+            if under == .TITLE {
+                // A double click maximises (or puts it back); a press drags.
+                if ww.title_pressed != 0 and ticks_since(time, ww.title_pressed) <= DOUBLE_CLICK_TIME {
+                    ww.title_pressed = 0
+                    ww.toggle_maximized()
+                }
+                else {
+                    ww.title_pressed = time
+                    ww.toplevel.move(c.seat, serial)
+                }
+            }
+            else {
+                ww.pressed = under
+            }
+        }
+        else if code == BTN_LEFT {
+            if ww.pressed == under then ww.title_button(under)
+            ww.pressed = .NONE
+        }
+        else if code == BTN_RIGHT and down {
+            ww.toplevel.show_window_menu(c.seat, serial, i32'seat.pointer_at[0], i32'seat.pointer_at[1] - above_client(ww))
+        }
+
+        return
+    }
+
+    if part == .BAR {
+        if code == BTN_LEFT and down and !popup_menu.active then w.native.bar_wanted = w.native.bar_hovered
+
+        return
+    }
+
+    if part == .TOP or part == .BOTTOM or part == .LEFT or part == .RIGHT {
+        if code == BTN_LEFT and down then ww.toplevel.resize(c.seat, serial, edge_at(ww, part, seat.pointer_at))
+        return
+    }
+
+    *button := Mouse_Button.LEFT
+    if code is {
+        case BTN_LEFT: button = .LEFT
+        case BTN_RIGHT: button = .RIGHT
+        case BTN_MIDDLE: button = .MIDDLE
+        case BTN_SIDE: button = .BACK
+        case BTN_EXTRA: button = .FORWARD
+        case: return
+    }
+
+    at := client_at(ww)
+    if !down {
+        w.release_button(button, at)
+        return
+    }
+
+    // A window without DECORATIONS: the program's title bar and edges move
+    // and resize it, and its buttons are the program's to draw.
+    if button == .LEFT and !w.flags.DECORATIONS and w.mouse_region != .CLIENT {
+        region := w.mouse_region
+        if region == .CLOSE or region == .MAXIMIZE or region == .MINIMIZE {
+            // (it does what it does as it's pressed, not as it's let go: a
+            // click to the program, down and up at once)
+            w.press_button(.LEFT, at)
+            w.release_button(.LEFT, at)
+            if region is {
+                case .CLOSE: w.request_close()
+                case .MINIMIZE: ww.toplevel.set_minimized()
+                case .MAXIMIZE: ww.toggle_maximized()
+                case .CLIENT, .TITLE_BAR, .LEFT, .RIGHT, .TOP, .BOTTOM, .TOP_LEFT, .TOP_RIGHT, .BOTTOM_LEFT, .BOTTOM_RIGHT: _
+            }
+
+            return
+        }
+        else if region == .TITLE_BAR {
+            ww.toplevel.move(c.seat, serial)
+            return
+        }
+        else if w.flags.RESIZE {
+            edge := if region is {
+                case .TOP: Wayland.Xdg_Toplevel_Resize_Edge.TOP
+                case .BOTTOM: .BOTTOM
+                case .LEFT: .LEFT
+                case .RIGHT: .RIGHT
+                case .TOP_LEFT: .TOP_LEFT
+                case .TOP_RIGHT: .TOP_RIGHT
+                case .BOTTOM_LEFT: .BOTTOM_LEFT
+                case .BOTTOM_RIGHT: .BOTTOM_RIGHT
+                case .CLIENT, .TITLE_BAR, .CLOSE, .MAXIMIZE, .MINIMIZE: .NONE
+            }
+
+            if edge != .NONE {
+                ww.toplevel.resize(c.seat, serial, edge)
+                return
+            }
+        }
+    }
+
+    w.press_button_at(button, at, time)
+}
+
+toggle_maximized :: (ww: ^Wayland_Window) {
+    if !ww.window.flags.RESIZE then return
+
+    if ww.maximized then ww.toplevel.unset_maximized() else ww.toplevel.set_maximized()
+}
+
+title_button :: (ww: ^Wayland_Window, part: Part) {
+    if part is {
+        case .CLOSE: ww.window.request_close()
+        case .MAXIMIZE: ww.toggle_maximized()
+        case .MINIMIZE: ww.toplevel.set_minimized()
+        case .NONE, .CLIENT, .TITLE, .BAR, .TOP, .BOTTOM, .LEFT, .RIGHT: _
+    }
+}
+
+////////////////////////////////
+// The keyboard
+
+on_keyboard :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    if opcode is {
+        case u32'Wayland.Wl_Keyboard_Event.KEYMAP:
+            format := Wayland.argument_u32(arguments, 0)
+            descriptor := i64'Wayland.argument_fd(arguments, 1)
+            size := i64'Wayland.argument_u32(arguments, 2)
+            if format == u32'Wayland.Wl_Keyboard_Keymap_Format.XKB_V1 then read_keymap(descriptor, size)
+            OS_Linux.close(descriptor)
+        case u32'Wayland.Wl_Keyboard_Event.ENTER:
+            seat.input_serial = Wayland.argument_u32(arguments, 0)
+            ww, _ := part_of(Wayland.argument_object(arguments, 1))
+            seat.keyboard_window = ww
+            if ww != null then _ := ww.window.focus_changed(true)
+        case u32'Wayland.Wl_Keyboard_Event.LEAVE:
+            ww := seat.keyboard_window
+            if ww != null and ww.window != null {
+                if ww.window.focus_changed(false) then compose_state = ⟨⟩
+            }
+
+            seat.keyboard_window = null
+            seat.repeat_key = 0
+        case u32'Wayland.Wl_Keyboard_Event.KEY:
+            ww := seat.keyboard_window
+            seat.input_serial = Wayland.argument_u32(arguments, 0)
+            if Wayland.argument_u32(arguments, 3) != u32'Wayland.Wl_Keyboard_Key_State.RELEASED then seat.press_or_key = seat.input_serial
+            if popup_menu.active {
+                code := Wayland.argument_u32(arguments, 2)
+                if Wayland.argument_u32(arguments, 3) != u32'Wayland.Wl_Keyboard_Key_State.RELEASED {
+                    popup_key(code)
+                    return 0
+                }
+
+                // (one held as the menu opened is let go of in its window too)
+                if code == seat.repeat_key then seat.repeat_key = 0
+                owner := popup_menu.owner
+                if owner != null and owner.window != null and code + 8 <= 255 {
+                    key := key_from_keycode(u8'(code + 8))
+                    if owner.window.is_held(key) then owner.window.key_changed(key, key_label(key), false, false)
+                }
+
+                return 0
+            }
+
+            if ww != null {
+                code := Wayland.argument_u32(arguments, 2)
+                down := Wayland.argument_u32(arguments, 3) != u32'Wayland.Wl_Keyboard_Key_State.RELEASED
+                ww.key_event(code, down, false)
+                if down {
+                    if seat.xkb_keymap != null and xkb_keymap_key_repeats(seat.xkb_keymap, code + 8) != 0 and seat.repeat_rate > 0 {
+                        seat.repeat_key = code
+                        seat.repeat_at = OS_Linux.clock_milliseconds() + i64'seat.repeat_delay
+                    }
+                }
+                else if code == seat.repeat_key {
+                    seat.repeat_key = 0
+                }
+            }
+        case u32'Wayland.Wl_Keyboard_Event.MODIFIERS:
+            if seat.xkb_state != null {
+                _ := xkb_state_update_mask(seat.xkb_state, Wayland.argument_u32(arguments, 1), Wayland.argument_u32(arguments, 2), Wayland.argument_u32(arguments, 3), 0, 0, Wayland.argument_u32(arguments, 4))
+            }
+        case u32'Wayland.Wl_Keyboard_Event.REPEAT_INFO:
+            seat.repeat_rate = Wayland.argument_i32(arguments, 0)
+            seat.repeat_delay = Wayland.argument_i32(arguments, 1)
+        case: _
+    }
+
+    return 0
+}
+
+// The compositor's keymap, read into xkb (and its state begun again).
+read_keymap :: (descriptor: i64, size: i64) {
+    if size <= 0 then return
+
+    with scratch.rewind() {
+        *text: [size + 1] u8 in scratch
+        *got: i64 = 0
+        while got < size {
+            if n := OS_Linux.read_at(descriptor, text[got:size], got) is os_error
+                return
+
+            if n <= 0 then break
+
+            got += n
+        }
+
+        text[got] = 0
+        if seat.xkb_context == null then seat.xkb_context = xkb_context_new(0)
+        if seat.xkb_context == null then return
+
+        keymap := xkb_keymap_new_from_string(seat.xkb_context, text.data, XKB_KEYMAP_FORMAT_TEXT_V1, 0)
+        if keymap == null then return
+
+        if seat.xkb_state != null then xkb_state_unref(seat.xkb_state)
+        if seat.xkb_keymap != null then xkb_keymap_unref(seat.xkb_keymap)
+        seat.xkb_keymap = keymap
+        seat.xkb_state = xkb_state_new(keymap)
+    }
+}
+
+// A key going down (or repeating) or up in a window: its Key (evdev's code
+// plus 8 is X's keycode, as X11's are), and what it types.
+key_event :: (ww: ^Wayland_Window, code: u32, down: bool, repeat: bool) {
+    w := ww.window
+    if code + 8 > 255
+        return
+
+    keycode := u8'(code + 8)
+    k := key_from_keycode(keycode)
+    w.key_changed(k, key_label(k), down, repeat)
+    if down then type_xkb_key(w, code + 8)
+}
+
+// What a key types: a Compose sequence's text when it ends one, nothing
+// with Control or Alt, else what xkb's layout gives it.
+type_xkb_key :: (w: ^Window, keycode: u32) {
+    state := seat.xkb_state
+    if state == null then return
+
+    if xkb_state_mod_name_is_active(state, String.to_c("Control"), XKB_STATE_MODS_EFFECTIVE) > 0 or xkb_state_mod_name_is_active(state, String.to_c("Mod1"), XKB_STATE_MODS_EFFECTIVE) > 0
+        return
+
+    w.type_composed(xkb_state_key_get_one_sym(state, keycode), xkb_state_key_get_utf32(state, keycode))
+}
+
+// The key held repeating, at the compositor's rate, as time's passed.
+repeat_keys :: () {
+    ww := seat.keyboard_window
+    if seat.repeat_key == 0 or ww == null or ww.window == null or seat.repeat_rate <= 0
+        return
+
+    now := OS_Linux.clock_milliseconds()
+    rate := i64'(1000 / seat.repeat_rate)
+    interval := if rate > 0 then rate else 1
+    *count := 0
+    while seat.repeat_at <= now and count < 30 {
+        ww.key_event(seat.repeat_key, true, true)
+        seat.repeat_at += interval
+        count += 1
+    }
+
+    if seat.repeat_at <= now then seat.repeat_at = now + interval
+}
+
+// Milliseconds until a key held next repeats (-1: none is).
+until_repeat :: (-> i64) {
+    if seat.repeat_key == 0 or seat.keyboard_window == null
+        return -1
+
+    left := seat.repeat_at - OS_Linux.clock_milliseconds()
+
+    return if left < 0 then 0 else left
+}
+
+// The layout a key's read by now: the keyboard's active one, where the key has
+// it.
+xkb_layout_of :: (keycode: u32 -> u32) {
+    if seat.xkb_state == null then return 0
+
+    layout := xkb_state_key_get_layout(seat.xkb_state, keycode)
+
+    return if layout == 0xFFFF_FFFF then 0 else layout
+}
+
+// A key's label by xkb's layout (its first level's keysym), or 0.
+xkb_key_label :: (key: Key -> u32) {
+    if seat.xkb_keymap == null then return 0
+
+    keycode := keycode_from_key(key)
+    if keycode == 0 then return 0
+
+    *syms: ^u32 = null
+    if xkb_keymap_key_get_syms_by_level(seat.xkb_keymap, u32'keycode, xkb_layout_of(u32'keycode), 0, ^syms) <= 0 or syms == null
+        return 0
+
+    c := X11.keysym_to_unicode(syms^)
+    if c < 0x20 or c == 0x7F
+        return 0
+
+    return c
+}
+
+xkb_key_for_character :: (character: u32 -> Key) {
+    if seat.xkb_keymap == null then return .UNKNOWN
+
+    // (AltGr's levels too, as X11's are: a German @ is on Q)
+    for keycode: 8 < 256 {
+        for level: 0 < 4 {
+            *syms: ^u32 = null
+            if xkb_keymap_key_get_syms_by_level(seat.xkb_keymap, u32'keycode, xkb_layout_of(u32'keycode), u32'level, ^syms) > 0 and syms != null {
+                if X11.keysym_to_unicode(syms^) == character {
+                    found := key_from_keycode(u8'keycode)
+                    if found != .UNKNOWN then return found
+                }
+            }
+        }
+    }
+
+    return .UNKNOWN
+}
+
+////////////////////////////////
+// Menus: show_menu over a Wayland window, as xdg_popups of it
+
+// A level of a menu that's open: its items and what's highlighted (as X's
+// Menu_Level has them, at the window's scale in pixels), and its popup.
+Popup_Level :: struct {
+    level: Menu_Level
+    units: Wide.i32x2 // its size in the compositor's units
+    surface: Wayland.Wl_Surface
+    shown: ^Wayland.Window_Surface // its handle's, which Draw presents to
+    xdg: Wayland.Xdg_Surface
+    popup: Wayland.Xdg_Popup
+    canvas: Draw.Canvas
+    configured: bool
+}
+
+MOST_LEVELS :: 8
+
+// The menu open (one at a time): its levels (in place, as their
+// dispatchers have them), the window it's of, its measurements and font at
+// that window's scale, and how it's gone.
+Popup_Menu :: struct {
+    active: bool
+    owner: ^Wayland_Window
+    levels: [MOST_LEVELS] Popup_Level
+    count: i64
+    scale: f32
+    metrics: Menu_Metrics
+    outcome: Menu_Outcome
+    picked: i64
+    pointer_on: i64 // the level the pointer's over, or -1
+    pointer_at: [2] f64 // where, in its units
+    bar_open: i64 = -1 // the menu bar's item it's of, or -1
+    bar_next: i64 = -1 // the one to open in its place
+    by_keys: bool // ...as the keys asked, so its first item's lit
+}
+
+popup_menu: Popup_Menu
+popup_font: Menu_Font // at the scale of the window it was last for
+
+wayland_show_menu :: (ww: ^Wayland_Window, items: [] Menu_Item -> chosen: i64) [cancelled] {
+    chosen = 0
+
+    // Where it opens: at the pointer, in the window's geometry (which starts
+    // at the title bar's top), or its top-left from the keys.
+    *anchor := Wide.i32x2⟨0, 0⟩
+    if seat.pointer_window == ww {
+        t := if seat.pointer_part == .CLIENT then above_client(ww) else if seat.pointer_part == .BAR then title_height(ww) else 0
+        anchor = ⟨i32'seat.pointer_at[0], i32'seat.pointer_at[1] + t⟩
+    }
+
+    if picked := run_popup_menu(ww, items, ⟦anchor[0], anchor[1], 1, 1⟧, .TOP_LEFT, -1, false) is cancelled
+        fail: cancelled
+
+    chosen = picked
+}
+
+// A menu of the items at a corner of the anchor (a rectangle in the window's
+// geometry), until one's chosen or it's closed; the menu bar's item `bar`'s, or
+// -1, its first item lit for the keys.
+run_popup_menu :: (ww: ^Wayland_Window, items: [] Menu_Item, anchor: [4] i32, corner: Wayland.Xdg_Positioner_Anchor, bar: i64, by_keys: bool -> chosen: i64) [cancelled] {
+    chosen = 0
+    c := wayland_connection()
+    if c == null or popup_menu.active
+        fail: cancelled
+
+    scale := scale_of(ww)
+    if !popup_font.load_at(scale) then fail: cancelled
+
+    popup_menu = ⟨active: true, owner: ww, scale: scale, metrics: menu_metrics(scale), outcome: .REDRAW, pointer_on: -1, bar_open: bar⟩
+    defer {
+        close_popup_levels(c, 0)
+        popup_menu.active = false
+    }
+
+    open_popup_level(c, items, ww.xdg, anchor, corner, 0)
+    if popup_menu.count == 0 then fail: cancelled
+
+    if by_keys then popup_menu.levels[0].level.hovered = next_selectable(items, -1, 1)
+
+    while popup_menu.outcome == .OPEN or popup_menu.outcome == .REDRAW {
+        if popup_menu.outcome == .REDRAW {
+            for i: 0 < popup_menu.count { draw_popup_level(^popup_menu.levels[i]) }
+            popup_menu.outcome = .OPEN
+        }
+
+        if Wayland.wait_and_dispatch(c, 100) is os_error then popup_menu.outcome = .CANCELLED
+        serve_tray()
+    }
+
+    if popup_menu.outcome != .CHOSEN then fail: cancelled
+
+    chosen = popup_menu.picked
+}
+
+// A level of items, as a popup of parent's at anchor (a rectangle in
+// parent's units), its anchor's corner and the menu's padding taken back
+// so a submenu's first item lines up with its item.
+open_popup_level :: (c: ^Wayland.Connection, items: [] Menu_Item, parent: Wayland.Xdg_Surface, anchor: [4] i32, corner: Wayland.Xdg_Positioner_Anchor, offset: i32) {
+    if popup_menu.count >= MOST_LEVELS then return
+
+    m := popup_menu.metrics
+    scale := popup_menu.scale
+    pixels := menu_size(items, m, popup_font.font)
+    units := Wide.i32x2⟨to_units(pixels[0], scale), to_units(pixels[1], scale)⟩
+    l := ^popup_menu.levels[popup_menu.count]
+    l^ = ⟨level: ⟨items, ⟨0, 0⟩, pixels, -1, -1⟩, units: units⟩
+    l.surface = c.compositor.create_surface()
+    l.shown = Wayland.add_surface(c, l.surface)
+    if c.viewporter != null then l.shown.viewport = c.viewporter.get_viewport(l.surface)
+    l.shown.buffer_scale = popup_menu.owner.integer_scale
+    drawn := pixels_of(popup_menu.owner, units)
+    l.level.size = drawn
+    Wayland.set_shown_size(l.shown, ⟦units[0], units[1]⟧, ⟦drawn[0], drawn[1]⟧)
+    positioner := c.wm_base.create_positioner()
+    positioner.set_size(units[0], units[1])
+    positioner.set_anchor_rect(anchor[0], anchor[1], anchor[2], anchor[3])
+    positioner.set_anchor(corner)
+    positioner.set_gravity(.BOTTOM_RIGHT)
+    positioner.set_offset(0, offset)
+    positioner.set_constraint_adjustment(Wayland.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X | Wayland.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y | Wayland.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | Wayland.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y)
+    l.xdg = c.wm_base.get_xdg_surface(l.surface)
+    l.xdg.listen(on_popup_surface, ^void'l)
+    l.popup = l.xdg.get_popup(parent, positioner)
+    l.popup.listen(on_popup)
+    positioner.destroy()
+
+    // (A grab, by the press that opened it, the menu's or a submenu's: the
+    // keys come to it, and a click elsewhere dismisses it. A release's
+    // serial isn't one a compositor grabs by.)
+    l.popup.grab(c.seat, seat.press_or_key)
+    l.surface.commit()
+    if canvas := Draw.create_canvas(drawn, X11.Resource'(l.shown.handle)) is not os_error then l.canvas = canvas
+    popup_menu.count += 1
+    if Wayland.flush(c) is { case os_error: _ }
+}
+
+// The levels from from on, gone (the deepest first, as xdg-shell asks).
+close_popup_levels :: (c: ^Wayland.Connection, from: i64) {
+    while popup_menu.count > from {
+        popup_menu.count -= 1
+        l := ^popup_menu.levels[popup_menu.count]
+        l.popup.destroy()
+        l.xdg.destroy()
+        Draw.destroy(l.canvas)
+        surface := l.surface
+        Wayland.remove_surface(c, l.shown)
+        surface.destroy()
+        l^ = ⟨⟩
+        if popup_menu.pointer_on >= popup_menu.count then popup_menu.pointer_on = -1
+    }
+
+    if from > 0 then popup_menu.levels[from - 1].level.opened = -1
+    if Wayland.flush(c) is { case os_error: _ }
+}
+
+draw_popup_level :: (l: ^Popup_Level) {
+    if !l.configured or l.canvas.size[0] == 0
+        return
+
+    draw_menu(l.canvas, l.level, popup_menu.metrics, popup_font.font)
+    Draw.present(l.canvas, X11.Resource'(l.shown.handle))
+}
+
+on_popup_surface :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    l := ^Popup_Level'Wayland.user_data(target)
+    if l == null or opcode != u32'Wayland.Xdg_Surface_Event.CONFIGURE
+        return 0
+
+    l.xdg.ack_configure(Wayland.argument_u32(arguments, 0))
+    l.configured = true
+    popup_menu.outcome = .REDRAW
+
+    return 0
+}
+
+// The compositor's dismissing a level: the first's (a click elsewhere) is
+// the menu cancelled; a submenu's alone closes it and those past it.
+on_popup :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    if opcode != u32'Wayland.Xdg_Popup_Event.POPUP_DONE or !popup_menu.active
+        return 0
+
+    *level: i64 = -1
+    for i: 0 < popup_menu.count { if ^void'popup_menu.levels[i].popup == target then level = i }
+    if level <= 0 {
+        popup_menu.outcome = .CANCELLED
+        return 0
+    }
+
+    if c := Wayland.shared() is not absent or os_error then close_popup_levels(c, level)
+    if popup_menu.outcome != .CANCELLED and popup_menu.outcome != .CHOSEN then popup_menu.outcome = .REDRAW
+
+    return 0
+}
+
+// The level a surface is, or -1.
+popup_level_of :: (surface: ^void -> i64) {
+    for i: 0 < popup_menu.count {
+        if ^void'popup_menu.levels[i].surface == surface
+            return i
+    }
+
+    return -1
+}
+
+// The pointer's events while a menu's open: false for one that isn't over
+// a level (it goes on to the windows').
+popup_pointer :: (opcode: u32, arguments: ^u64 -> bool) {
+    c := wayland_connection()
+    if c == null then return false
+
+    if opcode == u32'Wayland.Wl_Pointer_Event.ENTER {
+        on := popup_level_of(Wayland.argument_object(arguments, 1))
+        popup_menu.pointer_on = on
+        if on < 0 then return false
+
+        seat.enter_serial = Wayland.argument_u32(arguments, 0)
+        if seat.cursor_device != null then seat.cursor_device.set_shape(seat.enter_serial, .DEFAULT)
+        seat.cursor_shape = 0
+        popup_menu.pointer_at = ⟦Wayland.argument_fixed(arguments, 2), Wayland.argument_fixed(arguments, 3)⟧
+        popup_hover(c)
+
+        return true
+    }
+
+    if popup_menu.pointer_on < 0 then return false
+
+    if opcode == u32'Wayland.Wl_Pointer_Event.LEAVE {
+        popup_menu.pointer_on = -1
+        return true
+    }
+
+    if opcode == u32'Wayland.Wl_Pointer_Event.MOTION {
+        popup_menu.pointer_at = ⟦Wayland.argument_fixed(arguments, 1), Wayland.argument_fixed(arguments, 2)⟧
+        popup_hover(c)
+
+        return true
+    }
+
+    if opcode == u32'Wayland.Wl_Pointer_Event.BUTTON {
+        seat.input_serial = Wayland.argument_u32(arguments, 0)
+        let_go := Wayland.argument_u32(arguments, 3) == u32'Wayland.Wl_Pointer_Button_State.RELEASED
+        if !let_go then seat.press_or_key = seat.input_serial
+        l := popup_menu.levels[popup_menu.pointer_on]
+        item := menu_item_at(l.level.items, popup_menu.metrics, i32'(popup_menu.pointer_at[1] * f64'popup_menu.scale))
+        if let_go and item >= 0 {
+            under := l.level.items[item]
+            if is_choosable(under) {
+                popup_menu.picked = under.id
+                popup_menu.outcome = .CHOSEN
+            }
+        }
+
+        return true
+    }
+
+    return true
+}
+
+// What's under the pointer highlighted, and a submenu under it opened (the
+// levels past it closing).
+popup_hover :: (c: ^Wayland.Connection) {
+    on := popup_menu.pointer_on
+    if on < 0 then return
+
+    l := ^popup_menu.levels[on]
+    m := popup_menu.metrics
+    item := menu_item_at(l.level.items, m, i32'(popup_menu.pointer_at[1] * f64'popup_menu.scale))
+    if l.level.hovered != item {
+        l.level.hovered = item
+        popup_menu.outcome = .REDRAW
+    }
+
+    wanted := submenu_under(l.level.items, item)
+
+    if l.level.opened != wanted {
+        close_popup_levels(c, on + 1)
+        if wanted >= 0 then open_popup_submenu(c, on, wanted)
+        popup_menu.outcome = .REDRAW
+    }
+}
+
+// The submenu of a level's item, beside the item.
+open_popup_submenu :: (c: ^Wayland.Connection, over: i64, wanted: i64) {
+    l := ^popup_menu.levels[over]
+    l.level.opened = wanted
+    m := popup_menu.metrics
+    scale := popup_menu.scale
+    top := to_units(menu_item_top(l.level.items, m, wanted), scale)
+    row := to_units(m.row, scale)
+    inset := to_units(m.inset, scale)
+    padding := to_units(m.padding, scale)
+    open_popup_level(c, l.level.items[wanted].submenu, l.xdg, ⟦inset, top, l.units[0] - 2 * inset, row⟧, .TOP_RIGHT, -padding)
+}
+
+// A key while a menu's open: on its deepest level, as X's menus take them.
+popup_key :: (code: u32) {
+    c := wayland_connection()
+    if c == null or popup_menu.count == 0 or code + 8 > 255
+        return
+
+    last := popup_menu.count - 1
+    l := ^popup_menu.levels[last]
+    action, item := menu_key_action(l.level, key_from_keycode(u8'(code + 8)), last == 0, popup_menu.bar_open >= 0)
+    if action is {
+        case .NOTHING: return
+        case .CANCEL: popup_menu.outcome = .CANCELLED
+        case .CLOSE_LEVEL:
+            close_popup_levels(c, last)
+            popup_menu.outcome = .REDRAW
+        case .BAR_BEFORE, .BAR_AFTER:
+            popup_menu.bar_next = next_bar_menu(popup_menu.owner.window, popup_menu.bar_open, if action == .BAR_BEFORE then -1 else 1)
+            if popup_menu.bar_next >= 0 {
+                popup_menu.by_keys = true
+                popup_menu.outcome = .CANCELLED
+            }
+        case .LIGHT:
+            l.level.hovered = item
+            popup_menu.outcome = .REDRAW
+        case .OPEN_SUBMENU:
+            close_popup_levels(c, last + 1)
+            open_popup_submenu(c, last, item)
+            if popup_menu.count > last + 1 {
+                next := ^popup_menu.levels[last + 1]
+                next.level.hovered = next_selectable(next.level.items, -1, 1)
+            }
+
+            popup_menu.outcome = .REDRAW
+        case .CHOOSE:
+            popup_menu.picked = l.level.items[item].id
+            popup_menu.outcome = .CHOSEN
+    }
+}
+
+#include "wayland_bar.rain"
+
+////////////////////////////////
+// The clipboard: wl_data_device's selection
+
+// The kinds of text the clipboard is offered and asked in, best first.
+TEXT_TYPES :: [] string⟦"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"⟧
+
+// The kind an image is offered and asked in.
+IMAGE_TYPE :: "image/png"
+
+// An offer another program (or drag) makes: the best of `TEXT_TYPES` it
+// has (its index + 1; 0 for none), and whether it has `IMAGE_TYPE`.
+Offer :: struct {
+    offer: Wayland.Wl_Data_Offer
+    text: i64
+    png: bool
+}
+
+Clipboard_State :: struct {
+    device: Wayland.Wl_Data_Device
+    source: Wayland.Wl_Data_Source // the program's own selection, while it has it (clipboard_bytes its text or PNG)
+    offers: [..] Offer // each offer described, until it's let go
+    current: Wayland.Wl_Data_Offer // the selection, as another program offers it (null: none, or the program's own)
+}
+
+clipboard: Clipboard_State
+
+offer_of :: (offer: ^void -> ^Offer) {
+    for *o: clipboard.offers {
+        if ^void'o.offer == offer
+            return ^o
+    }
+
+    return null
+}
+
+forget_offer :: (offer: Wayland.Wl_Data_Offer) {
+    if offer == null then return
+
+    for o: clipboard.offers {
+        if o.offer == offer then remove o
+    }
+
+    offer.destroy()
+}
+
+on_data_device :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    if opcode is {
+        case u32'Wayland.Wl_Data_Device_Event.DATA_OFFER:
+            // (described by its offer events, which follow)
+            offer := Wayland.Wl_Data_Offer'Wayland.argument_object(arguments, 0)
+            offer.listen(on_data_offer)
+            `global clipboard.offers.add(⟨offer, 0, false⟩)
+        case u32'Wayland.Wl_Data_Device_Event.SELECTION:
+            offer := Wayland.Wl_Data_Offer'Wayland.argument_object(arguments, 0)
+            if clipboard.current != offer then forget_offer(clipboard.current)
+            clipboard.current = offer
+            clipboard_change_count += 1
+        case u32'Wayland.Wl_Data_Device_Event.ENTER:
+            // A drag's offer: no drops are taken, so it's let go.
+            dragged := Wayland.Wl_Data_Offer'Wayland.argument_object(arguments, 4)
+            if dragged != null and dragged != clipboard.current then forget_offer(dragged)
+        case: _
+    }
+
+    return 0
+}
+
+on_data_offer :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    o := offer_of(target)
+    if o == null or opcode != u32'Wayland.Wl_Data_Offer_Event.OFFER
+        return 0
+
+    kind := Wayland.argument_string(arguments, 0)
+    for t, i: TEXT_TYPES {
+        if kind == t and (o.text == 0 or i + 1 < o.text) then o.text = i + 1
+    }
+
+    if kind == IMAGE_TYPE then o.png = true
+
+    return 0
+}
+
+// Bytes written down a pipe to another program, as it takes them: given up
+// where it's closed its end, or takes nothing for `CLIPBOARD_WAIT`.
+give_through_pipe :: (descriptor: i64, bytes: [] u8) {
+    *sent := 0
+    while sent < bytes.count {
+        *entries: [1] OS_Linux.Poll_Entry = ⟦⟨i32'descriptor, i16'OS_Linux.POLLOUT, 0⟩⟧
+        if ready := OS_Linux.poll(entries, CLIPBOARD_WAIT) is os_error
+            return
+
+        if ready == 0 then return
+
+        // (what a pipe that's ready takes without waiting)
+        left := bytes.count - sent
+        size := if left > 4096 then 4096 else left
+        if wrote := OS_Linux.write_pipe(descriptor, bytes[sent:sent + size]) is os_error
+            return
+
+        sent += wrote
+    }
+}
+
+// The program's selection: its text (or PNG) written to whoever asks; let
+// go when another program's takes its place.
+on_data_source :: (implementation: ^void, target: ^void, opcode: u32, message: ^Wayland.Wl_Message, arguments: ^u64 -> i32) #c {
+    if opcode == u32'Wayland.Wl_Data_Source_Event.SEND {
+        descriptor := i64'Wayland.argument_fd(arguments, 1)
+        give_through_pipe(descriptor, clipboard_bytes)
+        OS_Linux.close(descriptor)
+    }
+    else if opcode == u32'Wayland.Wl_Data_Source_Event.CANCELLED {
+        source := Wayland.Wl_Data_Source'target
+        source.destroy()
+        if ^void'clipboard.source == target {
+            clipboard.source = null
+            clipboard_owned = false
+            clipboard_bytes.clear()
+            clipboard_change_count += 1
+        }
+    }
+
+    return 0
+}
+
+// Whether the clipboard is Wayland's: the program has a Wayland window, and
+// the compositor a data device for its seat.
+wayland_clipboard :: (-> c: ^Wayland.Connection) {
+    if wayland_windows.count == 0 then return null
+
+    c = wayland_connection()
+    if c == null or clipboard.device == null then c = null
+}
+
+// The program's text (or image's PNG) as the selection: text offered as
+// each of `TEXT_TYPES`, an image as `IMAGE_TYPE`, by the last input's
+// serial (the compositor takes a selection only from the program the user's
+// using).
+wayland_set_clipboard :: (c: ^Wayland.Connection, bytes: [] u8, kind: Clipboard_Kind) [os_error: Window_Error] {
+    if clipboard.source != null then clipboard.source.destroy()
+    clipboard_bytes.clear()
+    `global clipboard_bytes.append(bytes)
+    clipboard_kind = kind
+    source := c.data_devices.create_data_source()
+    source.listen(on_data_source)
+    if kind == .IMAGE {
+        source.offer(IMAGE_TYPE)
+    }
+    else {
+        for t: TEXT_TYPES { source.offer(t) }
+    }
+
+    clipboard.device.set_selection(source, seat.input_serial)
+    clipboard.source = source
+    clipboard_owned = true
+    if Wayland.flush(c) is os_error
+        fail: os_error
+}
+
+// All that comes down a pipe till it's closed, in the current arena; `absent`
+// where nothing has for `CLIPBOARD_WAIT`, or it can't be read.
+read_to_its_end :: (descriptor: i64 -> bytes: [] u8) [absent] {
+    *received: [..] u8 = ⟨max_count: SELECTION_MOST⟩
+    *chunk: [65536] u8
+    loop {
+        if ready := OS_Linux.wait_readable(descriptor, CLIPBOARD_WAIT) is os_error
+            fail: absent
+
+        if !ready then fail: absent
+
+        if n := OS_Linux.read(descriptor, chunk) is os_error
+            fail: absent
+
+        if n == 0 then break
+
+        if received.try_append(chunk[:n]) is full
+            fail: absent
+    }
+
+    bytes = received
+}
+
+// The selection's text (as UTF-8) or image (as PNG), in the current arena:
+// the program's own, or another program's, asked for through a pipe and
+// read until it's closed; `absent` if it has none of that kind, or stops
+// before its end (a second with nothing more), never a part as if it were all.
+wayland_clipboard_bytes :: (c: ^Wayland.Connection, kind: Clipboard_Kind -> bytes: [] u8) [absent, os_error: Window_Error] {
+    bytes = ⟨⟩
+    if Wayland.dispatch(c) is os_error
+        fail: os_error
+
+    if clipboard_owned {
+        if clipboard_kind != kind then fail: absent
+
+        *copy: [clipboard_bytes.count] u8 in #arena
+        for b, i: clipboard_bytes { copy[i] = b }
+        bytes = copy
+
+        return
+    }
+
+    o := offer_of(^void'clipboard.current)
+    if o == null or (kind == .IMAGE and !o.png) or (kind == .TEXT and o.text == 0)
+        fail: absent
+
+    mime := if kind == .IMAGE then IMAGE_TYPE else TEXT_TYPES[o.text - 1]
+    *read_end: i64 = -1
+    *write_end: i64 = -1
+    if ends_read, ends_write := OS_Linux.pipe() is os_error
+        fail: os_error
+
+    read_end = ends_read
+    write_end = ends_write
+    o.offer.receive(mime, i32'write_end)
+    OS_Linux.close(write_end)
+    if Wayland.flush(c) is os_error {
+        OS_Linux.close(read_end)
+        fail: os_error
+    }
+
+    defer OS_Linux.close(read_end)
+    if received := read_to_its_end(read_end) is absent
+        fail: absent
+
+    bytes = received
+}
+
+////////////////////////////////
+// Each frame
+
+compositor_lost: bool // its connection has ended, and its windows with it
+
+// The compositor's events, dispatched (into the windows' keys, mouse and
+// events), the keys held repeated, and the frame's own drawn.
+wayland_update :: () {
+    c := wayland_connection()
+    if c == null or wayland_windows.count == 0
+        return
+
+    if Wayland.dispatch(c) is os_error {
+        // (the compositor gone, or done with the program: each window's asked
+        // to close, once, as there's nothing more to come)
+        if !compositor_lost {
+            compositor_lost = true
+            for ww: wayland_windows { if ww.window != null then ww.window.request_close() }
+        }
+
+        return
+    }
+
+    update_seat(c)
+    repeat_keys()
+    for *ww: wayland_windows {
+        if ww.window == null then continue
+
+        if ww.window.cursor != ww.window.native.cursor_set and seat.pointer_window == ^ww then update_cursor()
+        if ww.title_dirty and ww.surface.presented then draw_title_bar(^ww)
+        if ww.window.native.bar_dirty and ww.surface.presented then draw_wayland_bar(^ww)
+    }
+
+    if Wayland.flush(c) is { case os_error: _ }
+}
+
+////////////////////////////////
+// Tests
+
+// A window that's hidden takes no frame (the compositor ends a connection that
+// gives an unconfigured surface a buffer), and is shown again as it was; and
+// fullscreen, its own title bar's gone.
+a_hidden_window_is_given_nothing :: () #test {
+    with w := create_window("Hidden on Wayland", ⟨120, 80⟩, flags: .DEFAULT | .START_HIDDEN) {
+        ww := wayland_of(w)
+        if ww == null then return
+
+        c := wayland_connection()
+        *pixels: [120 * 80] u32
+
+        present :: (what: string) {
+            if _ := Wayland.present_pixels(c, ww.surface, ^pixels[0], ⟦120, 80⟧) is os_error then assert(false, "«what»: «os_error»")
+            if Wayland.roundtrip(c) is os_error then assert(false, "«what»: the connection's ended: «os_error»")
+        }
+
+        present("before it's shown")
+        assert(!ww.surface.presented)
+        w.show()
+        present("shown")
+        assert(ww.surface.presented)
+        w.hide()
+        present("hidden")
+        assert(!ww.surface.presented)
+        w.show()
+        present("shown again")
+        assert(ww.surface.presented and !compositor_lost)
+    }
+    else if os_error { } // (no display)
+}
+
+// What's given down a pipe goes as it's taken, and a reader that's gone isn't
+// this program's end; what's read is all that comes, or nothing.
+pipes_give_and_take :: () #test {
+    with scratch.rewind()
+
+    *big: [100_000] u8
+    for *b: big { b = "x" }
+    if read_end, write_end := OS_Linux.pipe() is not os_error {
+        OS_Linux.close(read_end)
+        give_through_pipe(write_end, big)
+        OS_Linux.close(write_end)
+    }
+
+    if from, to := OS_Linux.pipe() is not os_error {
+        if _ := OS_Linux.write_pipe(to, [] u8'"abc") is { case os_error: _ }
+        if part := `scratch read_to_its_end(from) is not absent then assert(false, "a part, «string'part», taken for all")
+        OS_Linux.close(from)
+        OS_Linux.close(to)
+    }
+
+    if ended, its_write := OS_Linux.pipe() is not os_error {
+        if _ := OS_Linux.write_pipe(its_write, [] u8'"abc") is { case os_error: _ }
+        OS_Linux.close(its_write)
+        if all := `scratch read_to_its_end(ended) { assert(string'all == "abc") } else if absent { assert(false, "nothing's read") }
+        OS_Linux.close(ended)
+    }
+}
+
+sizes_round_trip_at_a_scale :: () #test {
+    assert(to_units(641, 1.5) == 427 and scaled_pixels(427, 1.5) == 641)
+    assert(to_units(640, 1.25) == 512 and scaled_pixels(512, 1.25) == 640)
+    assert(to_units(0, 2) == 1, "a window is a unit at least")
+    assert(scaled_pixels(TITLE_HEIGHT, 1.5) == 51)
+}
+
+title_buttons_are_found_from_the_right :: () #test {
+    *w: Window
+    w.flags = .DEFAULT
+    *ww: Wayland_Window
+    ww.window = ^w
+    ww.logical = ⟨400, 300⟩
+    assert(button_at(^ww, 399) == .CLOSE and button_at(^ww, 400 - f64'BUTTON_WIDTH) == .CLOSE)
+    assert(button_at(^ww, 399 - f64'BUTTON_WIDTH) == .MAXIMIZE)
+    assert(button_at(^ww, 399 - 2 * f64'BUTTON_WIDTH) == .MINIMIZE)
+    assert(button_at(^ww, 100) == .TITLE)
+    assert(button_left(^ww, .CLOSE) == 400 - BUTTON_WIDTH and button_left(^ww, .MINIMIZE) == 400 - 3 * BUTTON_WIDTH)
+
+    // Without resizing there's no maximise: minimise is next to close.
+    w.flags.RESIZE = false
+    assert(button_at(^ww, 399 - f64'BUTTON_WIDTH) == .MINIMIZE)
+    assert(button_left(^ww, .MINIMIZE) == 400 - 2 * BUTTON_WIDTH)
+}
+
+borders_resize_by_their_corners_and_edges :: () #test {
+    *w: Window
+    w.flags = .DEFAULT
+    *ww: Wayland_Window
+    ww.window = ^w
+    ww.logical = ⟨400, 300⟩
+    width := f64'(400 + 2 * BORDER)
+    assert(edge_at(^ww, .TOP, ⟦2, 4⟧) == .TOP_LEFT)
+    assert(edge_at(^ww, .TOP, ⟦200, 4⟧) == .TOP)
+    assert(edge_at(^ww, .TOP, ⟦width - 2, 4⟧) == .TOP_RIGHT)
+    assert(edge_at(^ww, .BOTTOM, ⟦width - 2, 4⟧) == .BOTTOM_RIGHT)
+    assert(edge_at(^ww, .LEFT, ⟦4, 150⟧) == .LEFT and edge_at(^ww, .LEFT, ⟦4, 299⟧) == .BOTTOM_LEFT)
+    assert(edge_at(^ww, .RIGHT, ⟦4, 2⟧) == .TOP_RIGHT)
+    assert(edge_cursor(.BOTTOM_LEFT) == .SW_RESIZE and window_cursor(.TEXT) == .TEXT)
+}
+
+// An Xcursor file's bytes: its images (nominal sizes, square, hot spot at a
+// quarter, every pixel its size), each a TOC entry.
+xcursor_bytes :: (sizes: [] u32 -> [] u8) {
+    *bytes: [..] u8
+    bytes.append_u32_le(0x7275_6358)
+    bytes.append_u32_le(16)
+    bytes.append_u32_le(0x1_0000)
+    bytes.append_u32_le(u32'sizes.count)
+    *at := u32'(16 + 12 * sizes.count)
+    for s: sizes {
+        bytes.append_u32_le(XCURSOR_IMAGE)
+        bytes.append_u32_le(s)
+        bytes.append_u32_le(at)
+        at += 36 + 4 * s * s
+    }
+
+    for s: sizes {
+        for v: [] u32⟦36, XCURSOR_IMAGE, s, 1, s, s, s / 4, s / 4, 0⟧ { bytes.append_u32_le(v) }
+        for 1 <= i64'(s * s) { bytes.append_u32_le(s) }
+    }
+
+    return bytes[:]
+}
+
+xcursor_images_are_read_by_the_nearest_size :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        bytes := xcursor_bytes([] u32⟦24, 48⟧)
+        if small := read_xcursor(bytes, 24) {
+            assert(small.size == ⟦24, 24⟧ and small.hot == ⟦6, 6⟧ and small.pixels.count == 576 and small.pixels[0] == 24)
+        }
+        else if absent {
+            assert(false, "the 24's read")
+        }
+
+        if large := read_xcursor(bytes, 40) {
+            assert(large.size == ⟦48, 48⟧ and large.pixels[47] == 48, "40 is nearer 48")
+        }
+        else if absent {
+            assert(false, "the 48's read")
+        }
+
+        if _ := read_xcursor(bytes[:20], 24) is not absent then assert(false, "a cut file's refused")
+        if _ := read_xcursor([] u8⟦1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16⟧, 24) is not absent then assert(false, "not Xcursor's")
+    }
+}
+
+// Where there's a compositor and a cursor theme, each shape's cursor loads
+// from the theme: its surface and buffer made, its hot spot inside it.
+the_theme_cursors_load :: () #test {
+    if !File.folder_exists("/usr/share/icons/default") then return
+
+    c := wayland_connection()
+    if c == null then return
+
+    for shape: [] Wayland.Wp_Cursor_Shape_Device_V1_Shape⟦.DEFAULT, .POINTER, .TEXT, .N_RESIZE, .SE_RESIZE, .EW_RESIZE⟧ {
+        if cursor := load_theme_cursor(c, shape, 2) {
+            assert(cursor.surface != null and cursor.buffer != null and cursor.scale == 2, "«shape»")
+            assert(cursor.hot[0] >= 0 and cursor.hot[1] >= 0, "«shape»'s hot spot")
+        }
+        else if absent {
+            assert(false, "«shape» isn't in the theme")
+        }
+    }
+}
+
+// Where the system has a cursor theme (a desktop's), the default cursor's
+// found through the default theme's inheritance.
+the_default_cursor_is_found_through_inherits :: () #test {
+    if !File.folder_exists("/usr/share/icons/default") then return
+
+    with scratch.rewind() {
+        if path := `scratch find_cursor_file([] string⟦"/usr/share/icons"⟧, "default", "left_ptr", 0) is not absent {
+            assert(String.contains(path, "/cursors/left_ptr"), path)
+        }
+    }
+}

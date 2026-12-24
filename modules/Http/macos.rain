@@ -1,0 +1,343 @@
+// Http on macOS: Foundation's NSURLSession, which follows redirects, goes
+// through the system's proxy and speaks TLS itself. A call makes its own
+// session, its delegate an object of the class below, whose methods run on
+// the session's queue's thread, no thread of rain's: each piece of the body
+// (an NSData) is handed to the calling thread through the delegate's
+// mailbox, waking it, and the session's thread waits until it's been read,
+// so the body is never more than a piece ahead of what's been written.
+// (Included by Http.rain on macOS.)
+
+#import Atomics
+#import Cocoa
+#import OS_MacOS
+
+objc :: #system_library "libobjc.dylib"
+foundation :: #system_library "Foundation.framework"
+libsystem :: #system_library "libSystem.B.dylib"
+
+objc_getClass :: (name: ^u8 -> Cocoa.Id) #foreign objc
+class_createInstance :: (class: Cocoa.Id, extra_bytes: u64 -> Cocoa.Id) #foreign objc
+object_getIndexedIvars :: (object: Cocoa.Id -> ^void) #foreign objc
+objc_retain :: (object: Cocoa.Id -> Cocoa.Id) #foreign objc
+objc_release :: (object: Cocoa.Id) #foreign objc
+msg_i64_of :: (r: Cocoa.Id, m: Cocoa.Selector -> i64) #foreign objc "objc_msgSend"
+msg_id_id_id :: (r: Cocoa.Id, m: Cocoa.Selector, a: Cocoa.Id, b: Cocoa.Id, c: Cocoa.Id -> Cocoa.Id) #foreign objc "objc_msgSend"
+
+// (one of Foundation's functions, never called, so it's linked: NSURLSession
+// and the rest are found by name alone)
+NSTemporaryDirectory :: (-> Cocoa.Id) #foreign foundation
+
+dispatch_semaphore_create :: (value: i64 -> ^void) #foreign libsystem
+dispatch_semaphore_signal :: (semaphore: ^void -> i64) #foreign libsystem
+dispatch_semaphore_wait :: (semaphore: ^void, timeout: u64 -> i64) #foreign libsystem
+dispatch_release :: (object: ^void) #foreign libsystem
+DISPATCH_TIME_FOREVER : u64 : 0xFFFF_FFFF_FFFF_FFFF
+
+// What a delegate keeps in its own memory (past its isa), shared by its
+// methods on the session's thread and the calling thread: the body's
+// next piece (an NSData, retained) until it's read, the task's error (an
+// NSError, retained) once it's ended with one, whether it's ended, and the
+// semaphores that wake each side.
+Mailbox :: struct #c {
+    piece: ^void
+    error: ^void
+    ended: u64
+    ready: ^void // a piece has come, or the task has ended
+    taken: ^void // the calling thread has read the piece
+}
+
+// The delegate's class (made the first time, then found by name).
+DELEGATE_CLASS :: "RainHttpDelegate"
+
+delegate_class :: (-> Cocoa.Class) {
+    found := class_of(DELEGATE_CLASS)
+    if found != null then return found
+
+    made := Cocoa.make_class(DELEGATE_CLASS, class_of("NSObject"))
+
+    // (another thread made it first)
+    if made == null
+        return class_of(DELEGATE_CLASS)
+
+    Cocoa.add_method(made, Cocoa.selector("URLSession:dataTask:didReceiveData:"), piece_came, "v@:@@@")
+    Cocoa.add_method(made, Cocoa.selector("URLSession:task:didCompleteWithError:"), task_ended, "v@:@@@")
+    Cocoa.register_class(made)
+
+    return made
+}
+
+// The delegate's methods, on the session's thread: only C's calls and
+// atomics, as it's no thread of rain's.
+piece_came :: (object: Cocoa.Id, message: Cocoa.Selector, session: Cocoa.Id, task: Cocoa.Id, data: Cocoa.Id) #c {
+    box := ^Mailbox'object_getIndexedIvars(object)
+    _ := objc_retain(data)
+    Atomics.store(^box.piece, ^void'data)
+    _ := dispatch_semaphore_signal(box.ready)
+    _ := dispatch_semaphore_wait(box.taken, DISPATCH_TIME_FOREVER)
+}
+
+task_ended :: (object: Cocoa.Id, message: Cocoa.Selector, session: Cocoa.Id, task: Cocoa.Id, error: Cocoa.Id) #c {
+    box := ^Mailbox'object_getIndexedIvars(object)
+    if error != null {
+        _ := objc_retain(error)
+        Atomics.store(^box.error, ^void'error)
+    }
+
+    Atomics.store(^box.ended, 1)
+    _ := dispatch_semaphore_signal(box.ready)
+}
+
+// A class by name, from the Objective-C runtime (not Cocoa's class_named,
+// which loads AppKit, as the main thread's for a window: a call here may
+// be on any thread).
+class_of :: ($$name: string -> Cocoa.Id) {
+    with scratch.rewind()
+
+    if name.count == 0 {
+        // (never: it's here so Foundation's linked)
+        _ := NSTemporaryDirectory()
+    }
+
+    return objc_getClass(`scratch String.to_c(name))
+}
+
+// An NSString of `text`, autoreleased.
+text_object :: (text: string -> Cocoa.Id) {
+    made := Cocoa.send(class_of("NSString"), Cocoa.selector("alloc"))
+    object := Cocoa.send_pointer_u64_u64(made, Cocoa.selector("initWithBytes:length:encoding:"), ^void'text.data, u64'text.count, 4)
+
+    return Cocoa.send(object, Cocoa.selector("autorelease"))
+}
+
+// A request under way: its session, task and delegate, and the delegate's
+// mailbox.
+Exchange :: struct {
+    session: Cocoa.Id
+    task: Cocoa.Id
+    delegate: Cocoa.Id
+    box: ^Mailbox
+}
+
+// The request made and started (its objects autoreleased, in the caller's
+// pool), each of `headers` ("Name: value") set on it, and `agent` as its
+// User-Agent; bad_url for one parse_url refuses, or NSURL does.
+start :: (method: string, url: string, headers: [] string, content: [] u8, agent: string -> sent: Exchange) [bad_url] {
+    sent = ⟨⟩
+    if _ := `scratch parse_url(url) is bad_url
+        fail: bad_url
+
+    address := Cocoa.send_id(class_of("NSURL"), Cocoa.selector("URLWithString:"), text_object(url))
+    if address == null then fail: bad_url
+
+    request := Cocoa.send_id(class_of("NSMutableURLRequest"), Cocoa.selector("requestWithURL:"), address)
+
+    set_header :: (name: string, value: string) {
+        _ := Cocoa.send_id_id(request, Cocoa.selector("setValue:forHTTPHeaderField:"), text_object(value), text_object(name))
+    }
+
+    _ := Cocoa.send_id(request, Cocoa.selector("setHTTPMethod:"), text_object(method))
+    if content.count > 0 {
+        data := Cocoa.send_pointer_u64(class_of("NSData"), Cocoa.selector("dataWithBytes:length:"), ^void'content.data, u64'content.count)
+        _ := Cocoa.send_id(request, Cocoa.selector("setHTTPBody:"), data)
+    }
+
+    set_header("User-Agent", agent)
+    for line: headers {
+        if name, value := line.split_into_two(":") {
+            set_header(name.trim(), value.trim())
+        }
+        else if absent {
+            set_header(line.trim(), "")
+        }
+    }
+
+    sent.delegate = class_createInstance(delegate_class(), u64'#size_of(Mailbox))
+    sent.box = ^Mailbox'object_getIndexedIvars(sent.delegate)
+    sent.box.ready = dispatch_semaphore_create(0)
+    sent.box.taken = dispatch_semaphore_create(0)
+    configuration := Cocoa.send(class_of("NSURLSessionConfiguration"), Cocoa.selector("ephemeralSessionConfiguration"))
+    sent.session = msg_id_id_id(class_of("NSURLSession"), Cocoa.selector("sessionWithConfiguration:delegate:delegateQueue:"), configuration, sent.delegate, null)
+    sent.task = Cocoa.send_id(sent.session, Cocoa.selector("dataTaskWithRequest:"), request)
+    _ := Cocoa.send(sent.task, Cocoa.selector("resume"))
+}
+
+// The body's next piece, an NSData, given back by piece_read once it's
+// been read; null once the task has ended.
+next_piece :: (sent: Exchange -> Cocoa.Id) {
+    loop {
+        _ := dispatch_semaphore_wait(sent.box.ready, DISPATCH_TIME_FOREVER)
+        piece := Atomics.exchange(^sent.box.piece, null)
+        if piece != null
+            return Cocoa.Id'piece
+
+        if Atomics.load(^sent.box.ended) != 0
+            return null
+    }
+}
+
+// An NSData's bytes, in place (lasting until it's released).
+bytes_in :: (data: Cocoa.Id -> [] u8) {
+    n := i64'Cocoa.u64_of(data, Cocoa.selector("length"))
+    if n == 0 then return ⟨⟩
+
+    return view_from(^u8'Cocoa.send(data, Cocoa.selector("bytes")), n)
+}
+
+piece_read :: (sent: Exchange, piece: Cocoa.Id) {
+    objc_release(piece)
+    _ := dispatch_semaphore_signal(sent.box.taken)
+}
+
+// The task cancelled, and what's still to come of it read and let go, so it
+// ends (its error, cancelled, isn't one of the caller's).
+drain :: (sent: Exchange) {
+    _ := Cocoa.send(sent.task, Cocoa.selector("cancel"))
+    loop {
+        piece := next_piece(sent)
+        if piece == null then break
+
+        piece_read(sent, piece)
+    }
+}
+
+// The response's status (0 where there's none: the task failed first).
+status_of :: (sent: Exchange -> i32) {
+    response := Cocoa.send(sent.task, Cocoa.selector("response"))
+    return if response == null then 0 else i32'msg_i64_of(response, Cocoa.selector("statusCode"))
+}
+
+// The task's error's code, 0 for none (NSURLErrorDomain's, negative: -1003,
+// a host not found).
+error_of :: (sent: Exchange -> System_Error) {
+    error := Cocoa.Id'Atomics.exchange(^sent.box.error, null)
+    if error == null then return 0
+
+    code := i32'msg_i64_of(error, Cocoa.selector("code"))
+    objc_release(error)
+
+    return System_Error'code
+}
+
+// The session let go once its task's ended (it lets the delegate go as it
+// does), and the mailbox's semaphores.
+finish :: (sent: Exchange) {
+    _ := Cocoa.send(sent.session, Cocoa.selector("finishTasksAndInvalidate"))
+    _ := error_of(sent)
+    dispatch_release(sent.box.ready)
+    dispatch_release(sent.box.taken)
+    objc_release(sent.delegate)
+}
+
+fetch :: (method: string, url: string, headers: [] string, content: [] u8, agent: string -> status: i32, body: [] u8) [bad_url, unsupported, os_error: System_Error] {
+    status = 0
+    body = ⟨⟩
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    *sent: Exchange
+    if made := start(method, url, headers, content, agent) is bad_url
+        fail: bad_url
+
+    sent = made
+    defer finish(sent)
+    *all: [..] u8
+    loop {
+        piece := next_piece(sent)
+        if piece == null then break
+
+        all.append(bytes_in(piece))
+        piece_read(sent, piece)
+    }
+
+    code := error_of(sent)
+    if code != 0 then fail: os_error = code
+
+    status = status_of(sent)
+    body = all
+
+    return
+
+    unreachable unsupported
+}
+
+download :: (url: string, path: string, headers: [] string = ⟨⟩, progress: Progress = null, agent := "rain" -> status: i32) [bad_url, unsupported, os_error: System_Error] {
+    status = 0
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    *sent: Exchange
+    if made := start("GET", url, headers, ⟨⟩, agent) is bad_url
+        fail: bad_url
+
+    sent = made
+    defer finish(sent)
+    *file: i64 = -1
+    *total: i64 = -1
+    *written: i64 = 0
+    *failed: System_Error = 0
+
+    // (the file made as the first piece comes, if the status is a 2xx)
+    open_file :: () {
+        if opened := OS_MacOS.open(path, OS_MacOS.O_WRONLY | OS_MacOS.O_CREAT | OS_MacOS.O_TRUNC) { file = opened }
+        else if os_error { failed = System_Error'i32'os_error }
+    }
+
+    loop {
+        piece := next_piece(sent)
+        if piece == null then break
+
+        if file < 0 {
+            status = status_of(sent)
+            if status >= 200 and status <= 299 then open_file()
+            if file < 0 {
+                // (another status's body, or a file that couldn't be made)
+                piece_read(sent, piece)
+                drain(sent)
+                break
+            }
+
+            response := Cocoa.send(sent.task, Cocoa.selector("response"))
+            total = msg_i64_of(response, Cocoa.selector("expectedContentLength"))
+        }
+
+        bytes := bytes_in(piece)
+        if OS_MacOS.write_all(file, bytes) is os_error {
+            failed = System_Error'i32'os_error
+            piece_read(sent, piece)
+            drain(sent)
+            break
+        }
+
+        written += bytes.count
+        piece_read(sent, piece)
+        if progress != null then progress(written, total)
+    }
+
+    if file >= 0 then OS_MacOS.close(file)
+    *code := error_of(sent)
+
+    // (cancelled: by drain, for a status or a file of the caller's)
+    if code == -999 then code = 0
+    if failed == 0 then failed = code
+    if failed != 0 {
+        // (cut short: what was written isn't kept)
+        if file >= 0 {
+            if OS_MacOS.unlink(path) is { case os_error: _ }
+        }
+
+        fail: os_error = failed
+    }
+
+    if file < 0 {
+        // (a 2xx with no body is an empty file)
+        status = status_of(sent)
+        if status >= 200 and status <= 299 {
+            open_file()
+            if failed != 0 then fail: os_error = failed
+
+            OS_MacOS.close(file)
+        }
+    }
+
+    return
+
+    unreachable unsupported
+}

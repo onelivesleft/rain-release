@@ -1,0 +1,646 @@
+// The GPU's side: Draw_Metal's device and queue, its textures, the batch
+// drawn, and each window's CAMetalLayer (what Draw_Batch's renderer.rain asks
+// of a renderer).
+//
+// A flush is a command buffer (or a few, where the GPU's time is marked),
+// each draw in it in order, an encoder for each run of draws into one canvas,
+// and it isn't waited for: the CPU makes the next frame while the GPU draws
+// this one. Each flush takes the next of `SLOTS` slots, its own buffers
+// (vertices, edges, cells: shared memory, on Apple's GPUs), waiting only for
+// that slot's last flush, so the CPU never writes a buffer the GPU's still
+// reading. One queue runs them in order, and Metal orders what one draws into
+// a canvas before what samples it after. A command buffer keeps what it uses
+// (a texture, a buffer) until it's done, so one released meanwhile isn't
+// gone; what the CPU writes or reads in place (the atlas made again, an
+// image's pixels changed, a canvas read back) waits for the GPU first,
+// `wait_idle`. Nothing that a draw waiting in the batch refers to (a texture)
+// is released until it's flushed.
+
+UNSUPPORTED :: Draw_Error.ENODEV // no Metal device
+BAD_FONT :: Draw_Error.EINVAL
+NO_MEMORY :: Draw_Error.ENOMEM
+TARGET :: Shader.Target.MSL
+MAX_DRAWS :: 0x7FFF_FFFF // (a batch takes as many as come)
+
+// (4096: a big life total's digits, turned for each player round a table,
+// filled 2048's in about 130 glyphs, and it began again over and over)
+ATLAS :: 4096
+
+////////////////////////////////
+// The device
+
+start_failed: bool
+device: Metal.Device
+queue: Metal.Command_Queue
+
+Pipeline :: #alias Metal.Pipeline_State
+
+batch_pipeline: Pipeline
+grid_pipeline: Pipeline
+patterned_pipeline: Pipeline // made the first time a patterned gradient's drawn
+patterned_made: bool
+nearest: Metal.Sampler_State // a canvas's and the atlas's texels as they are
+linear: Metal.Sampler_State // an image's, scaled bilinearly
+
+CANVAS_FORMAT :: Metal.Pixel_Format.BGRA8_UNORM // a pixel a u32 0xAARRGGBB, as the layer's and Image_Files' are
+
+// The shaders (Draw_Batch's: MSL made from them while compiling, compiled by
+// Metal as the device is made).
+BATCH :: Shaders.Batch(.MSL)
+BATCH_PATTERNED :: Shaders.Batch.patterned(.MSL)
+GRID :: Shaders.Grid(.MSL)
+
+// The device, the shaders and the atlas, made the first time anything is:
+// `UNSUPPORTED` without a Metal device (and every time after, once it's
+// failed). No `window` is needed: a layer is made at its first present.
+start :: (window: Window_Handle = ⟨⟩) [os_error: Draw_Error] {
+    if started then return
+    if start_failed then fail: os_error = UNSUPPORTED
+
+    if open_device() is failed {
+        start_failed = true
+        fail: os_error = UNSUPPORTED
+    }
+
+    started = true
+}
+
+open_device :: () [failed: string] {
+    with scratch.rewind()
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    if made := Metal.create_device() is unsupported
+        fail: failed = "no Metal device"
+
+    device = made
+
+    // (room for every command buffer a frame's marks keep until they're read,
+    // as many frames as are timed at once, and those in flight: Metal's 64
+    // would make the next wait for the GPU)
+    if made_queue := Metal.new_command_queue(device, most: Draw_Renderer.GPU_FRAMES * Draw_Renderer.GPU_MARKS + 64) is failed
+        fail: failed = "the command queue"
+
+    queue = made_queue
+    if made_batch := pipeline_of(BATCH.code) is failed
+        fail: failed
+
+    batch_pipeline = made_batch
+    if made_grid := pipeline_of(GRID.code) is failed
+        fail: failed
+
+    grid_pipeline = made_grid
+    if made_nearest := Metal.new_sampler(device, .NEAREST) is failed
+        fail: failed = "the nearest sampler"
+
+    nearest = made_nearest
+    if made_linear := Metal.new_sampler(device, .LINEAR) is failed
+        fail: failed = "the linear sampler"
+
+    linear = made_linear
+
+    // the atlas, cleared
+    *zeros: [ATLAS * ATLAS] u8 in scratch
+    atlas = texture_of(⟨ATLAS, ATLAS⟩, .COVERAGE, zeros)
+    if !atlas then fail: failed = "the atlas"
+}
+
+// A shader's pipeline, its stages compiled by Metal (as the program runs:
+// a few milliseconds, so there's no cache), drawing premultiplied colour over
+// a canvas. One that doesn't compile is rain's mistake, not the program's: an
+// assert, with Metal's messages.
+pipeline_of :: (code: Shader.Code -> made: Pipeline) [failed: string] {
+    made = null
+    if pipeline := Metal.new_pipeline(device, code, CANVAS_FORMAT, .PREMULTIPLIED_OVER) is compile_error {
+        assert(false, "Draw_Metal's shader didn't compile: «compile_error»")
+        fail: failed = "a shader didn't compile"
+    }
+    else if failed {
+        fail: failed = "a pipeline couldn't be made"
+    }
+
+    made = pipeline
+}
+
+////////////////////////////////
+// Buffers and textures
+
+// A buffer the CPU writes (shared, so its contents are the GPU's), grown as
+// it must be.
+Dynamic :: struct {
+    buffer: Metal.Buffer
+    size: i64
+}
+
+free_buffer :: (b: *Dynamic) {
+    if b.buffer != null then Metal.release(b.buffer)
+    b = ⟨⟩
+}
+
+// A buffer of at least `size` bytes, made again (larger) if it isn't.
+ensure :: (b: *Dynamic, size: i64) [failed: string] {
+    if b.buffer != null and b.size >= size
+        return
+
+    wanted := Math.max(Math.max(size, 16), Math.max(2 * b.size, 64 * 1024))
+    free_buffer(b)
+    if made := Metal.new_buffer(device, wanted) is failed
+        fail: failed = "a buffer"
+
+    b.buffer = made
+    b.size = wanted
+}
+
+// Bytes written into a buffer from its start (what was in it is gone: the
+// GPU's done with it, as its slot's last flush was waited for).
+fill :: (b: Dynamic, bytes: [] u8) {
+    to := ^u64'Metal.contents(b.buffer)
+    from := ^u64'bytes.data
+
+    // (eight bytes a write, then the rest)
+    words := bytes.count / 8
+    for k: 0 < words { (to ++ k)^ = (from ++ k)^ }
+    for k: words * 8 < bytes.count { (^u8'to ++ k)^ = bytes[k] }
+}
+
+operator? :: (t: Gpu_Texture -> bool) { return t.texture != null }
+operator== :: (a: Gpu_Texture, b: Gpu_Texture -> bool) { return a.texture == b.texture }
+
+// A texture of pixels (or a mask's bytes), for the shader to read: or none if
+// it can't be made.
+texture_of :: (size: Wide.i32x2, texels: Texels, bytes: [] u8 -> made: Gpu_Texture) {
+    made = ⟨size: size⟩
+    format: Metal.Pixel_Format = if texels == .PIXELS then CANVAS_FORMAT else .R8_UNORM
+    per := if texels == .PIXELS then 4 else 1
+    if texture := Metal.new_texture(device, size, format, .SHADER_READ) is failed
+        return ⟨⟩
+
+    made.texture = texture
+    Metal.replace_region(texture, ⟨0, 0⟩, size, ^void'bytes.data, i64'size[0] * per)
+}
+
+// A canvas's texture, drawn into and sampled, and black: or none (a null
+// texture) if it can't be made.
+make_canvas_texture :: (size: Wide.i32x2 -> made: Gpu_Texture) {
+    made = ⟨size: size⟩
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    if texture := Metal.new_texture(device, size, CANVAS_FORMAT, Metal.Texture_Usage.RENDER_TARGET | .SHADER_READ) is failed
+        return ⟨⟩
+
+    made.texture = texture
+    commands := Metal.command_buffer(queue)
+    Metal.end_encoding(Metal.render_encoder(commands, texture, clear: true))
+    Metal.commit(commands)
+    Metal.wait_until_completed(commands)
+}
+
+// (what draws from it was flushed first: a draw waiting holds the texture,
+// not a reference)
+free_texture :: (t: *Gpu_Texture) {
+    if t.texture != null then Metal.release(t.texture)
+    t = ⟨⟩
+}
+
+// An image's pixels, changed for the draws after it (those before it done
+// first, as they're changed in place).
+update_texture :: (t: Gpu_Texture, bytes: [] u8) {
+    wait_idle()
+    Metal.replace_region(t.texture, ⟨0, 0⟩, t.size, ^void'bytes.data, i64't.size[0] * 4)
+}
+
+// A glyph's mask (its bytes) put in the atlas, for the draws after it: what
+// the GPU's drawing doesn't read its place, unless the atlas has begun again
+// (at its top left), which waits for it.
+write_atlas :: (at: Wide.i32x2, size: Wide.i32x2, coverage: [] u8) {
+    if at == ⟨0, 0⟩ then wait_idle()
+    Metal.replace_region(atlas.texture, at, size, ^void'coverage.data, i64'size[0])
+}
+
+// A glyph's in colour (its pixels) put in `pictures`, likewise.
+write_pictures :: (at: Wide.i32x2, size: Wide.i32x2, pixels: [] u32) {
+    if at == ⟨0, 0⟩ then wait_idle()
+    Metal.replace_region(pictures.texture, at, size, ^void'pixels.data, i64'size[0] * 4)
+}
+
+// A canvas's texture's `pixels` (0xAARRGGBB, its top row first), read back, in
+// the current arena (what's drawn into it was flushed first: it's waited for).
+read_texture :: (texture: Gpu_Texture -> pixels: [] u32) [os_error: Draw_Error] {
+    pixels = ⟨⟩
+    if !texture then fail: os_error = UNSUPPORTED
+
+    wait_idle()
+    *read: [i64'texture.size[0] * i64'texture.size[1]] u32 in #arena
+    Metal.get_bytes(texture.texture, ^void'read.data, i64'texture.size[0] * 4, ⟨0, 0⟩, texture.size)
+    pixels = read
+}
+
+////////////////////////////////
+// The batch, drawn
+
+// A flush's slot: its buffers, and the command buffers it committed
+// (retained), which the slot's next flush waits for.
+SLOTS :: 3
+
+Slot :: struct {
+    vertices: Dynamic
+    edges: Dynamic
+    cells: Dynamic
+    sent: [Draw_Renderer.GPU_MARKS + 1] Metal.Command_Buffer
+    sends: i64
+}
+
+slots: [SLOTS] Slot
+next_slot: i64
+
+// The slot's flushes done, and their command buffers let go.
+finish :: (s: *Slot) {
+    for c: s.sent[:s.sends] {
+        Metal.wait_until_completed(c)
+        Cocoa.release(Cocoa.Id'c)
+    }
+
+    s.sends = 0
+}
+
+// Every flush done: what their draws read or write (the atlas, an image, a
+// canvas), the CPU can change or read in place. (A present's copy only reads
+// a canvas.)
+wait_idle :: () {
+    for *s: slots { finish(s) }
+}
+
+// What's waiting, drawn: the vertices, edges and cells sent once, then each
+// draw in order, its frame sent as it's made. (What was waiting isn't drawn if
+// it fails.)
+draw_batch :: () {
+    if batch.count == 0 then return
+
+    if draw_waiting() is { case failed: _ }
+}
+
+draw_waiting :: () [failed: string] {
+    with scratch.rewind()
+
+    // (the next slot, its last flush done)
+    taken := next_slot
+    next_slot = (taken + 1) % SLOTS
+    finish(slots[taken])
+    slot := ^slots[taken]
+    if ensure(slot.vertices, batch.count * 4) is failed
+        fail: failed
+
+    if ensure(slot.edges, Math.max(polygon_edges.count, 1) * #size_of(V4)) is failed
+        fail: failed
+
+    if ensure(slot.cells, Math.max(grid_cells.count, 1) * #size_of(Grid_Cell)) is failed
+        fail: failed
+
+    fill(slot.vertices, [] u8''batch)
+    if polygon_edges.count > 0 then fill(slot.edges, [] u8''polygon_edges)
+    if grid_cells.count > 0 then fill(slot.cells, [] u8''grid_cells)
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+
+    // Each draw, in an encoder of its canvas's while what's drawn into it
+    // goes on (Metal orders an encoder's sampling of a canvas after the
+    // encoders before it that drew into it), all in one command buffer. Once
+    // the GPU's times are asked for (`timed`), a span's start or end (a run
+    // of draws into a canvas, a program's shader) is a command buffer's, so
+    // it's timed by that buffer's GPU times, read once it's done (at a later
+    // present): the buffer's sent, and another begun, where one is marked.
+    // (Each a buffer and a render pass of its own costs the GPU: Raza's
+    // table, 80 of them, takes most of a millisecond more a frame.) Each sent
+    // is kept in the slot, for its next flush to wait for (the last always,
+    // as one queue's are done in order).
+    *commands := Metal.command_buffer(queue)
+    *used := false // anything encoded in `commands`
+    *encoder: Metal.Render_Encoder = null
+    *run: Metal.Texture = null // the canvas the draws are into
+
+    commit_kept :: () {
+        Metal.commit(commands)
+        slot.sent[slot.sends] = Metal.Command_Buffer'Cocoa.retain(Cocoa.Id'commands)
+        slot.sends += 1
+    }
+
+    // (the run's encoder ended: draws after it are another's)
+    end_run :: () {
+        if encoder != null {
+            Metal.end_encoding(encoder)
+            encoder = null
+        }
+    }
+
+    next_commands :: () {
+        if !used or !timed
+            return
+
+        end_run()
+
+        // (past the slot's room, sent and not kept: the last's kept)
+        if slot.sends < slot.sent.count - 1 { commit_kept() } else { Metal.commit(commands) }
+        commands = Metal.command_buffer(queue)
+        used = false
+    }
+
+    mark :: (work: Draw_Renderer.Gpu_Work, label: string, size: Wide.i32x2, ends: bool) {
+        if !timed then return
+
+        k := Draw_Renderer.gpu_mark(timing, ⟨work, label, size, ends⟩)
+        if k >= 0 then keep_mark(k, commands, ends)
+    }
+
+    for d, i: draws {
+        end := end_of(i)
+        if end <= d.first or d.clip_size[0] <= 0 or d.clip_size[1] <= 0
+            continue
+
+        if d.target.texture != run {
+            if run != null then mark(.DRAWS, "", ⟨0, 0⟩, true)
+            next_commands()
+            end_run()
+            mark(.DRAWS, d.label, d.size, false)
+            run = d.target.texture
+        }
+
+        if d.program >= 0 {
+            next_commands()
+            mark(.SHADER, programs[d.program].name, d.clip_size, false)
+        }
+
+        if encoder == null {
+            encoder = Metal.render_encoder(commands, d.target.texture)
+            Metal.set_viewport(encoder, d.size)
+            Metal.set_vertex_buffer(encoder, slot.vertices.buffer, 0, Metal.VERTEX_BUFFER)
+        }
+
+        used = true
+        Metal.set_scissor(encoder, d.clip_at, d.clip_size)
+        if d.program >= 0 {
+            // its params and its sampled texture, if it takes them
+            Metal.set_pipeline(encoder, programs[d.program].made)
+            if d.params_size > 0 {
+                set_bytes(encoder, program_params[d.params_at:d.params_at + d.params_size], i64'd.params_slot)
+            }
+
+            if d.texture_slot >= 0 {
+                Metal.set_fragment_texture(encoder, d.source.texture.texture, i64'd.texture_slot)
+                Metal.set_fragment_sampler(encoder, linear, i64'd.sampler_slot)
+            }
+        }
+        else if d.grid {
+            // its frame, the atlas's tiles and the cells
+            Metal.set_pipeline(encoder, grid_pipeline)
+            frame := d.grid_frame
+            set_bytes(encoder, view_from(^u8'^frame, #size_of(Grid_Frame)), i64'GRID.bindings.frame.slot)
+            Metal.set_fragment_texture(encoder, atlas.texture, i64'GRID.bindings.tiles.slot)
+            Metal.set_fragment_texture(encoder, pictures_or_atlas().texture, i64'GRID.bindings.pictures.slot)
+            Metal.set_storage(encoder, slot.cells.buffer, Math.max(grid_cells.count, 1), i64'GRID.bindings.cells.slot)
+        }
+        else {
+            // its frame, what it samples (the atlas, if nothing), how, and the
+            // polygons' edges
+            if d.patterned and !patterned_made {
+                // (one that can't be made isn't drawn: what's sent is still
+                // committed)
+                if made := pipeline_of(BATCH_PATTERNED.code) is failed
+                    continue
+
+                patterned_pipeline = made
+                patterned_made = true
+            }
+
+            chosen := if d.patterned then patterned_pipeline else batch_pipeline
+            Metal.set_pipeline(encoder, chosen)
+            *frame := Batch_Frame⟨⟨f32'd.size[0], f32'd.size[1]⟩⟩
+            set_bytes(encoder, view_from(^u8'^frame, #size_of(Batch_Frame)), i64'BATCH.bindings.frame.slot)
+            source := sampled(d)
+            Metal.set_fragment_texture(encoder, source.texture.texture, i64'BATCH.bindings.canvas_texture.slot)
+            Metal.set_fragment_sampler(encoder, if source.linear then linear else nearest, i64'BATCH.bindings.filter.slot)
+            Metal.set_storage(encoder, slot.edges.buffer, Math.max(polygon_edges.count, 1), i64'BATCH.bindings.edges.slot)
+        }
+
+        Metal.draw_triangles(encoder, d.first, end - d.first)
+        if d.program >= 0 {
+            mark(.SHADER, "", ⟨0, 0⟩, true)
+            next_commands()
+        }
+    }
+
+    if run != null then mark(.DRAWS, "", ⟨0, 0⟩, true)
+    end_run()
+
+    // (not waited for: the slot's next flush waits for it)
+    commit_kept()
+}
+
+// A uniform's bytes, for both stages, at its buffer's index.
+set_bytes :: (encoder: Metal.Render_Encoder, bytes: [] u8, slot: i64) {
+    assert(bytes.count <= 4096, "a uniform's bytes are Metal's setBytes's, 4 KB at most")
+    Metal.set_vertex_bytes(encoder, bytes, slot)
+    Metal.set_fragment_bytes(encoder, bytes, slot)
+}
+
+////////////////////////////////
+// Timing the GPU's work (Draw's gpu_frame)
+//
+// Each mark is a command buffer's start or end, its GPU time read once
+// that buffer's done, as the frames waiting are read back, at a later
+// present (nothing waits for one). Nothing's marked until a program first
+// asks for the GPU's times: then the spans are command buffers of their own.
+
+timing: Draw_Renderer.Gpu_Timing
+timed: bool // the GPU's times asked for (gpu_frame's first call): marked from then on
+mark_times: [Draw_Renderer.GPU_FRAMES * Draw_Renderer.GPU_MARKS] f64 // each mark's GPU time, in seconds (0: none)
+
+// Each mark's command buffer (retained until its time's read), and whether
+// the mark's its end, or its start.
+Command_Mark :: struct {
+    commands: Metal.Command_Buffer = null
+    ends: bool
+}
+
+mark_commands: [Draw_Renderer.GPU_FRAMES * Draw_Renderer.GPU_MARKS] Command_Mark
+presented: [Draw_Renderer.GPU_FRAMES] bool // each frame's place's present marked (one a frame)
+
+// The `mark`'s time to be read from `commands` once they're done.
+keep_mark :: (mark: i64, commands: Metal.Command_Buffer, ends: bool) {
+    if mark_commands[mark].commands != null then Cocoa.release(Cocoa.Id'mark_commands[mark].commands)
+    mark_commands[mark] = ⟨Metal.Command_Buffer'Cocoa.retain(Cocoa.Id'commands), ends⟩
+}
+
+// The present's span: its marks, read once its command buffer's done.
+mark_present :: (commands: Metal.Command_Buffer, label: string, size: Wide.i32x2) {
+    if !started or !timed
+        return
+
+    frame := timing.recording % Draw_Renderer.GPU_FRAMES
+    if presented[frame] then return
+
+    begins := Draw_Renderer.gpu_mark(timing, ⟨.PRESENT, label, size, false⟩)
+    ends := Draw_Renderer.gpu_mark(timing, ⟨.PRESENT, "", ⟨0, 0⟩, true⟩)
+    if begins < 0 or ends < 0
+        return
+
+    presented[frame] = true
+    keep_mark(begins, commands, false)
+    keep_mark(ends, commands, true)
+}
+
+// The frame presented: the next begun, and those the GPU's finished read
+// back, the oldest first, with no wait (one whose command buffers aren't
+// all done yet is read at a later present; one with a command buffer that
+// failed is let go). A mark with no time (a command buffer with no work)
+// takes the one before it.
+end_timed_frame :: () {
+    with scratch.rewind()
+
+    if !started then return
+
+    _ := Draw_Renderer.gpu_end_frame(timing)
+    let_go(timing.recording % Draw_Renderer.GPU_FRAMES) // (a frame not read back in time)
+    loop {
+        if frame := Draw_Renderer.gpu_oldest_waiting(timing) is absent
+            return
+
+        count := timing.counts[frame]
+        base := frame * Draw_Renderer.GPU_MARKS
+        *done := true
+        *failed := false
+        for m: mark_commands[base:base + count] {
+            if m.commands == null then continue m
+
+            status := Metal.status(m.commands)
+            if status == .ERROR then failed = true else if status != .COMPLETED then done = false
+        }
+
+        if failed {
+            let_go(frame)
+            Draw_Renderer.gpu_finished(timing, frame, ⟨⟩) // (let go)
+            continue
+        }
+
+        if !done then return
+
+        for m, k: mark_commands[base:base + count] {
+            if m.commands == null then continue m
+
+            mark_times[base + k] = if m.ends then Metal.gpu_end_time(m.commands) else Metal.gpu_start_time(m.commands)
+        }
+
+        *times: [count] i64 in scratch
+        *last := mark_times[base]
+        first := last
+        for k: 0 < count {
+            if mark_times[base + k] > 0 then last = mark_times[base + k]
+            times[k] = if first > 0 and last > first then i64'((last - first) * 1e9) else 0
+        }
+
+        let_go(frame)
+        Draw_Renderer.gpu_finished(timing, frame, times)
+    }
+}
+
+// A frame's place's marks' command buffers let go, and their times.
+let_go :: (frame: i64) {
+    base := frame * Draw_Renderer.GPU_MARKS
+    for k: base < base + Draw_Renderer.GPU_MARKS {
+        if mark_commands[k].commands != null then Cocoa.release(Cocoa.Id'mark_commands[k].commands)
+        mark_commands[k] = ⟨⟩
+        mark_times[k] = 0
+    }
+
+    presented[frame] = false
+}
+
+gpu_frame :: (-> frame: Draw_Renderer.Gpu_Frame) {
+    timed = true
+    frame = Draw_Renderer.gpu_last_frame(timing)
+}
+
+gpu_frames :: (-> frames: [] Draw_Renderer.Gpu_Frame) {
+    timed = true
+    frames = Draw_Renderer.gpu_frames(timing)
+}
+
+////////////////////////////////
+// Windows: each its CAMetalLayer, inside the one its view's layer hosts (as
+// the software renderer's is), made at its first present
+
+Window_Layer :: struct {
+    window: Window_Handle
+    layer: Metal.Layer
+    size: Wide.i32x2 // its drawables' (0 by 0 until they're the view's)
+}
+
+layers: [..] Window_Layer
+
+// What's drawn, shown: a window that can't be presented to isn't.
+present_canvas :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2, size: Wide.i32x2, vsync: bool) {
+    if window == null then return
+
+    if show_canvas(canvas, window, at, size, vsync) is { case failed: _ }
+    end_timed_frame()
+}
+
+// The `canvas` (`size` of it, from its top-left) copied to `at` in the
+// `window`, what's around it black, and shown: its layer made the first time,
+// and its drawables resized if the `window`'s size changed. With `vsync`, the
+// drawable's shown at the screen's refresh.
+show_canvas :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2, size: Wide.i32x2, vsync: bool) [failed: string] {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    *i: i64 = -1
+    for l, k: layers {
+        if l.window == window {
+            i = k
+            break
+        }
+    }
+
+    if i < 0 {
+        if Cocoa.send(window, Cocoa.selector("layer")) == null
+            fail: failed = "the window's view has no layer"
+
+        made := Metal.new_layer(device)
+        if made == null then fail: failed = "the window's Metal layer"
+
+        Metal.show_layer(made, window)
+        `global layers.add(⟨window, made, ⟨0, 0⟩⟩)
+        i = layers.count - 1
+    }
+
+    layer := layers[i].layer
+    wanted := Metal.view_pixels(window)
+    if wanted[0] <= 0 or wanted[1] <= 0
+        return // (minimised)
+
+    if wanted != layers[i].size {
+        Metal.fit_layer(layer, window, wanted)
+        layers[i].size = wanted
+    }
+
+    Metal.set_vsync(layer, vsync)
+    drawable := Metal.next_drawable(layer)
+    if drawable == null then fail: failed = "no drawable"
+
+    target := Metal.texture_of(drawable)
+    commands := Metal.command_buffer(queue)
+    Metal.end_encoding(Metal.render_encoder(commands, target, clear: true))
+
+    // (the part of the canvas that's in the window: none of it left or above)
+    left := Math.max(0 - at[0], 0)
+    top := Math.max(0 - at[1], 0)
+    right := Math.min(size[0], wanted[0] - at[0])
+    bottom := Math.min(size[1], wanted[1] - at[1])
+    if right > left and bottom > top {
+        blit := Metal.blit_encoder(commands)
+        Metal.copy_texture(blit, canvas.native.texture.texture, ⟨left, top⟩, ⟨right - left, bottom - top⟩, target, ⟨at[0] + left, at[1] + top⟩)
+        Metal.end_encoding(blit)
+    }
+
+    Metal.present_drawable(commands, drawable)
+    mark_present(commands, canvas.label, wanted)
+    Metal.commit(commands)
+}

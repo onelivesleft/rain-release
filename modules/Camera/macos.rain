@@ -1,0 +1,528 @@
+// Camera on macOS: AVFoundation's. The cameras are an
+// AVCaptureDeviceDiscoverySession's (built in, plugged in, and an iPhone's
+// as a Continuity Camera); a capture's thread asks for the user's
+// permission if it hasn't been given or refused yet (macOS asks them once),
+// makes a capture session of its device's input in the format chosen and a
+// video data output giving 32BGRA (whose bytes are 0xAARRGGBB pixels as
+// they are), and starts it. The output's delegate, an object of a class made
+// here, is called on a dispatch queue of its own with each frame: it holds
+// the newest one in the object's own memory (the one before let go) and
+// wakes the capture's thread, which copies it into a frame and sends it to
+// the main thread through its slot's channel, until it's told to stop or the
+// camera's lost (disconnected, or its session stopped). The main thread's
+// side is capture.rain's. AVFoundation's messages go through Cocoa's
+// objc_msgSend; CoreMedia's, CoreVideo's and dispatch's are C.
+
+#import Atomics
+#import Cocoa
+#import OS_MacOS
+
+objc :: #system_library "libobjc.dylib"
+av :: #system_library "AVFoundation.framework"
+core_media :: #system_library "CoreMedia.framework"
+core_video :: #system_library "CoreVideo.framework"
+core_foundation :: #system_library "CoreFoundation.framework"
+libsystem :: #system_library "libSystem.B.dylib"
+
+Id :: #alias Cocoa.Id
+
+// A time, as CoreMedia's: value / timescale seconds.
+CM_Time :: struct #c { // CMTime
+    value: i64
+    timescale: i32
+    flags: u32
+    epoch: i64
+}
+
+Dimensions :: struct #c { // CMVideoDimensions
+    width: i32
+    height: i32
+}
+
+// What a delegate object keeps in its own memory (past its isa), shared by
+// its callback on the dispatch queue's thread and the capture's thread: the
+// newest frame's CMSampleBuffer (retained, or null), how many frames have
+// come, and the semaphore that wakes the capture's thread.
+Mailbox :: struct #c {
+    newest: ^void
+    delivered: u64
+    signal: ^void
+}
+
+msg_id_pointer :: (r: Id, m: Cocoa.Selector, a: Id, b: ^Id -> Id) #foreign objc "objc_msgSend"
+msg_id_id_i64 :: (r: Id, m: Cocoa.Selector, a: Id, b: Id, c: i64 -> Id) #foreign objc "objc_msgSend"
+msg_i64_of :: (r: Id, m: Cocoa.Selector -> i64) #foreign objc "objc_msgSend"
+msg_i64_id :: (r: Id, m: Cocoa.Selector, a: Id -> i64) #foreign objc "objc_msgSend"
+msg_bool_id :: (r: Id, m: Cocoa.Selector, a: Id -> u64) #foreign objc "objc_msgSend"
+msg_bool_pointer :: (r: Id, m: Cocoa.Selector, a: ^Id -> u64) #foreign objc "objc_msgSend"
+msg_time_of :: (r: Id, m: Cocoa.Selector -> CM_Time) #foreign objc "objc_msgSend"
+msg_set_time :: (r: Id, m: Cocoa.Selector, a: CM_Time) #foreign objc "objc_msgSend"
+msg_id_block :: (r: Id, m: Cocoa.Selector, a: Id, b: ^Cocoa.Block) #foreign objc "objc_msgSend"
+objc_getClass :: (name: ^u8 -> Id) #foreign objc
+class_createInstance :: (class: Id, extra_bytes: u64 -> Id) #foreign objc
+object_getIndexedIvars :: (object: Id -> ^void) #foreign objc
+
+// (one of AVFoundation's functions, called once, so it's linked: its
+// classes are found by name alone)
+AVMakeRectWithAspectRatioInsideRect :: (aspect: Cocoa.Size, bounds: Cocoa.Rect -> Cocoa.Rect) #foreign av
+
+CMSampleBufferGetImageBuffer :: (sample: ^void -> ^void) #foreign core_media
+CMVideoFormatDescriptionGetDimensions :: (description: ^void -> Dimensions) #foreign core_media
+CVPixelBufferLockBaseAddress :: (buffer: ^void, flags: u64 -> i32) #foreign core_video
+CVPixelBufferUnlockBaseAddress :: (buffer: ^void, flags: u64 -> i32) #foreign core_video
+CVPixelBufferGetBaseAddress :: (buffer: ^void -> ^u8) #foreign core_video
+CVPixelBufferGetBytesPerRow :: (buffer: ^void -> u64) #foreign core_video
+CVPixelBufferGetWidth :: (buffer: ^void -> u64) #foreign core_video
+CVPixelBufferGetHeight :: (buffer: ^void -> u64) #foreign core_video
+CVPixelBufferGetPixelFormatType :: (buffer: ^void -> u32) #foreign core_video
+CVPixelBufferIsPlanar :: (buffer: ^void -> bool) #foreign core_video
+CFRetain :: (object: ^void -> ^void) #foreign core_foundation
+CFRelease :: (object: ^void) #foreign core_foundation
+dispatch_queue_create :: (label: ^u8, attributes: ^void -> ^void) #foreign libsystem
+dispatch_sync_f :: (queue: ^void, context: ^void, work: Dispatch_Work) #foreign libsystem
+dispatch_release :: (object: ^void) #foreign libsystem
+dispatch_semaphore_create :: (value: i64 -> ^void) #foreign libsystem
+dispatch_semaphore_signal :: (semaphore: ^void -> i64) #foreign libsystem
+dispatch_semaphore_wait :: (semaphore: ^void, timeout: u64 -> i64) #foreign libsystem
+dispatch_time :: (when: u64, delta: i64 -> u64) #foreign libsystem
+
+Dispatch_Work :: #signature (context: ^void) #c
+
+PIXELS_BGRA : i64 : 0x4247_5241 // kCVPixelFormatType_32BGRA ('BGRA')
+READ_ONLY : u64 : 1 // kCVPixelBufferLock_ReadOnly
+// AVCaptureDevice's authorizationStatusForMediaType:
+NOT_DETERMINED :: 0
+AUTHORIZED :: 3
+// AVCaptureDevice's position
+BACK_POSITION :: 1
+FRONT_POSITION :: 2
+// AVError's codes for a camera another has, or that's gone, or that this
+// program may not use
+DEVICE_ALREADY_USED :: -11804
+DEVICE_DISCONNECTED :: -11808
+DEVICE_NOT_CONNECTED :: -11814
+DEVICE_IN_USE :: -11815
+DEVICE_LOCKED :: -11817
+NOT_AUTHORIZED :: -11836
+NOT_AUTHORIZED_TO_USE_DEVICE :: -11852
+UNKNOWN_ERROR :: -11800
+// How long a capture's thread waits for the user to answer macOS's question
+// (open waits 15 seconds for its thread to say how it went).
+PERMISSION_MILLISECONDS :: 14_000
+
+// What an NSError's code from opening a camera means.
+kind_of :: (code: i64 -> Report_Kind) {
+    return if code is {
+        case DEVICE_ALREADY_USED, DEVICE_IN_USE, DEVICE_LOCKED: .IN_USE
+        case DEVICE_DISCONNECTED, DEVICE_NOT_CONNECTED: .ABSENT
+        case NOT_AUTHORIZED, NOT_AUTHORIZED_TO_USE_DEVICE: .DENIED
+        case: .FAILED
+    }
+}
+
+// A class by name, from the Objective-C runtime (not Cocoa's class_named,
+// which loads AppKit first, as the main thread's for a window: a capture's
+// thread wants none of it).
+class_of :: ($$name: string -> Id) {
+    with scratch.rewind()
+
+    if name.count == 0 {
+        // (never: it's here so AVFoundation's linked)
+        _ := AVMakeRectWithAspectRatioInsideRect(⟨1, 1⟩, ⟨⟨0, 0⟩, ⟨1, 1⟩⟩)
+    }
+
+    return objc_getClass(`scratch String.to_c(name))
+}
+
+// An NSString of `text`, autoreleased.
+text_object :: (text: string -> Id) {
+    return Cocoa.send(Cocoa.string_object(text), Cocoa.selector("autorelease"))
+}
+
+// The NSArray's element at `index`, and its count.
+element :: (array: Id, index: i64 -> Id) { return Cocoa.send_i64(array, Cocoa.selector("objectAtIndex:"), index) }
+count_of :: (array: Id -> i64) { return if array == null then 0 else i64'Cocoa.u64_of(array, Cocoa.selector("count")) }
+
+media_video :: (-> Id) { return Cocoa.global_object("AVMediaTypeVideo") }
+
+////////////////////////////////
+// Devices
+
+// The video capture devices attached now (an NSArray, autoreleased).
+video_devices :: (-> Id) {
+    *types: [4] Id
+    *n: i64 = 0
+
+    add_type :: (type: Id) {
+        if type == null then return
+
+        types[n] = type
+        n += 1
+    }
+
+    add_type(Cocoa.global_object("AVCaptureDeviceTypeBuiltInWideAngleCamera"))
+    external := Cocoa.global_object("AVCaptureDeviceTypeExternal")
+    if external != null { add_type(external) } else { add_type(Cocoa.global_object("AVCaptureDeviceTypeExternalUnknown")) }
+    add_type(Cocoa.global_object("AVCaptureDeviceTypeContinuityCamera"))
+    array := Cocoa.send_pointer_u64(class_of("NSArray"), Cocoa.selector("arrayWithObjects:count:"), ^void'types.data, u64'n)
+    discovery := msg_id_id_i64(class_of("AVCaptureDeviceDiscoverySession"), Cocoa.selector("discoverySessionWithDeviceTypes:mediaType:position:"), array, media_video(), 0)
+    if discovery == null then return null
+
+    return Cocoa.send(discovery, Cocoa.selector("devices"))
+}
+
+// Which way the device looks: as its position says, else plugged in, else
+// a Mac's own (which looks at its user), else as its name says.
+facing_of_device :: (device: Id, name: string -> Facing) {
+    position := msg_i64_of(device, Cocoa.selector("position"))
+    if position == FRONT_POSITION then return .FRONT
+    if position == BACK_POSITION then return .BACK
+
+    type := Cocoa.send(device, Cocoa.selector("deviceType"))
+
+    is_type :: ($$constant: string -> bool) {
+        known := Cocoa.global_object(constant)
+        return known != null and type != null and msg_bool_id(type, Cocoa.selector("isEqualToString:"), known) & 0xFF != 0
+    }
+
+    if is_type("AVCaptureDeviceTypeExternal") or is_type("AVCaptureDeviceTypeExternalUnknown")
+        return .EXTERNAL
+
+    if is_type("AVCaptureDeviceTypeContinuityCamera") then return .BACK
+    if is_type("AVCaptureDeviceTypeBuiltInWideAngleCamera") then return .FRONT
+
+    return facing_of(name, "")
+}
+
+devices :: (-> [] Device) [os_error: Camera_Error] {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    found := video_devices()
+    if found == null then fail: os_error = UNKNOWN_ERROR
+
+    count := count_of(found)
+    *out: [count] Device in #arena
+    *n: i64 = 0
+    for k: 0 < count {
+        device := element(found, k)
+        id := Cocoa.text_of(Cocoa.send(device, Cocoa.selector("uniqueID")))
+        if id.count == 0 then continue
+
+        name := Cocoa.text_of(Cocoa.send(device, Cocoa.selector("localizedName")))
+        out[n] = ⟨name, id, facing_of_device(device, name)⟩
+        n += 1
+    }
+
+    return out[:n]
+}
+
+// The device with this unique id now (autoreleased), or null.
+device_of :: (id: string -> Id) {
+    return Cocoa.send_id(class_of("AVCaptureDevice"), Cocoa.selector("deviceWithUniqueID:"), text_object(id))
+}
+
+// A mode the device gives, and the format and frame duration that give it.
+Choice :: struct {
+    mode: Mode
+    format: Id
+    duration: CM_Time
+}
+
+// Each format's size at each of its rates (the highest of each range), in
+// the current arena.
+choices_of :: (device: Id -> [] Choice) {
+    formats := Cocoa.send(device, Cocoa.selector("formats"))
+    *list: [..] Choice
+    for f: 0 < count_of(formats) {
+        format := element(formats, f)
+        size := CMVideoFormatDescriptionGetDimensions(^void'Cocoa.send(format, Cocoa.selector("formatDescription")))
+        ranges := Cocoa.send(format, Cocoa.selector("videoSupportedFrameRateRanges"))
+        for r: 0 < count_of(ranges) {
+            range := element(ranges, r)
+            rate := Cocoa.f64_of(range, Cocoa.selector("maxFrameRate"))
+            list.add(⟨⟨⟨size.width, size.height⟩, f32'rate⟩, format, msg_time_of(range, Cocoa.selector("minFrameDuration"))⟩)
+        }
+    }
+
+    return list[:]
+}
+
+// The choices' modes, in their order, in the current arena.
+modes_of :: (all: [] Choice -> [] Mode) {
+    *out: [all.count] Mode in #arena
+    for c, i: all { out[i] = c.mode }
+
+    return out
+}
+
+modes :: (device: Device -> [] Mode) [absent, os_error: Camera_Error] {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    found := device_of(device.id)
+    if found == null then fail: absent
+
+    all := `scratch choices_of(found)
+
+    return each_once(`scratch modes_of(all))
+
+    unreachable os_error
+}
+
+////////////////////////////////
+// Permission
+
+// What a request for permission is told (nothing to do: the capture's
+// thread asks for the status until it's no longer undetermined).
+permission_answered :: (block: ^Cocoa.Block, granted: bool) #c { }
+
+// Whether this program may use the cameras, asking the user if they
+// haven't been asked yet (waiting up to PERMISSION_MILLISECONDS for them).
+permitted :: (-> bool) {
+    device_class := class_of("AVCaptureDevice")
+    status_selector := Cocoa.selector("authorizationStatusForMediaType:")
+    *status := msg_i64_id(device_class, status_selector, media_video())
+    if status == NOT_DETERMINED {
+        // (the block's memory is never freed: macOS may call it after this
+        // thread has given up waiting. It's made only while the user hasn't
+        // answered, once in a program's life)
+        if memory := OS_MacOS.allocate_memory(#size_of(Cocoa.Block)) is os_error
+            return false
+
+        block := ^Cocoa.Block'memory
+        Cocoa.make_block(block, permission_answered, null)
+        msg_id_block(device_class, Cocoa.selector("requestAccessForMediaType:completionHandler:"), media_video(), block)
+        *waited: i64 = 0
+        while status == NOT_DETERMINED and waited < PERMISSION_MILLISECONDS {
+            OS_MacOS.sleep(50)
+            waited += 50
+            status = msg_i64_id(device_class, status_selector, media_video())
+        }
+    }
+
+    return status == AUTHORIZED
+}
+
+////////////////////////////////
+// A capture's thread
+
+// The delegate's class (made the first time, then found by name).
+DELEGATE_CLASS :: "RainCameraDelegate"
+
+delegate_class :: (-> Id) {
+    found := class_of(DELEGATE_CLASS)
+    if found != null then return found
+
+    made := Cocoa.make_class(DELEGATE_CLASS, class_of("NSObject"))
+    Cocoa.add_method(made, Cocoa.selector("captureOutput:didOutputSampleBuffer:fromConnection:"), frame_came, "v@:@^v@")
+    Cocoa.register_class(made)
+
+    return made
+}
+
+// The output's delegate's method, on its dispatch queue's thread: the
+// frame kept as the newest (the one before let go), counted, and the
+// capture's thread woken. Only C's calls and atomics: it's no thread of
+// rain's.
+frame_came :: (object: Id, message: Cocoa.Selector, output: Id, sample: Id, connection: Id) #c {
+    box := ^Mailbox'object_getIndexedIvars(object)
+    _ := CFRetain(^void'sample)
+    before := Atomics.exchange(^box.newest, ^void'sample)
+    if before != null then CFRelease(before)
+    _ := Atomics.add(^box.delivered, 1)
+    _ := dispatch_semaphore_signal(box.signal)
+}
+
+// Nothing, run on the queue to wait for a callback under way.
+nothing_queued :: (context: ^void) #c { }
+
+// What a capture's thread made, let go as it ends.
+Session :: struct {
+    session: Id
+    output: Id
+    delegate: Id
+    queue: ^void
+    signal: ^void
+}
+
+// Opens the camera, says how that went, then reads it until stopped (or it's
+// lost), sending each frame.
+capture_loop :: (request: Request) {
+    slot := request.slot
+    id := request.id.as_string()
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    if !permitted() {
+        say(slot, .DENIED)
+        return
+    }
+
+    device := device_of(id)
+    if device == null {
+        say(slot, .ABSENT)
+        return
+    }
+
+    *session: Session
+    defer end_session(session)
+    if mode := start_session(device, request.want, session) {
+        say(slot, .OPENED, mode: mode)
+        read_frames(slot, device, session)
+    }
+    else if os_error {
+        say(slot, kind_of(os_error), code: os_error)
+    }
+}
+
+// An NSError's code (AVErrorUnknown's for none).
+code_of :: (error: Id -> i64) {
+    return if error != null then msg_i64_of(error, Cocoa.selector("code")) else UNKNOWN_ERROR
+}
+
+// The session started: the device's input, in the format nearest `want`
+// (its own for ⟨⟩), and an output giving 32BGRA to a delegate of its own;
+// the mode it's in.
+start_session :: (device: Id, want: Mode, s: *Session -> Mode) [os_error: i64] {
+    *error: Id = null
+    input := msg_id_pointer(class_of("AVCaptureDeviceInput"), Cocoa.selector("deviceInputWithDevice:error:"), device, ^error)
+    if input == null then fail: os_error = code_of(error)
+
+    s.session = Cocoa.send(Cocoa.send(class_of("AVCaptureSession"), Cocoa.selector("alloc")), Cocoa.selector("init"))
+    _ := Cocoa.send(s.session, Cocoa.selector("beginConfiguration"))
+    if msg_bool_id(s.session, Cocoa.selector("canAddInput:"), input) & 0xFF == 0
+        fail: os_error = DEVICE_IN_USE
+
+    _ := Cocoa.send_id(s.session, Cocoa.selector("addInput:"), input)
+
+    // its frames, 32BGRA, to the delegate on a queue of its own
+    s.output = Cocoa.send(Cocoa.send(class_of("AVCaptureVideoDataOutput"), Cocoa.selector("alloc")), Cocoa.selector("init"))
+    number := Cocoa.send_i64(class_of("NSNumber"), Cocoa.selector("numberWithLongLong:"), PIXELS_BGRA)
+    settings := Cocoa.send_id_id(class_of("NSDictionary"), Cocoa.selector("dictionaryWithObject:forKey:"), number, Cocoa.global_object("kCVPixelBufferPixelFormatTypeKey"))
+    _ := Cocoa.send_id(s.output, Cocoa.selector("setVideoSettings:"), settings)
+    _ := Cocoa.send_bool(s.output, Cocoa.selector("setAlwaysDiscardsLateVideoFrames:"), true)
+    s.signal = dispatch_semaphore_create(0)
+    s.queue = dispatch_queue_create(String.to_c("rain camera"), null)
+    s.delegate = class_createInstance(delegate_class(), #size_of(Mailbox))
+    box := ^Mailbox'object_getIndexedIvars(s.delegate)
+    box^ = ⟨signal: s.signal⟩
+    _ := Cocoa.send_id_id(s.output, Cocoa.selector("setSampleBufferDelegate:queue:"), s.delegate, Id's.queue)
+    if msg_bool_id(s.session, Cocoa.selector("canAddOutput:"), s.output) & 0xFF == 0
+        fail: os_error = UNKNOWN_ERROR
+
+    _ := Cocoa.send_id(s.session, Cocoa.selector("addOutput:"), s.output)
+    _ := Cocoa.send(s.session, Cocoa.selector("commitConfiguration"))
+
+    // the format chosen, held while the session starts (so its preset
+    // doesn't replace it)
+    *locked := false
+    if want.size[0] > 0 and want.size[1] > 0 {
+        with scratch.rewind()
+
+        choices := `scratch choices_of(device)
+        chosen := nearest_mode(`scratch modes_of(choices), want)
+        if chosen >= 0 {
+            *lock_error: Id = null
+            if msg_bool_pointer(device, Cocoa.selector("lockForConfiguration:"), ^lock_error) & 0xFF != 0 {
+                locked = true
+                _ := Cocoa.send_id(device, Cocoa.selector("setActiveFormat:"), choices[chosen].format)
+                msg_set_time(device, Cocoa.selector("setActiveVideoMinFrameDuration:"), choices[chosen].duration)
+            }
+            else {
+                fail: os_error = code_of(lock_error)
+            }
+        }
+    }
+
+    _ := Cocoa.send(s.session, Cocoa.selector("startRunning"))
+    if locked then _ := Cocoa.send(device, Cocoa.selector("unlockForConfiguration"))
+    if !Cocoa.bool_of(s.session, Cocoa.selector("isRunning"))
+        fail: os_error = DEVICE_IN_USE
+
+    return current_mode(device)
+}
+
+// The device's mode now: its format's size and its frame duration's rate.
+current_mode :: (device: Id -> Mode) {
+    format := Cocoa.send(device, Cocoa.selector("activeFormat"))
+    *mode: Mode
+    if format != null {
+        size := CMVideoFormatDescriptionGetDimensions(^void'Cocoa.send(format, Cocoa.selector("formatDescription")))
+        mode.size = ⟨size.width, size.height⟩
+    }
+
+    duration := msg_time_of(device, Cocoa.selector("activeVideoMinFrameDuration"))
+    if duration.value > 0 then mode.rate = f32'(f64'duration.timescale / f64'duration.value)
+
+    return mode
+}
+
+// The session stopped and what it made let go, the newest frame too (once
+// the queue's done with any it's calling the delegate with).
+end_session :: (s: *Session) {
+    if s.session != null and Cocoa.bool_of(s.session, Cocoa.selector("isRunning")) then _ := Cocoa.send(s.session, Cocoa.selector("stopRunning"))
+    if s.output != null then _ := Cocoa.send_id_id(s.output, Cocoa.selector("setSampleBufferDelegate:queue:"), null, null)
+    if s.queue != null then dispatch_sync_f(s.queue, null, nothing_queued)
+    if s.delegate != null {
+        box := ^Mailbox'object_getIndexedIvars(s.delegate)
+        last := Atomics.exchange(^box.newest, null)
+        if last != null then CFRelease(last)
+        Cocoa.release(s.delegate)
+    }
+
+    if s.output != null then Cocoa.release(s.output)
+    if s.session != null then Cocoa.release(s.session)
+    if s.queue != null then dispatch_release(s.queue)
+    if s.signal != null then dispatch_release(s.signal)
+    s = ⟨⟩
+}
+
+// Frames taken and sent until the main thread says stop, or the camera's
+// gone (or its session stopped).
+read_frames :: (slot: i64, device: Id, s: Session) {
+    box := ^Mailbox'object_getIndexedIvars(s.delegate)
+    loop {
+        if _, _ := stops[slot].receive() is not empty
+            return
+
+        // (a tenth of a second at a time, so a stop or a camera lost is
+        // heard of)
+        _ := dispatch_semaphore_wait(s.signal, dispatch_time(0, 100_000_000))
+        pool := Cocoa.push_pool()
+        defer Cocoa.pop_pool(pool)
+        sample := Atomics.exchange(^box.newest, null)
+        if sample != null {
+            send_frame(slot, sample, i64'Atomics.load(^box.delivered))
+            CFRelease(sample)
+        }
+
+        if !Cocoa.bool_of(device, Cocoa.selector("isConnected")) or !Cocoa.bool_of(s.session, Cocoa.selector("isRunning")) {
+            say(slot, .LOST)
+            return
+        }
+    }
+}
+
+// The sample buffer's pixels sent as a frame (0xFFRRGGBB, top row first).
+send_frame :: (slot: i64, sample: ^void, number: i64) {
+    image := CMSampleBufferGetImageBuffer(sample)
+    if image == null or i64'CVPixelBufferGetPixelFormatType(image) != PIXELS_BGRA or CVPixelBufferIsPlanar(image)
+        return
+
+    if CVPixelBufferLockBaseAddress(image, READ_ONLY) != 0
+        return
+
+    defer { _ := CVPixelBufferUnlockBaseAddress(image, READ_ONLY) }
+    width := i64'CVPixelBufferGetWidth(image)
+    height := i64'CVPixelBufferGetHeight(image)
+    pitch := i64'CVPixelBufferGetBytesPerRow(image)
+    top := CVPixelBufferGetBaseAddress(image)
+    if top == null or width <= 0 or height <= 0
+        return
+
+    *job := arena(reserve_size: u64'(width * height * 4 + 65536))
+    *pixels: [width * height] u32 in job
+    copy_rows(^u8'top, pitch, width, height, pixels)
+
+    message := Frame_Message⟨⟨i32'width, i32'height⟩, pixels, Time.instant(), number⟩
+    make_room(slot)
+    frames[slot].send_waiting(job, message)
+}

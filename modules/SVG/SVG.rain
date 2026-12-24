@@ -1,0 +1,1726 @@
+// SVG: an SVG image read into its shapes, and drawn as a coverage mask at a
+// size, for one colour (as Iconify's one-colour icons are drawn, in
+// currentColor): fills and strokes, with no colours of their own.
+//
+//     if image := SVG.parse(text) {
+//         mask := image.mask_of(⟨48, 48⟩)     // a Raster.Mask, 0-255
+//     }
+//     else if bad_svg { ... }
+//
+// It reads svg (its viewBox, width and height), g, path (every command,
+// arcs made cubic Béziers), circle, ellipse, rect (rounded), line, polyline
+// and polygon, and passes over any other element and what's in it (title,
+// desc, defs). Of each it reads transform, fill, fill-rule, stroke,
+// stroke-width, stroke-linecap, stroke-linejoin, stroke-miterlimit,
+// stroke-dasharray, stroke-dashoffset, opacity, fill-opacity and
+// stroke-opacity, as attributes or in a style="a: b; c: d" (a style's over
+// an attribute), each as its g gives it where the element doesn't say (a
+// g's opacity and transform compose with its elements'). A fill or stroke is
+// only on or off: none, or anything else (a colour, currentColor) for on. No
+// gradients, clip paths, masks or text.
+//
+// A mask is made by Raster: fills by their outlines' cells, by winding or
+// the even-odd rule; strokes turned into outlines (each line's two sides,
+// the joins and caps, dashes cut first) and filled by winding. Shapes are
+// laid one over another: each one's coverage s, times its opacity, over
+// what's there, c, gives c + s (1 - c); a shape's fill, then its stroke. (A
+// g's opacity is its shapes' each, not the group's laid down as one, so
+// shapes overlapping inside a g that isn't opaque show through each other.)
+//
+// The declarations in its module block are the interface.
+
+
+SVG :: module {
+    #import Math
+    #import Raster
+    #import Wide
+
+    // An affine transform, as SVG's matrix(a b c d e f): a point (x, y) goes
+    // to (a x + c y + e, b x + d y + f).
+    Transform :: struct {
+        a: f32 = 1
+        b: f32 = 0
+        c: f32 = 0
+        d: f32 = 1
+        e: f32 = 0
+        f: f32 = 0
+    }
+
+    // What a segment of an outline is: `MOVE` starts a contour at to, `LINE`,
+    // `QUAD` and `CUBIC` go from where the last ended to to (`QUAD` through
+    // control, `CUBIC` through control then control2), and `CLOSE` goes back to
+    // the contour's start, to.
+    Segment_Kind :: enum u8 { MOVE; LINE; QUAD; CUBIC; CLOSE }
+
+    Segment :: struct {
+        kind: Segment_Kind
+        to: Math.Vector2(f32)
+        control: Math.Vector2(f32)
+        control2: Math.Vector2(f32)
+    }
+
+    // How a stroke's open ends are drawn: cut at the end, a half circle
+    // past it, or half a square past it.
+    Cap :: enum { BUTT; ROUND; SQUARE }
+
+    // How a stroke turns a corner: to a point (beveled when its length is
+    // more than miter_limit times the width), round, or cut straight.
+    Join :: enum { MITER; ROUND; BEVEL }
+
+    // A stroke's settings, in its shape's own units: the dashes are the
+    // lengths drawn and left in turn (none: a whole line), from `dash_offset`
+    // along.
+    Stroke :: struct {
+        width: f32 = 1
+        cap: Cap = .BUTT
+        join: Join = .MITER
+        miter_limit: f32 = 4
+        dashes: [] f32
+        dash_offset: f32 = 0
+    }
+
+    // A shape: its outline, in its own units, with the transform to the
+    // image's (the viewBox's) kept; whether it's filled (and by which rule)
+    // and stroked; and its opacities (opacity its g's times its own).
+    Shape :: struct {
+        segments: [] Segment
+        transform: Transform
+        filled: bool = true
+        even_odd: bool = false
+        stroked: bool = false
+        stroke: Stroke
+        opacity: f32 = 1
+        fill_opacity: f32 = 1
+        stroke_opacity: f32 = 1
+    }
+
+    // An image: the area of its units it shows (its viewBox: where it starts
+    // and its size), the size it says it is (its width and height in pixels:
+    // the viewBox's size where it gives none, or gives them in another unit,
+    // as 1em), and its shapes, from the first drawn to the last.
+    Image :: struct {
+        view_at: Math.Vector2(f32)
+        view_size: Math.Vector2(f32)
+        size: Math.Vector2(f32)
+        shapes: [] Shape
+    }
+
+    // The image SVG text is, in the current arena (it keeps nothing of the
+    // text). It fails with `bad_svg`, saying what and where, for text that
+    // isn't XML, whose root isn't an svg, or with a path's data, a
+    // transform, a viewBox or a number it reads that isn't one. (A number past
+    // 1e15 either way is read as that.)
+    parse :: (text: string -> image: Image) [bad_svg: string]
+
+    // The image's coverage at a size in pixels, in the current arena: its
+    // viewBox scaled to fit and centred, as an <img> of that size shows it
+    // (preserveAspectRatio's xMidYMid meet). The mask is the whole size, at
+    // ⟨0, 0⟩.
+    mask_of :: (image: Image, size: Wide.i32x2 -> mask: Raster.Mask)
+}
+
+
+#import String
+#import Xml
+
+V2 :: #alias Math.Vector2(f32)
+D2 :: #alias Math.Vector2(f64)
+
+// How far a curve's lines may be from it, in pixels. (The lines are inside
+// a curve's bend, so it's small: a circle's area is then within 0.2% of
+// pi r^2.)
+TOLERANCE :: 0.01
+
+// A cubic's control points for a quarter of a circle, as a part of its
+// radius.
+KAPPA :: 0.5522847498307936
+
+// How far from 0 a number is read as at most, and a point is: past any
+// picture, and near enough that what's worked out from two (a length, an
+// area) is a number.
+FURTHEST :: 1e15
+
+// The max_count for an array, grown in scratch, of `count` Ts at most: 0, as
+// many as it reserves for any, where that's enough (what's given back to be
+// used again is of that size), so a file of any length has room.
+room_for :: (count: i64, $T: Type -> i64) {
+    return if u64'(count * #size_of(T)) <= scratch.reserve_size then 0 else count
+}
+
+////////////////////////////////
+// Transforms
+
+// The point through the transform (kept to `FURTHEST` each way, and 0 for
+// what's
+// no number: transforms one in another can be any size).
+apply :: (t: Transform, p: V2 -> V2) {
+    x := t.a * p.x + t.c * p.y + t.e
+    y := t.b * p.x + t.d * p.y + t.f
+    if Math.abs(x) <= FURTHEST and Math.abs(y) <= FURTHEST
+        return ⟨x, y⟩
+
+    return ⟨kept(x), kept(y)⟩
+}
+
+kept :: (x: f32 -> f32) #pure {
+    if x != x then return 0
+
+    return Math.clamp(x, -FURTHEST, FURTHEST)
+}
+
+// `outer` after `inner`: a point goes through `inner` first.
+compose :: (outer: Transform, inner: Transform -> Transform) {
+    return ⟨
+        a: outer.a * inner.a + outer.c * inner.b,
+        b: outer.b * inner.a + outer.d * inner.b,
+        c: outer.a * inner.c + outer.c * inner.d,
+        d: outer.b * inner.c + outer.d * inner.d,
+        e: outer.a * inner.e + outer.c * inner.f + outer.e,
+        f: outer.b * inner.e + outer.d * inner.f + outer.f,
+    ⟩
+}
+
+// The most a transform stretches a length (near enough: the longer of its
+// columns).
+stretch_of :: (t: Transform -> f32) {
+    return Math.sqrt(Math.max(t.a * t.a + t.b * t.b, t.c * t.c + t.d * t.d))
+}
+
+// The viewBox to pixels, scaled to fit and centred.
+viewport :: (image: Image, size: Wide.i32x2 -> Transform) {
+    width := f32'size[0]
+    height := f32'size[1]
+    scale := Math.min(width / image.view_size.x, height / image.view_size.y)
+
+    return ⟨
+        a: scale,
+        d: scale,
+        e: (width - image.view_size.x * scale) / 2 - image.view_at.x * scale,
+        f: (height - image.view_size.y * scale) / 2 - image.view_at.y * scale,
+    ⟩
+}
+
+////////////////////////////////
+// Reading numbers
+
+// Text read from `at` on; `failed` once what's there isn't what was wanted.
+Reader :: struct {
+    text: string
+    at: i64 = 0
+    failed: bool = false
+}
+
+is_space :: (c: u8 -> bool) #pure { return c == " " or c == "\t" or c == "\n" or c == "\r" or c == 12 }
+
+// Past white space and commas.
+skip_separators :: (r: *Reader) {
+    while r.at < r.text.count and (is_space(r.text[r.at]) or r.text[r.at] == ",") { r.at += 1 }
+}
+
+// A number in any of SVG's forms (-1, +.5, 1., 1.5e-3), after any white
+// space and commas, ending where a number can't go on (so -.5.5 is two),
+// kept to `FURTHEST`. 0, and failed, where there's none.
+number :: (r: *Reader -> f32) {
+    r.skip_separators()
+    text := r.text
+    *k := r.at
+    *negative := false
+    if k < text.count and (text[k] == "-" or text[k] == "+") {
+        negative = text[k] == "-"
+        k += 1
+    }
+
+    // (its digits past the 17 an f64 holds only count as places)
+    *mantissa: f64 = 0
+    *digits := 0
+    *exponent: i64 = 0
+    while k < text.count and String.is_digit(text[k]) {
+        if mantissa < 1e17 then mantissa = mantissa * 10 + f64'(text[k] - "0") else exponent += 1
+        digits += 1
+        k += 1
+    }
+
+    if k < text.count and text[k] == "." {
+        k += 1
+        while k < text.count and String.is_digit(text[k]) {
+            if mantissa < 1e17 {
+                mantissa = mantissa * 10 + f64'(text[k] - "0")
+                exponent -= 1
+            }
+
+            digits += 1
+            k += 1
+        }
+    }
+
+    if digits == 0 {
+        r.failed = true
+        return 0
+    }
+
+    if k < text.count and (text[k] == "e" or text[k] == "E") {
+        *e := k + 1
+        *exponent_negative := false
+        if e < text.count and (text[e] == "-" or text[e] == "+") {
+            exponent_negative = text[e] == "-"
+            e += 1
+        }
+
+        if e < text.count and String.is_digit(text[e]) {
+            *written: i64 = 0
+            while e < text.count and String.is_digit(text[e]) {
+                if written < 1000 then written = written * 10 + i64'(text[e] - "0")
+                e += 1
+            }
+
+            given := if exponent_negative then -written else written
+            exponent += given
+            k = e
+        }
+    }
+
+    r.at = k
+    magnitude := if exponent == 0 or mantissa == 0 then mantissa else mantissa * Math.pow(f64'10, f64'Math.clamp(exponent, -300, 280))
+    within := Math.min(magnitude, f64'FURTHEST)
+    signed := if negative then -within else within
+
+    return f32'signed
+}
+
+// A point: two numbers.
+point :: (r: *Reader -> V2) {
+    x := r.number()
+    y := r.number()
+
+    return ⟨x, y⟩
+}
+
+// An arc's flag: a 0 or a 1, alone (so 0012 is two flags, then 12).
+flag :: (r: *Reader -> bool) {
+    r.skip_separators()
+    if r.at < r.text.count and (r.text[r.at] == "0" or r.text[r.at] == "1") {
+        r.at += 1
+        return r.text[r.at - 1] == "1"
+    }
+
+    r.failed = true
+
+    return false
+}
+
+// A length's number, with any unit after it passed over (px, or a CSS
+// transform's deg): it fails if there's no number, or more after it.
+length_of :: (name: string, value: string -> f32) [bad_svg: string] {
+    *r: Reader = ⟨text: value⟩
+    n := r.number()
+    while r.at < value.count and (String.is_letter(value[r.at]) or value[r.at] == "%") { r.at += 1 }
+    r.skip_separators()
+    if r.failed or r.at < value.count
+        fail: bad_svg = "«name»=\"«value»\" isn't a number"
+
+    return n
+}
+
+// An opacity: a number, or a percentage; from 0 to 1.
+amount_of :: (name: string, value: string -> f32) [bad_svg: string] {
+    *r: Reader = ⟨text: value⟩
+    n := r.number()
+    *percent := false
+    if r.at < value.count and value[r.at] == "%" {
+        percent = true
+        r.at += 1
+    }
+
+    r.skip_separators()
+    if r.failed or r.at < value.count
+        fail: bad_svg = "«name»=\"«value»\" isn't a number"
+
+    fraction := if percent then n / 100 else n
+
+    return Math.clamp(fraction, 0, 1)
+}
+
+// The attribute as a length, or `fallback` if the `element` hasn't it (or it's
+// auto, as rx and ry can be).
+length_attribute :: (element: Xml.Element, name: string, fallback: f32 -> f32) [bad_svg: string] {
+    if written := Xml.attribute(element, name) {
+        value := String.trim(written)
+        if value == "auto" then return fallback
+
+        if n := length_of(name, value) is bad_svg
+            fail: bad_svg
+
+        return n
+    }
+    else if absent {
+        return fallback
+    }
+}
+
+// The svg's width or height in pixels: 0 if it hasn't it, or gives it in
+// another unit (1em, 100%).
+pixels_attribute :: (element: Xml.Element, name: string -> f32) {
+    value := String.trim(Xml.attribute_or_empty(element, name))
+    *r: Reader = ⟨text: value⟩
+    n := r.number()
+    if r.failed or n < 0
+        return 0
+
+    unit := value[r.at:]
+
+    return if unit == "" or unit == "px" then n else 0
+}
+
+////////////////////////////////
+// Reading an image
+
+parse :: (text: string -> image: Image) [bad_svg: string] {
+    *read: Image = ⟨⟩
+    *problem := ""
+
+    // Read in scratch, then copied whole, at its size, into the current
+    // arena.
+    if elements := `scratch Xml.parse_xml(text) {
+        if found := `scratch read_svg(elements) { read = found } else if bad_svg { problem = bad_svg }
+    }
+    else if bad_xml {
+        problem = "it isn't XML: at byte «bad_xml»"
+    }
+
+    if problem != "" then fail: bad_svg = "«problem»"
+
+    image = copied(read)
+}
+
+// The image read, its views made places of their own in the current arena.
+copied :: (read: Image -> image: Image) {
+    *shapes: [read.shapes.count] Shape in #arena
+    for shape, i: read.shapes {
+        *segments: [shape.segments.count] Segment in #arena
+        for segment, k: shape.segments { segments[k] = segment }
+        *dashes: [shape.stroke.dashes.count] f32 in #arena
+        for dash, k: shape.stroke.dashes { dashes[k] = dash }
+        s := shape.stroke
+        shapes[i] = ⟨
+            segments: segments,
+            transform: shape.transform,
+            filled: shape.filled,
+            even_odd: shape.even_odd,
+            stroked: shape.stroked,
+            stroke: ⟨width: s.width, cap: s.cap, join: s.join, miter_limit: s.miter_limit, dashes: dashes, dash_offset: s.dash_offset⟩,
+            opacity: shape.opacity,
+            fill_opacity: shape.fill_opacity,
+            stroke_opacity: shape.stroke_opacity,
+        ⟩
+    }
+
+    image = ⟨view_at: read.view_at, view_size: read.view_size, size: read.size, shapes: shapes⟩
+}
+
+// The image, in the current arena.
+read_svg :: (elements: [] Xml.Element -> image: Image) [bad_svg: string] {
+    image = ⟨⟩
+    if elements.count == 0 then fail: bad_svg = "it has no elements"
+
+    root := elements[0]
+    if root.name != "svg" then fail: bad_svg = "its root element is <«root.name»>, not <svg>"
+
+    width := pixels_attribute(root, "width")
+    height := pixels_attribute(root, "height")
+    if box := Xml.attribute(root, "viewBox") {
+        *r: Reader = ⟨text: box⟩
+        at := r.point()
+        size := r.point()
+        r.skip_separators()
+        if r.failed or r.at < box.count or size.x < 0 or size.y < 0
+            fail: bad_svg = "viewBox=\"«box»\" isn't four numbers, its size not negative"
+
+        image.view_at = at
+        image.view_size = size
+    }
+    else if absent {
+        image.view_size = ⟨width, height⟩
+    }
+
+    own_width := if width > 0 then width else image.view_size.x
+    own_height := if height > 0 then height else image.view_size.y
+    image.size = ⟨own_width, own_height⟩
+    if style := styled(root, ⟨⟩) is bad_svg
+        fail: bad_svg
+
+    if shapes := shapes_of(elements, style) is bad_svg
+        fail: bad_svg
+
+    image.shapes = shapes
+}
+
+// An element whose own elements inherit from it: its settings, and the place
+// of the first element past them.
+Group :: struct {
+    style: Shape
+    end: i64
+}
+
+// The shapes inside the root, whose settings are `root_style`, each with what
+// it inherits from what it's in, in the current arena. (However deep they're
+// nested, they're gone through in order, the groups they're in kept in a
+// list.)
+shapes_of :: (elements: [] Xml.Element, root_style: Shape -> shapes: [] Shape) [bad_svg: string] {
+    shapes = ⟨⟩
+    *list: [..] Shape = ⟨max_count: room_for(elements.count, Shape)⟩
+    *groups: [..] Group = ⟨max_count: room_for(elements.count, Group)⟩
+    `scratch groups.add(⟨root_style, elements[0].end⟩)
+    *at := 1
+    while at < elements[0].end {
+        element := elements[at]
+        while at >= groups[# - 1].end { _ := `scratch groups.pop() }
+
+        // (on to what's after it, and what's in it: but for a group's)
+        *next := element.end
+        hidden := String.trim(Xml.attribute_or_empty(element, "display")) == "none"
+        kind := if hidden then "" else element.name
+        if kind is {
+            case "g", "a":
+                if style := styled(element, groups[# - 1].style) is bad_svg
+                    fail: bad_svg
+
+                `scratch groups.add(⟨style, element.end⟩)
+                next = at + 1
+            case "path", "rect", "circle", "ellipse", "line", "polyline", "polygon":
+                if style := styled(element, groups[# - 1].style) is bad_svg
+                    fail: bad_svg
+
+                if segments := outline_of(element) is bad_svg
+                    fail: bad_svg
+
+                if segments.count > 0 {
+                    *shape := style
+                    shape.segments = segments
+                    list.add(shape)
+                }
+            case: _
+        }
+
+        at = next
+    }
+
+    shapes = list
+}
+
+// What an element's properties change, beside those it inherits: its own
+// opacity and transform, which compose with its g's.
+Own :: struct {
+    opacity: f32 = 1
+    transform: Transform
+}
+
+// The element's settings: what it inherits, changed by its attributes and
+// then its style's declarations, those that are !important last.
+styled :: (element: Xml.Element, inherited: Shape -> style: Shape) [bad_svg: string] {
+    style = inherited
+    style.segments = ⟨⟩
+    *own: Own = ⟨⟩
+    names: [] string = ⟦
+        "transform",
+        "fill",
+        "fill-rule",
+        "stroke",
+        "stroke-width",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-miterlimit",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "opacity",
+        "fill-opacity",
+        "stroke-opacity",
+    ⟧
+    for name: names {
+        if value := Xml.attribute(element, name) is not absent {
+            if style.set_property(own, name, value) is bad_svg
+                fail: bad_svg
+        }
+    }
+
+    if declarations := Xml.attribute(element, "style") is not absent {
+        for important: [2] bool⟦false, true⟧ {
+            for declaration: declarations.split(";") {
+                if colon := declaration.first_index(":") is not absent {
+                    value, is_important := without_important(declaration[colon + 1:])
+                    if is_important != important then continue declaration
+
+                    if style.set_property(own, String.trim(declaration[:colon]), value) is bad_svg
+                        fail: bad_svg
+                }
+            }
+        }
+    }
+
+    style.opacity = inherited.opacity * own.opacity
+    style.transform = compose(inherited.transform, own.transform)
+}
+
+// A declaration's value without the !important it may end with (in any
+// case, with space after its !), and whether it did.
+without_important :: (written: string -> value: string, important: bool) {
+    value = String.trim(written)
+    important = false
+    WORD :: "important"
+    start := value.count - WORD.count
+    if start <= 0 then return
+
+    for c, i: WORD {
+        if value[start + i] | 32 != c
+            return
+    }
+
+    before := String.trim(value[:start])
+    if before.count == 0 or before[# - 1] != "!"
+        return
+
+    value = String.trim(before[:# - 1])
+    important = true
+}
+
+// A property's value given to the settings (one it doesn't read is passed
+// over, as is inherit).
+set_property :: (style: *Shape, own: *Own, name: string, written: string) [bad_svg: string] {
+    value := String.trim(written)
+    if value == "" or value == "inherit"
+        return
+
+    if name is {
+        case "transform":
+            if t := transform_of(value) is bad_svg
+                fail: bad_svg
+
+            own.transform = t
+        case "fill":
+            style.filled = value != "none"
+        case "fill-rule":
+            style.even_odd = value == "evenodd"
+        case "stroke":
+            style.stroked = value != "none"
+        case "stroke-width":
+            if n := length_of(name, value) is bad_svg
+                fail: bad_svg
+
+            style.stroke.width = Math.max(n, 0)
+        case "stroke-linecap":
+            if value is {
+                case "round": style.stroke.cap = .ROUND
+                case "square": style.stroke.cap = .SQUARE
+                case: style.stroke.cap = .BUTT
+            }
+        case "stroke-linejoin":
+            if value is {
+                case "round": style.stroke.join = .ROUND
+                case "bevel": style.stroke.join = .BEVEL
+                case: style.stroke.join = .MITER
+            }
+        case "stroke-miterlimit":
+            if n := length_of(name, value) is bad_svg
+                fail: bad_svg
+
+            style.stroke.miter_limit = Math.max(n, 1)
+        case "stroke-dasharray":
+            if dashes := dashes_of(value) is bad_svg
+                fail: bad_svg
+
+            style.stroke.dashes = dashes
+        case "stroke-dashoffset":
+            if n := length_of(name, value) is bad_svg
+                fail: bad_svg
+
+            style.stroke.dash_offset = n
+        case "opacity":
+            if n := amount_of(name, value) is bad_svg
+                fail: bad_svg
+
+            own.opacity = n
+        case "fill-opacity":
+            if n := amount_of(name, value) is bad_svg
+                fail: bad_svg
+
+            style.fill_opacity = n
+        case "stroke-opacity":
+            if n := amount_of(name, value) is bad_svg
+                fail: bad_svg
+
+            style.stroke_opacity = n
+        case: _
+    }
+}
+
+// A dash array's lengths, in the current arena: none for none, or for one
+// that can't be drawn (a negative length, or all 0).
+dashes_of :: (value: string -> dashes: [] f32) [bad_svg: string] {
+    dashes = ⟨⟩
+    if value == "none" then return
+
+    *list: [..] f32 = ⟨max_count: room_for(value.count, f32)⟩
+    *r: Reader = ⟨text: value⟩
+    *total: f32 = 0
+    *negative := false
+    loop {
+        r.skip_separators()
+        if r.at >= value.count then break
+
+        n := r.number()
+        while r.at < value.count and (String.is_letter(value[r.at]) or value[r.at] == "%") { r.at += 1 }
+        if r.failed then fail: bad_svg = "stroke-dasharray=\"«value»\" isn't a list of numbers"
+
+        if n < 0 then negative = true
+        total += n
+        list.add(n)
+    }
+
+    if negative or total <= 0
+        return
+
+    dashes = list
+}
+
+// A transform attribute's list (matrix, translate, scale, rotate, skewX,
+// skewY), each after those before it; or none.
+transform_of :: (text: string -> transform: Transform) [bad_svg: string] {
+    transform = ⟨⟩
+    if text == "none" then return
+
+    *r: Reader = ⟨text: text⟩
+    loop {
+        r.skip_separators()
+        if r.at >= text.count then break
+
+        name_start := r.at
+        while r.at < text.count and String.is_letter(text[r.at]) { r.at += 1 }
+        name := text[name_start:r.at]
+        while r.at < text.count and is_space(text[r.at]) { r.at += 1 }
+        if r.at >= text.count or text[r.at] != "("
+            fail: bad_svg = "transform=\"«text»\": a ( was expected at «r.at»"
+
+        r.at += 1
+        *values: [6] f32
+        *count := 0
+        loop arguments: {
+            r.skip_separators()
+            if r.at < text.count and text[r.at] == ")" {
+                r.at += 1
+                break arguments
+            }
+
+            if count == 6 or r.at >= text.count
+                fail: bad_svg = "transform=\"«text»\": a ) was expected at «r.at»"
+
+            values[count] = r.number()
+            if r.failed then fail: bad_svg = "transform=\"«text»\": a number was expected at «r.at»"
+
+            // (a unit, as CSS's transforms in a style give them: 45deg, 2px)
+            while r.at < text.count and String.is_letter(text[r.at]) { r.at += 1 }
+            count += 1
+        }
+
+        *step: Transform = ⟨⟩
+        *wrong := false
+        if name is {
+            case "matrix":
+                if count == 6 {
+                    step = ⟨values[0], values[1], values[2], values[3], values[4], values[5]⟩
+                }
+                else {
+                    wrong = true
+                }
+            case "translate":
+                if count == 1 or count == 2 {
+                    y: f32 = if count == 2 then values[1] else 0
+                    step = ⟨e: values[0], f: y⟩
+                }
+                else {
+                    wrong = true
+                }
+            case "scale":
+                if count == 1 or count == 2 {
+                    y := if count == 2 then values[1] else values[0]
+                    step = ⟨a: values[0], d: y⟩
+                }
+                else {
+                    wrong = true
+                }
+            case "rotate":
+                if count == 1 or count == 3 {
+                    angle := values[0] * f32'Math.PI / 180
+                    cosine := Math.cos(angle)
+                    sine := Math.sin(angle)
+                    turn: Transform = ⟨cosine, sine, -sine, cosine, 0, 0⟩
+                    if count == 3 {
+                        to_centre: Transform = ⟨e: values[1], f: values[2]⟩
+                        from_centre: Transform = ⟨e: -values[1], f: -values[2]⟩
+                        step = compose(to_centre, compose(turn, from_centre))
+                    }
+                    else {
+                        step = turn
+                    }
+                }
+                else {
+                    wrong = true
+                }
+            case "skewX":
+                if count == 1 {
+                    step = ⟨c: Math.tan(values[0] * f32'Math.PI / 180)⟩
+                }
+                else {
+                    wrong = true
+                }
+            case "skewY":
+                if count == 1 {
+                    step = ⟨b: Math.tan(values[0] * f32'Math.PI / 180)⟩
+                }
+                else {
+                    wrong = true
+                }
+            case:
+                fail: bad_svg = "transform=\"«text»\": «name» isn't a transform"
+        }
+
+        if wrong then fail: bad_svg = "transform=\"«text»\": «name» doesn't take «count» numbers"
+
+        transform = compose(transform, step)
+    }
+}
+
+////////////////////////////////
+// Outlines of elements
+
+// The element's outline, in the current arena: none for an element of no
+// size (a rect of no width, a path with no data).
+outline_of :: (element: Xml.Element -> segments: [] Segment) [bad_svg: string] {
+    segments = ⟨⟩
+    points := Xml.attribute_or_empty(element, "points")
+    *list: [..] Segment = ⟨max_count: room_for(points.count + 16, Segment)⟩
+    if element.name is {
+        case "path":
+            d := Xml.attribute_or_empty(element, "d")
+            if found := path_segments(d) is bad_svg
+                fail: bad_svg
+
+            segments = found
+
+            return
+        case "rect":
+            if x := length_attribute(element, "x", 0) is bad_svg
+                fail: bad_svg
+
+            if y := length_attribute(element, "y", 0) is bad_svg
+                fail: bad_svg
+
+            if width := length_attribute(element, "width", 0) is bad_svg
+                fail: bad_svg
+
+            if height := length_attribute(element, "height", 0) is bad_svg
+                fail: bad_svg
+
+            if rx_given := length_attribute(element, "rx", -1) is bad_svg
+                fail: bad_svg
+
+            if ry_given := length_attribute(element, "ry", -1) is bad_svg
+                fail: bad_svg
+
+            if width <= 0 or height <= 0
+                return
+
+            // One radius given is both; each at most half the side.
+            rx_either := if rx_given >= 0 then rx_given else ry_given
+            ry_either := if ry_given >= 0 then ry_given else rx_given
+            rx := Math.min(Math.max(rx_either, 0), width / 2)
+            ry := Math.min(Math.max(ry_either, 0), height / 2)
+            list.add_rect(x, y, width, height, rx, ry)
+        case "circle":
+            if cx := length_attribute(element, "cx", 0) is bad_svg
+                fail: bad_svg
+
+            if cy := length_attribute(element, "cy", 0) is bad_svg
+                fail: bad_svg
+
+            if r := length_attribute(element, "r", 0) is bad_svg
+                fail: bad_svg
+
+            if r <= 0 then return
+
+            list.add_ellipse(⟨cx, cy⟩, r, r)
+        case "ellipse":
+            if cx := length_attribute(element, "cx", 0) is bad_svg
+                fail: bad_svg
+
+            if cy := length_attribute(element, "cy", 0) is bad_svg
+                fail: bad_svg
+
+            if rx_given := length_attribute(element, "rx", -1) is bad_svg
+                fail: bad_svg
+
+            if ry_given := length_attribute(element, "ry", -1) is bad_svg
+                fail: bad_svg
+
+            rx := if rx_given >= 0 then rx_given else ry_given
+            ry := if ry_given >= 0 then ry_given else rx_given
+            if rx <= 0 or ry <= 0
+                return
+
+            list.add_ellipse(⟨cx, cy⟩, rx, ry)
+        case "line":
+            if x1 := length_attribute(element, "x1", 0) is bad_svg
+                fail: bad_svg
+
+            if y1 := length_attribute(element, "y1", 0) is bad_svg
+                fail: bad_svg
+
+            if x2 := length_attribute(element, "x2", 0) is bad_svg
+                fail: bad_svg
+
+            if y2 := length_attribute(element, "y2", 0) is bad_svg
+                fail: bad_svg
+
+            list.add(⟨kind: .MOVE, to: ⟨x1, y1⟩⟩)
+            list.add(⟨kind: .LINE, to: ⟨x2, y2⟩⟩)
+        case "polyline", "polygon":
+            *r: Reader = ⟨text: points⟩
+            loop {
+                r.skip_separators()
+                if r.at >= points.count then break
+
+                p := r.point()
+
+                // (an odd number, or one that isn't, ends it: what's before
+                // is drawn, as SVG says)
+                if r.failed then break
+
+                kind: Segment_Kind = if list.count == 0 then .MOVE else .LINE
+                list.add(⟨kind: kind, to: p⟩)
+            }
+
+            if list.count > 0 and element.name == "polygon" then list.add(⟨kind: .CLOSE, to: list[0].to⟩)
+        case: _
+    }
+
+    segments = list
+}
+
+// A cubic for a quarter of an ellipse, from `from` to `to`, its axes along the
+// corner's.
+add_quarter :: (list: *[..] Segment, from: V2, corner: V2, to: V2) {
+    list.add(⟨kind: .CUBIC, to: to, control: from + (corner - from) * f32'KAPPA, control2: to + (corner - to) * f32'KAPPA⟩)
+}
+
+// A rect, rounded by rx and ry, from its top left clockwise (as SVG draws
+// one).
+add_rect :: (list: *[..] Segment, x: f32, y: f32, width: f32, height: f32, rx: f32, ry: f32) {
+    right := x + width
+    bottom := y + height
+    if rx <= 0 or ry <= 0 {
+        list.add(⟨kind: .MOVE, to: ⟨x, y⟩⟩)
+        list.add(⟨kind: .LINE, to: ⟨right, y⟩⟩)
+        list.add(⟨kind: .LINE, to: ⟨right, bottom⟩⟩)
+        list.add(⟨kind: .LINE, to: ⟨x, bottom⟩⟩)
+        list.add(⟨kind: .CLOSE, to: ⟨x, y⟩⟩)
+
+        return
+    }
+
+    list.add(⟨kind: .MOVE, to: ⟨x + rx, y⟩⟩)
+    list.add(⟨kind: .LINE, to: ⟨right - rx, y⟩⟩)
+    list.add_quarter(⟨right - rx, y⟩, ⟨right, y⟩, ⟨right, y + ry⟩)
+    list.add(⟨kind: .LINE, to: ⟨right, bottom - ry⟩⟩)
+    list.add_quarter(⟨right, bottom - ry⟩, ⟨right, bottom⟩, ⟨right - rx, bottom⟩)
+    list.add(⟨kind: .LINE, to: ⟨x + rx, bottom⟩⟩)
+    list.add_quarter(⟨x + rx, bottom⟩, ⟨x, bottom⟩, ⟨x, bottom - ry⟩)
+    list.add(⟨kind: .LINE, to: ⟨x, y + ry⟩⟩)
+    list.add_quarter(⟨x, y + ry⟩, ⟨x, y⟩, ⟨x + rx, y⟩)
+    list.add(⟨kind: .CLOSE, to: ⟨x + rx, y⟩⟩)
+}
+
+// An ellipse, as four cubics from its right clockwise (as SVG draws one).
+add_ellipse :: (list: *[..] Segment, centre: V2, rx: f32, ry: f32) {
+    right := centre + V2⟨rx, 0⟩
+    below := centre + V2⟨0, ry⟩
+    left := centre - V2⟨rx, 0⟩
+    above := centre - V2⟨0, ry⟩
+    list.add(⟨kind: .MOVE, to: right⟩)
+    list.add_quarter(right, centre + V2⟨rx, ry⟩, below)
+    list.add_quarter(below, centre + V2⟨-rx, ry⟩, left)
+    list.add_quarter(left, centre - V2⟨rx, ry⟩, above)
+    list.add_quarter(above, centre + V2⟨rx, -ry⟩, right)
+    list.add(⟨kind: .CLOSE, to: right⟩)
+}
+
+// A path's data as segments, in the current arena: every command, absolute
+// (capitals) and relative, numbers in any of SVG's forms, a command's
+// numbers repeated for more of it (after M, more are L's), arcs as cubics.
+path_segments :: (d: string -> segments: [] Segment) [bad_svg: string] {
+    segments = ⟨⟩
+
+    // (a segment a byte at most: a Z is one, and the rest take two or more)
+    *list: [..] Segment = ⟨max_count: room_for(d.count + 4, Segment)⟩
+    *r: Reader = ⟨text: d⟩
+    *command: u8 = 0
+
+    // The last command drawn (in lower case), and its curve's last control
+    // point: S and T reflect it.
+    *previous: u8 = 0
+    *control: V2 = ⟨0, 0⟩
+    *pen: V2 = ⟨0, 0⟩
+    *start: V2 = ⟨0, 0⟩
+    *in_contour := false
+    loop {
+        r.skip_separators()
+        if r.at >= d.count then break
+
+        at := r.at
+        if String.is_letter(d[at]) {
+            command = d[at]
+            r.at += 1
+        }
+        else if command == 0 or command == "z" or command == "Z" {
+            fail: bad_svg = "path d=\"«d»\": a command was expected at «at»"
+        }
+
+        relative := command >= "a"
+        lower := command | 32
+        base: V2 = if relative then pen else ⟨0, 0⟩
+        if lower != "m" and lower != "z" and !in_contour {
+            if list.count == 0 then fail: bad_svg = "path d=\"«d»\": it must start with M, not «d[at:at + 1]»"
+
+            // After a Z, a contour starts where it closed.
+            list.add(⟨kind: .MOVE, to: pen⟩)
+            in_contour = true
+        }
+
+        if lower is {
+            case "m":
+                p := base + r.point()
+                list.add(⟨kind: .MOVE, to: p⟩)
+                pen = p
+                start = p
+                in_contour = true
+                command = if relative then "l" else "L"
+            case "l":
+                p := base + r.point()
+                list.add(⟨kind: .LINE, to: p⟩)
+                pen = p
+            case "h":
+                x := r.number()
+                to_x := if relative then pen.x + x else x
+                p := V2⟨to_x, pen.y⟩
+                list.add(⟨kind: .LINE, to: p⟩)
+                pen = p
+            case "v":
+                y := r.number()
+                to_y := if relative then pen.y + y else y
+                p := V2⟨pen.x, to_y⟩
+                list.add(⟨kind: .LINE, to: p⟩)
+                pen = p
+            case "c":
+                first := base + r.point()
+                second := base + r.point()
+                p := base + r.point()
+                list.add(⟨kind: .CUBIC, to: p, control: first, control2: second⟩)
+                control = second
+                pen = p
+            case "s":
+                first := if previous == "c" or previous == "s" then pen * f32'2 - control else pen
+                second := base + r.point()
+                p := base + r.point()
+                list.add(⟨kind: .CUBIC, to: p, control: first, control2: second⟩)
+                control = second
+                pen = p
+            case "q":
+                bend := base + r.point()
+                p := base + r.point()
+                list.add(⟨kind: .QUAD, to: p, control: bend⟩)
+                control = bend
+                pen = p
+            case "t":
+                bend := if previous == "q" or previous == "t" then pen * f32'2 - control else pen
+                p := base + r.point()
+                list.add(⟨kind: .QUAD, to: p, control: bend⟩)
+                control = bend
+                pen = p
+            case "a":
+                radii := r.point()
+                degrees := r.number()
+                large := r.flag()
+                sweep := r.flag()
+                p := base + r.point()
+                if !r.failed then list.add_arc(pen, radii, degrees, large, sweep, p)
+                pen = p
+            case "z":
+                list.add(⟨kind: .CLOSE, to: start⟩)
+                pen = start
+                in_contour = false
+            case:
+                fail: bad_svg = "path d=\"«d»\": «d[at:at + 1]» at «at» isn't a command"
+        }
+
+        if r.failed then fail: bad_svg = "path d=\"«d»\": a number was expected at «r.at»"
+
+        previous = lower
+    }
+
+    segments = list
+}
+
+// An elliptical arc, as SVG gives one (its radii, its x axis's angle in
+// degrees, which of the four ways round), as cubics of a quarter turn or
+// less: by its centre, as SVG's implementation notes find it (F.6.5), its
+// radii grown if they can't reach. (In f64s, as the radii's fourth powers are
+// past an f32's range long before a picture is too big to draw.)
+add_arc :: (list: *[..] Segment, start: V2, radii: V2, degrees: f32, large: bool, sweep: bool, end: V2) {
+    from := D2⟨f64'start.x, f64'start.y⟩
+    to := D2⟨f64'end.x, f64'end.y⟩
+    if from == to then return
+
+    *rx := f64'Math.abs(radii.x)
+    *ry := f64'Math.abs(radii.y)
+    if rx == 0 or ry == 0 {
+        list.add(⟨kind: .LINE, to: end⟩)
+        return
+    }
+
+    phi := f64'degrees * Math.PI / 180
+    cosine := Math.cos(phi)
+    sine := Math.sin(phi)
+    half := (from - to) * 0.5
+    x1 := cosine * half.x + sine * half.y
+    y1 := cosine * half.y - sine * half.x
+    reach := (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry)
+    if reach > 1 {
+        grow := Math.sqrt(reach)
+        rx *= grow
+        ry *= grow
+    }
+
+    numerator := rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
+    denominator := rx * rx * y1 * y1 + ry * ry * x1 * x1
+    magnitude := if denominator > 0 then Math.sqrt(Math.max(numerator / denominator, 0)) else 0
+    root := if large == sweep then -magnitude else magnitude
+    cx1 := root * rx * y1 / ry
+    cy1 := -root * ry * x1 / rx
+    centre := D2⟨
+        cosine * cx1 - sine * cy1 + (from.x + to.x) / 2,
+        sine * cx1 + cosine * cy1 + (from.y + to.y) / 2,
+    ⟩
+    ux := (x1 - cx1) / rx
+    uy := (y1 - cy1) / ry
+    vx := (-x1 - cx1) / rx
+    vy := (-y1 - cy1) / ry
+    theta := Math.atan2(uy, ux)
+    turned := Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+    delta := {
+        if !sweep and turned > 0 then turned - Math.TAU
+        else if sweep and turned < 0 then turned + Math.TAU
+        else turned
+    }
+
+    pieces := Math.max(1, i64'Math.ceil(Math.abs(delta) / (Math.PI / 2) - 0.001))
+    step := delta / f64'pieces
+    k := 4.0 / 3 * Math.tan(step / 4)
+    *previous := from
+    for i: 0 < pieces {
+        a0 := theta + step * f64'i
+        a1 := a0 + step
+        p1 := if i == pieces - 1 then to else centre + on_ellipse(rx, ry, cosine, sine, a1)
+        d0 := tangent_of(rx, ry, cosine, sine, a0)
+        d1 := tangent_of(rx, ry, cosine, sine, a1)
+        list.add(⟨kind: .CUBIC, to: single(p1), control: single(previous + d0 * k), control2: single(p1 - d1 * k)⟩)
+        previous = p1
+    }
+}
+
+// An f64 point as an f32 one, as far as `FURTHEST`.
+single :: (p: D2 -> V2) {
+    return ⟨f32'Math.clamp(p.x, -FURTHEST, FURTHEST), f32'Math.clamp(p.y, -FURTHEST, FURTHEST)⟩
+}
+
+// A point of an ellipse about the origin, at an angle of its own.
+on_ellipse :: (rx: f64, ry: f64, cosine: f64, sine: f64, angle: f64 -> D2) {
+    x := rx * Math.cos(angle)
+    y := ry * Math.sin(angle)
+
+    return ⟨cosine * x - sine * y, sine * x + cosine * y⟩
+}
+
+// How an ellipse's point moves with its angle there.
+tangent_of :: (rx: f64, ry: f64, cosine: f64, sine: f64, angle: f64 -> D2) {
+    x := -rx * Math.sin(angle)
+    y := ry * Math.cos(angle)
+
+    return ⟨cosine * x - sine * y, sine * x + cosine * y⟩
+}
+
+////////////////////////////////
+// Lines and outlines
+
+// What a mask's curves, joins and dashes may still be cut into, in all: each
+// takes as many lines as it needs, up to its own most, and once they've taken
+// `LINES` between them, `COARSE` at most each; and past `DASHES` dashes, a
+// contour's drawn whole. Far more than any picture takes, so that how long a
+// mask takes is bounded by its text's length.
+Budget :: struct {
+    lines: i64 = LINES
+    dashes: i64 = DASHES
+}
+
+LINES :: 1_000_000
+COARSE :: 8
+DASHES :: 100_000
+
+// The lines something's cut into, that needs `wanted` (which may be no number,
+// or past any), and takes `most` at most.
+cut :: (budget: *Budget, wanted: f32, most: i64 -> count: i64) {
+    fine := if wanted < f32'most then Math.max(i64'Math.ceil(wanted), 1) else most
+    count = if budget.lines > 0 then fine else Math.min(fine, COARSE)
+    budget.lines -= count
+}
+
+// The most lines a curve is cut into.
+CURVE_LINES :: 1000
+
+// Contours of points: each ends at its end in points, is closed or not, and
+// faces along the line it was cut from (a unit's way: along x, if from none),
+// as a dash of no length has to be drawn.
+Outline :: struct {
+    points: [..] V2
+    ends: [..] i64
+    closed: [..] bool
+    facing: [..] V2
+}
+
+// An outline with room for so many points and contours.
+outline_for :: (points: i64, contours: i64 -> Outline) {
+    return ⟨
+        points: ⟨max_count: room_for(points, V2)⟩,
+        ends: ⟨max_count: room_for(contours, i64)⟩,
+        closed: ⟨max_count: room_for(contours, bool)⟩,
+        facing: ⟨max_count: room_for(contours, V2)⟩,
+    ⟩
+}
+
+// An outline with room for what any segments so many are as lines.
+outline_of_segments :: (count: i64 -> Outline) {
+    return outline_for(Math.min(count * CURVE_LINES, LINES + CURVE_LINES + count * COARSE) + 1, count + 1)
+}
+
+// The points since the last contour ended made one.
+end_contour :: (outline: *Outline, closed: bool, facing: V2 = ⟨1, 0⟩) {
+    outline.ends.add(outline.points.count)
+    outline.closed.add(closed)
+    outline.facing.add(facing)
+}
+
+// The segments as lines, each point through the transform, curves cut so no
+// line is more than `tolerance` from them (in the transform's units). A
+// contour that only moved (an M with nothing after it) is dropped.
+add_lines :: (outline: *Outline, segments: [] Segment, m: Transform, tolerance: f32, budget: *Budget) {
+    *pen: V2 = ⟨0, 0⟩
+    *open := false
+    *drew := false
+    for segment: segments {
+        if segment.kind is {
+            case .MOVE:
+                if open {
+                    if drew {
+                        outline.end_contour(false)
+                    }
+                    else {
+                        _ := outline.points.pop()
+                    }
+                }
+
+                pen = m.apply(segment.to)
+                outline.points.add(pen)
+                open = true
+                drew = false
+            case .LINE:
+                pen = m.apply(segment.to)
+                outline.points.add(pen)
+                drew = true
+            case .QUAD:
+                bend := m.apply(segment.control)
+                to := m.apply(segment.to)
+
+                // Wang's formula: so many lines are each within `tolerance`.
+                second := pen - bend * f32'2 + to
+                count := budget.cut(Math.sqrt(Math.length(second) / (4 * tolerance)), CURVE_LINES)
+                for k: 1 <= count {
+                    t := f32'k / f32'count
+                    u := 1 - t
+                    outline.points.add(pen * (u * u) + bend * (2 * u * t) + to * (t * t))
+                }
+
+                pen = to
+                drew = true
+            case .CUBIC:
+                first := m.apply(segment.control)
+                second := m.apply(segment.control2)
+                to := m.apply(segment.to)
+                bend := Math.max(Math.length(pen - first * f32'2 + second), Math.length(first - second * f32'2 + to))
+                count := budget.cut(Math.sqrt(3 * bend / (4 * tolerance)), CURVE_LINES)
+                for k: 1 <= count {
+                    t := f32'k / f32'count
+                    u := 1 - t
+                    outline.points.add(pen * (u * u * u) + first * (3 * u * u * t) + second * (3 * u * t * t) + to * (t * t * t))
+                }
+
+                pen = to
+                drew = true
+            case .CLOSE:
+                if open {
+                    outline.end_contour(true)
+                }
+
+                open = false
+                drew = false
+                pen = m.apply(segment.to)
+        }
+    }
+
+    if open {
+        if drew {
+            outline.end_contour(false)
+        }
+        else {
+            _ := outline.points.pop()
+        }
+    }
+}
+
+////////////////////////////////
+// Strokes
+
+// What draws a stroke: its settings, the transform its polygons go through
+// and the most that stretches, and the cells they're added to, every one
+// turning the same way, so filling them by winding fills what any covers;
+// and its working room.
+Pen :: struct {
+    cells: Raster.Cells
+    stroke: Stroke
+    m: Transform
+    stretch: f32
+    budget: Budget
+    line: [..] V2 // the contour being drawn
+    polygon: [..] V2 // the polygon being made
+}
+
+// The most lines a circle, or a part of one, is cut into.
+CIRCLE_LINES :: 4096
+
+// The stroke of the lines (in the shape's own units).
+draw_stroke :: (pen: *Pen, lines: Outline) {
+    *start: i64 = 0
+    for end, c: lines.ends {
+        points := lines.points[start:end]
+        closed := lines.closed[c]
+        start = end
+        dashes := dash_count(points, closed, pen.stroke.dashes)
+        if dashes == 0 or dashes > pen.budget.dashes {
+            pen.draw_polyline(points, closed, ⟨1, 0⟩)
+            continue
+        }
+
+        // (a dash's points are its ends and those of the contour's between
+        // them, and the first dash's may be there twice)
+        pen.budget.dashes -= dashes
+        *pieces := outline_for(2 * (points.count + dashes) + 8, dashes + 4)
+        pieces.add_dashes(points, closed, pen.stroke.dashes, pen.stroke.dash_offset)
+        *piece_start: i64 = 0
+        for piece_end, p: pieces.ends {
+            pen.draw_polyline(pieces.points[piece_start:piece_end], pieces.closed[p], pieces.facing[p])
+            piece_start = piece_end
+        }
+    }
+}
+
+// How many dashes, drawn and left, cut a contour (or a few more; or, past
+// any budget, one past it): 0 for none.
+dash_count :: (points: [] V2, closed: bool, dashes: [] f32 -> i64) {
+    *period: f64 = 0
+    for dash: dashes { period += f64'dash }
+    if period <= 0 then return 0
+
+    *length: f64 = 0
+    for k: 1 < points.count { length += f64'Math.length(points[k] - points[k - 1]) }
+    if closed and points.count > 0 then length += f64'Math.length(points[0] - points[# - 1])
+    periods := length / period
+    if periods * f64'dashes.count > DASHES
+        return DASHES + 1
+
+    // (what's added as f32s may come to a little more)
+    return (i64'(periods * 1.01) + 3) * dashes.count
+}
+
+// The dashes of a contour, each an open contour: drawn and left in turn by
+// the dashes' lengths (repeated twice when there's an odd number of them),
+// from `offset` along. On a closed contour, a dash over its start is one
+// piece, and one dash all the way round is the contour, closed.
+add_dashes :: (pieces: *Outline, points: [] V2, closed: bool, dashes: [] f32, offset: f32) {
+    if points.count == 0 then return
+
+    period := if dashes.count % 2 == 1 then dashes.count * 2 else dashes.count
+    *total: f32 = 0
+    for k: 0 < period { total += dashes[k % dashes.count] }
+    *index := 0
+    *left := dashes[0]
+    *phase := offset %% total
+    while phase > 0 {
+        if phase >= left {
+            phase -= left
+            index = (index + 1) % period
+            left = dashes[index % dashes.count]
+        }
+        else {
+            left -= phase
+            phase = 0
+        }
+    }
+
+    started_on := index % 2 == 0
+    *on := started_on
+    *facing := V2⟨1, 0⟩
+    if on then pieces.points.add(points[0])
+    count := if closed then points.count else points.count - 1
+    for i: 0 < count {
+        a := points[i]
+        b := points[(i + 1) % points.count]
+        span := Math.length(b - a)
+        if span > 0 then facing = (b - a) / span
+        *done: f32 = 0
+        while span - done > left {
+            done += left
+            p := a + (b - a) * (done / span)
+            pieces.points.add(p)
+            if on then pieces.end_contour(false, facing)
+            index = (index + 1) % period
+            left = dashes[index % dashes.count]
+            on = !on
+        }
+
+        left -= span - done
+        if on then pieces.points.add(b)
+    }
+
+    if !on then return
+
+    if !closed or !started_on {
+        pieces.end_contour(false, facing)
+    }
+    else if pieces.ends.count == 0 {
+        // One dash all the way round: the contour as it was.
+        pieces.end_contour(true)
+    }
+    else {
+        // The dash over the start: the last goes on into the first (joined
+        // there), and the first is dropped.
+        first_end := pieces.ends[0]
+        for k: 1 < first_end { pieces.points.add(pieces.points[k]) }
+        pieces.end_contour(false, facing)
+        rest := pieces.points.count - first_end
+        for k: 0 < rest { pieces.points[k] = pieces.points[k + first_end] }
+        for 1 <= first_end { _ := pieces.points.pop() }
+        for k: 1 < pieces.ends.count {
+            pieces.ends[k - 1] = pieces.ends[k] - first_end
+            pieces.closed[k - 1] = pieces.closed[k]
+            pieces.facing[k - 1] = pieces.facing[k]
+        }
+
+        _ := pieces.ends.pop()
+        _ := pieces.closed.pop()
+        _ := pieces.facing.pop()
+    }
+}
+
+// One contour's stroke: a quadrilateral a line, its joins, and its caps (a
+// contour of one point is a dot, for a round or square cap: a square turned
+// the way it's `facing`).
+draw_polyline :: (pen: *Pen, given: [] V2, closed: bool, facing: V2) {
+    half := pen.stroke.width / 2
+    cap := pen.stroke.cap
+
+    // Points closer than this are one.
+    near := 0.001 / pen.stretch
+    pen.line.clear()
+    for p: given {
+        if pen.line.count == 0 or Math.length(p - pen.line[# - 1]) > near then pen.line.add(p)
+    }
+
+    if closed and pen.line.count > 1 and Math.length(pen.line[0] - pen.line[# - 1]) <= near {
+        _ := pen.line.pop()
+    }
+
+    points := pen.line[:]
+    n := points.count
+    if n == 0 then return
+
+    if n == 1 {
+        p := points[0]
+        if cap is {
+            case .ROUND:
+                pen.draw_pie(p, half, 0, f32'Math.TAU, false)
+            case .SQUARE:
+                along := facing * half
+                side := V2⟨-along.y, along.x⟩
+                pen.draw_polygon(⟦p - along - side, p + along - side, p + along + side, p - along + side⟧)
+            case .BUTT: _
+        }
+
+        return
+    }
+
+    lines := if closed then n else n - 1
+    for i: 0 < lines {
+        a := points[i]
+        b := points[(i + 1) % n]
+        d := Math.normalize(b - a)
+        from := if !closed and i == 0 and cap == .SQUARE then a - d * half else a
+        to := if !closed and i == lines - 1 and cap == .SQUARE then b + d * half else b
+        side := V2⟨-d.y, d.x⟩ * half
+        pen.draw_polygon(⟦from + side, to + side, to - side, from - side⟧)
+    }
+
+    first_join := if closed then 0 else 1
+    last_join := if closed then n else n - 1
+    for i: first_join < last_join {
+        before := points[(i + n - 1) % n]
+        at := points[i]
+        after := points[(i + 1) % n]
+        pen.draw_join(at, Math.normalize(at - before), Math.normalize(after - at))
+    }
+
+    if !closed and cap == .ROUND {
+        pen.draw_cap(points[0], Math.normalize(points[0] - points[1]))
+        pen.draw_cap(points[n - 1], Math.normalize(points[n - 1] - points[n - 2]))
+    }
+}
+
+// The join at a corner, between a line coming in along `d0` and one going out
+// along `d1`: on the outside of the turn, what's between the two lines'
+// ends, to a point, round or cut.
+draw_join :: (pen: *Pen, at: V2, d0: V2, d1: V2) {
+    half := pen.stroke.width / 2
+    cross := d0.x * d1.y - d0.y * d1.x
+    dot := Math.dot(d0, d1)
+    if Math.abs(cross) < 0.000001 and dot > 0
+        return
+
+    n0 := V2⟨-d0.y, d0.x⟩
+    n1 := V2⟨-d1.y, d1.x⟩
+
+    // The outside: a turn toward the normals' side has it on the other.
+    side: f32 = if cross > 0 then -1 else 1
+    outer0 := at + n0 * (side * half)
+    outer1 := at + n1 * (side * half)
+
+    // How far the turn goes (signed as it turns; a turn right back goes
+    // round the outside's way).
+    turned := Math.atan2(cross, dot)
+    turn := if cross == 0 then -Math.abs(turned) else turned
+    if pen.stroke.join is {
+        case .BEVEL:
+            pen.draw_polygon(⟦at, outer0, outer1⟧)
+        case .MITER:
+            // The miter is 1 / cos(turn / 2) of the width, and cos(turn / 2)
+            // squared is (1 + dot) / 2.
+            if 1 + dot > 0.000001 and 2 <= pen.stroke.miter_limit * pen.stroke.miter_limit * (1 + dot) {
+                tip := at + (n0 + n1) * (side * half / (1 + dot))
+                pen.draw_polygon(⟦at, outer0, tip, outer1⟧)
+            }
+            else {
+                pen.draw_polygon(⟦at, outer0, outer1⟧)
+            }
+        case .ROUND:
+            from := Math.atan2(outer0.y - at.y, outer0.x - at.x)
+            pen.draw_pie(at, half, from, turn, true)
+    }
+}
+
+// A round cap: the half of a circle past the end, which faces out.
+draw_cap :: (pen: *Pen, at: V2, out: V2) {
+    from := Math.atan2(out.x, -out.y)
+    pen.draw_pie(at, pen.stroke.width / 2, from, -f32'Math.PI, false)
+}
+
+// Whether nothing from `low` to `high` is where the pen draws.
+is_outside :: (pen: Pen, low: V2, high: V2 -> bool) {
+    from := V2⟨f32'pen.cells.at[0], f32'pen.cells.at[1]⟩
+    to := from + V2⟨f32'pen.cells.size[0], f32'pen.cells.size[1]⟩
+
+    return high.x <= from.x or high.y <= from.y or low.x >= to.x or low.y >= to.y
+}
+
+// An arc of a circle from an angle, turning by `turn` (radians), as a
+// polygon: with the centre as a point of it (a slice), or not (a whole
+// circle, or half of one closed by its diameter).
+draw_pie :: (pen: *Pen, centre: V2, radius: f32, from: f32, turn: f32, slice: bool) {
+    // (nothing is worked out of one that's out of sight: the transform takes
+    // it no further than √2 of the most it stretches a side)
+    pixels := radius * pen.stretch
+    middle := pen.m.apply(centre)
+    reach := V2⟨pixels * 1.5, pixels * 1.5⟩
+    if pen.is_outside(middle - reach, middle + reach)
+        return
+
+    // Each line within `TOLERANCE` of the circle, in pixels.
+    step := if pixels > TOLERANCE then 2 * Math.acos(1 - TOLERANCE / pixels) else f32'Math.PI / 2
+    steps := pen.budget.cut(Math.abs(turn) / step, CIRCLE_LINES)
+    if slice then pen.polygon.add(middle)
+    last := if slice or Math.abs(turn) < f32'Math.TAU then steps else steps - 1
+    for k: 0 <= last {
+        angle := from + turn * f32'k / f32'steps
+        pen.polygon.add(pen.m.apply(centre + V2⟨Math.cos(angle), Math.sin(angle)⟩ * radius))
+    }
+
+    pen.end_polygon()
+}
+
+// A polygon of the points, through the transform.
+draw_polygon :: (pen: *Pen, points: [] V2) {
+    for p: points { pen.polygon.add(pen.m.apply(p)) }
+    pen.end_polygon()
+}
+
+// The polygon made added to the cells, gone round the other way if it goes
+// against the rest (so their windings add).
+end_polygon :: (pen: *Pen) {
+    points := pen.polygon[:]
+    n := points.count
+    *area: f32 = 0
+    *low := points[0]
+    *high := points[0]
+    for a, k: points {
+        b := points[if k + 1 == n then 0 else k + 1]
+        area += a.x * b.y - b.x * a.y
+        low = Math.min(low, a)
+        high = Math.max(high, a)
+    }
+
+    if !pen.is_outside(low, high) {
+        for k: 0 < n {
+            a := points[if area < 0 then n - 1 - k else k]
+            after := if k + 1 == n then 0 else k + 1
+            b := points[if area < 0 then n - 1 - after else after]
+            pen.cells.add_line(a, b)
+        }
+    }
+
+    pen.polygon.clear()
+}
+
+////////////////////////////////
+// Masks
+
+mask_of :: (image: Image, size: Wide.i32x2 -> mask: Raster.Mask) {
+    mask = ⟨at: ⟨0, 0⟩, size: size⟩
+    if size[0] <= 0 or size[1] <= 0
+        return
+
+    count := i64'size[0] * i64'size[1]
+    *coverage: [count] u8 in #arena
+    mask.coverage = coverage
+    if image.view_size.x <= 0 or image.view_size.y <= 0
+        return
+
+    with scratch.rewind() {
+        *total: [count] f32 in scratch
+        view := viewport(image, size)
+        *budget: Budget
+        for shape: image.shapes {
+            with scratch.rewind()
+
+            `scratch total.paint(size, shape, view, budget)
+        }
+
+        for c, i: total { coverage[i] = u8'(Math.clamp(c, 0, 1) * 255 + 0.5) }
+    }
+}
+
+// A shape's fill and then its stroke laid over the coverage so far.
+paint :: (total: [] *f32, size: Wide.i32x2, shape: Shape, view: Transform, budget: *Budget) {
+    m := compose(view, shape.transform)
+    stretch := stretch_of(m)
+    fill_alpha := shape.opacity * shape.fill_opacity
+    if shape.filled and fill_alpha > 0 {
+        *outline := outline_of_segments(shape.segments.count)
+        `scratch outline.add_lines(shape.segments, m, TOLERANCE, budget)
+        if outline.points.count > 0 {
+            low, high := bounds_of(outline.points)
+            *cells := `scratch Raster.cells_for(⟨0, 0⟩, size, low, high)
+            *start: i64 = 0
+            for end: outline.ends {
+                for k: start < end { cells.add_line(outline.points[k], outline.points[if k + 1 == end then start else k + 1]) }
+                start = end
+            }
+
+            total.lay(size, cells, shape.even_odd, fill_alpha)
+        }
+    }
+
+    stroke_alpha := shape.opacity * shape.stroke_opacity
+    if shape.stroked and shape.stroke.width > 0 and stroke_alpha > 0 and stretch > 0 {
+        // Lines in the shape's own units (so a stroke is as its transform
+        // makes it), as fine as the pixels need.
+        *lines := outline_of_segments(shape.segments.count)
+        `scratch lines.add_lines(shape.segments, ⟨⟩, TOLERANCE / stretch, budget)
+        if lines.points.count == 0 then return
+
+        // Where it can reach: half its width from its lines, √2 of that at a
+        // square cap's corner, and as far as its miters may go, each as far
+        // again as √2 of the most the transform stretches a side.
+        *pixels := `scratch points_through(lines.points, m)
+        low, high := bounds_of(pixels)
+        corner := if shape.stroke.join == .MITER then Math.max(shape.stroke.miter_limit, 1.5) else 1.5
+        reach := shape.stroke.width / 2 * stretch * corner * 1.5 + 1
+        *pen: Pen = ⟨
+            cells: `scratch Raster.cells_for(⟨0, 0⟩, size, low - V2⟨reach, reach⟩, high + V2⟨reach, reach⟩),
+            stroke: shape.stroke,
+            m: m,
+            stretch: stretch,
+            budget: budget,
+            line: ⟨max_count: room_for(lines.points.count + 2 * DASHES, V2)⟩,
+        ⟩
+        `scratch pen.draw_stroke(lines)
+        budget = pen.budget
+        total.lay(size, pen.cells, false, stroke_alpha)
+    }
+}
+
+points_through :: (points: [] V2, m: Transform -> [] V2) {
+    *out: [points.count] V2 in #arena
+    for p, i: points { out[i] = m.apply(p) }
+
+    return out
+}
+
+// The least and the most of the points, each way.
+bounds_of :: (points: [] V2 -> low: V2, high: V2) {
+    low = points[0]
+    high = points[0]
+    for p: points {
+        low = Math.min(low, p)
+        high = Math.max(high, p)
+    }
+}
+
+// The cells' coverage, times alpha, laid over the coverage so far:
+// c + s (1 - c).
+lay :: (total: [] *f32, size: Wide.i32x2, cells: Raster.Cells, even_odd: bool, alpha: f32) {
+    mask := `scratch Raster.mask_of(cells, even_odd)
+    width := i64'size[0]
+    mask_width := i64'mask.size[0]
+    for y: 0 < i64'mask.size[1] {
+        row := (y + i64'mask.at[1]) * width + i64'mask.at[0]
+        for x: 0 < mask_width {
+            s := alpha * f32'mask.coverage[y * mask_width + x] / 255
+            if s > 0 {
+                c := total[row + x]
+                total[row + x] = c + s * (1 - c)
+            }
+        }
+    }
+}

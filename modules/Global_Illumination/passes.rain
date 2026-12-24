@@ -1,0 +1,1445 @@
+// Global_Illumination's compute shaders and their passes in a Render_Graph:
+//   1. The cards' lights: for each card, the lights whose reach touches it
+//      (CARD_LIGHTS_MAX at most).
+//   2. The card update: each card texel lit directly (each of its card's
+//      lights by Scene_GPU.light_at, shadowed by a ray) and by a bounce of
+//      last frame's cards, into this frame's Surface Cache.
+//   3. The radiance cache's update: each probe's six ways traced into the
+//      world, meeting this frame's cards or the sky, blended with last
+//      frame's.
+//   4. The screen probes: a hemisphere of rays from every PROBE_SPACING-th
+//      pixel, reading the Surface Cache where they hit and the radiance
+//      cache where they leave.
+//   5. The glossy reflections: a ray along each pixel's reflection, as
+//      rough as the cutoff.
+//   6. The temporal resolve: the probes about each pixel blended by depth
+//      and normal, last frame's GI reprojected by the motion vectors and
+//      clamped to them, and the indirect light combined.
+// Those that trace have a stage for each Trace: the hardware's, by ray
+// queries, and software's, through the instances' tree, whose pipelines
+// have no ray queries in them. What each does but trace is shared, and a
+// ray's radiance is `lumen_ray_radiance`'s whichever found its hit.
+
+////////////////////////////////
+// Rays and history
+
+occluded :: (scene: Shader.Acceleration_Structure, from: V3, toward: V3, near: f32, far: f32 -> bool) {
+    *query: Shader.Ray_Query
+    query.initialize(scene, .TERMINATE_ON_FIRST_HIT, 0xFF, from, near, toward, far)
+    while query.proceed() { }
+
+    return query.committed_hit()
+}
+
+closest_hit :: (scene: Shader.Acceleration_Structure, from: V3, toward: V3, near: f32, far: f32 -> hit: bool, distance: f32, instance: u32) {
+    *query: Shader.Ray_Query
+    query.initialize(scene, Shader.Ray_Flags⟨⟩, 0xFF, from, near, toward, far)
+    while query.proceed() { }
+
+    hit = query.committed_hit()
+    distance = if hit then query.committed_t() else far
+    instance = if hit then query.committed_instance() else 0
+}
+
+// How far past a node's box a ray still enters it: a card's box may stand
+// a little past its instance's (a flat instance's is 0.01 thick at least).
+NODE_SLACK : f32 : 0.01
+
+closest_hit_software :: (
+    nodes: Shader.Storage(Bvh.Packed_Node),
+    indices: Shader.Storage(u32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    near: f32,
+    far: f32,
+    -> hit: bool, distance: f32, instance: u32) {
+    hit, distance, instance = walk_instances(nodes, indices, cards, inst_cards, card_count, from, toward, near, far, false)
+}
+
+occluded_software :: (
+    nodes: Shader.Storage(Bvh.Packed_Node),
+    indices: Shader.Storage(u32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    near: f32,
+    far: f32,
+    -> bool) {
+    hit, _, _ := walk_instances(nodes, indices, cards, inst_cards, card_count, from, toward, near, far, true)
+
+    return hit
+}
+
+// The box instance `id`'s cards make: from its first card among the first
+// `card_count` (any of the six gives the whole box), and whether it has one.
+instance_box :: (cards: Shader.Storage(Gpu_Mesh_Card), inst_cards: Shader.Storage(Gpu_Instance_Cards), card_count: u32, id: u32 -> found: bool, low: V3, high: V3) {
+    found = false
+    low = ⟨0, 0, 0⟩
+    high = ⟨0, 0, 0⟩
+    if id < u32'inst_cards.items.count {
+        owned := inst_cards.items[id]
+        for axis: 0 < u32'CARDS_PER_INSTANCE {
+            index := owned.card_indices[axis]
+            if !found and index < card_count {
+                low, high = card_box(cards.items[index])
+                found = true
+            }
+        }
+    }
+}
+
+// Bvh's walk of the instances' tree, each instance a leaf holds tested by
+// its cards' box: the nearest hit between `near` and `far`, or with
+// `first_hit` the first found. A hit is where the ray enters a box: one that
+// holds its start (or that it entered before `near`) it passes out of, so an
+// instance's own surface, or another it starts in, is never met.
+walk_instances :: (
+    nodes: Shader.Storage(Bvh.Packed_Node),
+    indices: Shader.Storage(u32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    near: f32,
+    far: f32,
+    first_hit: bool,
+    -> hit: bool, distance: f32, instance: u32) {
+    hit = false
+    instance = 0
+    *walk := Bvh.start_ray_walk(nodes, from, toward, near, far, inflate: NODE_SLACK)
+    *going := true
+    while going {
+        leaf, first, count := Bvh.next_leaf(walk, nodes)
+        for k: first < first + count {
+            id := indices.items[k]
+            found, low, high := instance_box(cards, inst_cards, card_count, id)
+            box_near, box_far := Math.ray_box(from, walk.inverse, low, high)
+            if found and box_near <= box_far and box_near >= near and box_near < walk.far {
+                hit = true
+                walk.far = box_near
+                instance = id
+            }
+        }
+
+        going = leaf and !(first_hit and hit)
+    }
+
+    distance = walk.far
+}
+
+random_pair :: (x: u32, y: u32, frame: u32 -> V2) {
+    h := Patterns.hash3(x, y, frame)
+
+    return ⟨Patterns.unit_of(h), Patterns.unit_of(Patterns.hash_u32(h))⟩
+}
+
+////////////////////////////////
+// Shared shader helpers
+
+lumen_sky_eval :: (u: Lumen_Uniforms, dir: V3 -> V3) {
+    return sky_radiance(u.sky_zenith_intensity, u.sky_horizon_bounce.xyz, dir)
+}
+
+lumen_sample_radiance_cache :: (u: Lumen_Uniforms, probes: Shader.Storage(Gpu_Radiance_Probe), pos: V3, dir: V3 -> V3) {
+    if u.rc_dims.x == 0 or u.rc_dims.y == 0 or u.rc_dims.z == 0
+        return lumen_sky_eval(u, dir)
+
+    return radiance_from(radiance_cache_of(u), probes, pos, dir)
+}
+
+// The radiance cache's lattice, as the uniforms give it.
+radiance_cache_of :: (u: Lumen_Uniforms -> Radiance_Cache_Config) {
+    return ⟨
+        origin: u.rc_origin_cell.xyz,
+        cell_size: u.rc_origin_cell.w,
+        dim_x: u.rc_dims.x,
+        dim_y: u.rc_dims.y,
+        dim_z: u.rc_dims.z,
+    ⟩
+}
+
+// The Surface Cache's light where a ray hit instance `instance_id` at
+// `hit_pos`, from the card of it that faces the ray best (0 for an id past
+// `inst_cards`, or an instance with no card that has a tile).
+lumen_sample_surface_cache :: (
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    cache: Shader.Storage(V4),
+    instance_id: u32,
+    hit_pos: V3,
+    to_ray_origin: V3,
+    card_count: u32,
+    -> V3) {
+    if instance_id >= u32'inst_cards.items.count
+        return ⟨0, 0, 0⟩
+
+    owned := inst_cards.items[instance_id]
+    *best := NO_CARD
+    *best_distance: f32 = 1_000_000
+    for axis: 0 < u32'CARDS_PER_INSTANCE {
+        index := owned.card_indices[axis]
+        if index >= card_count then continue axis
+
+        c := cards.items[index]
+        if !card_has_tile(c) or Math.dot(c.normal_depth.xyz, to_ray_origin) <= 0.001
+            continue axis
+
+        d := Math.abs(Math.dot(hit_pos - c.origin_pad.xyz, c.normal_depth.xyz))
+        if d < best_distance {
+            best_distance = d
+            best = index
+        }
+    }
+
+    if best >= card_count {
+        best = owned.card_indices[u32'dominant_card_axis(to_ray_origin)]
+        if best >= card_count then return ⟨0, 0, 0⟩
+    }
+
+    card := cards.items[best]
+    if !card_has_tile(card) then return ⟨0, 0, 0⟩
+
+    uv, _ := project_onto_card(card, hit_pos)
+    res := u32'card.origin_pad.w
+    tx := Math.min(u32'(uv.x * f32'res), res - 1)
+    ty := Math.min(u32'(uv.y * f32'res), res - 1)
+
+    return cache.items[u32'card.emissive_meta.w + ty * res + tx].xyz
+}
+
+// The radiance a ray from `from` along `toward` brings back, given what it
+// found: the Surface Cache's where it hit `instance`'s cards `distance`
+// along, the radiance cache's where it hit nothing. Every trace's rays end
+// here, so a hit's shaded alike whichever found it.
+lumen_ray_radiance :: (
+    u: Lumen_Uniforms,
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    cache: Shader.Storage(V4),
+    probes: Shader.Storage(Gpu_Radiance_Probe),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    hit: bool,
+    distance: f32,
+    instance: u32,
+    -> V3) {
+    if hit
+        return lumen_sample_surface_cache(cards, inst_cards, cache, instance, from + toward * distance, -toward, card_count)
+
+    return lumen_sample_radiance_cache(u, probes, from, toward)
+}
+
+// The radiance a ray brings back, traced by the hardware from `near` along
+// it.
+lumen_trace :: (
+    u: Lumen_Uniforms,
+    scene: Shader.Acceleration_Structure,
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    cache: Shader.Storage(V4),
+    probes: Shader.Storage(Gpu_Radiance_Probe),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    near: f32 = 0.01,
+    -> V3) {
+    far := trace_distance(u)
+    hit, distance, instance := closest_hit(scene, from, toward, Math.min(near, far), far)
+
+    return lumen_ray_radiance(u, cards, inst_cards, cache, probes, card_count, from, toward, hit, distance, instance)
+}
+
+// The radiance a ray brings back, traced in software from `near` along it.
+lumen_trace_software :: (
+    u: Lumen_Uniforms,
+    nodes: Shader.Storage(Bvh.Packed_Node),
+    indices: Shader.Storage(u32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    cache: Shader.Storage(V4),
+    probes: Shader.Storage(Gpu_Radiance_Probe),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    near: f32 = 0.01,
+    -> V3) {
+    far := trace_distance(u)
+    hit, distance, instance := closest_hit_software(nodes, indices, cards, inst_cards, card_count, from, toward, Math.min(near, far), far)
+
+    return lumen_ray_radiance(u, cards, inst_cards, cache, probes, card_count, from, toward, hit, distance, instance)
+}
+
+////////////////////////////////
+// The screen trace
+
+// A clip-space place on the screen: x and y in pixels from the top left of
+// a screen `size` pixels, z its depth.
+screen_place :: (clip: V4, size: V2 -> V3) {
+    ndc := clip.xyz / clip.w
+
+    return ⟨(ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y, ndc.z⟩
+}
+
+// Where `at` + `step` t leaves 0 to `limit`: its t (past 1 where it
+// doesn't).
+leaves_range :: (at: f32, step: f32, limit: f32 -> f32) {
+    if step > 0
+        return (limit - at) / step
+
+    if step < 0
+        return -at / step
+
+    return 2
+}
+
+// Where the ray `a` + `delta` t (in pixels) leaves the texel `cell` of the
+// pyramid's level `level` (over a `base` screen), as Scene_GPU.hzb_texel
+// maps them: its t.
+texel_exit :: (a: V3, delta: V3, cell: Math.Vector2(i32), level: i32, base: Math.Vector2(i32) -> f32) {
+    low, high := Scene_GPU.hzb_texel_bounds(cell, base, level)
+    edge_x := if delta.x > 0 then high.x else low.x
+    edge_y := if delta.y > 0 then high.y else low.y
+    across := if delta.x != 0 then (edge_x - a.x) / delta.x else 2
+    down := if delta.y != 0 then (edge_y - a.y) / delta.y else 2
+
+    return Math.min(across, down)
+}
+
+// Of a ray whose ends' linear depths are `near_w` and `far_w`, the share of
+// its length where its place on the screen is `s` of the way between its
+// ends' (a place's 1 / w goes evenly across the screen), and its linear
+// depth there.
+along_ray :: (near_w: f32, far_w: f32, s: f32 -> share: f32, depth: f32) {
+    share = s * near_w / ((1 - s) * far_w + s * near_w)
+    depth = 1 / ((1 - s) / near_w + s / far_w)
+}
+
+screen_march :: (u: Lumen_Uniforms, hzb: Shader.Texture_2D_Table(f32), gbuf_pos: Shader.Texture_2D(f32), from: V3, toward: V3 -> hit: bool, pixel: Math.Vector2(i32), known: f32) {
+    hit = false
+    pixel = ⟨0, 0⟩
+    known = 0
+    steps := u32'u.screen_trace.x
+    levels := i32'u.screen_trace.w
+    if steps == 0 or levels <= 0
+        return
+
+    // The ray as far as it's traced, short of the camera's plane (its
+    // linear depth, w, kept past a twentieth).
+    start := u.clip_from_world * V4⟨from, 1⟩
+    if start.w <= 0.05 then return
+
+    width := i32'u.screen_sizes.x
+    height := i32'u.screen_sizes.y
+    size := V2⟨f32'width, f32'height⟩
+    lean := (u.clip_from_world * V4⟨toward, 0⟩).w
+    *length := trace_distance(u)
+    if lean < 0 then length = Math.min(length, (start.w - 0.05) / -lean)
+    finish := u.clip_from_world * V4⟨from + toward * length, 1⟩
+    a := screen_place(start, size)
+    b := screen_place(finish, size)
+    delta := b - a
+    on_screen := a.x >= 0 and a.y >= 0 and a.x <= size.x and a.y <= size.y and a.z >= 0 and a.z <= 1
+    if length <= 0 or !on_screen
+        return
+
+    // As far as it's on the screen, and within the depth's range.
+    last := Math.min(Math.min(leaves_range(a.x, delta.x, size.x), leaves_range(a.y, delta.y, size.y)), Math.min(leaves_range(a.z, delta.z, 1), 1))
+
+    // A hundredth of a pixel along it, to step into the next texel; and from
+    // where it leaves its own pixel, as its own surface isn't what it meets.
+    nudge := 0.01 / Math.max(Math.max(Math.abs(delta.x), Math.abs(delta.y)), 0.0001)
+    full := Math.Vector2(i32)⟨width, height⟩
+    own := Scene_GPU.hzb_texel(V2⟨a.x, a.y⟩, full, 0)
+    *t := texel_exit(a, delta, own, 0, full) + nudge
+    *verified: f32 = 0
+    *level: i32 = 0
+    *round: u32 = 0
+    *going := true
+    while going and round < steps and t < last {
+        round += 1
+        p := a + delta * t
+        cell := Scene_GPU.hzb_texel(V2⟨p.x, p.y⟩, full, level)
+        exit := Math.min(texel_exit(a, delta, cell, level, full), last)
+        nearest := Shader.load(hzb, u32'level, cell, 0).x
+
+        // In front of all the texel holds: past it, a level coarser; else
+        // a level finer, down to the pixel's own surface.
+        if Math.max(p.z, a.z + delta.z * exit) < nearest {
+            verified = exit
+            t = exit + nudge
+            level = Math.min(level + 1, levels - 1)
+        }
+        else if level > 0 {
+            level -= 1
+        }
+        else {
+            // Where the ray reaches the pixel's depth: a hit if it's no
+            // further behind its surface there than the thickness, and
+            // fallen through (behind what's drawn) if it is.
+            surface := Shader.load(gbuf_pos, cell, 0)
+            crossing := if delta.z != 0 then Math.clamp((nearest - a.z) / delta.z, t, exit) else t
+            _, ray_depth := along_ray(start.w, finish.w, crossing)
+            hit = surface.w > 0 and ray_depth - surface.w <= u.screen_trace.y
+            pixel = cell
+            going = false
+        }
+    }
+
+    share, _ := along_ray(start.w, finish.w, verified)
+    known = share * length
+}
+
+previous_radiance :: (u: Lumen_Uniforms, prev_lit: Shader.Storage(V4), place: V3 -> found: bool, radiance: V3) {
+    found = false
+    radiance = ⟨0, 0, 0⟩
+    earlier := u.prev_clip_from_world * V4⟨place, 1⟩
+    if earlier.w <= 0.0001 then return
+
+    ndc := earlier.xy / earlier.w
+    uv := V2⟨ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5⟩
+    if uv.x < 0 or uv.y < 0 or uv.x >= 1 or uv.y >= 1
+        return
+
+    width := u.screen_sizes.z
+    height := u.screen_sizes.w
+    x := Math.min(u32'(uv.x * f32'width), width - 1)
+    y := Math.min(u32'(uv.y * f32'height), height - 1)
+    seen := prev_lit.items[y * width + x]
+    if seen.w <= 0 or Math.abs(seen.w - earlier.w) > 0.1 * earlier.w
+        return
+
+    found = true
+    radiance = seen.xyz * u.screen_trace.z
+}
+
+screen_trace :: (
+    u: Lumen_Uniforms,
+    hzb: Shader.Texture_2D_Table(f32),
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    prev_lit: Shader.Storage(V4),
+    from: V3,
+    toward: V3,
+    -> seen: bool, radiance: V3, known: f32) {
+    seen = false
+    radiance = ⟨0, 0, 0⟩
+    hit, pixel, verified := screen_march(u, hzb, gbuf_pos, from, toward)
+    known = verified
+    if hit {
+        facing := Math.dot(Shader.load(gbuf_norm, pixel, 0).xyz, toward) < 0
+        found, light := previous_radiance(u, prev_lit, Shader.load(gbuf_pos, pixel, 0).xyz)
+        seen = facing and found
+        if seen then radiance = light
+    }
+}
+
+// The radiance a ray brings back, traced on the screen first, then by the
+// hardware from where the screen's trace left it.
+lumen_trace_screen :: (
+    u: Lumen_Uniforms,
+    scene: Shader.Acceleration_Structure,
+    hzb: Shader.Texture_2D_Table(f32),
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    prev_lit: Shader.Storage(V4),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    cache: Shader.Storage(V4),
+    probes: Shader.Storage(Gpu_Radiance_Probe),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    -> V3) {
+    seen, radiance, known := screen_trace(u, hzb, gbuf_pos, gbuf_norm, prev_lit, from, toward)
+    if seen then return radiance
+
+    return lumen_trace(u, scene, cards, inst_cards, cache, probes, card_count, from, toward, near: Math.max(known, 0.01))
+}
+
+// The radiance a ray brings back, traced on the screen first, then in
+// software from where the screen's trace left it.
+lumen_trace_screen_software :: (
+    u: Lumen_Uniforms,
+    nodes: Shader.Storage(Bvh.Packed_Node),
+    indices: Shader.Storage(u32),
+    hzb: Shader.Texture_2D_Table(f32),
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    prev_lit: Shader.Storage(V4),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    cache: Shader.Storage(V4),
+    probes: Shader.Storage(Gpu_Radiance_Probe),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    -> V3) {
+    seen, radiance, known := screen_trace(u, hzb, gbuf_pos, gbuf_norm, prev_lit, from, toward)
+    if seen then return radiance
+
+    return lumen_trace_software(u, nodes, indices, cards, inst_cards, cache, probes, card_count, from, toward, near: Math.max(known, 0.01))
+}
+
+// How far a ray is traced before the radiance cache stands in.
+trace_distance :: (u: Lumen_Uniforms -> f32) {
+    return Math.max(u.camera_trace.w, 1)
+}
+
+// The words a card's list of lights takes in the card lights' buffer: how
+// many, then each one's index.
+CARD_LIGHT_WORDS :: CARD_LIGHTS_MAX + 1
+
+// Whether `light` may light any of `card`'s face: a sun always, another
+// where its reach (Scene_GPU.light_reach) touches the face; none with no
+// intensity.
+light_reaches_card :: (light: Scene_GPU.Gpu_Light, card: Gpu_Mesh_Card -> bool) {
+    if light.color_intensity.w <= 0 then return false
+
+    if light.kind == .DIRECTIONAL then return true
+
+    half := Math.abs(card.axis_x_half.xyz) * card.axis_x_half.w + Math.abs(card.axis_y_half.xyz) * card.axis_y_half.w
+
+    return Scene_GPU.sphere_intersects_aabb(light.position_radius.xyz, Scene_GPU.light_reach(light), card.origin_pad.xyz - half, card.origin_pad.xyz + half)
+}
+
+// What `light` gives a card texel at `pos`, facing `normal`, of `albedo`,
+// unless something hides it: Scene_GPU.light_at's radiance × N·L × the
+// Lambertian BRDF (0 where it gives none), and the shadow ray to test,
+// from `from` along `direction` up to `distance`.
+lumen_card_light :: (light: Scene_GPU.Gpu_Light, pos: V3, normal: V3, albedo: V3 -> light_in: V3, from: V3, direction: V3, distance: f32) {
+    toward, reach, radiance := Scene_GPU.light_at(light, pos, normal)
+    n_dot_l := Math.max(Math.dot(normal, toward), 0)
+    lit := n_dot_l > 0 and radiance.x + radiance.y + radiance.z > 0
+    light_in = if lit then albedo * radiance * (n_dot_l / Math.PI) else V3⟨0, 0, 0⟩
+    from = pos + normal * 0.02
+    direction = toward
+    distance = reach - 0.03
+}
+
+// The texel of a card a card update's invocation (x, y of card `index`)
+// lights: whether it lights one (none past the cards or past the card's
+// texels, or of a card whose tile was given to another, which is the other
+// card's), the card, where the texel is, its place in the cache, and its
+// bounce rays' jitter.
+lumen_card_texel :: (p: Lumen_Pass_Params, cards: Shader.Storage(Gpu_Mesh_Card), x: u32, y: u32, index: u32 -> lit: bool, card: Gpu_Mesh_Card, place: V3, texel: u32, jitter: V2) {
+    lit = false
+    card = ⟨⟩
+    place = ⟨0, 0, 0⟩
+    texel = 0
+    jitter = ⟨0, 0⟩
+    if index < p.card_count {
+        card = cards.items[index]
+        res := u32'card.origin_pad.w
+        if card_has_tile(card) and x < res and y < res {
+            lit = true
+            across := (V2⟨f32'x, f32'y⟩ + 0.5) / f32'res * 2 - 1
+            place = card.origin_pad.xyz + card.axis_x_half.xyz * (across.x * card.axis_x_half.w) + card.axis_y_half.xyz * (across.y * card.axis_y_half.w)
+            texel = u32'card.emissive_meta.w + y * res + x
+            jitter = random_pair(x ~ Patterns.hash_u32(index), y, p.frame_index)
+        }
+    }
+}
+
+// The rays from a card texel into last frame's cards, so light goes on
+// bouncing a bounce a frame.
+CARD_BOUNCE_RAYS : u32 : 4
+
+// A card texel's light: what it emits, the direct light, and the bounce
+// rays' average × its albedo × the bounce gain.
+lumen_card_total :: (u: Lumen_Uniforms, card: Gpu_Mesh_Card, direct: V3, bounce: V3 -> V4) {
+    gain := u.sky_horizon_bounce.w / f32'CARD_BOUNCE_RAYS
+
+    return ⟨card.emissive_meta.xyz + direct + card.albedo_rough.xyz * (bounce * gain), 1⟩
+}
+
+// The rays a radiance cache probe traces each way, a frame.
+RADIANCE_PROBE_RAYS : u32 : 8
+
+// The way (0 to 5) a probe holds the radiance arriving along: +X, -X, +Y,
+// -Y, +Z, -Z.
+probe_way :: (way: u32 -> V3) #pure {
+    sign: f32 = if way % 2 == 0 then 1 else -1
+    axis := way / 2
+
+    return if axis == 0 then V3⟨sign, 0, 0⟩ else if axis == 1 then V3⟨0, sign, 0⟩ else V3⟨0, 0, sign⟩
+}
+
+// The probe a radiance update's invocation `index` traces: whether it's
+// one (none past the lattice's), its place in the probes' buffer, and where
+// it is.
+lumen_probe_of :: (u: Lumen_Uniforms, index: u32 -> traced: bool, probe: u32, from: V3) {
+    traced = false
+    probe = index
+    from = ⟨0, 0, 0⟩
+    dims := u.rc_dims
+    if index < dims.x * dims.y * dims.z {
+        traced = true
+        x := index % dims.x
+        y := (index / dims.x) % dims.y
+        z := index / (dims.x * dims.y)
+        from = radiance_cache_probe_pos(radiance_cache_of(u), x, y, z)
+    }
+}
+
+// A probe's ray's radiance: the Surface Cache's where it hit `instance`'s
+// cards `distance` along, the sky's where it hit nothing (never the
+// radiance cache's: it's what's being traced).
+lumen_probe_ray_radiance :: (
+    u: Lumen_Uniforms,
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    cache: Shader.Storage(V4),
+    card_count: u32,
+    from: V3,
+    toward: V3,
+    hit: bool,
+    distance: f32,
+    instance: u32,
+    -> V3) {
+    if hit
+        return lumen_sample_surface_cache(cards, inst_cards, cache, instance, from + toward * distance, -toward, card_count)
+
+    return lumen_sky_eval(u, toward)
+}
+
+// A probe's way's radiance as it was (`old`, w 0 for never traced) moved
+// toward what its rays brought back this frame (`traced`) by the frame's
+// share.
+lumen_probe_blend :: (p: Lumen_Pass_Params, old: V4, traced: V3 -> V4) {
+    share := if old.w > 0 then Math.clamp(p.temporal_alpha, 0.05, 1) else 1
+
+    return ⟨Math.mix(old.xyz, traced, share), 1⟩
+}
+
+// Where a screen probe's invocation (x, y) traces from: whether it's a
+// probe, its place among them, its pixel's depth (0 or less for the sky,
+// where it traces nothing), and its rays' start and normal.
+lumen_probe_origin :: (
+    p: Lumen_Pass_Params,
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    x: u32,
+    y: u32,
+    -> inside: bool, probe: u32, depth: f32, from: V3, normal: V3) {
+    grid := probe_grid(p.width, p.height)
+    inside = x < grid.x and y < grid.y
+    probe = y * grid.x + x
+    px := Math.min(i32'(x * PROBE_SPACING + PROBE_SPACING / 2), i32'p.width - 1)
+    py := Math.min(i32'(y * PROBE_SPACING + PROBE_SPACING / 2), i32'p.height - 1)
+    pos_d := Shader.load(gbuf_pos, ⟨px, py⟩, 0)
+    depth = pos_d.w
+    normal = Math.normalize(Shader.load(gbuf_norm, ⟨px, py⟩, 0).xyz)
+    from = pos_d.xyz + normal * 0.025
+}
+
+// The screen probes along x and y of an image `width` by `height`: one
+// every PROBE_SPACING pixels, a part of one at an edge counting.
+probe_grid :: (width: u32, height: u32 -> Math.Vector2(u32)) #pure {
+    return ⟨(width + PROBE_SPACING - 1) / PROBE_SPACING, (height + PROBE_SPACING - 1) / PROBE_SPACING⟩
+}
+
+// A probe with nothing to trace (the sky's): not valid.
+SKY_PROBE :: Gpu_Screen_Probe⟨irradiance_depth: ⟨0, 0, 0, 0⟩, normal_valid: ⟨0, 1, 0, 0⟩⟩
+
+// A pixel's glossy ray: whether it traces one (not for the sky, or a pixel
+// rougher than the cutoff, whose specular the resolve takes from the
+// diffuse GI), and its start and direction, the mirror (of the way from the
+// camera) jittered within a cone as wide as the roughness.
+lumen_glossy_ray :: (u: Lumen_Uniforms, p: Lumen_Pass_Params, gbuf_pos: Shader.Texture_2D(f32), gbuf_norm: Shader.Texture_2D(f32), coord: Math.Vector2(i32) -> traced: bool, from: V3, toward: V3) {
+    pos_d := Shader.load(gbuf_pos, coord, 0)
+    norm_r := Shader.load(gbuf_norm, coord, 0)
+    rough := Math.clamp(norm_r.w, 0.04, 1)
+    traced = pos_d.w > 0.0001 and rough <= p.glossy_roughness_cutoff
+    normal := Math.normalize(norm_r.xyz)
+    view_dir := Math.normalize(u.camera_trace.xyz - pos_d.xyz)
+    mirror := Math.normalize(normal * (2 * Math.dot(normal, view_dir)) - view_dir)
+    jitter := random_pair(u32'coord.x, u32'coord.y, p.frame_index) - 0.5
+    tangent, bitangent := Math.tangent_basis(mirror)
+    cone := rough * rough * 0.35
+    jittered := Math.normalize(mirror + tangent * (jitter.x * cone) + bitangent * (jitter.y * cone))
+    toward = if Math.dot(jittered, normal) < 0.02 then mirror else jittered
+    from = pos_d.xyz + normal * 0.025
+}
+
+////////////////////////////////
+// Pass 1: the cards' lights
+
+
+Lumen_Card_Lights_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦64, 1, 1⟧
+    compute: lumen_card_lights_main
+}
+
+
+lumen_card_lights_main :: (
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    card_lights: *Shader.Storage(u32),
+) {
+    index := Shader.global_id().x
+    if index >= p.card_count then return
+
+    base := index * CARD_LIGHT_WORDS
+    card := cards.items[index]
+    *found: u32 = 0
+    if card_has_tile(card) {
+        for li: 0 < p.light_count {
+            if found >= CARD_LIGHTS_MAX then break
+
+            if light_reaches_card(lights.items[li], card) {
+                card_lights.items[base + 1 + found] = li
+                found += 1
+            }
+        }
+    }
+
+    card_lights.items[base] = found
+}
+
+////////////////////////////////
+// Pass 2: the card update (direct light and a bounce)
+
+
+Lumen_Card_Update_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: lumen_card_update_main
+}
+
+
+lumen_card_update_main :: (
+    u: Shader.Uniforms(Lumen_Uniforms),
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    tlas: Shader.Acceleration_Structure,
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    card_lights: Shader.Storage(u32),
+    radiance_probes: Shader.Storage(Gpu_Radiance_Probe),
+    prev_cache: Shader.Storage(V4),
+    cur_cache: *Shader.Storage(V4),
+) {
+    gid := Shader.global_id()
+    lit, card, place, texel, jitter := lumen_card_texel(p.value, cards, gid.x, gid.y, gid.z)
+    if !lit then return
+
+    normal := card.normal_depth.xyz
+    base := gid.z * CARD_LIGHT_WORDS
+    *direct := V3⟨0, 0, 0⟩
+    for k: 0 < card_lights.items[base] {
+        light_in, from, direction, distance := lumen_card_light(lights.items[card_lights.items[base + 1 + k]], place, normal, card.albedo_rough.xyz)
+        if light_in.x + light_in.y + light_in.z > 0 and !occluded(tlas, from, direction, 0.005, distance) then direct = direct + light_in
+    }
+
+    *bounce := V3⟨0, 0, 0⟩
+    for ri: 0 < CARD_BOUNCE_RAYS {
+        toward := cosine_hemisphere_ray(normal, ri, CARD_BOUNCE_RAYS, jitter)
+        bounce = bounce + lumen_trace(u.value, tlas, cards, inst_cards, prev_cache, radiance_probes, p.card_count, place + normal * 0.03, toward)
+    }
+
+    cur_cache.items[texel] = lumen_card_total(u.value, card, direct, bounce)
+}
+
+
+Lumen_Card_Update_Software_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: lumen_card_update_software_main
+}
+
+
+lumen_card_update_software_main :: (
+    u: Shader.Uniforms(Lumen_Uniforms),
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    bvh_nodes: Shader.Storage(Bvh.Packed_Node),
+    bvh_indices: Shader.Storage(u32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    card_lights: Shader.Storage(u32),
+    radiance_probes: Shader.Storage(Gpu_Radiance_Probe),
+    prev_cache: Shader.Storage(V4),
+    cur_cache: *Shader.Storage(V4),
+) {
+    gid := Shader.global_id()
+    lit, card, place, texel, jitter := lumen_card_texel(p.value, cards, gid.x, gid.y, gid.z)
+    if !lit then return
+
+    normal := card.normal_depth.xyz
+    base := gid.z * CARD_LIGHT_WORDS
+    *direct := V3⟨0, 0, 0⟩
+    for k: 0 < card_lights.items[base] {
+        light_in, from, direction, distance := lumen_card_light(lights.items[card_lights.items[base + 1 + k]], place, normal, card.albedo_rough.xyz)
+        if light_in.x + light_in.y + light_in.z > 0 and !occluded_software(bvh_nodes, bvh_indices, cards, inst_cards, p.card_count, from, direction, 0.005, distance) then direct = direct + light_in
+    }
+
+    *bounce := V3⟨0, 0, 0⟩
+    for ri: 0 < CARD_BOUNCE_RAYS {
+        toward := cosine_hemisphere_ray(normal, ri, CARD_BOUNCE_RAYS, jitter)
+        bounce = bounce + lumen_trace_software(u.value, bvh_nodes, bvh_indices, cards, inst_cards, prev_cache, radiance_probes, p.card_count, place + normal * 0.03, toward)
+    }
+
+    cur_cache.items[texel] = lumen_card_total(u.value, card, direct, bounce)
+}
+
+////////////////////////////////
+// Pass 3: the radiance cache's update
+
+
+Lumen_Radiance_Update_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦64, 1, 1⟧
+    compute: lumen_radiance_update_main
+}
+
+
+lumen_radiance_update_main :: (
+    u: Shader.Uniforms(Lumen_Uniforms),
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    tlas: Shader.Acceleration_Structure,
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    surface_cache: Shader.Storage(V4),
+    radiance_probes: *Shader.Storage(Gpu_Radiance_Probe),
+) {
+    index := Shader.global_id().x
+    traced, probe, from := lumen_probe_of(u.value, index)
+    if !traced then return
+
+    far := trace_distance(u.value)
+    *kept := radiance_probes.items[probe]
+    for way: 0 < u32'6 {
+        jitter := random_pair(probe, way, p.frame_index)
+        *sum := V3⟨0, 0, 0⟩
+        for ri: 0 < RADIANCE_PROBE_RAYS {
+            toward := cosine_hemisphere_ray(probe_way(way), ri, RADIANCE_PROBE_RAYS, jitter)
+            hit, distance, instance := closest_hit(tlas, from, toward, 0.001, far)
+            sum = sum + lumen_probe_ray_radiance(u.value, cards, inst_cards, surface_cache, p.card_count, from, toward, hit, distance, instance)
+        }
+
+        kept.radiance[way] = lumen_probe_blend(p.value, kept.radiance[way], sum / f32'RADIANCE_PROBE_RAYS)
+    }
+
+    radiance_probes.items[probe] = kept
+}
+
+
+Lumen_Radiance_Update_Software_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦64, 1, 1⟧
+    compute: lumen_radiance_update_software_main
+}
+
+
+lumen_radiance_update_software_main :: (
+    u: Shader.Uniforms(Lumen_Uniforms),
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    bvh_nodes: Shader.Storage(Bvh.Packed_Node),
+    bvh_indices: Shader.Storage(u32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    surface_cache: Shader.Storage(V4),
+    radiance_probes: *Shader.Storage(Gpu_Radiance_Probe),
+) {
+    index := Shader.global_id().x
+    traced, probe, from := lumen_probe_of(u.value, index)
+    if !traced then return
+
+    far := trace_distance(u.value)
+    *kept := radiance_probes.items[probe]
+    for way: 0 < u32'6 {
+        jitter := random_pair(probe, way, p.frame_index)
+        *sum := V3⟨0, 0, 0⟩
+        for ri: 0 < RADIANCE_PROBE_RAYS {
+            toward := cosine_hemisphere_ray(probe_way(way), ri, RADIANCE_PROBE_RAYS, jitter)
+            hit, distance, instance := closest_hit_software(bvh_nodes, bvh_indices, cards, inst_cards, p.card_count, from, toward, 0.001, far)
+            sum = sum + lumen_probe_ray_radiance(u.value, cards, inst_cards, surface_cache, p.card_count, from, toward, hit, distance, instance)
+        }
+
+        kept.radiance[way] = lumen_probe_blend(p.value, kept.radiance[way], sum / f32'RADIANCE_PROBE_RAYS)
+    }
+
+    radiance_probes.items[probe] = kept
+}
+
+////////////////////////////////
+// Pass 4: the screen probes
+
+
+Lumen_Screen_Probe_Trace_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: lumen_probe_trace_main
+}
+
+
+lumen_probe_trace_main :: (
+    u: Shader.Uniforms(Lumen_Uniforms),
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    tlas: Shader.Acceleration_Structure,
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    surface_cache: Shader.Storage(V4),
+    radiance_probes: Shader.Storage(Gpu_Radiance_Probe),
+    prev_lit: Shader.Storage(V4),
+    out_probes: *Shader.Storage(Gpu_Screen_Probe),
+    hzb: Shader.Texture_2D_Table(f32) ⌈set: 1⌋,
+) {
+    gid := Shader.global_id()
+    inside, probe, depth, from, normal := lumen_probe_origin(p.value, gbuf_pos, gbuf_norm, gid.x, gid.y)
+    if !inside then return
+
+    if depth <= 0.0001 {
+        out_probes.items[probe] = SKY_PROBE
+        return
+    }
+
+    rays := Math.max(p.ray_count, u32'1)
+    jitter := random_pair(gid.x, gid.y, p.frame_index)
+    *irradiance := V3⟨0, 0, 0⟩
+    for ri: 0 < rays {
+        toward := cosine_hemisphere_ray(normal, ri, rays, jitter)
+        irradiance = irradiance + lumen_trace_screen(u.value, tlas, hzb, gbuf_pos, gbuf_norm, prev_lit, cards, inst_cards, surface_cache, radiance_probes, p.card_count, from, toward)
+    }
+
+    out_probes.items[probe] = ⟨irradiance_depth: ⟨irradiance / f32'rays, depth⟩, normal_valid: ⟨normal, 1⟩⟩
+}
+
+
+Lumen_Screen_Probe_Trace_Software_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: lumen_probe_trace_software_main
+}
+
+
+lumen_probe_trace_software_main :: (
+    u: Shader.Uniforms(Lumen_Uniforms),
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    bvh_nodes: Shader.Storage(Bvh.Packed_Node),
+    bvh_indices: Shader.Storage(u32),
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    surface_cache: Shader.Storage(V4),
+    radiance_probes: Shader.Storage(Gpu_Radiance_Probe),
+    prev_lit: Shader.Storage(V4),
+    out_probes: *Shader.Storage(Gpu_Screen_Probe),
+    hzb: Shader.Texture_2D_Table(f32) ⌈set: 1⌋,
+) {
+    gid := Shader.global_id()
+    inside, probe, depth, from, normal := lumen_probe_origin(p.value, gbuf_pos, gbuf_norm, gid.x, gid.y)
+    if !inside then return
+
+    if depth <= 0.0001 {
+        out_probes.items[probe] = SKY_PROBE
+        return
+    }
+
+    rays := Math.max(p.ray_count, u32'1)
+    jitter := random_pair(gid.x, gid.y, p.frame_index)
+    *irradiance := V3⟨0, 0, 0⟩
+    for ri: 0 < rays {
+        toward := cosine_hemisphere_ray(normal, ri, rays, jitter)
+        irradiance = irradiance + lumen_trace_screen_software(u.value, bvh_nodes, bvh_indices, hzb, gbuf_pos, gbuf_norm, prev_lit, cards, inst_cards, surface_cache, radiance_probes, p.card_count, from, toward)
+    }
+
+    out_probes.items[probe] = ⟨irradiance_depth: ⟨irradiance / f32'rays, depth⟩, normal_valid: ⟨normal, 1⟩⟩
+}
+
+////////////////////////////////
+// Pass 5: the glossy reflections
+
+
+Lumen_Glossy_Reflect_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: lumen_glossy_main
+}
+
+
+lumen_glossy_main :: (
+    u: Shader.Uniforms(Lumen_Uniforms),
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    tlas: Shader.Acceleration_Structure,
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    surface_cache: Shader.Storage(V4),
+    radiance_probes: Shader.Storage(Gpu_Radiance_Probe),
+    prev_lit: Shader.Storage(V4),
+    glossy_out: *Shader.Image_2D(.RGBA32F),
+    hzb: Shader.Texture_2D_Table(f32) ⌈set: 1⌋,
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    // w 0: no ray traced.
+    coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    traced, from, toward := lumen_glossy_ray(u.value, p.value, gbuf_pos, gbuf_norm, coord)
+    if !traced {
+        Shader.store(glossy_out, coord, ⟨0, 0, 0, 0⟩)
+        return
+    }
+
+    radiance := lumen_trace_screen(u.value, tlas, hzb, gbuf_pos, gbuf_norm, prev_lit, cards, inst_cards, surface_cache, radiance_probes, p.card_count, from, toward)
+    Shader.store(glossy_out, coord, ⟨radiance, 1⟩)
+}
+
+
+Lumen_Glossy_Reflect_Software_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: lumen_glossy_software_main
+}
+
+
+lumen_glossy_software_main :: (
+    u: Shader.Uniforms(Lumen_Uniforms),
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    bvh_nodes: Shader.Storage(Bvh.Packed_Node),
+    bvh_indices: Shader.Storage(u32),
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    cards: Shader.Storage(Gpu_Mesh_Card),
+    inst_cards: Shader.Storage(Gpu_Instance_Cards),
+    surface_cache: Shader.Storage(V4),
+    radiance_probes: Shader.Storage(Gpu_Radiance_Probe),
+    prev_lit: Shader.Storage(V4),
+    glossy_out: *Shader.Image_2D(.RGBA32F),
+    hzb: Shader.Texture_2D_Table(f32) ⌈set: 1⌋,
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    // w 0: no ray traced.
+    coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    traced, from, toward := lumen_glossy_ray(u.value, p.value, gbuf_pos, gbuf_norm, coord)
+    if !traced {
+        Shader.store(glossy_out, coord, ⟨0, 0, 0, 0⟩)
+        return
+    }
+
+    radiance := lumen_trace_screen_software(u.value, bvh_nodes, bvh_indices, hzb, gbuf_pos, gbuf_norm, prev_lit, cards, inst_cards, surface_cache, radiance_probes, p.card_count, from, toward)
+    Shader.store(glossy_out, coord, ⟨radiance, 1⟩)
+}
+
+////////////////////////////////
+// Pass 6: the temporal resolve
+
+resolve_temporal :: (current: V3, low: V3, high: V3, has_range: bool, history: V3, history_valid: bool, alpha: f32 -> V3) {
+    if !history_valid then return current
+
+    if !has_range then return history
+
+    pad := (high - low) * 0.25 + 0.02
+    held := Math.clamp(history, Math.max(low - pad, 0), high + pad)
+
+    return Math.mix(held, current, Math.clamp(alpha, 0.05, 1))
+}
+
+combine_indirect :: (albedo: V3, metallic: f32, roughness: f32, diffuse: V3, glossy: V4 -> V3) {
+    m := Math.clamp(metallic, 0, 1)
+    rough := Math.clamp(roughness, 0.04, 1)
+    diffuse_albedo := albedo * (1 - m)
+    specular_albedo := Math.mix(V3⟨0.04, 0.04, 0.04⟩, albedo, m) * (1 - rough * 0.65)
+    specular := if glossy.w > 0.5 then glossy.xyz else diffuse
+
+    return diffuse_albedo * diffuse + specular_albedo * specular
+}
+
+// A pixel's reflection (its glossy ray's radiance, w 1 where one was
+// traced), over the 3 × 3 about it: those of its own surface, by depth,
+// normal and roughness, the rougher it is the more of them (a mirror's is its
+// own ray's alone), as one ray a pixel of a cone is noisy. Each is weighed
+// down by how bright it is, so one very bright ray isn't a speck nine pixels
+// wide.
+glossy_about :: (glossy: Shader.Texture_2D(f32), gbuf_pos: Shader.Texture_2D(f32), gbuf_norm: Shader.Texture_2D(f32), at: Math.Vector2(i32), size: Math.Vector2(i32), depth: f32, normal: V3, roughness: f32 -> V4) {
+    own := Shader.load(glossy, at, 0)
+    share := Math.clamp(roughness * 4, 0, 1)
+    if own.w < 0.5 or share <= 0
+        return own
+
+    *sum := V3⟨0, 0, 0⟩
+    *total: f32 = 0
+    for oy: -1 < i32'2 {
+        for ox: -1 < i32'2 {
+            x := at.x + ox
+            y := at.y + oy
+            if x < 0 or y < 0 or x >= size.x or y >= size.y
+                continue ox
+
+            beside := Math.Vector2(i32)⟨x, y⟩
+            ray := Shader.load(glossy, beside, 0)
+            if ray.w < 0.5 then continue ox
+
+            surface := Shader.load(gbuf_norm, beside, 0)
+            away := Math.abs(Shader.load(gbuf_pos, beside, 0).w - depth) / Math.max(depth, 0.1)
+            facing := Math.max(Math.dot(normal, Math.normalize(surface.xyz)), 0)
+            alike := Math.pow(facing, 32) / (1 + away * 40) * Math.max(1 - Math.abs(surface.w - roughness) * 8, 0)
+            *w := alike * share
+            if ox == 0 and oy == 0 then w = 1
+            w = w / (1 + Color.luminance(ray.xyz))
+            sum = sum + ray.xyz * w
+            total += w
+        }
+    }
+
+    return ⟨sum / Math.max(total, 0.00001), 1⟩
+}
+
+
+Lumen_Temporal_Resolve_Shader :: shader {
+    targets: .SPIRV
+    workgroup: ⟦8, 8, 1⟧
+    compute: lumen_temporal_resolve_main
+}
+
+
+lumen_temporal_resolve_main :: (
+    p: Shader.Push_Constants(Lumen_Pass_Params),
+    gbuf_pos: Shader.Texture_2D(f32),
+    gbuf_norm: Shader.Texture_2D(f32),
+    gbuf_albedo: Shader.Texture_2D(f32),
+    glossy_tex: Shader.Texture_2D(f32),
+    history_tex: Shader.Texture_2D(f32),
+    motion: Shader.Storage(V4),
+    screen_probes: Shader.Storage(Gpu_Screen_Probe),
+    diffuse_out: *Shader.Image_2D(.RGBA32F),
+    combined_out: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= p.width or gid.y >= p.height
+        return
+
+    coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    pos_d := Shader.load(gbuf_pos, coord, 0)
+    if pos_d.w <= 0.0001 {
+        Shader.store(diffuse_out, coord, ⟨0, 0, 0, 0⟩)
+        Shader.store(combined_out, coord, ⟨0, 0, 0, 0⟩)
+
+        return
+    }
+
+    norm_r := Shader.load(gbuf_norm, coord, 0)
+    alb_m := Shader.load(gbuf_albedo, coord, 0)
+    normal := Math.normalize(norm_r.xyz)
+    depth := pos_d.w
+    grid := probe_grid(p.width, p.height)
+    probe_w := i32'grid.x
+    probe_h := i32'grid.y
+
+    // The 4 × 4 probes about the pixel, weighted by distance (a tent two
+    // probes out each way, as a probe's few rays are noisy and the light
+    // falling on a surface is smooth: Unreal's Lumen filters its probes over
+    // their neighbours too), depth and normal.
+    f := (V2⟨f32'gid.x, f32'gid.y⟩ - f32'(PROBE_SPACING / 2)) / f32'PROBE_SPACING
+    px0 := Math.clamp(i32'Math.floor(f.x), 0, probe_w - 1)
+    py0 := Math.clamp(i32'Math.floor(f.y), 0, probe_h - 1)
+    t := Math.clamp(f - V2⟨f32'px0, f32'py0⟩, 0, 1)
+
+    *irr_sum := V3⟨0, 0, 0⟩
+    *w_sum: f32 = 0
+    *low := V3⟨100_000, 100_000, 100_000⟩
+    *high := V3⟨0, 0, 0⟩
+    for oy: -1 < i32'3 {
+        qy := py0 + oy
+        if qy < 0 or qy >= probe_h
+            continue oy
+
+        wy := 1 - Math.abs(f32'oy - t.y) * 0.5
+        for ox: -1 < i32'3 {
+            qx := px0 + ox
+            if qx < 0 or qx >= probe_w
+                continue ox
+
+            wx := 1 - Math.abs(f32'ox - t.x) * 0.5
+            probe := screen_probes.items[u32'(qy * probe_w + qx)]
+            if probe.normal_valid.w < 0.5 then continue ox
+
+            w_depth := 1 / (1 + Math.abs(probe.irradiance_depth.w - depth) / Math.max(depth, 0.1) * 16)
+            wn := Math.max(Math.dot(normal, probe.normal_valid.xyz), 0)
+            w := wx * wy * w_depth * wn * wn + 0.0001
+            irr_sum = irr_sum + probe.irradiance_depth.xyz * w
+            w_sum += w
+            low = Math.min(low, probe.irradiance_depth.xyz)
+            high = Math.max(high, probe.irradiance_depth.xyz)
+        }
+    }
+
+    has_range := w_sum > 0
+    current := if has_range then irr_sum / w_sum else V3⟨0, 0, 0⟩
+
+    // Last frame's GI where this surface was then.
+    *history := V3⟨0, 0, 0⟩
+    *history_valid := false
+    if p.temporal_alpha < 0.999 {
+        at := Temporal.previous_place(motion, gid.x, gid.y, p.width, p.height)
+        history, history_valid = Temporal.history_at(history_tex, at, depth, i32'p.width, i32'p.height)
+    }
+
+    resolved := resolve_temporal(current, low, high, has_range, history, history_valid, p.temporal_alpha)
+    glossy := glossy_about(glossy_tex, gbuf_pos, gbuf_norm, coord, Math.Vector2(i32)⟨i32'p.width, i32'p.height⟩, depth, normal, norm_r.w)
+    combined := combine_indirect(alb_m.xyz, alb_m.w, norm_r.w, resolved, glossy)
+
+    Shader.store(diffuse_out, coord, ⟨resolved, depth⟩)
+    Shader.store(combined_out, coord, ⟨combined, 1⟩)
+}
+
+////////////////////////////////
+// Pipelines and the graph's passes
+
+CARD_LIGHTS_CODE :: Lumen_Card_Lights_Shader(Render_Graph.TARGET)
+CARD_UPDATE_CODE :: Lumen_Card_Update_Shader(Render_Graph.TARGET)
+CARD_UPDATE_SOFTWARE_CODE :: Lumen_Card_Update_Software_Shader(Render_Graph.TARGET)
+RADIANCE_UPDATE_CODE :: Lumen_Radiance_Update_Shader(Render_Graph.TARGET)
+RADIANCE_UPDATE_SOFTWARE_CODE :: Lumen_Radiance_Update_Software_Shader(Render_Graph.TARGET)
+PROBE_TRACE_CODE :: Lumen_Screen_Probe_Trace_Shader(Render_Graph.TARGET)
+PROBE_TRACE_SOFTWARE_CODE :: Lumen_Screen_Probe_Trace_Software_Shader(Render_Graph.TARGET)
+GLOSSY_REFLECT_CODE :: Lumen_Glossy_Reflect_Shader(Render_Graph.TARGET)
+GLOSSY_REFLECT_SOFTWARE_CODE :: Lumen_Glossy_Reflect_Software_Shader(Render_Graph.TARGET)
+TEMPORAL_RESOLVE_CODE :: Lumen_Temporal_Resolve_Shader(Render_Graph.TARGET)
+
+create_pipelines :: (device: *Render_Graph.Device, trace: Trace -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    hardware := trace == .HARDWARE
+    codes := [6] Render_Graph.Code⟦
+        CARD_LIGHTS_CODE.code,
+        if hardware then CARD_UPDATE_CODE.code else CARD_UPDATE_SOFTWARE_CODE.code,
+        if hardware then RADIANCE_UPDATE_CODE.code else RADIANCE_UPDATE_SOFTWARE_CODE.code,
+        if hardware then PROBE_TRACE_CODE.code else PROBE_TRACE_SOFTWARE_CODE.code,
+        if hardware then GLOSSY_REFLECT_CODE.code else GLOSSY_REFLECT_SOFTWARE_CODE.code,
+        TEMPORAL_RESOLVE_CODE.code,
+    ⟧
+    *made: [6] Render_Graph.Pipeline
+    for code, i: codes {
+        if pipeline := device.create_compute_pipeline(code) is compile_error {
+            for *earlier: made[:i] { device.destroy_pipeline(earlier) }
+            fail: compile_error
+        }
+        else if os_error {
+            for *earlier: made[:i] { device.destroy_pipeline(earlier) }
+            fail: os_error
+        }
+
+        made[i] = pipeline
+    }
+
+    pipelines = ⟨
+        trace: trace,
+        card_lights: made[0],
+        card_update: made[1],
+        radiance_update: made[2],
+        probe_trace: made[3],
+        glossy_reflect: made[4],
+        temporal_resolve: made[5],
+    ⟩
+}
+
+create_pipelines :: #with (device: *Render_Graph.Device, trace: Trace -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_pipelines(device, trace) is compile_error { fail: compile_error }
+    else if os_error { fail: os_error }
+
+    pipelines = made
+    defer destroy_pipelines(device, pipelines)
+}
+
+destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines) {
+    device.destroy_pipeline(pipelines.card_lights)
+    device.destroy_pipeline(pipelines.card_update)
+    device.destroy_pipeline(pipelines.radiance_update)
+    device.destroy_pipeline(pipelines.probe_trace)
+    device.destroy_pipeline(pipelines.glossy_reflect)
+    device.destroy_pipeline(pipelines.temporal_resolve)
+}
+
+// The scene a tracing pass reads, as its stage traces: the acceleration
+// structure, or the instances' tree (`b` the stage's bindings).
+bind_hardware_scene :: (g: *Render_Graph.Graph, pass: Render_Graph.Pass_Handle, b: $B, inputs: Lumen_Inputs) {
+    g.read_acceleration_structure(pass, inputs.tlas, b.tlas)
+}
+
+bind_software_scene :: (g: *Render_Graph.Graph, pass: Render_Graph.Pass_Handle, b: $B, inputs: Lumen_Inputs) {
+    g.read_buffer(pass, inputs.bvh_nodes, b.bvh_nodes)
+    g.read_buffer(pass, inputs.bvh_indices, b.bvh_indices)
+}
+
+// The card update's own bindings, the same for each trace's stage.
+bind_card_update :: (g: *Render_Graph.Graph, pass: Render_Graph.Pass_Handle, b: $B, uniforms: Lumen_Uniforms, params: Lumen_Pass_Params, inputs: Lumen_Inputs, card_lights: Render_Graph.Buffer_Handle) {
+    g.set_uniforms(pass, b.u, uniforms)
+    g.set_push_constants(pass, b.p, params)
+    g.read_buffer(pass, inputs.cards, b.cards)
+    g.read_buffer(pass, inputs.instance_cards, b.inst_cards)
+    g.read_buffer(pass, inputs.lights, b.lights)
+    g.read_buffer(pass, card_lights, b.card_lights)
+    g.read_buffer(pass, inputs.radiance_probes, b.radiance_probes)
+    g.read_buffer(pass, inputs.surface_cache_prev, b.prev_cache)
+    g.write_buffer(pass, inputs.surface_cache_cur, b.cur_cache)
+}
+
+// The radiance cache update's own bindings, the same for each trace's
+// stage.
+bind_radiance_update :: (g: *Render_Graph.Graph, pass: Render_Graph.Pass_Handle, b: $B, uniforms: Lumen_Uniforms, params: Lumen_Pass_Params, inputs: Lumen_Inputs) {
+    g.set_uniforms(pass, b.u, uniforms)
+    g.set_push_constants(pass, b.p, params)
+    g.read_buffer(pass, inputs.cards, b.cards)
+    g.read_buffer(pass, inputs.instance_cards, b.inst_cards)
+    g.read_buffer(pass, inputs.surface_cache_cur, b.surface_cache)
+    g.read_write_buffer(pass, inputs.radiance_probes, b.radiance_probes)
+}
+
+// The screen probes' and the glossy reflections' bindings but their
+// output, the same for each trace's stage. With no screen trace (no steps,
+// or no depth pyramid or last frame's image to trace by) its steps are 0,
+// and stand-ins are bound for what it would read.
+bind_screen_trace :: (g: *Render_Graph.Graph, pass: Render_Graph.Pass_Handle, b: $B, uniforms: Lumen_Uniforms, params: Lumen_Pass_Params, inputs: Lumen_Inputs) {
+    screen := uniforms.screen_trace.x > 0 and inputs.hzb.level_count > 0 and inputs.prev_lit.id != 0
+    *traced := uniforms
+    traced.screen_trace.w = if screen then f32'inputs.hzb.level_count else 0
+    if !screen then traced.screen_trace.x = 0
+    g.set_uniforms(pass, b.u, traced)
+    g.set_push_constants(pass, b.p, params)
+    g.read_texture(pass, inputs.gbuf_pos_depth, b.gbuf_pos)
+    g.read_texture(pass, inputs.gbuf_normal_rough, b.gbuf_norm)
+    g.read_buffer(pass, inputs.cards, b.cards)
+    g.read_buffer(pass, inputs.instance_cards, b.inst_cards)
+    g.read_buffer(pass, inputs.surface_cache_cur, b.surface_cache)
+    g.read_buffer(pass, inputs.radiance_probes, b.radiance_probes)
+    g.read_buffer(pass, if screen then inputs.prev_lit else inputs.radiance_probes, b.prev_lit)
+    stand_in := [1] Render_Graph.Texture_Handle⟦inputs.gbuf_pos_depth⟧
+    g.read_texture_table(pass, if screen then inputs.hzb.levels[:inputs.hzb.level_count] else stand_in[:], b.hzb)
+}
+
+add_lumen_passes :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    atlas: Surface_Cache_Atlas,
+    uniforms: Lumen_Uniforms,
+    params: Lumen_Pass_Params,
+    inputs: Lumen_Inputs,
+    -> Lumen_Outputs) {
+    w := i32'params.width
+    h := i32'params.height
+    grid := probe_grid(params.width, params.height)
+    probe_bytes := i64'(grid.x * grid.y) * #size_of(Gpu_Screen_Probe)
+    *u := uniforms
+    u.screen_sizes.x = params.width
+    u.screen_sizes.y = params.height
+
+    screen_probes := g.create_buffer(⟨name: "lumen_screen_probes", bytes: Math.max(probe_bytes, 32)⟩)
+    card_lights := g.create_buffer(⟨name: "lumen_card_lights", bytes: i64'Math.max(params.card_count, 1) * CARD_LIGHT_WORDS * #size_of(u32)⟩)
+    glossy_tex := g.create_texture(⟨name: "lumen_glossy", format: .RGBA32F, width: w, height: h⟩)
+    diffuse_tex := g.create_texture(⟨name: "lumen_diffuse_gi", format: .RGBA32F, width: w, height: h⟩)
+    combined_tex := g.create_texture(⟨name: "lumen_combined_indirect", format: .RGBA32F, width: w, height: h⟩)
+
+    // Pass 1: the cards' lights
+    lights := CARD_LIGHTS_CODE.bindings
+    p_lights := g.add_pass("lumen_card_lights", .COMPUTE)
+    g.set_push_constants(p_lights, lights.p, params)
+    g.read_buffer(p_lights, inputs.cards, lights.cards)
+    g.read_buffer(p_lights, inputs.lights, lights.lights)
+    g.write_buffer(p_lights, card_lights, lights.card_lights)
+    g.set_compute(p_lights, pipelines.card_lights, ⟦Scene_GPU.div_up_i32(i32'Math.max(params.card_count, 1), 64), 1, 1⟧)
+
+    // Pass 2: the card update
+    p_cards := g.add_pass("lumen_card_update", .COMPUTE)
+    if pipelines.trace is {
+        case .HARDWARE:
+            b := CARD_UPDATE_CODE.bindings
+            bind_card_update(g, p_cards, b, u, params, inputs, card_lights)
+            bind_hardware_scene(g, p_cards, b, inputs)
+        case .SOFTWARE:
+            b := CARD_UPDATE_SOFTWARE_CODE.bindings
+            bind_card_update(g, p_cards, b, u, params, inputs, card_lights)
+            bind_software_scene(g, p_cards, b, inputs)
+    }
+
+    card_groups := Scene_GPU.div_up_i32(atlas.tile_res, 8)
+    g.set_compute(p_cards, pipelines.card_update, ⟦card_groups, card_groups, i32'params.card_count⟧)
+
+    // Pass 3: the radiance cache's update
+    p_radiance := g.add_pass("lumen_radiance_update", .COMPUTE)
+    if pipelines.trace is {
+        case .HARDWARE:
+            b := RADIANCE_UPDATE_CODE.bindings
+            bind_radiance_update(g, p_radiance, b, u, params, inputs)
+            bind_hardware_scene(g, p_radiance, b, inputs)
+        case .SOFTWARE:
+            b := RADIANCE_UPDATE_SOFTWARE_CODE.bindings
+            bind_radiance_update(g, p_radiance, b, u, params, inputs)
+            bind_software_scene(g, p_radiance, b, inputs)
+    }
+
+    probe_count := i32'(uniforms.rc_dims.x * uniforms.rc_dims.y * uniforms.rc_dims.z)
+    g.set_compute(p_radiance, pipelines.radiance_update, ⟦Scene_GPU.div_up_i32(Math.max(probe_count, 1), 64), 1, 1⟧)
+
+    // Pass 4: the screen probes
+    p_probes := g.add_pass("lumen_probe_trace", .COMPUTE)
+    if pipelines.trace is {
+        case .HARDWARE:
+            b := PROBE_TRACE_CODE.bindings
+            bind_screen_trace(g, p_probes, b, u, params, inputs)
+            bind_hardware_scene(g, p_probes, b, inputs)
+            g.write_buffer(p_probes, screen_probes, b.out_probes)
+        case .SOFTWARE:
+            b := PROBE_TRACE_SOFTWARE_CODE.bindings
+            bind_screen_trace(g, p_probes, b, u, params, inputs)
+            bind_software_scene(g, p_probes, b, inputs)
+            g.write_buffer(p_probes, screen_probes, b.out_probes)
+    }
+
+    g.set_compute(p_probes, pipelines.probe_trace, ⟦Scene_GPU.div_up_i32(i32'grid.x, 8), Scene_GPU.div_up_i32(i32'grid.y, 8), 1⟧)
+
+    // Pass 5: the glossy reflections
+    p_glossy := g.add_pass("lumen_glossy_reflect", .COMPUTE)
+    if pipelines.trace is {
+        case .HARDWARE:
+            b := GLOSSY_REFLECT_CODE.bindings
+            bind_screen_trace(g, p_glossy, b, u, params, inputs)
+            bind_hardware_scene(g, p_glossy, b, inputs)
+            g.write_texture(p_glossy, glossy_tex, b.glossy_out)
+        case .SOFTWARE:
+            b := GLOSSY_REFLECT_SOFTWARE_CODE.bindings
+            bind_screen_trace(g, p_glossy, b, u, params, inputs)
+            bind_software_scene(g, p_glossy, b, inputs)
+            g.write_texture(p_glossy, glossy_tex, b.glossy_out)
+    }
+
+    g.set_compute(p_glossy, pipelines.glossy_reflect, ⟦Scene_GPU.div_up_i32(w, 8), Scene_GPU.div_up_i32(h, 8), 1⟧)
+
+    // Pass 6: the temporal resolve
+    resolve := TEMPORAL_RESOLVE_CODE.bindings
+    p_resolve := g.add_pass("lumen_temporal_resolve", .COMPUTE)
+    g.set_push_constants(p_resolve, resolve.p, params)
+    g.read_texture(p_resolve, inputs.gbuf_pos_depth, resolve.gbuf_pos)
+    g.read_texture(p_resolve, inputs.gbuf_normal_rough, resolve.gbuf_norm)
+    g.read_texture(p_resolve, inputs.gbuf_albedo_metal, resolve.gbuf_albedo)
+    g.read_texture(p_resolve, glossy_tex, resolve.glossy_tex)
+    g.read_texture(p_resolve, inputs.history_gi, resolve.history_tex)
+    g.read_buffer(p_resolve, inputs.motion, resolve.motion)
+    g.read_buffer(p_resolve, screen_probes, resolve.screen_probes)
+    g.write_texture(p_resolve, diffuse_tex, resolve.diffuse_out)
+    g.write_texture(p_resolve, combined_tex, resolve.combined_out)
+    g.set_compute(p_resolve, pipelines.temporal_resolve, ⟦Scene_GPU.div_up_i32(w, 8), Scene_GPU.div_up_i32(h, 8), 1⟧)
+
+    return ⟨
+        screen_probes: screen_probes,
+        glossy_reflections: glossy_tex,
+        diffuse_gi: diffuse_tex,
+        combined_indirect: combined_tex,
+    ⟩
+}

@@ -1,0 +1,3291 @@
+// Render_Graph_Vulkan: Vulkan 1.3 backend for Render_Graph (Windows, Linux,
+// Android, macOS via MoltenVK). Executes compiled graphs using Vulkan 1.3
+// dynamic rendering, cmd_pipeline_barrier2 synthesized directly from
+// Compiled_Graph.barriers, a single aliased transient Vulkan buffer heap,
+// aliased transient images sharing one allocation, compute (direct &
+// indirect), graphics, mesh and transfer passes, and ray queries against
+// acceleration structures. Its device is Vulkan's headless one
+// (Vulkan.create_headless), able to present a picture to a window
+// (present.rain); what's written goes through its staging buffer
+// and what's read through its readback buffer, a piece at a time; a run is
+// queued with nothing waited for (but where a read needs it, or what it uses
+// is destroyed or replaced), two in flight at most; its async compute passes
+// run on an async queue, beside the graphics queue's, where the GPU has one,
+// split and joined by timeline semaphores, with queue family ownership
+// transfers between them; and each pass is timed by the GPU's timestamps,
+// read back as a later run's submitted.
+//
+// The declarations in its module block are the interface.
+
+
+Render_Graph_Vulkan :: module implements Render_Graph_Backend.Backend {
+    #import Render_Graph_Backend
+    #import Shader
+    #import Table
+    #import Time
+    #import Vulkan
+
+    Code :: #alias Shader.Code
+    Graph_Error :: #alias Vulkan.Result
+
+    // A device: Vulkan's headless one (graphics and compute), which of the
+    // optional features it has, and what it made (in pools, each handle a
+    // Device_Resource). Where it has async compute, a run's ASYNC_COMPUTE
+    // passes go on a queue of their own, beside the graphics queue's (a
+    // queue of a family with compute and no graphics, as GPUs with an async
+    // compute engine have, else a second of the graphics queue's family's):
+    // where that's another family (async_apart), what moves between the
+    // queues is handed over by queue family ownership transfers. Without it,
+    // they're COMPUTE passes on the graphics queue, in the execution order.
+    Device :: struct {
+        vk: Vulkan.Headless
+        has_async_compute: bool
+        async_apart: bool
+        lanes: Lanes
+        has_int64: bool
+        has_int64_atomics: bool
+        has_float16: bool
+        has_storage_16bit: bool
+        has_ray_query: bool // acceleration structures and ray queries
+        has_mesh_shader: bool
+        has_present_wait: bool // whether a window's picture can be waited for until it's shown
+        has_anisotropy: bool // samplers' anisotropic filtering (to the device's limit)
+        max_buffer_bytes: i64 // the most of a buffer a pass's shader can read or write
+        descriptors: Vulkan.Descriptor_Pool // the descriptor sets of the run being recorded: one of `descriptor_pools`
+        descriptor_pools: [RUNS_IN_FLIGHT] Vulkan.Descriptor_Pool // a run's, by its number's remainder, reset as the run that has it next starts
+        samplers: Table(Sampler_Key, Vulkan.Sampler) // each sampler a run has used, made once
+        timer: Timer
+        runs: [RUNS_IN_FLIGHT] Run_Record // the last runs, by their number's remainder
+        lists: Lists
+        run_count: i64 // how many runs have been submitted
+        busy: Time.Duration // how long every run read back so far took, added up
+        last_total: Time.Duration // the newest run read back's time, its passes' and its uploads'
+        last_passes: [..] Time.Duration
+        last_uploads: Time.Duration
+        transient: Transient
+        pipelines: Pool(Vk_Pipeline)
+        textures: Pool(Vk_Texture)
+        buffers: Pool(Vk_Buffer)
+        meshes: Pool(Vk_Mesh)
+        accels: Pool(Vk_Accel)
+        build_scratch: Vulkan.Bound_Buffer // acceleration structures' builds' scratch memory, kept for the next
+        build_scratch_bytes: u64
+        spare_corners: [..] Spare_Corners
+        spare_structures: [..] Spare_Structure // bottom levels
+        let_go_at: u64 // how many submissions there had been when a spare was last let go
+        screens: Screens // the windows presented to
+        spare_placed: [..] [] *Vk_Placed // the tables of what acceleration structures placed, given up (grown from, or destroyed), for the next to take
+    }
+
+    // A Shader.Sampler's fields' bits, by which the device keeps the samplers
+    // it made.
+    Sampler_Key :: [14] u32
+
+    // A pipeline the device made: its descriptor set layouts, its layout and
+    // its push constants' range.
+    Vk_Pipeline :: struct {
+        pipeline: Vulkan.Pipeline
+        layout: Vulkan.Pipeline_Layout
+        set_layouts: [Shader.MAX_SETS] Vulkan.Descriptor_Set_Layout
+        set_count: i32
+        push_range: Vulkan.Push_Constant_Range
+    }
+
+    // The most levels a texture has (a 32768-texel one's).
+    MAX_LEVELS :: 16
+
+    // A texture: its image and view, the memory of its own (null for a
+    // pooled one, bound in the pool's), and the layout each of its levels
+    // is in.
+    Vk_Texture :: struct {
+        desc: Render_Graph_Backend.Texture_Desc
+        aspect: Vulkan.Image_Aspect_Flags
+        image: Vulkan.Image
+        view: Vulkan.Image_View
+        memory: Vulkan.Device_Memory
+        layouts: [MAX_LEVELS] Vulkan.Image_Layout
+    }
+
+    // A buffer of `bytes` bytes, the device's own memory.
+    Vk_Buffer :: struct {
+        bytes: i64
+        gpu: Vulkan.Bound_Buffer
+    }
+
+    // An acceleration structure and the buffer it's in.
+    Vk_Structure :: struct {
+        handle: Vulkan.Acceleration_Structure_KHR
+        storage: Vulkan.Bound_Buffer
+        size: u64 // the most a build into it takes
+    }
+
+    // A buffer of a mesh's corners, of `size` bytes or fewer used.
+    Vk_Corners :: struct {
+        gpu: Vulkan.Bound_Buffer
+        size: u64
+    }
+
+    // What meshes that changed had, for the next that change to take once
+    // submission `after`, the last that may use it, has run.
+    Spare_Corners :: struct {
+        corners: Vk_Corners
+        after: u64
+    }
+
+    Spare_Structure :: struct {
+        structure: Vk_Structure
+        after: u64
+    }
+
+    // A mesh: its triangles' corners in a buffer of the device's while it
+    // waits to be built (`pending`), its bottom level once it's built (none
+    // for no triangles), how many times it's been built, and how many times
+    // its triangles have changed.
+    Vk_Mesh :: struct {
+        triangle_count: i32
+        vertices: Vk_Corners
+        pending: bool
+        blas: Vk_Structure
+        builds: i64
+        changes: i64
+    }
+
+    // A mesh an acceleration structure places, as it was when it was
+    // built: its handle and its changes then.
+    Vk_Placed :: struct {
+        mesh: Handle(Vk_Mesh)
+        changes: i64
+    }
+
+    // An acceleration structure: its top level (made for as many as
+    // `capacity` instances, and built again in place while they fit), the
+    // buffer its instances are built from, and the meshes it placed when it
+    // was built (`placed[:placed_count]`, a table of the device's: taken
+    // from its spares, or made in the global arena, and given back to them
+    // as it grows or the structure's destroyed).
+    Vk_Accel :: struct {
+        tlas: Vk_Structure
+        capacity: i64
+        instances: Vulkan.Bound_Buffer
+        placed: [] *Vk_Placed
+        placed_count: i64
+    }
+
+    // The last runs' transient resources, kept for a run whose compiled
+    // graph's fit: the buffer heap (the largest any has wanted), and a pool
+    // of textures for each of the graphs a frame runs in turn, which
+    // needn't pool the same ones; `current` is that of the run being
+    // recorded.
+    Transient :: struct {
+        heap: Vulkan.Bound_Buffer
+        heap_bytes: i64
+        pools: [TEXTURE_POOLS] Texture_Pool
+        current: i64
+    }
+
+    // How many graphs' pooled textures are kept, and how many runs a pool
+    // goes unused before it's let go (a window's old size's).
+    TEXTURE_POOLS :: 4
+    POOL_KEPT_RUNS :: 600
+
+    // A graph's pooled textures, bound in one allocation at offsets (each in
+    // memory of its own where the device has no type they can share), and the
+    // last run that used them.
+    Texture_Pool :: struct {
+        textures: [..] Vk_Texture
+        memory: Vulkan.Device_Memory
+        last_run: i64
+    }
+
+    // What runs a run's async passes on the async queue takes: command pools
+    // of the async queue's family and of the graphics queue's (for a run's
+    // batches after its first, which is the headless device's own command
+    // buffer), each run slot's command buffers from them (made as runs need
+    // them, and kept), and a timeline semaphore each queue signals as a
+    // batch the other waits for ends, with the value it last signalled.
+    Lanes :: struct {
+        async_pool: Vulkan.Command_Pool
+        graphics_pool: Vulkan.Command_Pool
+        async_commands: [RUNS_IN_FLIGHT] [..] Vulkan.Command_Buffer
+        graphics_commands: [RUNS_IN_FLIGHT] [..] Vulkan.Command_Buffer
+        graphics_timeline: Vulkan.Semaphore
+        graphics_value: u64
+        async_timeline: Vulkan.Semaphore
+        async_value: u64
+    }
+
+    // The GPU's timestamps: on the graphics queue, one before a run and one
+    // after each of its passes (and, where it waited for the async queue,
+    // one after the wait); on the async queue, one as each batch of its
+    // starts and one after each of its passes. A query pool of `capacity`
+    // for each run in flight, and the async queue's of `async_capacity`, a
+    // tick's nanoseconds (0: the graphics queue writes none), and the bits
+    // of a timestamp that are valid, each queue's (the async queue's 0: it
+    // writes none); and one as the first of what's written for a run to come
+    // starts, by the run's number, whether the next run's has been.
+    Timer :: struct {
+        queries: [RUNS_IN_FLIGHT] Vulkan.Query_Pool
+        capacity: [RUNS_IN_FLIGHT] i64
+        async_queries: [RUNS_IN_FLIGHT] Vulkan.Query_Pool
+        async_capacity: [RUNS_IN_FLIGHT] i64
+        tick: f64
+        mask: u64
+        async_mask: u64
+        upload_queries: Vulkan.Query_Pool
+        upload_marked: bool
+    }
+
+    // How many runs' uploads' timestamps are kept: a run's place is written
+    // again only once its run's have been read.
+    UPLOAD_MARKS :: 4 * RUNS_IN_FLIGHT
+
+    // The most images a window's swap chain has.
+    MAX_IMAGES :: 8
+
+    // A window presented to: its surface, its swap chain of so many images
+    // (and the semaphore each one's present waits on), the size and the pace
+    // it was made for, the surface's format and its present mode with no
+    // vsync (asked once), and its last present's submission.
+    Screen :: struct {
+        window: Vulkan.Window_Handle
+        surface: Vulkan.Surface_KHR
+        chain: Vulkan.Swapchain_KHR
+        images: [MAX_IMAGES] Vulkan.Image
+        presented: [MAX_IMAGES] Vulkan.Semaphore
+        image_count: u32
+        extent: Vulkan.Extent_2D
+        vsync: bool
+        format: Vulkan.Surface_Format_KHR
+        unpaced: Vulkan.Present_Mode_KHR
+        asked: bool
+        last_present: u64
+        shown: u64 // how many pictures the chain's been given, each one's present id its place among them, from 1 (0: none yet, or no present ids)
+        shown_at: Time.Instant // when the last one waited for was shown
+        pace: Time.Duration // how long the screen takes from one picture to the next (0: not known yet)
+    }
+
+    // What a pass's barriers and descriptors are gathered in as a run's
+    // recorded, each cleared for the next: a [..] made anew for each pass
+    // would reserve memory of its own each time, hundreds of times a frame.
+    Lists :: struct {
+        buffer_barriers: [..] Vulkan.Buffer_Memory_Barrier2
+        image_barriers: [..] Vulkan.Image_Memory_Barrier2
+        buffer_infos: [..] Vulkan.Descriptor_Buffer_Info
+        image_infos: [..] Vulkan.Descriptor_Image_Info
+        structures: [..] Vulkan.Acceleration_Structure_KHR
+        structure_writes: [..] Vulkan.Write_Descriptor_Set_Acceleration_Structure_KHR
+        writes: [..] Vulkan.Write_Descriptor_Set
+    }
+
+    // The windows presented to, and what presenting takes: a command buffer
+    // for each submission slot and the semaphore its image is acquired by,
+    // and the image a picture's scaled from (of its size).
+    Screens :: struct {
+        list: [..] Screen
+        pool: Vulkan.Command_Pool
+        commands: [RUNS_IN_FLIGHT] Vulkan.Command_Buffer
+        acquired: [RUNS_IN_FLIGHT] Vulkan.Semaphore
+        scaled: Vulkan.Image
+        scaled_memory: Vulkan.Device_Memory
+        scaled_size: Vulkan.Extent_2D
+        timer: ^void // what `nap` sleeps by, on Windows (null: not made)
+    }
+
+    // How many runs are in flight at once, at most: the headless device's
+    // submissions.
+    RUNS_IN_FLIGHT :: Vulkan.SUBMISSION_SLOTS
+
+    // Where a step's time, or a run's, lies among a queue's timestamps of
+    // the run: from one to another.
+    Span :: struct {
+        queue: Render_Graph_Backend.Queue
+        from: i32
+        to: i32
+    }
+
+    // A run submitted: its number (from 1), its submission's serial, the
+    // timestamps it writes on each queue, each step's span of them and the
+    // run's (the graphics queue's first to its last), whether what was
+    // written for it has a timestamp, whether they're still to be read back,
+    // when the CPU started it, and its timings once they're read.
+    Run_Record :: struct {
+        number: i64
+        serial: u64
+        marks: i64
+        async_marks: i64
+        spans: [..] Span
+        whole: Span
+        uploaded: bool
+        unread: bool
+        started: Time.Instant
+        total: Time.Duration
+        passes: [..] Time.Duration
+        uploads: Time.Duration
+    }
+
+    // The Backend's procedures, each as Render_Graph_Backend.Backend says.
+    // The device is the first discrete GPU with Vulkan 1.3, dynamic
+    // rendering, synchronization2 and descriptor indexing (else the first
+    // GPU so), validated in a debug build where the layer's installed, with
+    // an async queue where the GPU has one (`Device.has_async_compute`).
+    create_device :: (-> device: Device) [unsupported, os_error: Graph_Error]
+    destroy :: (device: *Device)
+
+    create_compute_pipeline :: (device: *Device, code: Code -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error]
+    create_graphics_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Render_Graph_Backend.Blend_Mode = .REPLACE, depth_only: bool = false -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error]
+    create_mesh_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Render_Graph_Backend.Blend_Mode = .REPLACE -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error]
+    destroy_pipeline :: (device: *Device, pipeline: *Render_Graph_Backend.Pipeline)
+
+    // A texture's texels written or read are every level the bytes cover,
+    // level after level (as Render_Graph_Backend.texture_byte_size lays them
+    // out), a piece at a time through the staging buffer. A destroyed
+    // texture or buffer is ERROR_UNKNOWN.
+    create_texture :: (device: *Device, desc: Render_Graph_Backend.Texture_Desc -> texture: Render_Graph_Backend.External_Texture) [os_error: Graph_Error]
+    destroy_texture :: (device: *Device, texture: *Render_Graph_Backend.External_Texture)
+    write_texture :: (device: *Device, texture: Render_Graph_Backend.External_Texture, bytes: [] u8) [os_error: Graph_Error]
+    read_texture :: (device: *Device, texture: Render_Graph_Backend.External_Texture, out: [] *u8) [os_error: Graph_Error]
+
+    create_buffer :: (device: *Device, bytes: i64 -> buffer: Render_Graph_Backend.External_Buffer) [os_error: Graph_Error]
+    destroy_buffer :: (device: *Device, buffer: *Render_Graph_Backend.External_Buffer)
+    write_buffer :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, bytes: [] u8) [os_error: Graph_Error]
+    read_buffer :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, out: [] *u8) [os_error: Graph_Error]
+
+    // (a mesh's triangles are copied into a buffer of the device's as it's
+    // made; it's built, and that buffer let go, as an acceleration
+    // structure first places it: the meshes waiting and the top level
+    // recorded together, to go with the next run, nothing waited for. What
+    // a mesh had as it's changed or destroyed is kept for the next one, once
+    // the GPU's done with it, so a mesh changed each frame makes nothing
+    // new; one built again is built quickly rather than to be traced
+    // quickest. A destroyed mesh or structure is ERROR_UNKNOWN.)
+    create_ray_mesh :: (device: *Device, triangles: [] Shader.Ray_Triangle -> mesh: Render_Graph_Backend.External_Ray_Mesh) [os_error: Graph_Error]
+    update_ray_mesh :: (device: *Device, mesh: *Render_Graph_Backend.External_Ray_Mesh, triangles: [] Shader.Ray_Triangle) [os_error: Graph_Error]
+    destroy_ray_mesh :: (device: *Device, mesh: *Render_Graph_Backend.External_Ray_Mesh)
+    ray_mesh_builds :: (device: *Device, mesh: Render_Graph_Backend.External_Ray_Mesh -> i64)
+    create_acceleration_structure :: (device: *Device, instances: [] Render_Graph_Backend.Ray_Instance -> accel: Render_Graph_Backend.External_Acceleration_Structure) [os_error: Graph_Error]
+    update_acceleration_structure :: (device: *Device, accel: *Render_Graph_Backend.External_Acceleration_Structure, instances: [] Render_Graph_Backend.Ray_Instance) [os_error: Graph_Error]
+    destroy_acceleration_structure :: (device: *Device, accel: *Render_Graph_Backend.External_Acceleration_Structure)
+
+    // (a run is queued, with nothing waited for: what it writes is read back
+    // once it's run, by read_buffer and read_texture, and what's written
+    // meanwhile, and acceleration structures built, go with the next run, but
+    // a texture's texels, queued as they're written, their layouts with them;
+    // `timings` are the newest run's whose timestamps are back, usually the
+    // one before (none the first time): `timings.passes` each pass's time on
+    // the GPU, `timings.total` the run's; where the queue writes none, the
+    // total is the time from the run's start to its reading and each pass's
+    // 0. A run with async passes, on a device with an async queue, is
+    // recorded as batches of each queue's, split where one waits for the
+    // other as the compiled graph's forks and joins say, ordered by the
+    // queues' timeline semaphores and queued as one submission, whose fence
+    // is its last graphics batch's, which waits for every async one: a
+    // graphics pass's time doesn't count its batch's wait, and an async
+    // pass's is from the async queue's timestamps (0 where its family writes
+    // none); the total is the graphics queue's, from the run's start to its
+    // end, so less than the passes' times added where they overlapped. A
+    // run's uniforms are placed in the staging buffer together, before it's
+    // recorded: more than it holds is ERROR_OUT_OF_HOST_MEMORY)
+    submit :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, bindings: Render_Graph_Backend.Execution_Bindings = ⟨⟩ -> timings: Render_Graph_Backend.Execution_Timings) [unbound: string, os_error: Graph_Error]
+    finish :: (device: *Device -> timings: Render_Graph_Backend.Execution_Timings) [os_error: Graph_Error]
+    runs_submitted :: (device: *Device -> i64)
+    run_timings :: (device: *Device, run: i64 -> timings: Render_Graph_Backend.Execution_Timings) [pending, gone]
+
+    // (a window's swap chain is made as it's first presented to, and again as
+    // its size changes; the picture's copied to its next image after all the
+    // queue has run, in a submission of its own, nothing waited for but an
+    // image to be free, and with vsync the window's last picture to be shown:
+    // else, after a frame that took too long, the ones after it come as fast
+    // as they're drawn until the chain's images are all waiting, and then one
+    // stands still for several refreshes)
+    Window_Handle :: #alias Vulkan.Window_Handle
+    present :: (device: *Device, window: Window_Handle, picture: Render_Graph_Backend.External_Buffer, width: i32, height: i32, vsync: bool) [unsupported, os_error: Graph_Error]
+    close_window :: (device: *Device, window: Window_Handle)
+}
+
+
+#import Array
+#import Math
+
+#if #program.os == .WINDOWS {
+    #import OS_Windows
+}
+
+#include "present.rain"
+
+Device_Resource :: #alias Render_Graph_Backend.Device_Resource
+Access :: #alias Render_Graph_Backend.Access
+
+// The descriptor sets a run can allocate.
+POOL_SETS :: 1024
+
+// Where a pass's uniforms go in the staging buffer: a multiple of this
+// (Vulkan's largest minimum uniform buffer offset alignment).
+UNIFORM_ALIGNMENT :: 256
+
+// Where an acceleration structure build's scratch memory starts: a multiple
+// of this (the largest minAccelerationStructureScratchOffsetAlignment).
+SCRATCH_ALIGNMENT :: 256
+
+////////////////////////////////
+// Synchronisation
+
+// A stage and its accesses, one side of a barrier.
+Sync :: struct {
+    stage: Vulkan.Pipeline_Stage_Flags2
+    access: Vulkan.Access_Flags2
+}
+
+// What a write or read of the device's from outside a run waits for: all
+// that went before.
+EVERYTHING :: Sync⟨.ALL_COMMANDS, .MEMORY_WRITE⟩
+
+sync_of :: (access: Access -> Sync) {
+    return ⟨vk_stage_of(access), vk_access_of(access)⟩
+}
+
+vk_stage_of :: (access: Access -> Vulkan.Pipeline_Stage_Flags2) {
+    if access is {
+        case .NONE: return .NONE
+        case .TRANSFER_READ, .TRANSFER_WRITE: return .ALL_TRANSFER
+        case .SHADER_READ, .SHADER_WRITE, .SHADER_READ_WRITE: return .ALL_COMMANDS
+        case .COLOR_WRITE: return .COLOR_ATTACHMENT_OUTPUT
+        case .DEPTH_WRITE: return .EARLY_FRAGMENT_TESTS | .LATE_FRAGMENT_TESTS
+        case .INDIRECT_READ: return .DRAW_INDIRECT
+    }
+}
+
+vk_access_of :: (access: Access -> Vulkan.Access_Flags2) {
+    if access is {
+        case .NONE: return .NONE
+        case .TRANSFER_READ: return .TRANSFER_READ
+        case .TRANSFER_WRITE: return .TRANSFER_WRITE
+        case .SHADER_READ: return .SHADER_READ
+        case .SHADER_WRITE: return .SHADER_WRITE
+        case .SHADER_READ_WRITE: return .SHADER_READ | .SHADER_WRITE
+        case .COLOR_WRITE: return .COLOR_ATTACHMENT_WRITE | .COLOR_ATTACHMENT_READ
+        case .DEPTH_WRITE: return .DEPTH_STENCIL_ATTACHMENT_WRITE | .DEPTH_STENCIL_ATTACHMENT_READ
+        case .INDIRECT_READ: return .INDIRECT_COMMAND_READ
+    }
+}
+
+vk_layout_of :: (access: Access, is_depth: bool -> Vulkan.Image_Layout) {
+    if access is {
+        case .NONE: return .UNDEFINED
+        case .TRANSFER_READ: return .TRANSFER_SRC_OPTIMAL
+        case .TRANSFER_WRITE: return .TRANSFER_DST_OPTIMAL
+        case .SHADER_READ: return if is_depth then .DEPTH_STENCIL_READ_ONLY_OPTIMAL else .SHADER_READ_ONLY_OPTIMAL
+        case .SHADER_WRITE, .SHADER_READ_WRITE: return .GENERAL
+        case .COLOR_WRITE: return .COLOR_ATTACHMENT_OPTIMAL
+        case .DEPTH_WRITE: return .DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        case .INDIRECT_READ: return .GENERAL
+    }
+}
+
+// Barriers that take `count` of the texture's levels from `first` from the
+// layouts they're in to `layout` (one for each run of levels in one
+// layout), the levels recorded in it: from undefined, one barrier, where
+// what they hold is `dropped`; and, given families, a queue family ownership
+// transfer's release (`releasing`: the levels' layouts left as they are, for
+// the acquire to make the same barriers) or acquire.
+transition :: (texture: ^Vk_Texture, first: i64, count: i64, layout: Vulkan.Image_Layout, from: Sync, to: Sync, barriers: *[..] Vulkan.Image_Memory_Barrier2, src_family: u32 = Vulkan.QUEUE_FAMILY_IGNORED, dst_family: u32 = Vulkan.QUEUE_FAMILY_IGNORED, dropped := false, releasing := false) {
+    *start := first
+    while start < first + count {
+        old := texture.layouts[start]
+        *end := start + 1
+        while end < first + count and (dropped or texture.layouts[end] == old) { end += 1 }
+        barriers.add(⟨
+            src_stage_mask: from.stage,
+            src_access_mask: from.access,
+            dst_stage_mask: to.stage,
+            dst_access_mask: to.access,
+            old_layout: if dropped then .UNDEFINED else old,
+            new_layout: layout,
+            src_queue_family_index: src_family,
+            dst_queue_family_index: dst_family,
+            image: texture.image,
+            subresource_range: ⟨aspect_mask: texture.aspect, base_mip_level: u32'start, level_count: u32'(end - start), layer_count: u32'texture.desc.layers⟩,
+        ⟩)
+        if !releasing {
+            for level: start < end { texture.layouts[level] = layout }
+        }
+
+        start = end
+    }
+}
+
+////////////////////////////////
+// The device
+
+create_device :: (-> device: Device) [unsupported, os_error: Graph_Error] {
+    device = ⟨⟩
+    if open_device(device, Vulkan.STAGING_BYTES) is unsupported {
+        fail: unsupported
+    }
+    else if os_error {
+        fail: os_error
+    }
+}
+
+// The device, with a staging buffer of `staging_bytes` (tests give a small
+// one, so what's written and read goes in many pieces), and the async queue
+// `async_compute` asks for, where the GPU has one (tests ask for none, or
+// for a second of the graphics queue's family's).
+open_device :: (device: *Device, staging_bytes: i64, async_compute: Vulkan.Async_Queue = .ANY) [unsupported, os_error: Graph_Error] {
+    // What the device is made with: these of the features it has, chained.
+    *enabled: Vulkan.Physical_Device_Features2
+    *rendering: Vulkan.Physical_Device_Dynamic_Rendering_Features
+    *synchronization: Vulkan.Physical_Device_Synchronization2_Features
+    *vulkan12: Vulkan.Physical_Device_Vulkan12_Features
+    *vulkan11: Vulkan.Physical_Device_Vulkan11_Features
+    *structures: Vulkan.Physical_Device_Acceleration_Structure_Features_KHR
+    *queries: Vulkan.Physical_Device_Ray_Query_Features_KHR
+    *meshes: Vulkan.Physical_Device_Mesh_Shader_Features_EXT
+    *ids: Vulkan.Physical_Device_Present_Id_Features_KHR
+    *waits: Vulkan.Physical_Device_Present_Wait_Features_KHR
+    *extensions: [6] string
+    *extension_count := 0
+
+    // (a device with dynamic rendering, synchronization2 and descriptor
+    // indexing; ray queries and mesh shaders where it has them)
+    choose :: (physical: Vulkan.Physical_Device, api: Vulkan.Instance_Dispatch -> request: Vulkan.Device_Request) [refused] {
+        request = ⟨⟩
+        names := `scratch extensions_of(api, physical)
+        has_structures := names.contains("VK_KHR_acceleration_structure") and names.contains("VK_KHR_ray_query") and names.contains("VK_KHR_deferred_host_operations")
+        has_meshes := names.contains("VK_EXT_mesh_shader")
+        *meshes_had: Vulkan.Physical_Device_Mesh_Shader_Features_EXT
+        *queries_had: Vulkan.Physical_Device_Ray_Query_Features_KHR = ⟨next: if has_meshes then ^void'^meshes_had else null⟩
+        *structures_had: Vulkan.Physical_Device_Acceleration_Structure_Features_KHR = ⟨next: ^queries_had⟩
+        tail: ^void = if has_structures then ^void'^structures_had else if has_meshes then ^void'^meshes_had else null
+
+        // (waiting for a present is a swap chain's, so only where there are
+        // surfaces; on Android it's untried, so left out)
+        has_waits := #program.os != .ANDROID and api.vkGetPhysicalDeviceSurfaceSupportKHR != null and names.contains("VK_KHR_swapchain") and names.contains("VK_KHR_present_id") and names.contains("VK_KHR_present_wait")
+        *waits_had: Vulkan.Physical_Device_Present_Wait_Features_KHR = ⟨next: tail⟩
+        *ids_had: Vulkan.Physical_Device_Present_Id_Features_KHR = ⟨next: ^waits_had⟩
+        *vulkan11_had: Vulkan.Physical_Device_Vulkan11_Features = ⟨next: if has_waits then ^void'^ids_had else tail⟩
+        *vulkan12_had: Vulkan.Physical_Device_Vulkan12_Features = ⟨next: ^vulkan11_had⟩
+        *synchronization_had: Vulkan.Physical_Device_Synchronization2_Features = ⟨next: ^vulkan12_had⟩
+        *rendering_had: Vulkan.Physical_Device_Dynamic_Rendering_Features = ⟨next: ^synchronization_had⟩
+        *had: Vulkan.Physical_Device_Features2 = ⟨next: ^rendering_had⟩
+        api.get_physical_device_features2(physical, had)
+        if !rendering_had.dynamic_rendering or !synchronization_had.synchronization2 or !vulkan12_had.timeline_semaphore or !vulkan12_had.descriptor_indexing or !vulkan12_had.shader_sampled_image_array_non_uniform_indexing or !vulkan12_had.runtime_descriptor_array or !vulkan12_had.descriptor_binding_partially_bound or !vulkan12_had.descriptor_binding_sampled_image_update_after_bind
+            fail: refused
+
+        device.has_int64 = bool'had.features.shader_int64
+        device.has_anisotropy = bool'had.features.sampler_anisotropy
+        device.has_int64_atomics = bool'vulkan12_had.shader_buffer_int64_atomics
+        device.has_float16 = bool'vulkan12_had.shader_float16
+        device.has_storage_16bit = vulkan11_had.storage_buffer16_bit_access and vulkan11_had.uniform_and_storage_buffer16_bit_access
+        device.has_ray_query = has_structures and vulkan12_had.buffer_device_address and structures_had.acceleration_structure and queries_had.ray_query
+        device.has_mesh_shader = has_meshes and bool'meshes_had.mesh_shader
+        device.has_present_wait = has_waits and ids_had.present_id and waits_had.present_wait
+
+        meshes = ⟨mesh_shader: Vulkan.TRUE⟩
+        queries = ⟨next: if device.has_mesh_shader then ^void'^meshes else null, ray_query: Vulkan.TRUE⟩
+        structures = ⟨next: ^queries, acceleration_structure: Vulkan.TRUE⟩
+        rest: ^void = if device.has_ray_query then ^void'^structures else if device.has_mesh_shader then ^void'^meshes else null
+        waits = ⟨next: rest, present_wait: Vulkan.TRUE⟩
+        ids = ⟨next: ^waits, present_id: Vulkan.TRUE⟩
+        vulkan11 = ⟨
+            next: if device.has_present_wait then ^void'^ids else rest,
+            storage_buffer16_bit_access: Vulkan.Bool32'device.has_storage_16bit,
+            uniform_and_storage_buffer16_bit_access: Vulkan.Bool32'device.has_storage_16bit,
+        ⟩
+        vulkan12 = ⟨
+            next: ^vulkan11,
+            timeline_semaphore: Vulkan.TRUE,
+            descriptor_indexing: Vulkan.TRUE,
+            shader_sampled_image_array_non_uniform_indexing: Vulkan.TRUE,
+            runtime_descriptor_array: Vulkan.TRUE,
+            descriptor_binding_partially_bound: Vulkan.TRUE,
+            descriptor_binding_sampled_image_update_after_bind: Vulkan.TRUE,
+            shader_float16: Vulkan.Bool32'device.has_float16,
+            shader_buffer_int64_atomics: Vulkan.Bool32'device.has_int64_atomics,
+            buffer_device_address: Vulkan.Bool32'device.has_ray_query,
+        ⟩
+        synchronization = ⟨next: ^vulkan12, synchronization2: Vulkan.TRUE⟩
+        rendering = ⟨next: ^synchronization, dynamic_rendering: Vulkan.TRUE⟩
+        enabled = ⟨next: ^rendering, features: ⟨shader_int64: Vulkan.Bool32'device.has_int64, sampler_anisotropy: Vulkan.Bool32'device.has_anisotropy⟩⟩
+        extension_count = 0
+        if device.has_ray_query {
+            extensions[0] = "VK_KHR_acceleration_structure"
+            extensions[1] = "VK_KHR_ray_query"
+            extensions[2] = "VK_KHR_deferred_host_operations"
+            extension_count = 3
+        }
+
+        if device.has_mesh_shader {
+            extensions[extension_count] = "VK_EXT_mesh_shader"
+            extension_count += 1
+        }
+
+        if device.has_present_wait {
+            extensions[extension_count] = "VK_KHR_present_id"
+            extensions[extension_count + 1] = "VK_KHR_present_wait"
+            extension_count += 2
+        }
+
+        request = ⟨extensions: extensions[:extension_count], features: ^void'^enabled⟩
+    }
+
+    if made := Vulkan.create_headless(choose, graphics: true, staging_bytes: staging_bytes, async_compute: async_compute, windows: true) is unsupported {
+        fail: unsupported
+    }
+    else if vk_error {
+        fail: os_error = vk_error
+    }
+
+    device.vk = made
+    api := device.vk.api
+    if api.vkCreateAccelerationStructureKHR == null or api.vkCmdBuildAccelerationStructuresKHR == null or api.vkGetAccelerationStructureBuildSizesKHR == null then device.has_ray_query = false
+
+    if api.vkCmdDrawMeshTasksEXT == null then device.has_mesh_shader = false
+    if !device.vk.has_windows or api.vkWaitForPresentKHR == null then device.has_present_wait = false
+
+    sizes := [6] Vulkan.Descriptor_Pool_Size⟦
+        ⟨.UNIFORM_BUFFER, u32'(POOL_SETS * 8)⟩,
+        ⟨.STORAGE_BUFFER, u32'(POOL_SETS * 16)⟩,
+        ⟨.SAMPLED_IMAGE, u32'(POOL_SETS * 16 + 8192)⟩,
+        ⟨.STORAGE_IMAGE, u32'(POOL_SETS * 8)⟩,
+        ⟨.SAMPLER, u32'(POOL_SETS * 8)⟩,
+        ⟨.ACCELERATION_STRUCTURE_KHR, u32'(POOL_SETS * 4)⟩,
+    ⟧
+    size_count := if device.has_ray_query then 6 else 5
+    for *pool: device.descriptor_pools {
+        if descriptors := api.create_descriptor_pool(Vulkan.make_descriptor_pool_create_info(flags: .UPDATE_AFTER_BIND, max_sets: POOL_SETS, pool_sizes: sizes[:size_count])) is vk_error {
+            destroy(device)
+            fail: os_error = vk_error
+        }
+
+        pool = descriptors
+    }
+
+    device.descriptors = device.descriptor_pools[0]
+    device.max_buffer_bytes = i64'device.vk.properties.limits.max_storage_buffer_range
+    bits := device.vk.timestamp_bits
+    tick := f64'device.vk.properties.limits.timestamp_period
+    if bits > 0 and tick > 0 {
+        device.timer.tick = tick
+        device.timer.mask = mask_of(bits)
+        if device.vk.async_queue != null and device.vk.async_timestamp_bits > 0 then device.timer.async_mask = mask_of(device.vk.async_timestamp_bits)
+        if marks := api.create_query_pool(⟨query_type: .TIMESTAMP, query_count: u32'UPLOAD_MARKS⟩) is vk_error {
+            destroy(device)
+            fail: os_error = vk_error
+        }
+
+        device.timer.upload_queries = marks
+    }
+
+    if device.vk.async_queue != null {
+        if open_lanes(device) is vk_error {
+            destroy(device)
+            fail: os_error = vk_error
+        }
+    }
+}
+
+// The bits of a timestamp that are valid, for so many valid bits.
+mask_of :: (bits: u32 -> u64) {
+    return if bits >= 64 then 0xFFFF_FFFF_FFFF_FFFF else (u64'1 << u64'bits) - 1
+}
+
+// What running async passes on the async queue takes, made: the device then
+// has async compute.
+open_lanes :: (device: *Device) [vk_error: Vulkan.Result] {
+    api := device.vk.api
+    if pool := api.create_command_pool(⟨flags: .RESET_COMMAND_BUFFER, queue_family_index: device.vk.async_family⟩) is vk_error
+        fail: vk_error
+
+    device.lanes.async_pool = pool
+    if graphics_pool := api.create_command_pool(⟨flags: .RESET_COMMAND_BUFFER, queue_family_index: device.vk.family⟩) is vk_error
+        fail: vk_error
+
+    device.lanes.graphics_pool = graphics_pool
+    *timeline: Vulkan.Semaphore_Type_Create_Info = ⟨semaphore_type: .TIMELINE⟩
+    if graphics_timeline := api.create_semaphore(⟨next: ^timeline⟩) is vk_error
+        fail: vk_error
+
+    device.lanes.graphics_timeline = graphics_timeline
+    if async_timeline := api.create_semaphore(⟨next: ^timeline⟩) is vk_error
+        fail: vk_error
+
+    device.lanes.async_timeline = async_timeline
+    device.has_async_compute = true
+    device.async_apart = device.vk.async_family != device.vk.family
+}
+
+// The names of the extensions the physical device has (none if it can't
+// say).
+extensions_of :: (api: Vulkan.Instance_Dispatch, physical: Vulkan.Physical_Device -> names: [] string) {
+    names = ⟨⟩
+    if count, _ := `scratch api.enumerate_device_extension_properties(physical, "", ⟨⟩) is vk_error
+        return
+
+    *properties: [count] Vulkan.Extension_Properties in scratch
+    if written, _ := api.enumerate_device_extension_properties(physical, "", properties) is vk_error
+        return
+
+    *found: [written] string in #arena
+    for k: 0 < i64'written { found[k] = Vulkan.fixed_text(properties[k].extension_name) }
+    names = found
+}
+
+destroy :: (device: *Device) {
+    if device.vk.device != null {
+        api := device.vk.api
+        if api.device_wait_idle() is { case vk_error: _ }
+
+        // (what's recorded and not submitted, a new buffer's clear, uses what's
+        // destroyed here)
+        throw_away(device)
+        destroy_screens(device)
+        for p: device.pipelines { destroy_vk_pipeline(api, p) }
+        for t: device.textures { destroy_vk_texture(api, t) }
+        for *b: device.buffers { api.destroy_bound_buffer(b.gpu) }
+        for *a: device.accels { destroy_vk_accel(api, a) }
+        for *m: device.meshes { destroy_vk_mesh(api, m) }
+        api.destroy_bound_buffer(device.build_scratch)
+        for *spare: device.spare_corners { api.destroy_bound_buffer(spare.corners.gpu) }
+        for *spare: device.spare_structures { destroy_structure(api, spare.structure) }
+        for k: 0 < TEXTURE_POOLS { release_textures(device, k) }
+        api.destroy_bound_buffer(device.transient.heap)
+        for s: device.samplers { api.destroy_sampler(s) }
+        for queries: device.timer.queries {
+            if queries != null then api.destroy_query_pool(queries)
+        }
+
+        for queries: device.timer.async_queries {
+            if queries != null then api.destroy_query_pool(queries)
+        }
+
+        if device.timer.upload_queries != null then api.destroy_query_pool(device.timer.upload_queries)
+
+        // (the pools' command buffers freed with them)
+        if device.lanes.async_pool != null then api.destroy_command_pool(device.lanes.async_pool)
+        if device.lanes.graphics_pool != null then api.destroy_command_pool(device.lanes.graphics_pool)
+        if device.lanes.graphics_timeline != null then api.destroy_semaphore(device.lanes.graphics_timeline)
+        if device.lanes.async_timeline != null then api.destroy_semaphore(device.lanes.async_timeline)
+
+        for pool: device.descriptor_pools {
+            if pool != null then api.destroy_descriptor_pool(pool)
+        }
+    }
+
+    device.vk.destroy()
+    device = ⟨⟩
+}
+
+// What's recorded thrown away, not submitted, after a failure partway through
+// it, the timestamp of what was written for the next run with it.
+throw_away :: (device: *Device) {
+    device.vk.discard()
+    device.timer.upload_marked = false
+}
+
+// The next run's timestamp for what's written before it, as the first of it
+// is about to be recorded.
+mark_uploads :: (device: *Device) [vk_error: Vulkan.Result] {
+    if device.timer.tick == 0 or device.timer.upload_marked
+        return
+
+    if device.vk.begin() is vk_error
+        fail: vk_error
+
+    place := u32'((device.run_count + 1) % UPLOAD_MARKS)
+    device.vk.api.cmd_reset_query_pool(device.vk.commands, device.timer.upload_queries, place, 1)
+    device.vk.api.cmd_write_timestamp(device.vk.commands, .BOTTOM_OF_PIPE, device.timer.upload_queries, place)
+    device.timer.upload_marked = true
+}
+
+// What's recorded submitted, and all the device has queued run: before what
+// a command may use is destroyed.
+idle :: (device: *Device) {
+    if device.vk.submit_and_wait() is { case vk_error: _ }
+}
+
+////////////////////////////////
+// Pipelines
+
+create_compute_pipeline :: (device: *Device, code: Code -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error] {
+    if code.compute.count == 0 then fail: compile_error = "a compute pipeline's code is SPIR-V with a compute stage"
+
+    api := device.vk.api
+    if compute := api.create_compute_module(code) is vk_error
+        fail: os_error = vk_error
+
+    defer api.destroy_shader_module(compute)
+    if layouts := layouts_for(device, code) is vk_error
+        fail: os_error = vk_error
+
+    *made := layouts
+    stage := `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .COMPUTE, module: compute, name: "main")
+    info: Vulkan.Compute_Pipeline_Create_Info = ⟨stage: stage, layout: made.layout⟩
+    *pipelines: [1] Vulkan.Pipeline
+    if _ := api.create_compute_pipelines(null, ⟦info⟧, pipelines: pipelines) is vk_error {
+        destroy_vk_pipeline(api, made)
+        fail: os_error = vk_error
+    }
+
+    made.pipeline = pipelines[0]
+    pipeline = kept(device, made)
+}
+
+create_graphics_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Render_Graph_Backend.Blend_Mode = .REPLACE, depth_only: bool = false -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error] {
+    if code.vertex.count == 0 or code.fragment.count == 0
+        fail: compile_error = "a graphics pipeline's code is SPIR-V with vertex and fragment stages"
+
+    api := device.vk.api
+    if vertex, fragment := api.create_shader_modules(code) is vk_error
+        fail: os_error = vk_error
+
+    defer api.destroy_shader_module(vertex)
+    defer api.destroy_shader_module(fragment)
+    input := Vulkan.vertex_input_for(code)
+    bindings := [1] Vulkan.Vertex_Input_Binding_Description⟦input.binding⟧
+    binding_count := if input.attribute_count > 0 then 1 else 0
+    vertices := Vulkan.make_pipeline_vertex_input_state_create_info(vertex_binding_descriptions: bindings[:binding_count], vertex_attribute_descriptions: input.attributes[:input.attribute_count])
+    stages: Raster_Stages = ⟨first: .VERTEX, first_module: vertex, fragment: fragment, vertices: ^vertices, colours: if depth_only then 0 else 1⟩
+    if made := raster_pipeline(device, code, stages, color_format, has_depth or depth_only, blend) is vk_error
+        fail: os_error = vk_error
+
+    pipeline = kept(device, made, vertex_stride: code.stride)
+}
+
+create_mesh_pipeline :: (device: *Device, code: Code, color_format: Shader.Texel_Format = .RGBA8, has_depth: bool = false, blend: Render_Graph_Backend.Blend_Mode = .REPLACE -> pipeline: Render_Graph_Backend.Pipeline) [compile_error: string, os_error: Graph_Error] {
+    if code.mesh.count == 0 or code.fragment.count == 0
+        fail: compile_error = "a mesh pipeline's code is SPIR-V with mesh and fragment stages"
+
+    if !device.has_mesh_shader then fail: os_error = .ERROR_FEATURE_NOT_PRESENT
+
+    api := device.vk.api
+    if mesh, fragment := api.create_mesh_modules(code) is vk_error
+        fail: os_error = vk_error
+
+    defer api.destroy_shader_module(mesh)
+    defer api.destroy_shader_module(fragment)
+    stages: Raster_Stages = ⟨first: .MESH_EXT, first_module: mesh, fragment: fragment⟩
+    if made := raster_pipeline(device, code, stages, color_format, has_depth, blend) is vk_error
+        fail: os_error = vk_error
+
+    pipeline = kept(device, made)
+}
+
+// A rasterizing pipeline's stages: its first (a vertex or a mesh stage) and
+// its fragment stage, for a vertex stage what it reads (null: a mesh stage,
+// with no vertex input or input assembly), and how many colour targets it
+// draws into: one, or none, for depth alone.
+Raster_Stages :: struct {
+    first: Vulkan.Shader_Stage_Flags
+    first_module: Vulkan.Shader_Module
+    fragment: Vulkan.Shader_Module
+    vertices: ^Vulkan.Pipeline_Vertex_Input_State_Create_Info
+    colours: i64 = 1
+}
+
+// A graphics or mesh pipeline: dynamic rendering into one colour target of
+// the format, or none, as `stages` say (and a 32-bit depth target, given
+// `has_depth`), its viewport and scissor dynamic, blended as `blend` says.
+raster_pipeline :: (device: *Device, code: Code, stages: Raster_Stages, color_format: Shader.Texel_Format, has_depth: bool, blend: Render_Graph_Backend.Blend_Mode -> made: Vk_Pipeline) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    if layouts := layouts_for(device, code) is vk_error
+        fail: vk_error
+
+    made = layouts
+    infos := [2] Vulkan.Pipeline_Shader_Stage_Create_Info⟦
+        `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: stages.first, module: stages.first_module, name: "main"),
+        `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .FRAGMENT, module: stages.fragment, name: "main"),
+    ⟧
+    assembly: Vulkan.Pipeline_Input_Assembly_State_Create_Info = ⟨topology: .TRIANGLE_LIST⟩
+    assembled: ^Vulkan.Pipeline_Input_Assembly_State_Create_Info = if stages.vertices == null then null else ^assembly
+    viewport: Vulkan.Pipeline_Viewport_State_Create_Info = ⟨viewport_count: 1, scissor_count: 1⟩
+    raster: Vulkan.Pipeline_Rasterization_State_Create_Info = ⟨polygon_mode: .FILL, front_face: .COUNTER_CLOCKWISE, line_width: 1⟩
+    samples: Vulkan.Pipeline_Multisample_State_Create_Info = ⟨rasterization_samples: .VALUE_1⟩
+    depth: Vulkan.Pipeline_Depth_Stencil_State_Create_Info = ⟨
+        depth_test_enable: Vulkan.Bool32'has_depth,
+        depth_write_enable: Vulkan.Bool32'has_depth,
+        depth_compare_op: .LESS,
+    ⟩
+    over: Vulkan.Pipeline_Color_Blend_Attachment_State = ⟨
+        blend_enable: Vulkan.TRUE,
+        src_color_blend_factor: .ONE,
+        dst_color_blend_factor: .ONE_MINUS_SRC_ALPHA,
+        color_blend_op: .ADD,
+        src_alpha_blend_factor: .ONE,
+        dst_alpha_blend_factor: .ONE_MINUS_SRC_ALPHA,
+        alpha_blend_op: .ADD,
+        color_write_mask: .R | .G | .B | .A,
+    ⟩
+    replace: Vulkan.Pipeline_Color_Blend_Attachment_State = ⟨color_write_mask: .R | .G | .B | .A⟩
+    attachments := [1] Vulkan.Pipeline_Color_Blend_Attachment_State⟦if blend == .OVER then over else replace⟧
+    blending := Vulkan.make_pipeline_color_blend_state_create_info(attachments: attachments[:stages.colours])
+    dynamic_states := [2] Vulkan.Dynamic_State⟦.VIEWPORT, .SCISSOR⟧
+    dynamic := Vulkan.make_pipeline_dynamic_state_create_info(dynamic_states: dynamic_states)
+    color_formats := [1] Vulkan.Format⟦Vulkan.format_of(color_format)⟧
+    depth_format: Vulkan.Format = if has_depth then .D32_SFLOAT else .UNDEFINED
+    targets := Vulkan.make_pipeline_rendering_create_info(color_attachment_formats: color_formats[:stages.colours], depth_attachment_format: depth_format)
+    info := Vulkan.make_graphics_pipeline_create_info(next: ^targets, stages: infos, vertex_input_state: stages.vertices, input_assembly_state: assembled, viewport_state: ^viewport, rasterization_state: ^raster, multisample_state: ^samples, depth_stencil_state: ^depth, color_blend_state: ^blending, dynamic_state: ^dynamic, layout: made.layout)
+    *pipelines: [1] Vulkan.Pipeline
+    if _ := device.vk.api.create_graphics_pipelines(null, ⟦info⟧, pipelines: pipelines) is vk_error {
+        destroy_vk_pipeline(device.vk.api, made)
+        fail: vk_error
+    }
+
+    made.pipeline = pipelines[0]
+}
+
+// A pipeline's descriptor set layouts (a bindless set's updated after it's
+// bound) and its layout, with its push constants' range: everything but
+// the pipeline itself.
+layouts_for :: (device: *Device, code: Code -> made: Vk_Pipeline) [vk_error: Vulkan.Result] {
+    made = ⟨set_count: Vulkan.descriptor_set_count_for(code), push_range: Vulkan.push_constant_range_for(code)⟩
+    api := device.vk.api
+    for set: 0 < made.set_count {
+        layout := Vulkan.descriptor_bindings_for(code, set)
+        flags: Vulkan.Descriptor_Set_Layout_Binding_Flags_Create_Info = ⟨binding_count: u32'layout.count, binding_flags: layout.flags.data⟩
+        info := if layout.has_bindless {
+            Vulkan.make_descriptor_set_layout_create_info(next: ^flags, flags: .UPDATE_AFTER_BIND_POOL, bindings: layout.bindings[:layout.count])
+        }
+        else {
+            Vulkan.make_descriptor_set_layout_create_info(bindings: layout.bindings[:layout.count])
+        }
+
+        if set_layout := api.create_descriptor_set_layout(info) is vk_error {
+            destroy_vk_pipeline(api, made)
+            fail: vk_error
+        }
+
+        made.set_layouts[set] = set_layout
+    }
+
+    ranges := [1] Vulkan.Push_Constant_Range⟦made.push_range⟧
+    range_count := if made.push_range.size > 0 then 1 else 0
+    if layout := api.create_pipeline_layout(Vulkan.make_pipeline_layout_create_info(set_layouts: made.set_layouts[:made.set_count], push_constant_ranges: ranges[:range_count])) is vk_error {
+        destroy_vk_pipeline(api, made)
+        fail: vk_error
+    }
+
+    made.layout = layout
+}
+
+// What a pipeline holds destroyed (what of it was made).
+destroy_vk_pipeline :: (api: Vulkan.Device_Dispatch, made: Vk_Pipeline) {
+    if made.pipeline != null then api.destroy_pipeline(made.pipeline)
+    if made.layout != null then api.destroy_pipeline_layout(made.layout)
+    for layout: made.set_layouts {
+        if layout != null then api.destroy_descriptor_set_layout(layout)
+    }
+}
+
+// The pipeline kept in the device's pool, as the Backend gives it (with the
+// bytes of a vertex its vertex stage takes, a graphics pipeline's).
+kept :: (device: *Device, made: Vk_Pipeline, vertex_stride: i64 = 0 -> Render_Graph_Backend.Pipeline) {
+    handle := `global device.pipelines.add(made)
+
+    return ⟨resource: Device_Resource'handle, vertex_stride: vertex_stride⟩
+}
+
+destroy_pipeline :: (device: *Device, pipeline: *Render_Graph_Backend.Pipeline) {
+    handle := Handle(Vk_Pipeline)'pipeline.resource
+    if made: in device.pipelines[handle] is not stale {
+        idle(device)
+        destroy_vk_pipeline(device.vk.api, made)
+    }
+
+    device.pipelines.remove(handle)
+    pipeline = ⟨⟩
+}
+
+// A pipeline a pass uses, unless it was destroyed.
+pipeline_at :: (device: *Device, pipeline: Render_Graph_Backend.Pipeline -> Vk_Pipeline) [stale] {
+    if made: in device.pipelines[Handle(Vk_Pipeline)'pipeline.resource] { return made }
+    else if stale { fail: stale }
+}
+
+// The pipeline a pass's work runs (⟨⟩: none).
+pass_pipeline :: (work: Render_Graph_Backend.Pass_Work -> Render_Graph_Backend.Pipeline) {
+    return if work is {
+        case dispatch: dispatch.pipeline
+        case indirect_dispatch: indirect_dispatch.pipeline
+        case draw: draw.pipeline
+        case mesh_draw: mesh_draw.pipeline
+        case nothing, buffer_copy, texture_copy: ⟨⟩
+    }
+}
+
+////////////////////////////////
+// Textures
+
+// A texture's image, not yet bound to memory and with no view, its levels'
+// layouts UNDEFINED. A cube's image is CUBE_COMPATIBLE. An sRGB one isn't
+// STORAGE: no shader writes it texel by texel, and a GPU may refuse to make
+// it so.
+new_image :: (device: *Device, desc: Render_Graph_Backend.Texture_Desc -> made: Vk_Texture) [vk_error: Vulkan.Result] {
+    made = ⟨⟩
+    if desc.levels > MAX_LEVELS then fail: vk_error = .ERROR_FORMAT_NOT_SUPPORTED
+
+    is_depth := desc.format == .D32F
+    cube := desc.shape == .CUBE or desc.shape == .CUBE_ARRAY
+    *usage: Vulkan.Image_Usage_Flags = .SAMPLED | .TRANSFER_SRC | .TRANSFER_DST
+    if is_depth then usage.DEPTH_STENCIL_ATTACHMENT = true
+    else usage.COLOR_ATTACHMENT = true
+
+    if Render_Graph_Backend.is_storable(desc.format) then usage.STORAGE = true
+    flags: Vulkan.Image_Create_Flags = if cube then .CUBE_COMPATIBLE else ⟨⟩
+    info: Vulkan.Image_Create_Info = ⟨
+        flags: flags,
+        image_type: Vulkan.image_type_of(desc.shape),
+        format: Vulkan.format_of(desc.format),
+        extent: ⟨u32'desc.width, u32'desc.height, u32'desc.depth⟩,
+        mip_levels: u32'levels_of(desc),
+        array_layers: u32'desc.layers,
+        samples: .VALUE_1,
+        tiling: .OPTIMAL,
+        usage: usage,
+        sharing_mode: .EXCLUSIVE,
+        initial_layout: .UNDEFINED,
+    ⟩
+    if image := device.vk.api.create_image(info) is vk_error
+        fail: vk_error
+
+    kept_desc := Render_Graph_Backend.Texture_Desc⟨
+        format: desc.format,
+        width: desc.width,
+        height: desc.height,
+        depth: desc.depth,
+        layers: desc.layers,
+        levels: levels_of(desc),
+        shape: desc.shape,
+    ⟩
+    made = ⟨desc: kept_desc, aspect: if is_depth then .DEPTH else .COLOR, image: image⟩
+}
+
+levels_of :: (desc: Render_Graph_Backend.Texture_Desc -> i32) {
+    return if desc.levels > 1 then desc.levels else 1
+}
+
+// The view of a texture whose image is bound: all its levels and layers.
+add_view :: (api: Vulkan.Device_Dispatch, texture: *Vk_Texture) [vk_error: Vulkan.Result] {
+    info: Vulkan.Image_View_Create_Info = ⟨
+        image: texture.image,
+        view_type: Vulkan.view_type_of(texture.desc.shape),
+        format: Vulkan.format_of(texture.desc.format),
+        subresource_range: ⟨aspect_mask: texture.aspect, level_count: u32'texture.desc.levels, layer_count: u32'texture.desc.layers⟩,
+    ⟩
+    if view := api.create_image_view(info) is vk_error
+        fail: vk_error
+
+    texture.view = view
+}
+
+// What a texture holds destroyed (what of it was made).
+destroy_vk_texture :: (api: Vulkan.Device_Dispatch, texture: Vk_Texture) {
+    if texture.view != null then api.destroy_image_view(texture.view)
+    if texture.image != null then api.destroy_image(texture.image)
+    if texture.memory != null then api.free_memory(texture.memory)
+}
+
+create_texture :: (device: *Device, desc: Render_Graph_Backend.Texture_Desc -> texture: Render_Graph_Backend.External_Texture) [os_error: Graph_Error] {
+    if image := new_image(device, desc) is vk_error
+        fail: os_error = vk_error
+
+    *made := image
+    if memory := device.vk.api.bound_memory(device.vk.memory, made.image, .DEVICE_LOCAL) is vk_error {
+        destroy_vk_texture(device.vk.api, made)
+        fail: os_error = vk_error
+    }
+
+    made.memory = memory
+    if add_view(device.vk.api, made) is vk_error {
+        destroy_vk_texture(device.vk.api, made)
+        fail: os_error = vk_error
+    }
+
+    if clear_texels(device, made) is vk_error {
+        throw_away(device)
+        destroy_vk_texture(device.vk.api, made)
+        fail: os_error = vk_error
+    }
+
+    handle := `global device.textures.add(made)
+    texture = ⟨resource: Device_Resource'handle, width: desc.width, height: desc.height, depth: desc.depth, format: desc.format⟩
+}
+
+// A new texture's texels all 0, as the software backend's are (Vulkan gives
+// it memory holding whatever was there before), submitted with nothing
+// waited for: its levels TRANSFER_DST_OPTIMAL after.
+clear_texels :: (device: *Device, texture: *Vk_Texture) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    if device.vk.begin() is vk_error
+        fail: vk_error
+
+    api := device.vk.api
+    levels := i64'levels_of(texture.desc)
+    *barriers: [..] Vulkan.Image_Memory_Barrier2
+    `scratch transition(^texture, 0, levels, .TRANSFER_DST_OPTIMAL, EVERYTHING, ⟨.ALL_TRANSFER, .TRANSFER_WRITE⟩, barriers)
+    api.cmd_pipeline_barrier2(device.vk.commands, Vulkan.make_dependency_info(image_memory_barriers: barriers[:]))
+    all := [1] Vulkan.Image_Subresource_Range⟦⟨aspect_mask: texture.aspect, level_count: u32'levels, layer_count: u32'texture.desc.layers⟩⟧
+    if texture.aspect.DEPTH {
+        api.cmd_clear_depth_stencil_image(device.vk.commands, texture.image, .TRANSFER_DST_OPTIMAL, ⟨⟩, all)
+    }
+    else {
+        *zero: Vulkan.Clear_Color_Value
+        api.cmd_clear_color_image(device.vk.commands, texture.image, .TRANSFER_DST_OPTIMAL, ^zero, all)
+    }
+
+    if _ := device.vk.submit() is vk_error
+        fail: vk_error
+}
+
+destroy_texture :: (device: *Device, texture: *Render_Graph_Backend.External_Texture) {
+    handle := Handle(Vk_Texture)'texture.resource
+    if made: in device.textures[handle] is not stale {
+        idle(device)
+        destroy_vk_texture(device.vk.api, made)
+    }
+
+    device.textures.remove(handle)
+    texture = ⟨⟩
+}
+
+// The device's texture (ERROR_UNKNOWN: it was destroyed).
+texture_of :: (device: *Device, texture: Render_Graph_Backend.External_Texture -> ^Vk_Texture) [os_error: Graph_Error] {
+    if *made: in device.textures[Handle(Vk_Texture)'texture.resource] { return ^made }
+    else if stale { fail: os_error = .ERROR_UNKNOWN }
+}
+
+write_texture :: (device: *Device, texture: Render_Graph_Backend.External_Texture, bytes: [] u8) [os_error: Graph_Error] {
+    if made := texture_of(device, texture) is os_error
+        fail: os_error
+
+    if bytes.count > Render_Graph_Backend.texture_byte_size(made.desc)
+        fail: os_error = .ERROR_UNKNOWN
+
+    if mark_uploads(device) is vk_error {
+        throw_away(device)
+        fail: os_error = vk_error
+    }
+
+    if upload_texels(device, made, bytes) is vk_error {
+        throw_away(device)
+        fail: os_error = vk_error
+    }
+}
+
+read_texture :: (device: *Device, texture: Render_Graph_Backend.External_Texture, out: [] *u8) [os_error: Graph_Error] {
+    if made := texture_of(device, texture) is os_error
+        fail: os_error
+
+    if out.count > Render_Graph_Backend.texture_byte_size(made.desc)
+        fail: os_error = .ERROR_UNKNOWN
+
+    if download_texels(device, made, out) is vk_error {
+        throw_away(device)
+        fail: os_error = vk_error
+    }
+}
+
+// How many of a texture's levels `count` bytes of its texels hold whole.
+levels_in :: (desc: Render_Graph_Backend.Texture_Desc, count: i64 -> levels: i64) {
+    levels = 0
+    *at: i64 = 0
+    for level: 0 < i64'desc.levels {
+        at += level_bytes(desc, level)
+        if at > count then return
+
+        levels = level + 1
+    }
+}
+
+level_bytes :: (desc: Render_Graph_Backend.Texture_Desc, level: i64 -> i64) {
+    width := Math.max(i64'desc.width >> level, 1)
+    height := Math.max(i64'desc.height >> level, 1)
+    depth := Math.max(i64'desc.depth >> level, 1)
+
+    return width * height * depth * i64'desc.layers * Shader.texel_bytes(desc.format)
+}
+
+// A piece of a texture's texels: where it starts in them and its bytes,
+// and where it goes in the image (its region's buffer_offset left to be
+// set).
+Texel_Piece :: struct {
+    at: i64
+    bytes: i64
+    region: Vulkan.Buffer_Image_Copy
+}
+
+// The pieces of the texture's texels in its first `levels` levels, none
+// more than `room` bytes: as many whole layers of a level as fit, else
+// whole slices of a layer, else rows of a slice (a row must fit).
+texel_pieces :: #for (texture: Vk_Texture, levels: i64, room: i64 -> piece: Texel_Piece) {
+    desc := texture.desc
+    texel := Shader.texel_bytes(desc.format)
+    layers := i64'desc.layers
+    *at: i64 = 0
+    for level: 0 < levels {
+        width := Math.max(i64'desc.width >> level, 1)
+        height := Math.max(i64'desc.height >> level, 1)
+        depth := Math.max(i64'desc.depth >> level, 1)
+        row := width * texel
+        slice := row * height
+        layer := slice * depth
+        place: Texel_Place = ⟨texture.aspect, level, width, height, depth⟩
+        if layer <= room {
+            step := Math.min(layers, room / layer)
+            *first: i64 = 0
+            while first < layers {
+                count := Math.min(step, layers - first)
+                yield ⟨at + first * layer, count * layer, region_of(place, first, count, 0, depth, 0, height)⟩
+                first += count
+            }
+        }
+        else if slice <= room {
+            step := room / slice
+            for l: 0 < layers {
+                *z: i64 = 0
+                while z < depth {
+                    count := Math.min(step, depth - z)
+                    yield ⟨at + l * layer + z * slice, count * slice, region_of(place, l, 1, z, count, 0, height)⟩
+                    z += count
+                }
+            }
+        }
+        else {
+            step := room / row
+            for l: 0 < layers {
+                for z: 0 < depth {
+                    *y: i64 = 0
+                    while y < height {
+                        count := Math.min(step, height - y)
+                        yield ⟨at + l * layer + z * slice + y * row, count * row, region_of(place, l, 1, z, 1, y, count)⟩
+                        y += count
+                    }
+                }
+            }
+        }
+
+        at += layer * layers
+    }
+}
+
+// A level of a texture, as its pieces' regions place them.
+Texel_Place :: struct {
+    aspect: Vulkan.Image_Aspect_Flags
+    level: i64
+    width: i64
+    height: i64
+    depth: i64
+}
+
+// The region of a piece: `layers` layers from `first_layer`, `slices`
+// slices from `z`, `rows` rows from `y`.
+region_of :: (place: Texel_Place, first_layer: i64, layers: i64, z: i64, slices: i64, y: i64, rows: i64 -> Vulkan.Buffer_Image_Copy) {
+    return ⟨
+        image_subresource: ⟨aspect_mask: place.aspect, mip_level: u32'place.level, base_array_layer: u32'first_layer, layer_count: u32'layers⟩,
+        image_offset: ⟨0, i32'y, i32'z⟩,
+        image_extent: ⟨u32'place.width, u32'rows, u32'slices⟩,
+    ⟩
+}
+
+// Whether a row of the texture's first level fits in the staging buffer
+// (and the readback buffer, its size), as each piece of its texels must.
+row_fits :: (device: *Device, desc: Render_Graph_Backend.Texture_Desc -> bool) {
+    return i64'desc.width * Shader.texel_bytes(desc.format) <= Math.min(device.vk.staged.count, device.vk.read.count)
+}
+
+// The levels `bytes` holds written into the texture, through the staging
+// buffer, and submitted (nothing waited for): those levels
+// TRANSFER_DST_OPTIMAL after. Their layouts are the texture's only once
+// what takes them there is submitted, so a failure before, whose commands
+// are thrown away, leaves them as they were.
+upload_texels :: (device: *Device, texture: ^Vk_Texture, bytes: [] u8) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    if !row_fits(device, texture.desc) then fail: vk_error = .ERROR_OUT_OF_HOST_MEMORY
+
+    levels := levels_in(texture.desc, bytes.count)
+    if levels == 0 then return
+
+    if device.vk.begin() is vk_error
+        fail: vk_error
+
+    *barriers: [..] Vulkan.Image_Memory_Barrier2
+    *after := texture^
+    `scratch transition(^after, 0, levels, .TRANSFER_DST_OPTIMAL, EVERYTHING, ⟨.COPY, .TRANSFER_WRITE⟩, barriers)
+    device.vk.api.cmd_pipeline_barrier2(device.vk.commands, Vulkan.make_dependency_info(image_memory_barriers: barriers[:]))
+    begun := device.vk.submitted
+    for piece: texel_pieces(texture^, levels, device.vk.staged.count) {
+        if at := device.vk.staging_room(piece.bytes) is vk_error {
+            // (the staging buffer filled, and what was recorded, the
+            // layouts' barrier with it, went before the failure)
+            if device.vk.submitted != begun then texture.layouts = after.layouts
+
+            fail: vk_error
+        }
+
+        _ := device.vk.staged.overwrite(at, bytes[piece.at:piece.at + piece.bytes])
+        *region := piece.region
+        region.buffer_offset = u64'at
+        device.vk.api.cmd_copy_buffer_to_image(device.vk.commands, device.vk.staging.buffer, texture.image, .TRANSFER_DST_OPTIMAL, ⟦region⟧)
+    }
+
+    if _ := device.vk.submit() is vk_error
+        fail: vk_error
+
+    texture.layouts = after.layouts
+}
+
+// The levels `out` has room for read from the texture, a piece at a time
+// through the readback buffer: those levels TRANSFER_SRC_OPTIMAL after
+// (their layouts the texture's once the first piece's submission, which
+// takes them there, has run: a failure before leaves them as they were).
+download_texels :: (device: *Device, texture: ^Vk_Texture, out: [] *u8) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    if !row_fits(device, texture.desc) then fail: vk_error = .ERROR_OUT_OF_HOST_MEMORY
+
+    levels := levels_in(texture.desc, out.count)
+    if levels == 0 then return
+
+    if device.vk.begin() is vk_error
+        fail: vk_error
+
+    *barriers: [..] Vulkan.Image_Memory_Barrier2
+    *after := texture^
+    `scratch transition(^after, 0, levels, .TRANSFER_SRC_OPTIMAL, EVERYTHING, ⟨.COPY, .TRANSFER_READ⟩, barriers)
+    device.vk.api.cmd_pipeline_barrier2(device.vk.commands, Vulkan.make_dependency_info(image_memory_barriers: barriers[:]))
+    for piece: texel_pieces(texture^, levels, device.vk.read.count) {
+        if device.vk.begin() is vk_error
+            fail: vk_error
+
+        device.vk.api.cmd_copy_image_to_buffer(device.vk.commands, texture.image, .TRANSFER_SRC_OPTIMAL, device.vk.readback.buffer, ⟦piece.region⟧)
+        copied := [1] Vulkan.Memory_Barrier2⟦⟨src_stage_mask: .COPY, src_access_mask: .TRANSFER_WRITE, dst_stage_mask: .HOST, dst_access_mask: .HOST_READ⟩⟧
+        device.vk.api.cmd_pipeline_barrier2(device.vk.commands, Vulkan.make_dependency_info(memory_barriers: copied))
+        if device.vk.submit_and_wait() is vk_error
+            fail: vk_error
+
+        texture.layouts = after.layouts
+
+        if bytes := device.vk.fetched(piece.bytes) is vk_error
+            fail: vk_error
+
+        _ := out.overwrite(piece.at, bytes)
+    }
+}
+
+////////////////////////////////
+// Buffers
+
+// (its bytes 0, as the software backend's are: Vulkan gives it memory
+// holding whatever was there before; its size whole words, as a fill's are)
+create_buffer :: (device: *Device, bytes: i64 -> buffer: Render_Graph_Backend.External_Buffer) [os_error: Graph_Error] {
+    assert(bytes > 0, "a buffer holds a byte at least")
+    size := u64'((bytes + 3) / 4 * 4)
+    usage: Vulkan.Buffer_Usage_Flags = .STORAGE_BUFFER | .UNIFORM_BUFFER | .VERTEX_BUFFER | .INDIRECT_BUFFER | .TRANSFER_SRC | .TRANSFER_DST
+    if device.vk.begin() is vk_error
+        fail: os_error = vk_error
+
+    if made := device.vk.api.create_bound_buffer(device.vk.memory, ⟨size: size, usage: usage, sharing_mode: .EXCLUSIVE⟩, .DEVICE_LOCAL) is vk_error
+        fail: os_error = vk_error
+
+    device.vk.api.cmd_fill_buffer(device.vk.commands, made.buffer, 0, Vulkan.WHOLE_SIZE, 0)
+    filled := [1] Vulkan.Memory_Barrier2⟦⟨src_stage_mask: .ALL_TRANSFER, src_access_mask: .TRANSFER_WRITE, dst_stage_mask: .ALL_COMMANDS, dst_access_mask: .MEMORY_READ | .MEMORY_WRITE⟩⟧
+    device.vk.api.cmd_pipeline_barrier2(device.vk.commands, Vulkan.make_dependency_info(memory_barriers: filled))
+    handle := `global device.buffers.add(⟨bytes: bytes, gpu: made⟩)
+    buffer = ⟨resource: Device_Resource'handle, bytes: bytes⟩
+}
+
+destroy_buffer :: (device: *Device, buffer: *Render_Graph_Backend.External_Buffer) {
+    handle := Handle(Vk_Buffer)'buffer.resource
+    idle(device)
+    if *made: in device.buffers[handle] is not stale {
+        device.vk.api.destroy_bound_buffer(made.gpu)
+    }
+
+    device.buffers.remove(handle)
+    buffer = ⟨⟩
+}
+
+// The device's buffer, with room for `count` bytes from `offset`
+// (ERROR_UNKNOWN: it was destroyed, or hasn't the room).
+buffer_of :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, count: i64 -> Vk_Buffer) [os_error: Graph_Error] {
+    if made: in device.buffers[Handle(Vk_Buffer)'buffer.resource] {
+        if offset < 0 or offset + count > made.bytes
+            fail: os_error = .ERROR_UNKNOWN
+
+        return made
+    }
+    else if stale {
+        fail: os_error = .ERROR_UNKNOWN
+    }
+}
+
+write_buffer :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, bytes: [] u8) [os_error: Graph_Error] {
+    if made := buffer_of(device, buffer, offset, bytes.count) is os_error
+        fail: os_error
+
+    if mark_uploads(device) is vk_error {
+        throw_away(device)
+        fail: os_error = vk_error
+    }
+
+    if device.vk.upload(made.gpu.buffer, offset, bytes) is vk_error {
+        throw_away(device)
+        fail: os_error = vk_error
+    }
+}
+
+read_buffer :: (device: *Device, buffer: Render_Graph_Backend.External_Buffer, offset: i64, out: [] *u8) [os_error: Graph_Error] {
+    if made := buffer_of(device, buffer, offset, out.count) is os_error
+        fail: os_error
+
+    if device.vk.download(made.gpu.buffer, offset, out) is vk_error {
+        throw_away(device)
+        fail: os_error = vk_error
+    }
+}
+
+////////////////////////////////
+// Acceleration structures
+
+create_ray_mesh :: (device: *Device, triangles: [] Shader.Ray_Triangle -> mesh: Render_Graph_Backend.External_Ray_Mesh) [os_error: Graph_Error] {
+    if !device.has_ray_query then fail: os_error = .ERROR_FEATURE_NOT_PRESENT
+
+    if vertices := vertices_of(device, triangles) is vk_error
+        fail: os_error = vk_error
+
+    handle := `global device.meshes.add(⟨triangle_count: i32'triangles.count, vertices: vertices, pending: true⟩)
+    mesh = ⟨resource: Device_Resource'handle, triangle_count: i32'triangles.count⟩
+}
+
+update_ray_mesh :: (device: *Device, mesh: *Render_Graph_Backend.External_Ray_Mesh, triangles: [] Shader.Ray_Triangle) [os_error: Graph_Error] {
+    if vertices := vertices_of(device, triangles) is vk_error
+        fail: os_error = vk_error
+
+    *had: Vk_Corners
+    if *m: in device.meshes[Handle(Vk_Mesh)'mesh.resource] {
+        had = m.vertices
+        m.vertices = vertices
+        m.triangle_count = i32'triangles.count
+        m.pending = true
+        m.changes += 1
+        mesh.triangle_count = i32'triangles.count
+    }
+    else if stale {
+        spare_corners(device, vertices)
+        fail: os_error = .ERROR_UNKNOWN
+    }
+
+    spare_corners(device, had)
+}
+
+////////////////////////////////
+// What meshes had, for the next
+
+// The submission that what's recorded now goes in, or the next.
+recorded_in :: (device: *Device -> u64) { return device.vk.submitted + 1 }
+
+// How many submissions a spare is kept for, unused, before it's let go.
+SPARE_FOR : u64 : 600
+
+// How many spares of a kind there can be before those kept long enough all go
+// at once.
+MOST_SPARES :: 256
+
+// Whether a spare free since a submission is to be let go now, of `count`
+// spares: one a submission, as giving memory back takes a driver up to a
+// millisecond, and many made spare together would hold up one frame.
+goes_now :: (device: Device, after: u64, count: i64 -> bool) #pure {
+    if device.vk.submitted - after <= SPARE_FOR
+        return false
+
+    return device.let_go_at != device.vk.submitted or count > MOST_SPARES
+}
+
+// A size a little over what's wanted, so what varies from frame to frame
+// (a crowd's triangles) fits what was made for another.
+roomy :: (bytes: u64 -> u64) #pure { return bytes + bytes / 4 + 256 }
+
+spare_corners :: (device: *Device, corners: Vk_Corners) {
+    if corners.gpu.buffer != null then `global device.spare_corners.add(⟨corners, recorded_in(device)⟩)
+}
+
+spare_structure :: (device: *Device, structure: Vk_Structure) {
+    if structure.handle != null then `global device.spare_structures.add(⟨structure, recorded_in(device)⟩)
+}
+
+// A buffer for a mesh's corners, of `bytes` at least: a spare one that's free
+// and not far too big, else one made.
+take_corners :: (device: *Device, bytes: u64 -> corners: Vk_Corners) [vk_error: Vulkan.Result] {
+    api := device.vk.api
+    *found: Vk_Corners
+    for *spare: device.spare_corners {
+        free := spare.after <= device.vk.submitted and device.vk.is_done(spare.after)
+        if free and found.gpu.buffer == null and spare.corners.size >= bytes and spare.corners.size <= roomy(bytes) * 2 {
+            found = spare.corners
+            remove spare
+        }
+        else if free and goes_now(device, spare.after, device.spare_corners.count) {
+            api.destroy_bound_buffer(spare.corners.gpu)
+            device.let_go_at = device.vk.submitted
+            remove spare
+        }
+    }
+
+    if found.gpu.buffer != null then return found
+
+    input: Vulkan.Buffer_Usage_Flags = .ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | .TRANSFER_DST
+    size := roomy(bytes)
+    if made := api.create_bound_buffer(device.vk.memory, ⟨size: size, usage: input, sharing_mode: .EXCLUSIVE⟩, .DEVICE_LOCAL, device_address: true) is vk_error
+        fail: vk_error
+
+    return ⟨made, size⟩
+}
+
+// A bottom level that a build of `size` bytes fits: a spare one, else one
+// made.
+take_structure :: (device: *Device, size: u64 -> structure: Vk_Structure) [vk_error: Vulkan.Result] {
+    api := device.vk.api
+    *found: Vk_Structure
+    for *spare: device.spare_structures {
+        free := spare.after <= device.vk.submitted and device.vk.is_done(spare.after)
+        if free and found.handle == null and spare.structure.size >= size and spare.structure.size <= roomy(size) * 2 {
+            found = spare.structure
+            remove spare
+        }
+        else if free and goes_now(device, spare.after, device.spare_structures.count) {
+            destroy_structure(api, spare.structure)
+            device.let_go_at = device.vk.submitted
+            remove spare
+        }
+    }
+
+    if found.handle != null then return found
+
+    if made := structure_of(device, .BOTTOM_LEVEL, roomy(size)) is vk_error
+        fail: vk_error
+
+    return made
+}
+
+// The triangles' corners in a buffer of the device's that a build reads
+// (none for no triangles).
+vertices_of :: (device: *Device, triangles: [] Shader.Ray_Triangle -> made: Vk_Corners) [vk_error: Vulkan.Result] {
+    made = ⟨⟩
+    if triangles.count == 0 then return
+
+    if corners := take_corners(device, u64'(triangles.count * #size_of(Shader.Ray_Triangle))) is vk_error
+        fail: vk_error
+
+    if device.vk.upload(corners.gpu.buffer, 0, [] u8''triangles) is vk_error {
+        throw_away(device)
+        spare_corners(device, corners)
+        fail: vk_error
+    }
+
+    made = corners
+}
+
+destroy_ray_mesh :: (device: *Device, mesh: *Render_Graph_Backend.External_Ray_Mesh) {
+    handle := Handle(Vk_Mesh)'mesh.resource
+    *had: Vk_Mesh
+    if made: in device.meshes[handle] is not stale then had = made
+    spare_corners(device, had.vertices)
+    spare_structure(device, had.blas)
+    device.meshes.remove(handle)
+    mesh = ⟨⟩
+}
+
+// What a mesh holds destroyed.
+destroy_vk_mesh :: (api: Vulkan.Device_Dispatch, mesh: *Vk_Mesh) {
+    api.destroy_bound_buffer(mesh.vertices.gpu)
+    destroy_structure(api, mesh.blas)
+}
+
+ray_mesh_builds :: (device: *Device, mesh: Render_Graph_Backend.External_Ray_Mesh -> i64) {
+    if m: in device.meshes[Handle(Vk_Mesh)'mesh.resource] { return m.builds }
+    else if stale { return 0 }
+}
+
+create_acceleration_structure :: (device: *Device, instances: [] Render_Graph_Backend.Ray_Instance -> accel: Render_Graph_Backend.External_Acceleration_Structure) [os_error: Graph_Error] {
+    if !device.has_ray_query then fail: os_error = .ERROR_FEATURE_NOT_PRESENT
+
+    *built: Vk_Accel
+    if build_accel(device, built, instances) is vk_error
+        fail: os_error = vk_error
+
+    handle := `global device.accels.add(built)
+    accel = ⟨resource: Device_Resource'handle, instance_count: i32'instances.count⟩
+}
+
+update_acceleration_structure :: (device: *Device, accel: *Render_Graph_Backend.External_Acceleration_Structure, instances: [] Render_Graph_Backend.Ray_Instance) [os_error: Graph_Error] {
+    handle := Handle(Vk_Accel)'accel.resource
+    *current: Vk_Accel
+    if a: in device.accels[handle] { current = a }
+    else if stale { fail: os_error = .ERROR_UNKNOWN }
+
+    if build_accel(device, current, instances) is vk_error
+        fail: os_error = vk_error
+
+    if *a: in device.accels[handle] is not stale then a = current
+    accel.instance_count = i32'instances.count
+}
+
+// The top level of `accel` built again for the instances, and first each
+// mesh they place that waits to be built, recorded to go with what's recorded
+// next (a top level that has to be made bigger is waited for). What it makes
+// is the accel's and the meshes' only once it's all recorded (what the meshes
+// had spare for others); on a failure it's given up, and they're left as they
+// were. A destroyed mesh is ERROR_UNKNOWN.
+build_accel :: (device: *Device, accel: *Vk_Accel, instances: [] Render_Graph_Backend.Ray_Instance) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    api := device.vk.api
+
+    // The meshes waiting to be built, each once, and each instance's place
+    // among them (-1: its mesh is built).
+    *waiting: [instances.count] Handle(Vk_Mesh) in scratch
+    *waiting_count: i64 = 0
+    *slots: [instances.count] i64 in scratch
+    for instance, k: instances {
+        handle := Handle(Vk_Mesh)'instance.mesh.resource
+        *pending := false
+        if m: in device.meshes[handle] { pending = m.pending }
+        else if stale { fail: vk_error = .ERROR_UNKNOWN }
+
+        slots[k] = -1
+        if !pending then continue
+
+        for w, at: waiting[:waiting_count] {
+            if w == handle then slots[k] = at
+        }
+
+        if slots[k] < 0 {
+            waiting[waiting_count] = handle
+            slots[k] = waiting_count
+            waiting_count += 1
+        }
+    }
+
+    // What each level takes, worked out before any memory's made: each
+    // waiting mesh's bottom level (none for no triangles), and the top level
+    // for as many instances as it has room for (a power of two, at least
+    // 16, kept while they fit).
+    *geometries: [Math.max(waiting_count, 1)] Vulkan.Acceleration_Structure_Geometry_KHR in scratch
+    *sizes: [Math.max(waiting_count, 1)] Vulkan.Acceleration_Structure_Build_Sizes_Info_KHR in scratch
+    *counts: [Math.max(waiting_count, 1)] u32 in scratch
+    *flags: [Math.max(waiting_count, 1)] Vulkan.Build_Acceleration_Structure_Flags_KHR in scratch
+    *scratch_bytes: u64 = 256
+    for handle, w: waiting[:waiting_count] {
+        *vertices: u64 = 0
+        if m: in device.meshes[handle] {
+            counts[w] = u32'm.triangle_count
+            vertices = m.vertices.gpu.address
+            flags[w] = if m.builds > 0 then .PREFER_FAST_BUILD else .PREFER_FAST_TRACE
+        }
+        else if stale {
+            unreachable "each waiting mesh was found above"
+        }
+
+        if counts[w] == 0 then continue
+
+        geometries[w] = ⟨
+            geometry_type: .TRIANGLES,
+            geometry: ⟨triangles: ⟨
+                vertex_format: .R32G32B32_SFLOAT,
+                vertex_data: ⟨device_address: vertices⟩,
+                vertex_stride: 12,
+                max_vertex: counts[w] * 3 - 1,
+                index_type: .NONE_KHR,
+            ⟩⟩,
+            flags: .OPAQUE,
+        ⟩
+        info: Vulkan.Acceleration_Structure_Build_Geometry_Info_KHR = ⟨type: .BOTTOM_LEVEL, flags: flags[w], mode: .BUILD, geometry_count: 1, geometries: ^geometries[w]⟩
+        api.get_acceleration_structure_build_sizes_khr(.DEVICE, info, ⟦counts[w]⟧, sizes[w])
+        if sizes[w].build_scratch_size > scratch_bytes then scratch_bytes = sizes[w].build_scratch_size
+    }
+
+    *capacity := Math.max(accel.capacity, 16)
+    while capacity < instances.count { capacity *= 2 }
+
+    new_top := accel.tlas.handle == null or capacity != accel.capacity
+    *tlas_geometry: Vulkan.Acceleration_Structure_Geometry_KHR = ⟨geometry_type: .INSTANCES, geometry: ⟨instances: ⟨array_of_pointers: Vulkan.FALSE⟩⟩, flags: .OPAQUE⟩
+    tlas_info: Vulkan.Acceleration_Structure_Build_Geometry_Info_KHR = ⟨type: .TOP_LEVEL, flags: .PREFER_FAST_TRACE, mode: .BUILD, geometry_count: 1, geometries: ^tlas_geometry⟩
+    *tlas_sizes: Vulkan.Acceleration_Structure_Build_Sizes_Info_KHR
+    api.get_acceleration_structure_build_sizes_khr(.DEVICE, tlas_info, ⟦u32'capacity⟧, tlas_sizes)
+    if tlas_sizes.build_scratch_size > scratch_bytes then scratch_bytes = tlas_sizes.build_scratch_size
+
+    // What's made, destroyed again on a failure.
+    *blases: [Math.max(waiting_count, 1)] Vk_Structure in scratch
+    *tlas: Vk_Structure = if new_top then ⟨⟩ else accel.tlas
+    *instance_buffer: Vulkan.Bound_Buffer = if new_top then ⟨⟩ else accel.instances
+
+    undo :: () {
+        throw_away(device)
+        for b: blases { spare_structure(device, b) }
+        if new_top {
+            destroy_structure(api, tlas)
+            api.destroy_bound_buffer(instance_buffer)
+        }
+    }
+
+    for w: 0 < waiting_count {
+        if counts[w] == 0 then continue
+
+        if made := take_structure(device, sizes[w].acceleration_structure_size) is vk_error {
+            undo()
+            fail: vk_error
+        }
+
+        blases[w] = made
+    }
+
+    if new_top {
+        if made := structure_of(device, .TOP_LEVEL, tlas_sizes.acceleration_structure_size) is vk_error {
+            undo()
+            fail: vk_error
+        }
+
+        tlas = made
+        input: Vulkan.Buffer_Usage_Flags = .ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | .TRANSFER_DST
+        if buffer := api.create_bound_buffer(device.vk.memory, ⟨size: u64'(capacity * 64), usage: input, sharing_mode: .EXCLUSIVE⟩, .DEVICE_LOCAL, device_address: true) is vk_error {
+            undo()
+            fail: vk_error
+        }
+
+        instance_buffer = buffer
+    }
+
+    // (the device's scratch memory for builds, grown to fit, once no build
+    // queued uses what it had)
+    if device.build_scratch_bytes < scratch_bytes + SCRATCH_ALIGNMENT {
+        scratch_bytes = roomy(scratch_bytes)
+        idle(device)
+        api.destroy_bound_buffer(device.build_scratch)
+        device.build_scratch_bytes = 0
+        if buffer := api.create_bound_buffer(device.vk.memory, ⟨size: scratch_bytes + SCRATCH_ALIGNMENT, usage: .STORAGE_BUFFER, sharing_mode: .EXCLUSIVE⟩, .DEVICE_LOCAL, device_address: true) is vk_error {
+            undo()
+            fail: vk_error
+        }
+
+        device.build_scratch = buffer
+        device.build_scratch_bytes = scratch_bytes + SCRATCH_ALIGNMENT
+    }
+
+    // The instances, each its mesh's bottom level's address (0, an inactive
+    // instance, for a mesh of no triangles).
+    *records: [Math.max(instances.count, 1)] Vulkan.Acceleration_Structure_Instance_KHR in scratch
+    for instance, k: instances {
+        *blas: Vulkan.Acceleration_Structure_KHR = null
+        if slots[k] >= 0 {
+            blas = blases[slots[k]].handle
+        }
+        else if m: in device.meshes[Handle(Vk_Mesh)'instance.mesh.resource] is not stale {
+            blas = m.blas.handle
+        }
+
+        records[k] = ⟨
+            transform: transform_of(instance.world_from_mesh),
+            acceleration_structure_reference: if blas == null then 0 else api.get_acceleration_structure_device_address_khr(⟨acceleration_structure: blas⟩),
+        ⟩
+
+        // (Render_Graph checked the id is below 2^24, as a CPU's instance
+        // holds it whole)
+        records[k].instance_custom_index = instance.id & 0xFF_FFFF
+        records[k].mask = instance.mask & 0xFF
+        records[k].flags = Vulkan.Geometry_Instance_Flags_KHR'u32'instance.flags
+    }
+
+    // (the instances copied in, once what read them and the structures
+    // before has run, then each waiting mesh built in turn in the one
+    // scratch buffer, then the top level)
+    if device.vk.begin() is vk_error {
+        undo()
+        fail: vk_error
+    }
+
+    before := [1] Vulkan.Memory_Barrier2⟦⟨src_stage_mask: .ALL_COMMANDS, src_access_mask: .MEMORY_WRITE, dst_stage_mask: .ALL_COMMANDS, dst_access_mask: .MEMORY_READ | .MEMORY_WRITE⟩⟧
+    api.cmd_pipeline_barrier2(device.vk.commands, Vulkan.make_dependency_info(memory_barriers: before))
+    if instances.count > 0 {
+        if device.vk.upload(instance_buffer.buffer, 0, [] u8''records[:instances.count]) is vk_error {
+            undo()
+            fail: vk_error
+        }
+    }
+
+    if device.vk.begin() is vk_error {
+        undo()
+        fail: vk_error
+    }
+
+    scratch_address := (device.build_scratch.address + SCRATCH_ALIGNMENT - 1) & ~u64'(SCRATCH_ALIGNMENT - 1)
+    between := [1] Vulkan.Memory_Barrier2⟦⟨
+        src_stage_mask: .ACCELERATION_STRUCTURE_BUILD_KHR,
+        src_access_mask: .ACCELERATION_STRUCTURE_WRITE_KHR,
+        dst_stage_mask: .ACCELERATION_STRUCTURE_BUILD_KHR,
+        dst_access_mask: .ACCELERATION_STRUCTURE_READ_KHR | .ACCELERATION_STRUCTURE_WRITE_KHR,
+    ⟩⟧
+    for w: 0 < waiting_count {
+        if counts[w] == 0 then continue
+
+        info: Vulkan.Acceleration_Structure_Build_Geometry_Info_KHR = ⟨
+            type: .BOTTOM_LEVEL,
+            flags: flags[w],
+            mode: .BUILD,
+            dst_acceleration_structure: blases[w].handle,
+            geometry_count: 1,
+            geometries: ^geometries[w],
+            scratch_data: ⟨device_address: scratch_address⟩,
+        ⟩
+        range: Vulkan.Acceleration_Structure_Build_Range_Info_KHR = ⟨primitive_count: counts[w]⟩
+        api.cmd_build_acceleration_structures_khr(device.vk.commands, ⟦info⟧, ⟦^range⟧)
+        api.cmd_pipeline_barrier2(device.vk.commands, Vulkan.make_dependency_info(memory_barriers: between))
+    }
+
+    tlas_geometry.geometry.instances.data = ⟨device_address: instance_buffer.address⟩
+    top: Vulkan.Acceleration_Structure_Build_Geometry_Info_KHR = ⟨
+        type: .TOP_LEVEL,
+        flags: .PREFER_FAST_TRACE,
+        mode: .BUILD,
+        dst_acceleration_structure: tlas.handle,
+        geometry_count: 1,
+        geometries: ^tlas_geometry,
+        scratch_data: ⟨device_address: scratch_address⟩,
+    ⟩
+    top_range: Vulkan.Acceleration_Structure_Build_Range_Info_KHR = ⟨primitive_count: u32'instances.count⟩
+    api.cmd_build_acceleration_structures_khr(device.vk.commands, ⟦top⟧, ⟦^top_range⟧)
+    built := [1] Vulkan.Memory_Barrier2⟦⟨src_stage_mask: .ACCELERATION_STRUCTURE_BUILD_KHR, src_access_mask: .ACCELERATION_STRUCTURE_WRITE_KHR, dst_stage_mask: .ALL_COMMANDS, dst_access_mask: .ACCELERATION_STRUCTURE_READ_KHR | .SHADER_READ⟩⟧
+    api.cmd_pipeline_barrier2(device.vk.commands, Vulkan.make_dependency_info(memory_barriers: built))
+
+    // The builds go with what's recorded next (the frame's graph), but
+    // where the top level they replace is destroyed: then they're run first.
+    if new_top {
+        if device.vk.submit_and_wait() is vk_error {
+            undo()
+            fail: vk_error
+        }
+    }
+
+    // Recorded: the meshes' new levels theirs (their corners, and the levels
+    // they had, spare once this has run), the top level and its instances'
+    // buffer the accel's, and what it placed kept.
+    for handle, w: waiting[:waiting_count] {
+        *had: Vk_Mesh
+        if *m: in device.meshes[handle] is not stale {
+            had = m
+            m.blas = blases[w]
+            m.vertices = ⟨⟩
+            m.pending = false
+            m.builds += 1
+        }
+
+        spare_structure(device, had.blas)
+        spare_corners(device, had.vertices)
+    }
+
+    if new_top {
+        destroy_structure(api, accel.tlas)
+        api.destroy_bound_buffer(accel.instances)
+        accel.tlas = tlas
+        accel.instances = instance_buffer
+        accel.capacity = capacity
+    }
+
+    if accel.placed.count < instances.count {
+        give_back(device, accel.placed)
+        accel.placed = placed_table(device, capacity)
+    }
+
+    for instance, k: instances {
+        handle := Handle(Vk_Mesh)'instance.mesh.resource
+        if m: in device.meshes[handle] is not stale then accel.placed[k] = ⟨handle, m.changes⟩
+    }
+
+    accel.placed_count = instances.count
+}
+
+// A table for what a structure places, of `capacity` places at least: one
+// the device was given back, else one made in the global arena.
+placed_table :: (device: *Device, capacity: i64 -> [] *Vk_Placed) {
+    for spare: device.spare_placed {
+        if spare.count < capacity then continue
+
+        found := spare
+        remove spare
+
+        return found
+    }
+
+    *made: [capacity] Vk_Placed in global
+
+    return made
+}
+
+// A structure's table of what it places, given up, for the next to take.
+give_back :: (device: *Device, placed: [] *Vk_Placed) {
+    if placed.count > 0 then `global device.spare_placed.add(placed)
+}
+
+// An instance's transform as Vulkan takes it: the top three rows of the
+// matrix, row by row.
+transform_of :: (m: Math.Matrix4(f32) -> Vulkan.Transform_Matrix_KHR) {
+    c := m.columns
+    return ⟨⟦
+        ⟦c[0].x, c[1].x, c[2].x, c[3].x⟧,
+        ⟦c[0].y, c[1].y, c[2].y, c[3].y⟧,
+        ⟦c[0].z, c[1].z, c[2].z, c[3].z⟧,
+    ⟧⟩
+}
+
+// Whether each mesh the acceleration structure placed is as it was when it
+// was built (so the bottom levels it points at are still there).
+meshes_current :: (meshes: *Pool(Vk_Mesh), accel: Vk_Accel -> bool) {
+    for p: accel.placed[:accel.placed_count] {
+        if m: in meshes[p.mesh] {
+            if m.changes != p.changes then return false
+        }
+        else if stale {
+            return false
+        }
+    }
+
+    return true
+}
+
+// An acceleration structure of the type, in a buffer of its own of `size`
+// bytes (both queues' families' at once where they're two: a run's passes
+// on either queue read it, and nothing hands it between them).
+structure_of :: (device: *Device, type: Vulkan.Acceleration_Structure_Type_KHR, size: u64 -> made: Vk_Structure) [vk_error: Vulkan.Result] {
+    made = ⟨⟩
+    api := device.vk.api
+    *both := [2] u32⟦device.vk.family, device.vk.async_family⟧
+    *info: Vulkan.Buffer_Create_Info = ⟨size: size, usage: .ACCELERATION_STRUCTURE_STORAGE_KHR, sharing_mode: .EXCLUSIVE⟩
+    if device.async_apart {
+        info.sharing_mode = .CONCURRENT
+        info.queue_family_index_count = 2
+        info.queue_family_indices = both.data
+    }
+
+    if buffer := api.create_bound_buffer(device.vk.memory, info, .DEVICE_LOCAL, device_address: true) is vk_error
+        fail: vk_error
+
+    *storage := buffer
+    if structure := api.create_acceleration_structure_khr(⟨buffer: buffer.buffer, size: size, type: type⟩) is vk_error {
+        api.destroy_bound_buffer(storage)
+        fail: vk_error
+    }
+
+    made = ⟨structure, storage, size⟩
+}
+
+// An acceleration structure and its buffer destroyed (what of them was
+// made).
+destroy_structure :: (api: Vulkan.Device_Dispatch, structure: *Vk_Structure) {
+    if structure.handle != null then api.destroy_acceleration_structure_khr(structure.handle)
+    api.destroy_bound_buffer(structure.storage)
+    structure = ⟨⟩
+}
+
+// What an acceleration structure holds destroyed.
+destroy_vk_accel :: (api: Vulkan.Device_Dispatch, accel: *Vk_Accel) {
+    destroy_structure(api, accel.tlas)
+    api.destroy_bound_buffer(accel.instances)
+}
+
+destroy_acceleration_structure :: (device: *Device, accel: *Render_Graph_Backend.External_Acceleration_Structure) {
+    handle := Handle(Vk_Accel)'accel.resource
+    idle(device)
+    *placed: [] *Vk_Placed
+    if *made: in device.accels[handle] is not stale {
+        destroy_vk_accel(device.vk.api, made)
+        placed = made.placed
+    }
+
+    give_back(device, placed)
+
+    device.accels.remove(handle)
+    accel = ⟨⟩
+}
+
+////////////////////////////////
+// Running a graph
+
+submit :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, bindings: Render_Graph_Backend.Execution_Bindings = ⟨⟩ -> timings: Render_Graph_Backend.Execution_Timings) [unbound: string, os_error: Graph_Error] {
+    if name := Render_Graph_Backend.first_unbound(compiled, bindings) is not absent
+        fail: unbound = name
+
+    timings = ⟨⟩
+    step_count := compiled.execution_order.count
+    split := device.has_async_compute and compiled.forks.count > 0
+    if prepare_transient(device, compiled) is vk_error
+        fail: os_error = vk_error
+
+    // (the timestamps of the last run to have the slot read before its pool's
+    // used again, its descriptor sets and command buffers done with)
+    k := (device.run_count + 1) % RUNS_IN_FLIGHT
+    if read_run(device, k) is vk_error
+        fail: os_error = vk_error
+
+    // (the graphics queue's timestamps: one before the run and one after
+    // each pass, and where it's split one as each batch after the first
+    // starts and one at the end; the async queue's one as each of its
+    // batches starts and one after each pass)
+    batch_count := compiled.forks.count + compiled.joins.count
+    marks := if split then step_count + batch_count + 3 else step_count + 1
+    async_marks := if split then step_count + batch_count + 1 else 0
+    if prepare_timer(device, k, marks, async_marks) is vk_error
+        fail: os_error = vk_error
+
+    // (what the run's resources are, looked up once, in scratch, which the
+    // caller resets)
+    resolved := `scratch resolve(device, compiled, bindings)
+    if without := missing(device, compiled, bindings, resolved) is not absent
+        fail: unbound = without
+
+    started := Time.instant()
+    device.descriptors = device.descriptor_pools[k]
+    if device.vk.api.reset_descriptor_pool(device.descriptors, ⟨⟩) is vk_error
+        fail: os_error = vk_error
+
+    if uniforms := place_uniforms(device, compiled) is vk_error
+        fail: os_error = vk_error
+
+    // Queued, nothing waited for: the run's timestamps are read as a later
+    // run is submitted (or by finish).
+    *serial: u64 = 0
+    if split {
+        if signals, batches := `scratch record_split(device, compiled, resolved, k, uniforms, marks, async_marks) is vk_error {
+            throw_away(device)
+            abandon(device, k)
+            fail: os_error = vk_error
+        }
+
+        if queued := device.vk.submit(signals, batches) is vk_error {
+            device.timer.upload_marked = false
+            fail: os_error = vk_error
+        }
+
+        serial = queued
+    }
+    else {
+        if record_run(device, compiled, resolved, k, uniforms) is vk_error {
+            throw_away(device)
+            fail: os_error = vk_error
+        }
+
+        if queued := device.vk.submit() is vk_error {
+            device.timer.upload_marked = false
+            fail: os_error = vk_error
+        }
+
+        serial = queued
+    }
+
+    device.run_count += 1
+    device.runs[k].number = device.run_count
+    device.runs[k].serial = serial
+    device.runs[k].unread = true
+    device.runs[k].started = started
+    device.runs[k].uploaded = device.timer.upload_marked
+    device.timer.upload_marked = false
+
+    // (those before it that are done, the older first, so the newest is the
+    // last kept)
+    for n: 1 < RUNS_IN_FLIGHT {
+        before := (k + n) % RUNS_IN_FLIGHT
+        if !device.runs[before].unread then continue
+
+        if !device.vk.is_done(device.runs[before].serial) then break
+
+        if read_run(device, before) is vk_error
+            fail: os_error = vk_error
+    }
+
+    timings = last_timings(device)
+}
+
+finish :: (device: *Device -> timings: Render_Graph_Backend.Execution_Timings) [os_error: Graph_Error] {
+    timings = ⟨⟩
+    if device.vk.submit_and_wait() is vk_error
+        fail: os_error = vk_error
+
+    // (the older first, so the newest is the last kept)
+    for n: 0 < RUNS_IN_FLIGHT {
+        if read_run(device, (device.run_count + 1 + n) % RUNS_IN_FLIGHT) is vk_error
+            fail: os_error = vk_error
+    }
+
+    timings = last_timings(device)
+}
+
+runs_submitted :: (device: *Device -> i64) {
+    return device.run_count
+}
+
+run_timings :: (device: *Device, run: i64 -> timings: Render_Graph_Backend.Execution_Timings) [pending, gone] {
+    timings = ⟨⟩
+    k := run % RUNS_IN_FLIGHT
+    if run <= 0 or device.runs[k].number != run
+        fail: gone
+
+    if device.runs[k].unread {
+        if !device.vk.is_done(device.runs[k].serial) then fail: pending
+
+        if read_run(device, k) is vk_error
+            fail: gone
+    }
+
+    timings = timings_of(device.runs[k].total, device.runs[k].passes, device.runs[k].uploads)
+}
+
+// The newest run read back's timings, in the current arena.
+last_timings :: (device: *Device -> Render_Graph_Backend.Execution_Timings) {
+    return timings_of(device.last_total, device.last_passes, device.last_uploads)
+}
+
+// Timings of a run's, copied into the current arena.
+timings_of :: (total: Time.Duration, stored: [] Time.Duration, uploads: Time.Duration -> Render_Graph_Backend.Execution_Timings) {
+    *passes: [stored.count] Time.Duration in #arena
+    for p, i: stored { passes[i] = p }
+
+    return ⟨total: total, passes: passes, uploads: uploads⟩
+}
+
+// The timestamps of run slot `k`'s run read back, where they're unread
+// (waiting for the run), into its record and the device's last timings,
+// each step's from its span of its queue's; where the graphics queue writes
+// none, its total is the time from its start to now, and each pass's 0, as
+// an async pass's is where the async queue writes none.
+read_run :: (device: *Device, k: i64) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    if !device.runs[k].unread then return
+
+    if device.vk.wait_for(device.runs[k].serial) is vk_error
+        fail: vk_error
+
+    device.runs[k].unread = false
+    marks := device.runs[k].marks
+    async_marks := device.runs[k].async_marks
+    *ticks: [marks] u64 in scratch
+    *async_ticks: [async_marks] u64 in scratch
+    if marks > 0 {
+        if _ := device.vk.api.get_query_pool_results(device.timer.queries[k], 0, u32'marks, [] *u8''ticks, 8, .VALUE_64 | .WAIT) is vk_error
+            fail: vk_error
+    }
+
+    if async_marks > 0 {
+        if _ := device.vk.api.get_query_pool_results(device.timer.async_queries[k], 0, u32'async_marks, [] *u8''async_ticks, 8, .VALUE_64 | .WAIT) is vk_error
+            fail: vk_error
+    }
+
+    took :: (span: Span -> Time.Duration) {
+        if span.queue is {
+            case .GRAPHICS:
+                if marks == 0
+                    return Time.Duration'0
+
+                return duration_of(device.timer.tick, device.timer.mask, ticks[span.to] - ticks[span.from])
+            case .ASYNC_COMPUTE:
+                if async_marks == 0
+                    return Time.Duration'0
+
+                return duration_of(device.timer.tick, device.timer.async_mask, async_ticks[span.to] - async_ticks[span.from])
+        }
+    }
+
+    *uploads: Time.Duration = 0
+    if marks > 0 and device.runs[k].uploaded {
+        *from: [1] u64
+        if _ := device.vk.api.get_query_pool_results(device.timer.upload_queries, u32'(device.runs[k].number % UPLOAD_MARKS), 1, [] *u8''from, 8, .VALUE_64 | .WAIT) is vk_error
+            fail: vk_error
+
+        uploads = duration_of(device.timer.tick, device.timer.mask, ticks[0] - from[0])
+    }
+
+    total := if marks > 0 then took(device.runs[k].whole) else Time.since(device.runs[k].started)
+    device.runs[k].uploads = uploads
+    device.last_uploads = uploads
+    `global device.runs[k].passes.clear()
+    for span: device.runs[k].spans { `global device.runs[k].passes.add(took(span)) }
+    device.runs[k].total = total
+    device.last_total = total
+    device.busy += total
+    `global device.last_passes.clear()
+    `global device.last_passes.append(device.runs[k].passes[:])
+}
+
+// The transient buffer heap and pooled textures a compiled graph uses: the
+// last runs' where they fit, else made, the heap once what's queued that uses
+// the one it had has run, and the textures in a pool with none, or once what's
+// queued has run in that used longest ago.
+prepare_transient :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph) [vk_error: Vulkan.Result] {
+    api := device.vk.api
+    if compiled.transient_buffer_heap_bytes > device.transient.heap_bytes {
+        idle(device)
+        api.destroy_bound_buffer(device.transient.heap)
+        device.transient.heap_bytes = 0
+        usage: Vulkan.Buffer_Usage_Flags = .STORAGE_BUFFER | .UNIFORM_BUFFER | .VERTEX_BUFFER | .INDIRECT_BUFFER | .TRANSFER_SRC | .TRANSFER_DST
+        info: Vulkan.Buffer_Create_Info = ⟨size: u64'compiled.transient_buffer_heap_bytes, usage: usage, sharing_mode: .EXCLUSIVE⟩
+        if heap := api.create_bound_buffer(device.vk.memory, info, .DEVICE_LOCAL) is vk_error
+            fail: vk_error
+
+        device.transient.heap = heap
+        device.transient.heap_bytes = compiled.transient_buffer_heap_bytes
+    }
+
+    run := device.run_count + 1
+    *fits := i64'-1
+    *oldest := i64'0
+    for k: 0 < TEXTURE_POOLS {
+        // (so long ago that it's run)
+        if run - device.transient.pools[k].last_run > POOL_KEPT_RUNS then release_textures(device, k)
+        if same_textures(device.transient.pools[k].textures[:], compiled.texture_pool) then fits = k
+        if device.transient.pools[k].last_run < device.transient.pools[oldest].last_run then oldest = k
+    }
+
+    if compiled.texture_pool.count == 0 then return
+
+    if fits < 0 {
+        fits = oldest
+        if device.transient.pools[fits].textures.count > 0 {
+            idle(device)
+            release_textures(device, fits)
+        }
+
+        if pool_textures(device, fits, compiled.texture_pool) is vk_error {
+            // (there may be room without the other graphs')
+            idle(device)
+            for k: 0 < TEXTURE_POOLS { release_textures(device, k) }
+            if pool_textures(device, fits, compiled.texture_pool) is vk_error {
+                release_textures(device, fits)
+                fail: vk_error
+            }
+        }
+    }
+
+    device.transient.pools[fits].last_run = run
+    device.transient.current = fits
+}
+
+// Whether the pooled textures are those described (in shape and format).
+same_textures :: (textures: [] Vk_Texture, descs: [] Render_Graph_Backend.Texture_Desc -> bool) {
+    if textures.count != descs.count then return false
+
+    for desc, k: descs {
+        made := textures[k].desc
+        if made.format != desc.format or made.width != desc.width or made.height != desc.height or made.depth != desc.depth
+            return false
+
+        if made.layers != desc.layers or made.levels != levels_of(desc) or made.shape != desc.shape
+            return false
+    }
+
+    return true
+}
+
+// Pool `pool`'s textures, made and bound at offsets in one allocation (each in
+// memory of its own where the device has no type they can share).
+pool_textures :: (device: *Device, pool: i64, descs: [] Render_Graph_Backend.Texture_Desc) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    api := device.vk.api
+    *offsets: [descs.count] u64 in scratch
+    *type_bits: u32 = 0xFFFF_FFFF
+    *size: u64 = 0
+    for desc, k: descs {
+        if made := new_image(device, desc) is vk_error
+            fail: vk_error
+
+        `global device.transient.pools[pool].textures.add(made)
+        *requirements: Vulkan.Memory_Requirements
+        api.get_image_memory_requirements(made.image, requirements)
+        offset := (size + requirements.alignment - 1) / requirements.alignment * requirements.alignment
+        offsets[k] = offset
+        size = offset + requirements.size
+        type_bits &= requirements.memory_type_bits
+    }
+
+    if descs.count == 0 then return
+
+    if index := Vulkan.memory_type_of(device.vk.memory, type_bits, .DEVICE_LOCAL) is absent {
+        for *t: device.transient.pools[pool].textures {
+            if memory := api.bound_memory(device.vk.memory, t.image, .DEVICE_LOCAL) is vk_error
+                fail: vk_error
+
+            t.memory = memory
+        }
+    }
+    else {
+        if memory := api.allocate_memory(⟨allocation_size: size, memory_type_index: index⟩) is vk_error
+            fail: vk_error
+
+        device.transient.pools[pool].memory = memory
+        for t, k: device.transient.pools[pool].textures {
+            if api.bind_image_memory(t.image, memory, offsets[k]) is vk_error
+                fail: vk_error
+        }
+    }
+
+    for *t: device.transient.pools[pool].textures {
+        if add_view(api, t) is vk_error
+            fail: vk_error
+    }
+}
+
+// Pool `pool`'s textures and their memory destroyed.
+release_textures :: (device: *Device, pool: i64) {
+    for t: device.transient.pools[pool].textures { destroy_vk_texture(device.vk.api, t) }
+    device.transient.pools[pool].textures.clear()
+    memory := device.transient.pools[pool].memory
+    if memory != null then device.vk.api.free_memory(memory)
+    device.transient.pools[pool].memory = null
+    device.transient.pools[pool].last_run = 0
+}
+
+// Run slot `k`'s query pools with room for `marks` timestamps of the
+// graphics queue's and `async_marks` of the async queue's (where each queue
+// writes them; its last run read already).
+prepare_timer :: (device: *Device, k: i64, marks: i64, async_marks: i64) [vk_error: Vulkan.Result] {
+    if device.timer.tick == 0 then return
+
+    if pool_for(device, device.timer.queries[k], device.timer.capacity[k], marks) is vk_error
+        fail: vk_error
+
+    if device.timer.async_mask == 0 or async_marks == 0
+        return
+
+    if pool_for(device, device.timer.async_queries[k], device.timer.async_capacity[k], async_marks) is vk_error
+        fail: vk_error
+}
+
+// A query pool of `capacity` timestamps made again with room for `marks`,
+// where it has less.
+pool_for :: (device: *Device, queries: *Vulkan.Query_Pool, capacity: *i64, marks: i64) [vk_error: Vulkan.Result] {
+    if capacity >= marks then return
+
+    api := device.vk.api
+    if queries != null then api.destroy_query_pool(queries)
+    queries = null
+    capacity = 0
+    room := Math.max(marks, 64)
+    if made := api.create_query_pool(⟨query_type: .TIMESTAMP, query_count: u32'room⟩) is vk_error
+        fail: vk_error
+
+    queries = made
+    capacity = room
+}
+
+// The time between two timestamps, `ticks` apart (of a queue whose
+// timestamps' valid bits are `mask`'s).
+duration_of :: (tick: f64, mask: u64, ticks: u64 -> Time.Duration) {
+    return Time.Duration'i64'(f64'(ticks & mask) * tick)
+}
+
+// A buffer of a run: the device's, and where in it.
+Resolved_Buffer :: struct {
+    buffer: Vulkan.Buffer
+    offset: u64
+    size: u64
+}
+
+// What a run's graph resources are on the device, by their handles' ids
+// less 1: each texture (null where no kept pass uses it), each buffer, each
+// acceleration structure's top level.
+Resolved :: struct {
+    textures: [] ^Vk_Texture
+    buffers: [] Resolved_Buffer
+    accels: [] Vulkan.Acceleration_Structure_KHR
+}
+
+// The run's resources on the device, each looked up once (null, or no
+// buffer, where there's none: no binding, or its device resource
+// destroyed).
+resolve :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, bindings: Render_Graph_Backend.Execution_Bindings -> Resolved) {
+    *textures: [compiled.textures.count] ^Vk_Texture in #arena
+    for desc, k: compiled.textures {
+        if !desc.external {
+            slot := compiled.texture_lifetimes[k].alias_slot
+            if slot >= 0 then textures[k] = ^device.transient.pools[device.transient.current].textures[slot]
+            continue
+        }
+
+        if bound := Render_Graph_Backend.bound_texture(bindings, ⟨i32'k + 1⟩) is absent
+            continue
+
+        if *made: in device.textures[Handle(Vk_Texture)'bound.resource] is not stale then textures[k] = ^made
+    }
+
+    *buffers: [compiled.buffers.count] Resolved_Buffer in #arena
+    for desc, k: compiled.buffers {
+        if !desc.external {
+            lifetime := compiled.buffer_lifetimes[k]
+            if lifetime.live then buffers[k] = ⟨device.transient.heap.buffer, u64'lifetime.alias_offset, u64'desc.bytes⟩
+            continue
+        }
+
+        if bound := Render_Graph_Backend.bound_buffer(bindings, ⟨i32'k + 1⟩) is absent
+            continue
+
+        if made: in device.buffers[Handle(Vk_Buffer)'bound.resource] is not stale then buffers[k] = ⟨made.gpu.buffer, 0, u64'desc.bytes⟩
+    }
+
+    *accel_count: i64 = 0
+    for b: bindings.acceleration_structures { accel_count = Math.max(accel_count, i64'b.handle.id) }
+    *accels: [accel_count] Vulkan.Acceleration_Structure_KHR in #arena
+    for b: bindings.acceleration_structures {
+        if made: in device.accels[Handle(Vk_Accel)'b.accel.resource] is not stale {
+            if meshes_current(device.meshes, made) then accels[b.handle.id - 1] = made.tlas.handle
+        }
+    }
+
+    return ⟨textures, buffers, accels⟩
+}
+
+// The first resource a kept pass uses that the run has nothing for, named
+// (its device resource destroyed, or a pass's pipeline), or absent.
+missing :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, bindings: Render_Graph_Backend.Execution_Bindings, resolved: Resolved -> name: string) [absent] {
+    // (the first texture and buffer there's nothing for, 0 for none)
+    *lost_texture: i32 = 0
+    *lost_buffer: i32 = 0
+    see_texture :: (id: i32) { if lost_texture == 0 and resolved.textures[id - 1] == null then lost_texture = id }
+    see_buffer :: (id: i32) { if lost_buffer == 0 and resolved.buffers[id - 1].buffer == null then lost_buffer = id }
+    for p: compiled.execution_order {
+        pass := compiled.passes[p]
+        setup := pass.setup
+        for u: pass.usages {
+            if u.resource is {
+                case texture: see_texture(texture.id)
+                case buffer: see_buffer(buffer.id)
+            }
+        }
+
+        for table: pass.table_bindings {
+            for h: table.textures { see_texture(h.id) }
+        }
+
+        if setup.color_target.id > 0 then see_texture(setup.color_target.id)
+        if setup.depth_target.id > 0 then see_texture(setup.depth_target.id)
+        if setup.work is {
+            case indirect_dispatch: see_buffer(indirect_dispatch.arguments.id)
+            case draw: see_buffer(draw.vertices.id)
+            case buffer_copy:
+                see_buffer(buffer_copy.from.id)
+                see_buffer(buffer_copy.to.id)
+            case texture_copy:
+                see_texture(texture_copy.from.id)
+                see_texture(texture_copy.to.id)
+            case nothing, dispatch, mesh_draw: _
+        }
+
+        if lost_texture > 0 then return "«compiled.textures[lost_texture - 1].name» (its device texture was destroyed)"
+
+        if lost_buffer > 0 then return "«compiled.buffers[lost_buffer - 1].name» (its device buffer was destroyed)"
+
+        for binding: pass.accel_bindings {
+            id := i64'binding.handle.id
+            if id > resolved.accels.count or resolved.accels[id - 1] == null
+                return "acceleration structure «id» (its device structure was destroyed, or a mesh it places was destroyed or changed since it was built)"
+        }
+
+        pipeline := pass_pipeline(setup.work)
+        if pipeline.resource.generation != 0 {
+            if _ := pipeline_at(device, pipeline) is stale
+                return "the pipeline of pass «setup.name» (destroyed)"
+        }
+    }
+
+    fail: absent
+}
+
+texture_at :: (resolved: Resolved, id: i32 -> ^Vk_Texture) {
+    texture := resolved.textures[id - 1]
+    if texture == null then unreachable "resolve found a texture for each a kept pass uses"
+
+    return texture
+}
+
+buffer_at :: (resolved: Resolved, id: i32 -> Resolved_Buffer) {
+    return resolved.buffers[id - 1]
+}
+
+// Each step's uniforms copied into the staging buffer, all in one place
+// there, taken as staging_room takes it before the run's recorded (so
+// nothing's submitted partway through recording it): where each step's first
+// block is in it, in scratch, by step (-1: none), the rest after it, each at
+// the next UNIFORM_ALIGNMENT.
+place_uniforms :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph -> offsets: [] i64) [vk_error: Vulkan.Result] {
+    *places: [compiled.execution_order.count] i64 in scratch
+    offsets = places
+    *total: i64 = 0
+    for p, step: compiled.execution_order {
+        blocks := compiled.passes[p].uniforms
+        places[step] = -1
+        if blocks.count == 0 then continue
+
+        places[step] = total
+        for block: blocks { total += Render_Graph_Backend.align_up(block.bytes.count, UNIFORM_ALIGNMENT) }
+    }
+
+    if total == 0 then return
+
+    if at := device.vk.staging_room(total, UNIFORM_ALIGNMENT) is vk_error
+        fail: vk_error
+
+    for p, step: compiled.execution_order {
+        if places[step] < 0 then continue
+
+        places[step] += at
+        *to := places[step]
+        for block: compiled.passes[p].uniforms {
+            _ := device.vk.staged.overwrite(to, block.bytes)
+            to += Render_Graph_Backend.align_up(block.bytes.count, UNIFORM_ALIGNMENT)
+        }
+    }
+}
+
+// The run recorded on the graphics queue alone, in the headless device's
+// command buffer, in run slot `k` (its descriptor pool reset, its last run
+// done with it): before each pass its barriers, then the pass, then a
+// timestamp after it (and one before the first). Each step's span is from
+// the timestamp before it to the one after.
+record_run :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, resolved: Resolved, k: i64, uniforms: [] i64) [vk_error: Vulkan.Result] {
+    if device.vk.begin() is vk_error
+        fail: vk_error
+
+    api := device.vk.api
+    commands := device.vk.commands
+    step_count := compiled.execution_order.count
+    timed := device.timer.tick > 0
+    queries := device.timer.queries[k]
+    if timed {
+        api.cmd_reset_query_pool(commands, queries, 0, u32'(step_count + 1))
+        api.cmd_write_timestamp(commands, .BOTTOM_OF_PIPE, queries, 0)
+    }
+
+    `global device.runs[k].spans.clear()
+    *next_barrier := record_barriers(device, compiled, resolved, commands, -1, releases: true, split: false, from: 0)
+    for step: 0 < step_count {
+        with scratch.rewind()
+
+        s := i32'step
+        next_barrier = record_barriers(device, compiled, resolved, commands, s, releases: false, split: false, from: next_barrier)
+        pass := compiled.passes[compiled.execution_order[step]]
+        if record_pass(device, commands, resolved, pass, uniforms[step]) is vk_error
+            fail: vk_error
+
+        if timed then api.cmd_write_timestamp(commands, .BOTTOM_OF_PIPE, queries, u32'(step + 1))
+        `global device.runs[k].spans.add(⟨.GRAPHICS, s, s + 1⟩)
+        next_barrier = record_barriers(device, compiled, resolved, commands, s, releases: true, split: false, from: next_barrier)
+    }
+
+    _ := record_barriers(device, compiled, resolved, commands, i32'step_count, releases: false, split: false, from: next_barrier)
+    device.runs[k].marks = if timed then step_count + 1 else 0
+    device.runs[k].async_marks = 0
+    device.runs[k].whole = ⟨.GRAPHICS, 0, i32'step_count⟩
+}
+
+// The run recorded split between the queues, as the compiled graph's forks
+// and joins say, in run slot `k`: each queue's batches, the graphics queue's
+// first the headless device's own command buffer and the rest run slot
+// `k`'s. A graphics batch ends after a step an async step waits for
+// (signalling the graphics timeline), and before a step that waits for the
+// async queue (the next batch waiting for the async timeline); an async
+// batch ends before a step that waits for the graphics queue (the next
+// waiting for it) and after one the graphics queue waits for (signalling);
+// the last graphics batch ends the run. They're given in the order they end,
+// the order they're queued in, so each waits only for what's queued before
+// it: the first's signals, and the rest. The graphics queue's timestamps go
+// to `marks` and the async queue's to `async_marks`, at most; each step's
+// span is from the timestamp before it on its queue (its batch's first,
+// written once the batch's wait is over, or the step's before it) to the one
+// after.
+record_split :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, resolved: Resolved, k: i64, uniforms: [] i64, marks: i64, async_marks: i64 -> signals: [] Vulkan.Semaphore_Submit_Info, batches: [] Vulkan.Batch) [vk_error: Vulkan.Result] {
+    signals = ⟨⟩
+    batches = ⟨⟩
+    if device.vk.begin() is vk_error
+        fail: vk_error
+
+    api := device.vk.api
+    forks := compiled.forks
+    joins := compiled.joins
+    step_count := compiled.execution_order.count
+
+    // (room for every batch and its semaphores, made before the steps, as
+    // each step rewinds scratch)
+    most := 2 * (forks.count + joins.count) + 2
+    *made: [most] Vulkan.Batch in #arena
+    *waits: [most] Vulkan.Semaphore_Submit_Info in #arena
+    *raised: [most] Vulkan.Semaphore_Submit_Info in #arena
+    *fork_values: [forks.count] u64 in scratch
+    *join_values: [joins.count] u64 in scratch
+    *made_count: i64 = 0
+    *wait_count: i64 = 0
+    *raised_count: i64 = 0
+    *first_signals: [] Vulkan.Semaphore_Submit_Info = ⟨⟩
+
+    // (the batch each queue is recording, null where none is, and what it
+    // waits for; the first graphics batch the headless device's own)
+    *graphics: Vulkan.Command_Buffer = device.vk.commands
+    *graphics_wait: [] Vulkan.Semaphore_Submit_Info = ⟨⟩
+    *first := true
+    *async_commands: Vulkan.Command_Buffer = null
+    *async_wait: [] Vulkan.Semaphore_Submit_Info = ⟨⟩
+    *graphics_taken: i64 = 0
+    *async_taken: i64 = 0
+
+    // (each queue's timestamps: the next to write, and the one the next
+    // step's span starts at)
+    timed := device.timer.tick > 0
+    async_timed := timed and device.timer.async_mask != 0
+    queries := device.timer.queries[k]
+    async_queries := device.timer.async_queries[k]
+    *mark: i32 = 0
+    *async_mark: i32 = 0
+    *graphics_from: i32 = 0
+    *async_from: i32 = 0
+    `global device.runs[k].spans.clear()
+
+    // (a signal of a timeline at its next value)
+    signal_of :: (timeline: Vulkan.Semaphore, value: u64 -> [] Vulkan.Semaphore_Submit_Info) {
+        raised[raised_count] = ⟨semaphore: timeline, value: value, stage_mask: .ALL_COMMANDS⟩
+        raised_count += 1
+
+        return raised[raised_count - 1:raised_count]
+    }
+
+    // (a wait for a timeline to reach a value)
+    wait_of :: (timeline: Vulkan.Semaphore, value: u64 -> [] Vulkan.Semaphore_Submit_Info) {
+        waits[wait_count] = ⟨semaphore: timeline, value: value, stage_mask: .ALL_COMMANDS⟩
+        wait_count += 1
+
+        return waits[wait_count - 1:wait_count]
+    }
+
+    end_graphics :: (signal: bool) [vk_error: Vulkan.Result] {
+        if graphics == null then return
+
+        *signalled: [] Vulkan.Semaphore_Submit_Info = ⟨⟩
+        if signal {
+            device.lanes.graphics_value += 1
+            signalled = signal_of(device.lanes.graphics_timeline, device.lanes.graphics_value)
+        }
+
+        if first {
+            first_signals = signalled
+            first = false
+        }
+        else {
+            if api.end_command_buffer(graphics) is vk_error
+                fail: vk_error
+
+            made[made_count] = ⟨queue: device.vk.queue, commands: graphics, waits: graphics_wait, signals: signalled⟩
+            made_count += 1
+        }
+
+        graphics = null
+        graphics_wait = ⟨⟩
+    }
+
+    open_graphics :: () [vk_error: Vulkan.Result] {
+        if graphics != null then return
+
+        if commands := take_commands(device, device.lanes.graphics_pool, device.lanes.graphics_commands[k], graphics_taken) is vk_error
+            fail: vk_error
+
+        graphics = commands
+        if timed {
+            api.cmd_write_timestamp(graphics, .BOTTOM_OF_PIPE, queries, u32'mark)
+            graphics_from = mark
+            mark += 1
+        }
+    }
+
+    end_async :: (signal: bool) [vk_error: Vulkan.Result] {
+        if async_commands == null then return
+
+        *signalled: [] Vulkan.Semaphore_Submit_Info = ⟨⟩
+        if signal {
+            device.lanes.async_value += 1
+            signalled = signal_of(device.lanes.async_timeline, device.lanes.async_value)
+        }
+
+        if api.end_command_buffer(async_commands) is vk_error
+            fail: vk_error
+
+        made[made_count] = ⟨queue: device.vk.async_queue, commands: async_commands, waits: async_wait, signals: signalled⟩
+        made_count += 1
+        async_commands = null
+        async_wait = ⟨⟩
+    }
+
+    open_async :: () [vk_error: Vulkan.Result] {
+        if async_commands != null then return
+
+        if commands := take_commands(device, device.lanes.async_pool, device.lanes.async_commands[k], async_taken) is vk_error
+            fail: vk_error
+
+        async_commands = commands
+        if !async_timed then return
+
+        if async_mark == 0 then api.cmd_reset_query_pool(async_commands, async_queries, 0, u32'async_marks)
+        api.cmd_write_timestamp(async_commands, .BOTTOM_OF_PIPE, async_queries, u32'async_mark)
+        async_from = async_mark
+        async_mark += 1
+    }
+
+    // The run's start, on the graphics queue: its first timestamp, and what
+    // it releases before its first pass.
+    if timed {
+        api.cmd_reset_query_pool(graphics, queries, 0, u32'marks)
+        api.cmd_write_timestamp(graphics, .BOTTOM_OF_PIPE, queries, 0)
+        mark = 1
+    }
+
+    *next_barrier := record_barriers(device, compiled, resolved, graphics, -1, releases: true, split: true, from: 0)
+    *signal_fork: i64 = 0
+    *wait_fork: i64 = 0
+    *signal_join: i64 = 0
+    *wait_join: i64 = 0
+    if forks[0].graphics_step == -1 {
+        if end_graphics(signal: true) is vk_error
+            fail: vk_error
+
+        fork_values[0] = device.lanes.graphics_value
+        signal_fork = 1
+    }
+
+    for step: 0 < step_count {
+        with scratch.rewind()
+
+        s := i32'step
+        pass := compiled.passes[compiled.execution_order[step]]
+        if compiled.step_queues[step] == .GRAPHICS {
+            if wait_join < joins.count and joins[wait_join].graphics_step == s {
+                if end_graphics(signal: false) is vk_error
+                    fail: vk_error
+
+                graphics_wait = wait_of(device.lanes.async_timeline, join_values[wait_join])
+                wait_join += 1
+            }
+
+            if open_graphics() is vk_error
+                fail: vk_error
+
+            next_barrier = record_barriers(device, compiled, resolved, graphics, s, releases: false, split: true, from: next_barrier)
+            if record_pass(device, graphics, resolved, pass, uniforms[step]) is vk_error
+                fail: vk_error
+
+            if timed {
+                api.cmd_write_timestamp(graphics, .BOTTOM_OF_PIPE, queries, u32'mark)
+                `global device.runs[k].spans.add(⟨.GRAPHICS, graphics_from, mark⟩)
+                graphics_from = mark
+                mark += 1
+            }
+            else {
+                `global device.runs[k].spans.add(⟨⟩)
+            }
+
+            next_barrier = record_barriers(device, compiled, resolved, graphics, s, releases: true, split: true, from: next_barrier)
+            if signal_fork < forks.count and forks[signal_fork].graphics_step == s {
+                if end_graphics(signal: true) is vk_error
+                    fail: vk_error
+
+                fork_values[signal_fork] = device.lanes.graphics_value
+                signal_fork += 1
+            }
+        }
+        else {
+            if wait_fork < forks.count and forks[wait_fork].async_step == s {
+                if end_async(signal: false) is vk_error
+                    fail: vk_error
+
+                if open_async() is vk_error
+                    fail: vk_error
+
+                async_wait = wait_of(device.lanes.graphics_timeline, fork_values[wait_fork])
+                wait_fork += 1
+            }
+
+            if open_async() is vk_error
+                fail: vk_error
+
+            next_barrier = record_barriers(device, compiled, resolved, async_commands, s, releases: false, split: true, from: next_barrier)
+            if record_pass(device, async_commands, resolved, pass, uniforms[step]) is vk_error
+                fail: vk_error
+
+            if async_timed {
+                api.cmd_write_timestamp(async_commands, .BOTTOM_OF_PIPE, async_queries, u32'async_mark)
+                `global device.runs[k].spans.add(⟨.ASYNC_COMPUTE, async_from, async_mark⟩)
+                async_from = async_mark
+                async_mark += 1
+            }
+            else {
+                `global device.runs[k].spans.add(⟨.ASYNC_COMPUTE, 0, 0⟩)
+            }
+
+            next_barrier = record_barriers(device, compiled, resolved, async_commands, s, releases: true, split: true, from: next_barrier)
+            if signal_join < joins.count and joins[signal_join].async_step == s {
+                if end_async(signal: true) is vk_error
+                    fail: vk_error
+
+                join_values[signal_join] = device.lanes.async_value
+                signal_join += 1
+            }
+        }
+    }
+
+    // The run's end, on the graphics queue, once the async queue's done
+    // (where an earlier batch hasn't waited for all it did): what it
+    // acquires, and its last timestamp.
+    assert(async_commands == null, "the last async step signals a join")
+    if wait_join < joins.count {
+        if end_graphics(signal: false) is vk_error
+            fail: vk_error
+
+        graphics_wait = wait_of(device.lanes.async_timeline, join_values[wait_join])
+    }
+
+    if open_graphics() is vk_error
+        fail: vk_error
+
+    _ := record_barriers(device, compiled, resolved, graphics, i32'step_count, releases: false, split: true, from: next_barrier)
+    device.runs[k].whole = ⟨.GRAPHICS, 0, mark⟩
+    if timed {
+        api.cmd_write_timestamp(graphics, .BOTTOM_OF_PIPE, queries, u32'mark)
+        mark += 1
+    }
+
+    if end_graphics(signal: false) is vk_error
+        fail: vk_error
+
+    device.runs[k].marks = if timed then i64'mark else 0
+    device.runs[k].async_marks = if async_timed then i64'async_mark else 0
+    signals = first_signals
+    batches = made[:made_count]
+}
+
+// A command buffer of a run slot's from the pool: the next of `list` this
+// run hasn't taken (`taken` of them so far), or one allocated where it has
+// them all; begun.
+take_commands :: (device: *Device, pool: Vulkan.Command_Pool, list: *[..] Vulkan.Command_Buffer, taken: *i64 -> commands: Vulkan.Command_Buffer) [vk_error: Vulkan.Result] {
+    commands = null
+    api := device.vk.api
+    if taken >= list.count {
+        *one: [1] Vulkan.Command_Buffer
+        if api.allocate_command_buffers(⟨command_pool: pool, level: .PRIMARY, command_buffer_count: 1⟩, one) is vk_error
+            fail: vk_error
+
+        `global list.add(one[0])
+    }
+
+    commands = list[taken]
+    taken += 1
+    if api.begin_command_buffer(commands, ⟨flags: .ONE_TIME_SUBMIT⟩) is vk_error
+        fail: vk_error
+}
+
+// Run slot `k`'s command buffers made ready again, after a failure partway
+// through recording a run split between the queues.
+abandon :: (device: *Device, k: i64) {
+    api := device.vk.api
+    for commands: device.lanes.graphics_commands[k] {
+        if api.reset_command_buffer(commands, ⟨⟩) is { case vk_error: _ }
+    }
+
+    for commands: device.lanes.async_commands[k] {
+        if api.reset_command_buffer(commands, ⟨⟩) is { case vk_error: _ }
+    }
+}
+
+// The family of the queue a barrier at the step is made on: the step's
+// queue's (the graphics queue's at the run's start and end).
+family_at :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, step: i32 -> u32) {
+    if step < 0 or step >= i32'compiled.step_queues.count
+        return device.vk.family
+
+    return if compiled.step_queues[step] is {
+        case .GRAPHICS: device.vk.family
+        case .ASYNC_COMPUTE: device.vk.async_family
+    }
+}
+
+// A compiled barrier's sides as it's made on a queue of one family (the
+// other queue's of another): what it waits for and what waits for it,
+// and the queue families it moves the resource between (both
+// QUEUE_FAMILY_IGNORED but in a transfer).
+Sides :: struct {
+    before: Sync
+    after: Sync
+    src_family: u32 = Vulkan.QUEUE_FAMILY_IGNORED
+    dst_family: u32 = Vulkan.QUEUE_FAMILY_IGNORED
+}
+
+// The sides of a compiled barrier made on a queue of family `here`. Where
+// it's `handing` (a run split between queues of two families), a release is
+// a queue family ownership transfer's release, here to there, and an acquire
+// its acquire, there to here, each with the other's side nothing; else a
+// release is nothing, `skipped`, and an acquire an ordinary barrier. A
+// release of what no step's used yet waits for all that went before.
+sides_of :: (b: Render_Graph_Backend.Barrier, handing: bool, here: u32, there: u32 -> sides: Sides) [skipped] #pure {
+    sides = ⟨before: sync_of(b.before), after: sync_of(b.after)⟩
+    if b.transfer is {
+        case .NONE: _
+        case .RELEASE:
+            if !handing then fail: skipped
+
+            sides = ⟨before: if b.before == .NONE then EVERYTHING else sides.before, src_family: here, dst_family: there⟩
+        case .ACQUIRE:
+            if handing then sides = ⟨after: sides.after, src_family: there, dst_family: here⟩
+    }
+}
+
+// The compiled barriers at the step (-1: the run's start; the step count:
+// its end), from the one at `from`, made in `commands`: those before its
+// pass (the ordinary ones and the acquires), or the releases after it, each
+// as sides_of has it (handing over where the run's `split` and the device's
+// async queue is of another family; the texture's layout changed by a
+// transfer's pair once, from the release's layout to the acquire's). A
+// barrier that discards takes a texture from undefined. Gives where the
+// next start.
+record_barriers :: (device: *Device, compiled: Render_Graph_Backend.Compiled_Graph, resolved: Resolved, commands: Vulkan.Command_Buffer, step: i32, releases: bool, split: bool, from: i64 -> next: i64) {
+    next = from
+    handing := split and device.async_apart
+    here := family_at(device, compiled, step)
+    there := if here == device.vk.family then device.vk.async_family else device.vk.family
+    device.lists.buffer_barriers.clear()
+    device.lists.image_barriers.clear()
+    `global {
+        while next < compiled.barriers.count and compiled.barriers[next].pass_step == step and (compiled.barriers[next].transfer == .RELEASE) == releases {
+            b := compiled.barriers[next]
+            next += 1
+            if sides := sides_of(b, handing, here, there) is skipped
+                continue
+
+            if b.resource is {
+                case buffer:
+                    place := buffer_at(resolved, buffer.id)
+                    device.lists.buffer_barriers.add(⟨
+                        src_stage_mask: sides.before.stage,
+                        src_access_mask: sides.before.access,
+                        dst_stage_mask: sides.after.stage,
+                        dst_access_mask: sides.after.access,
+                        src_queue_family_index: sides.src_family,
+                        dst_queue_family_index: sides.dst_family,
+                        buffer: place.buffer,
+                        offset: place.offset,
+                        size: place.size,
+                    ⟩)
+                case texture:
+                    made := texture_at(resolved, texture.id)
+                    layout := vk_layout_of(b.after, made.desc.format == .D32F)
+                    releasing := sides.src_family != sides.dst_family and b.transfer == .RELEASE
+                    transition(made, 0, i64'made.desc.levels, layout, sides.before, sides.after, device.lists.image_barriers, src_family: sides.src_family, dst_family: sides.dst_family, dropped: b.discards, releasing: releasing)
+            }
+        }
+    }
+
+    if device.lists.buffer_barriers.count == 0 and device.lists.image_barriers.count == 0
+        return
+
+    device.vk.api.cmd_pipeline_barrier2(commands, Vulkan.make_dependency_info(buffer_memory_barriers: device.lists.buffer_barriers[:], image_memory_barriers: device.lists.image_barriers[:]))
+}
+
+// A pass's work recorded in `commands`: a copy, or its pipeline bound with
+// its descriptors (its uniforms from `uniform_at` in the staging buffer, -1
+// for none), then its dispatch or its rendering.
+record_pass :: (device: *Device, commands: Vulkan.Command_Buffer, resolved: Resolved, pass: Render_Graph_Backend.Compiled_Pass, uniform_at: i64) [vk_error: Vulkan.Result] {
+    api := device.vk.api
+    work := pass.setup.work
+    if work is {
+        case buffer_copy:
+            from := buffer_at(resolved, buffer_copy.from.id)
+            to := buffer_at(resolved, buffer_copy.to.id)
+            size := if buffer_copy.bytes > 0 then u64'buffer_copy.bytes else from.size
+            api.cmd_copy_buffer(commands, from.buffer, to.buffer, ⟦⟨src_offset: from.offset, dst_offset: to.offset, size: size⟩⟧)
+
+            return
+        case texture_copy:
+            copy_texture(device, commands, texture_at(resolved, texture_copy.from.id), texture_at(resolved, texture_copy.to.id))
+
+            return
+        case nothing, dispatch, indirect_dispatch, draw, mesh_draw: _
+    }
+
+    pipeline := pass_pipeline(work)
+    if pipeline.resource.generation == 0 {
+        if pass.setup.kind == .GRAPHICS then record_rendering(device, commands, resolved, pass, ⟨⟩, ⟨⟩)
+
+        return
+    }
+
+    if made := pipeline_at(device, pipeline) is stale then unreachable "resolve found each kept pass's pipeline"
+
+    if sets, set_count := write_descriptors(device, resolved, pass, made, uniform_at) is vk_error
+        fail: vk_error
+
+    if pass.setup.kind is {
+        case .COMPUTE, .ASYNC_COMPUTE:
+            bind(device, commands, .COMPUTE, made, sets[:set_count], pass.setup.push_constants)
+            if work is {
+                case indirect_dispatch:
+                    arguments := buffer_at(resolved, indirect_dispatch.arguments.id)
+                    api.cmd_dispatch_indirect(commands, arguments.buffer, arguments.offset + u64'indirect_dispatch.offset)
+                case dispatch:
+                    groups := dispatch.groups
+                    if groups[0] > 0 and groups[1] > 0 and groups[2] > 0 then api.cmd_dispatch(commands, u32'groups[0], u32'groups[1], u32'groups[2])
+                case nothing, draw, mesh_draw, buffer_copy, texture_copy: _
+            }
+        case .GRAPHICS: record_rendering(device, commands, resolved, pass, made, sets[:set_count])
+        case .TRANSFER: _
+    }
+}
+
+// One texture copied into another: each level and layer both have.
+copy_texture :: (device: *Device, commands: Vulkan.Command_Buffer, from: ^Vk_Texture, to: ^Vk_Texture) {
+    levels := Math.min(i64'from.desc.levels, i64'to.desc.levels)
+    layers := u32'Math.min(i64'from.desc.layers, i64'to.desc.layers)
+    *regions: [MAX_LEVELS] Vulkan.Image_Copy
+    for level: 0 < levels {
+        regions[level] = ⟨
+            src_subresource: ⟨aspect_mask: from.aspect, mip_level: u32'level, layer_count: layers⟩,
+            dst_subresource: ⟨aspect_mask: to.aspect, mip_level: u32'level, layer_count: layers⟩,
+            extent: ⟨u32'Math.max(i64'from.desc.width >> level, 1), u32'Math.max(i64'from.desc.height >> level, 1), u32'Math.max(i64'from.desc.depth >> level, 1)⟩,
+        ⟩
+    }
+
+    device.vk.api.cmd_copy_image(commands, from.image, .TRANSFER_SRC_OPTIMAL, to.image, .TRANSFER_DST_OPTIMAL, regions[:levels])
+}
+
+// The pipeline bound in `commands`, with its descriptor sets and push
+// constants.
+bind :: (device: *Device, commands: Vulkan.Command_Buffer, point: Vulkan.Pipeline_Bind_Point, made: Vk_Pipeline, sets: [] Vulkan.Descriptor_Set, push: [] u8) {
+    api := device.vk.api
+    api.cmd_bind_pipeline(commands, point, made.pipeline)
+    if sets.count > 0 then api.cmd_bind_descriptor_sets(commands, point, made.layout, 0, sets, ⟨⟩)
+    if made.push_range.size > 0 and push.count > 0 then api.cmd_push_constants(commands, made.layout, made.push_range.stage_flags, 0, push)
+}
+
+// A graphics pass's rendering into its targets (each cleared or kept), and
+// its draw, if it has a pipeline (`made`'s, ⟨⟩ for none), in `commands`.
+record_rendering :: (device: *Device, commands: Vulkan.Command_Buffer, resolved: Resolved, pass: Render_Graph_Backend.Compiled_Pass, made: Vk_Pipeline, sets: [] Vulkan.Descriptor_Set) {
+    api := device.vk.api
+    setup := pass.setup
+    *colors: [1] Vulkan.Rendering_Attachment_Info
+    *color_count := 0
+    *extent: Vulkan.Extent_2D
+    if setup.color_target.id > 0 {
+        target := texture_at(resolved, setup.color_target.id)
+        value := setup.clear_color.value
+        extent = ⟨u32'target.desc.width, u32'target.desc.height⟩
+        colors[0] = ⟨
+            image_view: target.view,
+            image_layout: .COLOR_ATTACHMENT_OPTIMAL,
+            load_op: if setup.clear_color.enabled then .CLEAR else .LOAD,
+            store_op: .STORE,
+            clear_value: ⟨color: ⟨float32: ⟦value.r, value.g, value.b, value.a⟧⟩⟩,
+        ⟩
+        color_count = 1
+    }
+
+    *depth: Vulkan.Rendering_Attachment_Info
+    *depth_target: ^Vulkan.Rendering_Attachment_Info = null
+    if setup.depth_target.id > 0 {
+        target := texture_at(resolved, setup.depth_target.id)
+        if color_count == 0 then extent = ⟨u32'target.desc.width, u32'target.desc.height⟩
+        depth = ⟨
+            image_view: target.view,
+            image_layout: .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            load_op: if setup.clear_depth.enabled then .CLEAR else .LOAD,
+            store_op: .STORE,
+            clear_value: ⟨depth_stencil: ⟨depth: setup.clear_depth.value⟩⟩,
+        ⟩
+        depth_target = ^depth
+    }
+
+    api.cmd_begin_rendering(commands, Vulkan.make_rendering_info(render_area: ⟨extent: extent⟩, layer_count: 1, color_attachments: colors[:color_count], depth_attachment: depth_target))
+    viewport := [1] Vulkan.Viewport⟦⟨width: f32'extent.width, height: f32'extent.height, max_depth: 1⟩⟧
+    scissor := [1] Vulkan.Rect_2D⟦⟨extent: extent⟩⟧
+    if setup.work is {
+        case mesh_draw:
+            groups := mesh_draw.groups
+            if made.pipeline != null and groups[0] > 0 and groups[1] > 0 and groups[2] > 0 {
+                bind(device, commands, .GRAPHICS, made, sets, setup.push_constants)
+                api.cmd_set_viewport(commands, 0, viewport)
+                api.cmd_set_scissor(commands, 0, scissor)
+                api.cmd_draw_mesh_tasks_ext(commands, u32'groups[0], u32'groups[1], u32'groups[2])
+            }
+        case draw:
+            if made.pipeline != null and draw.ranges.count > 0 {
+                bind(device, commands, .GRAPHICS, made, sets, setup.push_constants)
+                api.cmd_set_viewport(commands, 0, viewport)
+                api.cmd_set_scissor(commands, 0, scissor)
+                vertices := buffer_at(resolved, draw.vertices.id)
+                api.cmd_bind_vertex_buffers(commands, 0, ⟦vertices.buffer⟧, ⟦vertices.offset⟧)
+                for r: draw.ranges {
+                    if r.count > 0 and r.instances > 0 then api.cmd_draw(commands, u32'r.count, u32'r.instances, u32'r.first, u32'r.first_instance)
+                }
+            }
+        case nothing, dispatch, indirect_dispatch, buffer_copy, texture_copy: _
+    }
+
+    api.cmd_end_rendering(commands)
+}
+
+// A pass's descriptor sets, allocated from the run's pool and written: its
+// uniforms (from `uniform_at` in the staging buffer, place_uniforms's), its
+// buffers and textures (each sampled one's sampler too), its tables and its
+// acceleration structures.
+write_descriptors :: (device: *Device, resolved: Resolved, pass: Render_Graph_Backend.Compiled_Pass, made: Vk_Pipeline, uniform_at: i64 -> sets: [Shader.MAX_SETS] Vulkan.Descriptor_Set, count: i32) [vk_error: Vulkan.Result] {
+    sets = ⟨⟩
+    count = made.set_count
+    if count == 0 then return
+
+    api := device.vk.api
+    if api.allocate_descriptor_sets(Vulkan.make_descriptor_set_allocate_info(descriptor_pool: device.descriptors, set_layouts: made.set_layouts[:count]), sets[:count]) is vk_error
+        fail: vk_error
+
+    // (each write points at its info, in arrays that never move)
+    *lists := ^device.lists
+    lists^.buffer_infos.clear()
+    lists^.image_infos.clear()
+    lists^.structures.clear()
+    lists^.structure_writes.clear()
+    lists^.writes.clear()
+    `global {
+        *block_at := uniform_at
+        for block: pass.uniforms {
+            if block.slot >= 0 and block.set >= 0 and block.set < count {
+                lists^.buffer_infos.add(⟨device.vk.staging.buffer, u64'block_at, u64'block.bytes.count⟩)
+                lists^.writes.add(⟨dst_set: sets[block.set], dst_binding: u32'block.slot, descriptor_count: 1, descriptor_type: .UNIFORM_BUFFER, buffer_info: ^lists^.buffer_infos[# - 1]⟩)
+            }
+
+            block_at += Render_Graph_Backend.align_up(block.bytes.count, UNIFORM_ALIGNMENT)
+        }
+
+        for u: pass.usages {
+            if u.slot < 0 or u.set < 0 or u.set >= count
+                continue
+
+            set := sets[u.set]
+            if u.resource is {
+                case buffer:
+                    place := buffer_at(resolved, buffer.id)
+                    lists^.buffer_infos.add(⟨place.buffer, place.offset, place.size⟩)
+                    lists^.writes.add(⟨dst_set: set, dst_binding: u32'u.slot, descriptor_count: 1, descriptor_type: .STORAGE_BUFFER, buffer_info: ^lists^.buffer_infos[# - 1]⟩)
+                case texture:
+                    image := texture_at(resolved, texture.id)
+                    if u.access is {
+                        case .SHADER_READ:
+                            lists^.image_infos.add(⟨image_view: image.view, image_layout: image.layouts[0]⟩)
+                            lists^.writes.add(⟨dst_set: set, dst_binding: u32'u.slot, descriptor_count: 1, descriptor_type: .SAMPLED_IMAGE, image_info: ^lists^.image_infos[# - 1]⟩)
+                            if u.sampler_slot >= 0 {
+                                if sampler := sampler_of(device, u.sampler) is vk_error
+                                    fail: vk_error
+
+                                lists^.image_infos.add(⟨sampler: sampler⟩)
+                                lists^.writes.add(⟨dst_set: set, dst_binding: u32'u.sampler_slot, descriptor_count: 1, descriptor_type: .SAMPLER, image_info: ^lists^.image_infos[# - 1]⟩)
+                            }
+                        case .SHADER_WRITE, .SHADER_READ_WRITE:
+                            lists^.image_infos.add(⟨image_view: image.view, image_layout: .GENERAL⟩)
+                            lists^.writes.add(⟨dst_set: set, dst_binding: u32'u.slot, descriptor_count: 1, descriptor_type: .STORAGE_IMAGE, image_info: ^lists^.image_infos[# - 1]⟩)
+                        case .NONE, .TRANSFER_READ, .TRANSFER_WRITE, .COLOR_WRITE, .DEPTH_WRITE, .INDIRECT_READ: _
+                    }
+            }
+        }
+
+        for table: pass.table_bindings {
+            if table.slot < 0 or table.set < 0 or table.set >= count
+                continue
+
+            set := sets[table.set]
+            if table.textures.count > 0 {
+                first := lists^.image_infos.count
+                for h: table.textures {
+                    texture := texture_at(resolved, h.id)
+                    lists^.image_infos.add(⟨image_view: texture.view, image_layout: texture.layouts[0]⟩)
+                }
+
+                lists^.writes.add(⟨dst_set: set, dst_binding: u32'table.slot, descriptor_count: u32'table.textures.count, descriptor_type: .SAMPLED_IMAGE, image_info: ^lists^.image_infos[first]⟩)
+            }
+
+            if table.sampler_slot >= 0 {
+                if sampler := sampler_of(device, table.sampler) is vk_error
+                    fail: vk_error
+
+                lists^.image_infos.add(⟨sampler: sampler⟩)
+                lists^.writes.add(⟨dst_set: set, dst_binding: u32'table.sampler_slot, descriptor_count: 1, descriptor_type: .SAMPLER, image_info: ^lists^.image_infos[# - 1]⟩)
+            }
+        }
+
+        for binding: pass.accel_bindings {
+            if binding.slot < 0 or binding.set < 0 or binding.set >= count
+                continue
+
+            lists^.structures.add(resolved.accels[binding.handle.id - 1])
+            lists^.structure_writes.add(⟨acceleration_structure_count: 1, acceleration_structures: ^lists^.structures[# - 1]⟩)
+            lists^.writes.add(⟨
+                next: ^void'^lists^.structure_writes[# - 1],
+                dst_set: sets[binding.set],
+                dst_binding: u32'binding.slot,
+                descriptor_count: 1,
+                descriptor_type: .ACCELERATION_STRUCTURE_KHR,
+            ⟩)
+        }
+    }
+
+    if lists^.writes.count > 0 then api.update_descriptor_sets(lists^.writes[:], ⟨⟩)
+}
+
+// A sampler as the device's table of them keys it: its fields' bits (a
+// float's ==, which isn't its bits, would key -0 and 0 apart from nothing).
+sampler_key :: (s: Shader.Sampler -> Sampler_Key) {
+    return ⟦
+        u32's.mag_filter,
+        u32's.min_filter,
+        u32's.mip_filter,
+        u32's.wrap_u,
+        u32's.wrap_v,
+        u32's.wrap_w,
+        u32''s.border.x,
+        u32''s.border.y,
+        u32''s.border.z,
+        u32''s.border.w,
+        u32''s.min_level,
+        u32''s.max_level,
+        u32''s.level_bias,
+        u32''s.max_anisotropy,
+    ⟧
+}
+
+// What a sampler's made with, as Vulkan.sampler_info_of has it, but
+// anisotropic only to the device's limit, where it has the feature (which
+// open_device enabled), and else not.
+sampler_info :: (device: *Device, description: Shader.Sampler -> info: Vulkan.Sampler_Create_Info) {
+    info = Vulkan.sampler_info_of(description)
+    if !info.anisotropy_enable then return
+
+    if device.has_anisotropy {
+        info.max_anisotropy = Math.min(info.max_anisotropy, device.vk.properties.limits.max_sampler_anisotropy)
+    }
+    else {
+        info.anisotropy_enable = Vulkan.FALSE
+        info.max_anisotropy = 1
+    }
+}
+
+// The sampler a Shader.Sampler describes, made the first time a run uses
+// it.
+sampler_of :: (device: *Device, description: Shader.Sampler -> Vulkan.Sampler) [vk_error: Vulkan.Result] {
+    key := sampler_key(description)
+    if made := device.samplers.get(key) is not absent
+        return made
+
+    if sampler := device.vk.api.create_sampler(sampler_info(device, description)) is vk_error
+        fail: vk_error
+
+    `global device.samplers.set(key, sampler)
+
+    return sampler
+}

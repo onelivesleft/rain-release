@@ -1,0 +1,412 @@
+// Watching a folder for changes: what's the same on each system, then how each
+// hears of them, as start_watch, take_changes (what's waiting, never waiting
+// itself), wait_for_change and end_watch. Windows reads the changes as the
+// system keeps them (ReadDirectoryChangesW), Linux through inotify, each folder
+// beneath watched on its own; macOS and the web, with neither, list the folder
+// again and compare (macOS's own, FSEvents, is for when there's a Mac to try
+// it on).
+
+#import Math
+
+// How much address space each array made for a watch takes.
+WATCH_RESERVE :: 64 * 1024 * 1024
+
+// How long after a listing the next is.
+LIST_EVERY :: 250 * Time.MILLISECOND
+
+watch_folder :: (folder: string, everything: bool = false -> watch: Folder_Watch) [absent, os_error: System_Error] {
+    watch = ⟨⟩
+    if !folder_exists(folder) then fail: absent
+
+    watch.memory = arena(reserve_size: WATCH_RESERVE)
+    watch.folder = `watch.memory String.copy(without_end_separators(folder))
+    watch.everything = everything
+    if start_watch(watch) is os_error {
+        stop_watching(watch)
+        fail: os_error
+    }
+}
+
+watch_folder :: #with (folder: string, everything: bool = false -> watch: Folder_Watch) [absent, os_error: System_Error] {
+    watch = ⟨⟩
+    if made := watch_folder(folder, everything) is absent { fail: absent }
+    else if os_error { fail: os_error }
+
+    watch = made
+    defer stop_watching(watch)
+}
+
+stop_watching :: (watch: *Folder_Watch) {
+    end_watch(watch)
+    *memory := watch.memory // (released as this ends)
+    watch = ⟨⟩
+    memory.reset()
+}
+
+changes :: (watch: *Folder_Watch -> paths: [] string) [gone] {
+    *temp := arena(reserve_size: WATCH_RESERVE)
+    *found: [..] string in temp
+    if !watch.gone then `temp take_changes(watch, found)
+    if found.count == 0 and watch.gone
+        fail: gone
+
+    paths = each_once(found)
+}
+
+wait_changes :: (watch: *Folder_Watch, milliseconds: i64 = -1, settle: i64 = 50 -> paths: [] string) [timed_out, gone] {
+    *temp := arena(reserve_size: WATCH_RESERVE)
+    *found: [..] string in temp
+    asked := Time.instant()
+    while !watch.gone {
+        `temp take_changes(watch, found)
+        if found.count > 0 or watch.gone
+            break
+
+        left := if milliseconds < 0 then -1 else milliseconds - elapsed(asked)
+        if milliseconds >= 0 and left <= 0
+            fail: timed_out
+
+        _ := wait_for_change(watch, left)
+    }
+
+    if found.count == 0 then fail: gone
+
+    // (then what comes just after)
+    first := Time.instant()
+    while !watch.gone and elapsed(first) < 1000 {
+        if !wait_for_change(watch, settle) then break
+
+        `temp take_changes(watch, found)
+    }
+
+    paths = each_once(found)
+}
+
+// The paths, each the first time alone, copied into the current arena.
+each_once :: (found: [] string -> paths: [] string) {
+    *temp := arena(reserve_size: WATCH_RESERVE)
+    *seen: Table(string, bool)
+    *list: [..] string
+    for path: found {
+        if seen.contains(path) then continue
+
+        `temp seen.set(path, true)
+        list.add(String.copy(path))
+    }
+
+    paths = list
+}
+
+// Milliseconds since then.
+elapsed :: (since: Time.Instant -> i64) { return i64'Time.since(since) / 1_000_000 }
+
+////////////////////////////////
+// By listing it
+
+// The folder listed, and the paths added to `found` that aren't as they were
+// in the last listing: whether it's still there.
+list_again :: (listing: *Folder_Listing, watch: *Folder_Watch, found: *[..] string -> there: bool) {
+    *temp := arena(reserve_size: WATCH_RESERVE)
+    *entries: [..] Entry in temp
+    if `temp list_folder(watch.folder, entries, watch.everything) is absent { return false }
+    else if os_error { return folder_exists(watch.folder) } // (a folder in it gone meanwhile, say: the next says)
+
+    for e: entries {
+        if was := listing.held.get(e.path) {
+            if e.is_folder != was.is_folder or (!e.is_folder and (e.size != was.size or e.modified != was.modified)) then found.add(String.copy(e.path))
+        }
+        else if absent {
+            found.add(String.copy(e.path))
+        }
+    }
+
+    *now: Table(string, bool)
+    for e: entries { `temp now.set(e.path, true) }
+    for _, path: listing.held {
+        if !now.contains(path) then found.add(String.copy(path))
+    }
+
+    // (in memory of its own, what it held released as this ends)
+    *before := watch.memory
+    watch.memory = arena(reserve_size: WATCH_RESERVE)
+    watch.folder = `watch.memory String.copy(watch.folder)
+    listing.held = ⟨⟩
+    for e: entries { `watch.memory listing.held.set(String.copy(e.path), ⟨e.is_folder, e.size, e.modified⟩) }
+    listing.at = Time.instant()
+    before.reset()
+
+    return true
+}
+
+#if #program.os == .MACOS or #program.os == .WEB {
+    start_watch :: (watch: *Folder_Watch) [os_error: System_Error] {
+        *temp := arena(reserve_size: WATCH_RESERVE)
+        *found: [..] string in temp
+        _ := `temp list_again(watch.native, watch, found)
+
+        return
+
+        unreachable os_error
+    }
+
+    take_changes :: (watch: *Folder_Watch, found: *[..] string) {
+        if Time.since(watch.native.at) < LIST_EVERY
+            return
+
+        if !list_again(watch.native, watch, found) then watch.gone = true
+    }
+
+    // (whether it's time to look, as there's nothing to be told by)
+    wait_for_change :: (watch: *Folder_Watch, milliseconds: i64 -> bool) {
+        left := (i64'LIST_EVERY - i64'Time.since(watch.native.at)) / 1_000_000 + 1
+        if milliseconds >= 0 and milliseconds < left {
+            OS.sleep(milliseconds)
+            return false
+        }
+
+        if left > 0 then OS.sleep(left)
+
+        return true
+    }
+
+    end_watch :: (watch: *Folder_Watch) { watch.native = ⟨⟩ }
+}
+
+////////////////////////////////
+// On Windows
+
+#if #program.os == .WINDOWS {
+    start_watch :: (watch: *Folder_Watch) [os_error: System_Error] {
+        // (shared with everything, so it can be written in, renamed and
+        // deleted)
+        if handle := OS.create_file(watch.folder, access: .LIST_DIRECTORY, share: .READ | .WRITE | .DELETE, disposition: .OPEN_EXISTING, attributes: .FLAG_BACKUP_SEMANTICS | .FLAG_OVERLAPPED) is absent { fail: os_error = .PATH_NOT_FOUND }
+        else if os_error { fail: os_error }
+
+        watch.native.handle = handle
+        *read: Watch_Read in watch.memory
+        watch.native.reading = ^read
+        if event := OS.create_event() is os_error
+            fail: os_error
+
+        read.overlapped.event = event
+        if read_more(watch) is os_error
+            fail: os_error
+    }
+
+    // The next of its changes asked for.
+    read_more :: (watch: *Folder_Watch) [os_error: System_Error] {
+        read := watch.native.reading
+        if OS.read_directory_changes(watch.native.handle, read.buffer[:], watch.everything, .FILE_NAME | .DIR_NAME | .SIZE | .LAST_WRITE | .CREATION, ^read.overlapped) is os_error
+            fail: os_error
+
+        read.under_way = true
+    }
+
+    take_changes :: (watch: *Folder_Watch, found: *[..] string) {
+        read := watch.native.reading
+        while read.under_way {
+            *bytes := 0
+            if n := OS.overlapped_result(watch.native.handle, ^read.overlapped, false) is {
+                case incomplete: return
+                case os_error:
+                    read.under_way = false
+
+                    // (NOTIFY_ENUM_DIR: more changed than it kept, as 0 bytes
+                    // says)
+                    if os_error != .NOTIFY_ENUM_DIR {
+                        watch.gone = true
+                        return
+                    }
+            }
+            else {
+                bytes = n
+                read.under_way = false
+            }
+
+            if bytes == 0 { found.add(String.copy(watch.folder)) } else { tell_of(watch.folder, read.buffer[:], bytes, found) }
+            if read_more(watch) is os_error then watch.gone = true
+        }
+    }
+
+    tell_of :: (folder: string, buffer: [] u32, bytes: i64, found: *[..] string) {
+        *temp := arena(reserve_size: WATCH_RESERVE)
+        for change: `temp OS.directory_changes(buffer, bytes) {
+            path := join_path(folder, change.name)
+            bytes_of := [] *u8''path
+            for *c: bytes_of { if c == "\\" then c = "/" }
+
+            // (a folder's written as what's in it changes, which is told of
+            // itself)
+            if change.action != .MODIFIED or !folder_exists(path) then found.add(path)
+        }
+    }
+
+    wait_for_change :: (watch: *Folder_Watch, milliseconds: i64 -> bool) {
+        events := [1] OS.Event_Handle⟦watch.native.reading.overlapped.event⟧
+        most := if milliseconds < 0 then OS.INFINITE else u32'Math.min(milliseconds, 0x7FFF_FFFF)
+        if _ := OS.wait_for_multiple_objects(events, most) is timed_out or os_error
+            return false
+
+        return true
+    }
+
+    end_watch :: (watch: *Folder_Watch) {
+        read := watch.native.reading
+        if read != null {
+            if read.under_way {
+                OS.cancel_io(watch.native.handle, ^read.overlapped)
+                if _ := OS.overlapped_result(watch.native.handle, ^read.overlapped, true) is { case incomplete, os_error: _ }
+            }
+
+            if read.overlapped.event != null then OS.close_handle(read.overlapped.event)
+        }
+
+        if watch.native.handle != null then OS.close_handle(watch.native.handle)
+        watch.native = ⟨⟩
+    }
+}
+
+////////////////////////////////
+// On Linux
+
+#if LINUX_KERNEL {
+    WATCHED_FOR :: OS.IN_MODIFY | OS.IN_CLOSE_WRITE | OS.IN_MOVED_FROM | OS.IN_MOVED_TO | OS.IN_CREATE | OS.IN_DELETE | OS.IN_ONLYDIR
+
+    start_watch :: (watch: *Folder_Watch) [os_error: System_Error] {
+        if descriptor := OS.inotify_init() is os_error
+            fail: os_error
+
+        watch.native.descriptor = descriptor
+        if root := OS.inotify_add_watch(descriptor, watch.folder, WATCHED_FOR | OS.IN_DELETE_SELF | OS.IN_MOVE_SELF) is os_error
+            fail: os_error
+
+        watch.native.root = root
+        `watch.memory watch.native.folders.set(root, watch.folder)
+        if !watch.everything then return
+
+        *temp := arena(reserve_size: WATCH_RESERVE)
+        *found: [..] string in temp
+        if `temp watch_beneath(watch, watch.folder, found) is os_error
+            fail: os_error
+    }
+
+    // The folders beneath a folder watched too, and everything there added to
+    // `found`: what was put in a new one before it was watched.
+    watch_beneath :: (watch: *Folder_Watch, folder: string, found: *[..] string) [os_error: System_Error] {
+        *temp := arena(reserve_size: WATCH_RESERVE)
+        if entries := `temp files_in(folder) is absent or os_error
+            return // (gone already)
+
+        for e: entries {
+            found.add(String.copy(e.path))
+            if !e.is_folder then continue
+
+            if added := OS.inotify_add_watch(watch.native.descriptor, e.path, WATCHED_FOR | OS.IN_DONT_FOLLOW) is os_error {
+                // (more than the user may watch; or gone already, or a link)
+                if os_error == .ENOSPC or os_error == .ENOMEM
+                    fail: os_error
+
+                continue
+            }
+
+            `watch.memory watch.native.folders.set(added, String.copy(e.path))
+            if watch_beneath(watch, e.path, found) is os_error
+                fail: os_error
+        }
+    }
+
+    take_changes :: (watch: *Folder_Watch, found: *[..] string) {
+        loop {
+            *temp := arena(reserve_size: WATCH_RESERVE)
+            if events := `temp OS.inotify_events(watch.native.descriptor) is os_error {
+                watch.gone = true
+                return
+            }
+
+            if events.count == 0 then break
+
+            for event: events { take_event(watch, event, found) }
+        }
+
+        // (its memory made again, once most in it is of folders that are gone)
+        if watch.native.dropped > 1000 and watch.native.dropped > watch.native.folders.count then keep_paths(watch)
+    }
+
+    take_event :: (watch: *Folder_Watch, event: OS.Inotify_Event, found: *[..] string) {
+        if event.events & OS.IN_Q_OVERFLOW != 0 {
+            found.add(String.copy(watch.folder))
+
+            // (the folders made meanwhile, unheard of, watched)
+            if watch.everything { if watch_beneath(watch, watch.folder, found) is { case os_error: _ } }
+
+            return
+        }
+
+        if event.events & OS.IN_IGNORED != 0 {
+            if watch.native.folders.remove(event.watch) is not absent then watch.native.dropped += 1
+        }
+
+        if event.watch == watch.native.root and event.events & (OS.IN_IGNORED | OS.IN_DELETE_SELF | OS.IN_MOVE_SELF) != 0 {
+            watch.gone = true
+            return
+        }
+
+        if event.name.count == 0 then return
+
+        if folder := watch.native.folders.get(event.watch) is absent
+            return
+
+        path := join_path(folder, event.name)
+        found.add(path)
+        if !watch.everything or event.events & OS.IN_ISDIR == 0
+            return
+
+        if event.events & OS.IN_MOVED_FROM != 0 {
+            // (what's beneath it is no longer where it was)
+            for was, number: watch.native.folders {
+                if was == path or (was.starts_with(path) and was[path.count] == "/") {
+                    OS.inotify_remove_watch(watch.native.descriptor, number)
+                    watch.native.dropped += 1
+                    remove was
+                }
+            }
+        }
+        else if event.events & (OS.IN_CREATE | OS.IN_MOVED_TO) != 0 {
+            // (one over the user's most is told of itself, and not what
+            // changes in it)
+            if added := OS.inotify_add_watch(watch.native.descriptor, path, WATCHED_FOR | OS.IN_DONT_FOLLOW) is os_error
+                return
+
+            `watch.memory watch.native.folders.set(added, String.copy(path))
+            if watch_beneath(watch, path, found) is { case os_error: _ }
+        }
+    }
+
+    // The folders' paths in memory of its own again, without those gone.
+    keep_paths :: (watch: *Folder_Watch) {
+        *temp := arena(reserve_size: WATCH_RESERVE)
+        *paths: [..] string
+        *numbers: [..] i64
+        for path, number: watch.native.folders { `temp { paths.add(path); numbers.add(number) } }
+
+        *before := watch.memory // (released as this ends)
+        watch.memory = arena(reserve_size: WATCH_RESERVE)
+        watch.folder = `watch.memory String.copy(watch.folder)
+        watch.native.folders = ⟨⟩
+        watch.native.dropped = 0
+        for path, k: paths { `watch.memory watch.native.folders.set(numbers[k], String.copy(path)) }
+        before.reset()
+    }
+
+    wait_for_change :: (watch: *Folder_Watch, milliseconds: i64 -> bool) {
+        if ready := OS.wait_readable(watch.native.descriptor, milliseconds) is os_error
+            return false
+
+        return ready
+    }
+
+    end_watch :: (watch: *Folder_Watch) {
+        if watch.native.descriptor >= 0 then OS.close(watch.native.descriptor)
+        watch.native = ⟨⟩
+    }
+}

@@ -1,0 +1,159 @@
+// A debug build's record of its memory's peaks (`USAGE`: on in a debug
+// build unless its program says record_usage: false, never in a test's):
+// for each call that grew a [..] array or added to a pool, and each arena,
+// the most it held in this run. As the program ends the Runtime writes them
+// to `USAGE_FOLDER` (the build folder's usage/), a file a run, and rain's
+// next build of the program (or rain -usage:) adds them to the record kept
+// beside its main file, NAME.rain_usage: for each, its least, most, median and
+// mean over every run, from which its bounds can be written. Runtime.rain
+// includes it.
+//
+// A site is a call's location (one with none, the Runtime's own, isn't
+// kept): a [..] array's, each call that grew it (it's seen only as it grows,
+// so it held at least the count it grew to, and no more than its committed
+// bytes hold); a pool's, each call that added a slot (how many it held at
+// once, exactly); an arena's, the arena() that made it (or, made with ⟨⟩,
+// its first place), and the global arena, a thread's scratch and a thread's
+// own by their names (it used at least the bytes counted, as it grew, was
+// released or the program ended, and no more than it committed). There's
+// room for `USAGE_CAPACITY`; past three quarters of it, no more are kept.
+// It's noted only as memory grows: a few hundred times a run.
+
+USAGE :: false
+USAGE_FOLDER :: "" // where a run's record is written (the compiler's: its build folder's usage/)
+USAGE_BASE :: "" // the folder the build was made in, which its locations' files are from
+USAGE_CAPACITY :: 4096 // a power of two
+
+Usage_Kind :: enum u8 {
+    ARRAY // a call that grew a [..] array
+    POOL // a call that added a slot to a pool
+    ARENA // an arena, by where it was made
+}
+
+// A site's peaks in this run.
+Usage_Site :: struct #c {
+    location: ^Source_Location // null: a free slot
+    count: i64 // the most it held: a [..] array's or pool's elements (an array's: at least), an arena's bytes used (at least)
+    bytes: u64 // the most memory it committed
+    unit: u64 // an element's bytes
+    reserved: u64 // the address space it reserved: the bound it has
+    kind: Usage_Kind
+    _: [7] u8
+}
+
+usage_sites: ^Usage_Site // `USAGE_CAPACITY` of them; null when none are kept
+usage_count: i64 // slots in use
+usage_lock: i64 // 1 while a thread changes the table
+
+// The arenas named rather than made: their sites.
+usage_global: Source_Location = ⟨file: "", procedure: "the global arena"⟩
+usage_scratch: Source_Location = ⟨file: "", procedure: "a thread's scratch arena"⟩
+usage_thread: Source_Location = ⟨file: "", procedure: "a thread's own arena"⟩
+
+// The table, made as the program starts (`start_runtime`).
+start_usage :: () {
+    usage_sites = ^Usage_Site'VirtualAlloc(null, u64'USAGE_CAPACITY * #size_of(Usage_Site), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+}
+
+// Holds the table's lock until the #with's block ends.
+lock_usage :: #with () {
+    while compare_exchange(^usage_lock, 0, 1) != 0 { _ := SwitchToThread() }
+    defer unlock_usage()
+}
+
+unlock_usage :: () {
+    _ := exchange(^usage_lock, 0)
+}
+
+// A site's peaks raised to these, where they're more: its slot found, or
+// made (none past three quarters of the table).
+usage_noted :: (kind: Usage_Kind, location: ^Source_Location, count: i64, bytes: u64, unit: u64, reserved: u64) {
+    if usage_sites == null or location == null
+        return
+
+    with lock_usage() {
+        mask := u64'USAGE_CAPACITY - 1
+        *at := site_mix(u64'location, 0) & mask
+        for 1 <= USAGE_CAPACITY {
+            s := usage_sites ++ i64'at
+            if s.location == null {
+                if usage_count >= USAGE_CAPACITY / 4 * 3
+                    return
+
+                s.location = location
+                s.kind = kind
+                usage_count += 1
+            }
+
+            if s.location == location {
+                // (a pool's slots, a [..] array, were noted as one first)
+                if kind == .POOL then s.kind = .POOL
+                if count > s.count then s.count = count
+                if bytes > s.bytes then s.bytes = bytes
+                if unit > s.unit then s.unit = unit
+                if reserved > s.reserved then s.reserved = reserved
+
+                return
+            }
+
+            at = (at + 1) & mask
+        }
+    }
+}
+
+// An arena's site: its name's, or where it was made.
+usage_arena_site :: (a: ^Arena -> ^Source_Location) {
+    if a == ^global
+        return ^usage_global
+
+    if a == ^scratch
+        return ^usage_scratch
+
+    if a == ^thread_arena
+        return ^usage_thread
+
+    return a.made_at
+}
+
+// The run's peaks, written as the program ends, every way it ends: a first
+// line saying what it is and `USAGE_BASE`, then a line a site, its kind,
+// file, line, column, line_hash, procedure, count, bytes, unit and reserved,
+// a tab between each. rain reads it (rain_usage.c).
+finish_usage :: () {
+    with scratch.rewind()
+
+    if usage_sites == null or USAGE_FOLDER.count == 0
+        return
+
+    // (what the arenas that last hold now: what they used since they last
+    // grew isn't noted otherwise. The global arena's only on the main thread,
+    // whose it is: a thread that ends the program, by a fault its handler
+    // ends with, leaves it as its growth noted it)
+    if !on_thread {
+        g := ^global
+        if g.committed > 0 then usage_noted(.ARENA, ^usage_global, i64'g.used, g.committed, 0, g.reserved)
+    }
+
+    if scratch.committed > 0 then usage_noted(.ARENA, ^usage_scratch, i64'scratch.used, scratch.committed, 0, scratch.reserved)
+    sites := usage_sites
+    usage_sites = null // (what goes on noting from here isn't kept)
+    *now: i64 = 0
+    QueryPerformanceCounter(^now)
+    path := "«USAGE_FOLDER»/«watch_pid()»-«now».run"
+    file, opened := usage_open(path)
+    if !opened then return
+
+    header := "rain usage run 1\t«USAGE_BASE»\n"
+    recording_write(file, header.data, u64'header.count)
+    for i: 0 < USAGE_CAPACITY {
+        s := sites ++ i
+        if s.location == null then continue
+
+        kind := if s.kind is { case .ARRAY: "array"; case .POOL: "pool"; case .ARENA: "arena" }
+        l := s.location
+        line := "«kind»\t«l.file»\t«l.line»\t«l.column»\t«l.line_hash»\t«l.procedure»\t«s.count»\t«s.bytes»\t«s.unit»\t«s.reserved»\n"
+        recording_write(file, line.data, u64'line.count)
+    }
+
+    usage_close(file)
+}

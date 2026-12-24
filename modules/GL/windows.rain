@@ -1,0 +1,223 @@
+// GL on Windows: a context made through WGL. The window's device context gets
+// an OpenGL pixel format; a context of the oldest kind is made on it for a
+// moment, to get wglCreateContextAttribsARB, which makes the core one of
+// `CORE`'s version; then the commands are filled in from the driver
+// (wglGetProcAddress) and opengl32 (OpenGL 1.1's, which wglGetProcAddress
+// doesn't give).
+
+// WGL_ARB_create_context's and WGL_ARB_create_context_profile's.
+WGL_CONTEXT_MAJOR_VERSION_ARB :: 0x2091
+WGL_CONTEXT_MINOR_VERSION_ARB :: 0x2092
+WGL_CONTEXT_FLAGS_ARB :: 0x2094
+WGL_CONTEXT_PROFILE_MASK_ARB :: 0x9126
+WGL_CONTEXT_DEBUG_BIT_ARB :: 0x0001
+WGL_CONTEXT_CORE_PROFILE_BIT_ARB :: 0x0001
+
+Create_Context_Attribs :: #signature (dc: OS_Windows.Device_Context, share: OS_Windows.Gl_Context, attributes: ^i32 -> OS_Windows.Gl_Context) #c
+Swap_Interval :: #signature (interval: i32 -> i32) #c
+
+swap_interval: Swap_Interval // wglSwapIntervalEXT, if the driver has it
+opengl32: OS_Windows.Module_Handle
+
+// What's current on this thread, as GL made it: wglMakeCurrent costs a
+// driver's flush even when it changes nothing, and a program presents each
+// frame (`use_window`), so making the same current again is skipped. Every
+// wglMakeCurrent goes through `make_current_on`, so this is what WGL has.
+current_dc: OS_Windows.Device_Context #thread_local
+current_gl: OS_Windows.Gl_Context #thread_local
+
+make_current_on :: (dc: OS_Windows.Device_Context, gl: OS_Windows.Gl_Context) [os_error: OS_Windows.Windows_Error] {
+    if dc == current_dc and gl == current_gl and gl != null
+        return
+
+    if OS_Windows.wgl_make_current(dc, gl) is os_error {
+        current_dc = null
+        current_gl = null
+        fail: os_error
+    }
+
+    current_dc = dc
+    current_gl = gl
+}
+
+create_context :: (window: Window_Handle, vsync: bool = true -> context: Context) [os_error: GL_Error, unsupported] {
+    context = ⟨⟩
+    dc := OS_Windows.device_context(window)
+    if set_format(dc) is os_error {
+        OS_Windows.release_device_context(window, dc)
+        fail: os_error
+    }
+
+    // The oldest kind of context, for a moment: it gives the call that makes
+    // the kind wanted.
+    if legacy := OS_Windows.wgl_create_context(dc) is os_error {
+        OS_Windows.release_device_context(window, dc)
+        fail: os_error
+    }
+
+    if make_current_on(dc, legacy) is os_error {
+        OS_Windows.wgl_delete_context(legacy)
+        OS_Windows.release_device_context(window, dc)
+        fail: os_error
+    }
+
+    *create_attribs: Create_Context_Attribs
+    *address := OS_Windows.wgl_procedure_address("wglCreateContextAttribsARB")
+    if address != null then create_attribs = (^Create_Context_Attribs'^address)^
+    *attributes := [9] i32⟦WGL_CONTEXT_MAJOR_VERSION_ARB, core_major(), WGL_CONTEXT_MINOR_VERSION_ARB, core_minor(), WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, WGL_CONTEXT_FLAGS_ARB, 0, 0⟧
+    if #program.mode == .DEBUG then attributes[7] = WGL_CONTEXT_DEBUG_BIT_ARB
+    core := if create_attribs != null then create_attribs(dc, null, ^attributes[0]) else null
+    if make_current_on(null, null) is { case os_error: _ }
+    OS_Windows.wgl_delete_context(legacy)
+    if core == null {
+        OS_Windows.release_device_context(window, dc)
+        fail: unsupported
+    }
+
+    if make_current_on(dc, core) is os_error {
+        OS_Windows.wgl_delete_context(core)
+        OS_Windows.release_device_context(window, dc)
+        fail: os_error
+    }
+
+    context.native = ⟨window, dc, core⟩
+
+    load_functions()
+    drop_missing_commands()
+    address = OS_Windows.wgl_procedure_address("wglSwapIntervalEXT")
+    if address != null then swap_interval = (^Swap_Interval'^address)^
+    context.set_vsync(vsync)
+    glGetIntegerv(MAJOR_VERSION, ^context.major)
+    glGetIntegerv(MINOR_VERSION, ^context.minor)
+    if #program.mode == .DEBUG then context.debug = check_debug_output()
+}
+
+// A command's address: the driver's, or (for OpenGL 1.1's) opengl32's own.
+function_address :: (name: string -> ^void) {
+    address := OS_Windows.wgl_procedure_address(name)
+
+    // Some drivers give 1, 2, 3 or -1 for a command they haven't got.
+    bits := u64'address
+    if bits > 3 and bits != 0xFFFF_FFFF_FFFF_FFFF
+        return address
+
+    if opengl32 == null {
+        if found := OS_Windows.module_handle("opengl32.dll") is absent
+            return null
+
+        opengl32 = found
+    }
+
+    return OS_Windows.procedure_address(opengl32, name)
+}
+
+swap_buffers :: (context: *Context) {
+    if Frame_Capture.API then Frame_Capture.api_call_alone("GL.swap_buffers")
+    if OS_Windows.swap_buffers(context.native.dc) is { case os_error: _ }
+    if Frame_Capture.API then Frame_Capture.api_presented()
+}
+
+set_vsync :: (context: *Context, vsync: bool) {
+    context.native.vsync = vsync
+    if swap_interval == null then return
+
+    interval: i32 = if vsync then 1 else 0
+    _ := swap_interval(interval)
+}
+
+make_current :: (context: *Context) [os_error: GL_Error] {
+    if make_current_on(context.native.dc, context.native.context) is os_error
+        fail: os_error
+}
+
+// An OpenGL pixel format on a window's device context, unless it has one:
+// a window's can be set only once (another context on it, or `use_window`
+// again, keeps the first's).
+set_format :: (dc: OS_Windows.Device_Context) [os_error: OS_Windows.Windows_Error] {
+    if OS_Windows.pixel_format(dc) != 0
+        return
+
+    if format := OS_Windows.choose_pixel_format(dc) is os_error
+        fail: os_error
+
+    if OS_Windows.set_pixel_format(dc, format) is os_error
+        fail: os_error
+}
+
+use_window :: (context: *Context, window: Window_Handle -> handle: Window_Handle) [os_error: GL_Error] {
+    handle = window
+    if window == context.native.window {
+        if make_current_on(context.native.dc, context.native.context) is os_error
+            fail: os_error
+
+        return
+    }
+
+    dc := OS_Windows.device_context(window)
+    if set_format(dc) is os_error {
+        OS_Windows.release_device_context(window, dc)
+        fail: os_error
+    }
+
+    if make_current_on(dc, context.native.context) is os_error {
+        OS_Windows.release_device_context(window, dc)
+        fail: os_error
+    }
+
+    OS_Windows.release_device_context(context.native.window, context.native.dc)
+    context.native.window = window
+    context.native.dc = dc
+    context.set_vsync(context.native.vsync) // (a swap's wait is a window's own)
+}
+
+drawable_size :: (context: *Context -> width: i32, height: i32) {
+    r := OS_Windows.client_rect(context.native.window)
+    width = r.right - r.left
+    height = r.bottom - r.top
+}
+
+destroy :: (context: *Context) {
+    if context.native.context == null then return
+
+    if make_current_on(null, null) is { case os_error: _ }
+    OS_Windows.wgl_delete_context(context.native.context)
+    OS_Windows.release_device_context(context.native.window, context.native.dc)
+    if context.native.owned != null then OS_Windows.destroy_window(context.native.owned)
+    context = ⟨⟩
+}
+
+OFFSCREEN_CLASS :: "rain GL offscreen"
+
+// The offscreen window's procedure: Windows' own way with every message.
+offscreen_procedure :: (window: Window_Handle, message: OS_Windows.Message, wparam: u64, lparam: i64 -> i64) #c {
+    return OS_Windows.default_window_procedure(window, message, wparam, lparam)
+}
+
+create_offscreen_context :: (vsync: bool = false -> context: Context) [os_error: GL_Error, unsupported] {
+    context = ⟨⟩
+
+    // A window of GL's own class, never shown: one of OWNDC, so its device
+    // context is its own for the context's life (a class's without it are
+    // Windows' few shared ones, lent).
+    instance := OS_Windows.module_handle()
+    if OS_Windows.register_class(⟨name: OFFSCREEN_CLASS, style: .OWNDC, procedure: offscreen_procedure, instance: instance⟩) is {
+        case already_registered: _
+        case os_error: fail: os_error
+    }
+
+    if window := OS_Windows.create_window(⟨⟩, OFFSCREEN_CLASS, "rain GL", .POPUP, ⟨0, 0⟩, ⟨1, 1⟩, instance, null) is os_error
+        fail: os_error
+
+    if made_context := create_context(window, vsync) is os_error {
+        OS_Windows.destroy_window(window)
+        fail: os_error
+    }
+    else if unsupported {
+        OS_Windows.destroy_window(window)
+        fail: unsupported
+    }
+
+    context = made_context
+
+    context.native.owned = window
+}

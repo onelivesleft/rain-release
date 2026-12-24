@@ -1,0 +1,726 @@
+// SFTP, version 3 (draft-ietf-secsh-filexfer-02, as OpenSSH's sftp-server
+// speaks it), on a session channel's "sftp" subsystem. Its packets are a
+// u32 length, a type and (but for INIT and VERSION) a request's id; each
+// answer carries the id of the request it answers.
+
+SFTP_INIT : u8 : 1
+SFTP_VERSION : u8 : 2
+SFTP_OPEN : u8 : 3
+SFTP_CLOSE : u8 : 4
+SFTP_READ : u8 : 5
+SFTP_WRITE : u8 : 6
+SFTP_SETSTAT : u8 : 9
+SFTP_OPENDIR : u8 : 11
+SFTP_READDIR : u8 : 12
+SFTP_REMOVE : u8 : 13
+SFTP_MKDIR : u8 : 14
+SFTP_RMDIR : u8 : 15
+SFTP_STAT : u8 : 17
+SFTP_RENAME : u8 : 18
+SFTP_STATUS : u8 : 101
+SFTP_HANDLE : u8 : 102
+SFTP_DATA : u8 : 103
+SFTP_NAME : u8 : 104
+SFTP_ATTRS : u8 : 105
+
+// A STATUS's codes.
+FX_OK : u32 : 0
+FX_EOF : u32 : 1
+FX_NO_SUCH_FILE : u32 : 2
+FX_PERMISSION_DENIED : u32 : 3
+
+// OPEN's flags.
+OPEN_READ : u32 : 0x01
+OPEN_WRITE : u32 : 0x02
+OPEN_CREATE : u32 : 0x08
+OPEN_TRUNCATE : u32 : 0x10
+
+// Which attributes follow an ATTRS's flags.
+ATTRIBUTE_SIZE : u32 : 0x01
+ATTRIBUTE_OWNERS : u32 : 0x02
+ATTRIBUTE_PERMISSIONS : u32 : 0x04
+ATTRIBUTE_TIMES : u32 : 0x08
+ATTRIBUTE_EXTENDED : u32 : 0x8000_0000
+
+// How much a READ or a WRITE carries (OpenSSH's sftp's own), and how many
+// WRITEs are sent before their answers are waited for.
+SFTP_PIECE :: 32 * 1024
+WRITES_AHEAD :: 16
+
+// - Packets
+
+// The SFTP channel, opened (and INIT and VERSION exchanged) by the first
+// file call.
+start_sftp :: (session: *Session) [protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    if session.sftp >= 0 then return
+
+    *index: i64 = -1
+    if opened := session.open_channel() is protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    index = opened
+
+    // (kept only once it's begun: each channel not let go of is one fewer
+    // for the calls after)
+    *begun := false
+    defer { if !begun then session.drop_channel(index) }
+    *details: [..] u8
+    `scratch details.put_string("sftp")
+    *agreed := false
+    if a := session.request(index, "subsystem", details) is protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    agreed = a
+
+    if !agreed then fail: protocol_error = reason("the server has no SFTP")
+
+    *init: [..] u8
+    `scratch {
+        init.put_byte(SFTP_INIT)
+        init.put_u32(3)
+    }
+
+    if session.send_sftp(index, init) is {
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    *answer: [] u8
+    if got := `scratch session.receive_sftp(index) is protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    answer = got
+    *r := Bytes.reader_of(answer)
+    if r.take_u8() != SFTP_VERSION or r.overran
+        fail: protocol_error = reason("the server's SFTP didn't answer INIT with its version")
+
+    version := r.take_u32()
+    if version < 3 then fail: protocol_error = reason(`scratch "the server's SFTP is version «version»")
+
+    session.sftp = index
+    begun = true
+}
+
+// An SFTP packet sent: its length, then `body`.
+send_sftp :: (session: *Session, index: i64, body: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    *packet: [4 + body.count] u8 in scratch
+    Bytes.store_u32_be(packet, 0, u32'body.count)
+    for b, i: body { packet[4 + i] = b }
+    if session.send_data(index, packet) is {
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+// The next SFTP packet's body (its type first), in the current arena.
+receive_sftp :: (session: *Session, index: i64 -> body: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    body = ⟨⟩
+    if session.await_data(index, 4) is {
+        case ended: fail: protocol_error = reason("the server's SFTP ended")
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    *channel := ^session.channels[index]
+    length := i64'Bytes.load_u32_be(channel.inbox, channel.inbox_start)
+    if length < 1 or length > MAX_PACKET
+        fail: protocol_error = reason(`scratch "the server sent an SFTP packet «length» bytes long")
+
+    if session.await_data(index, 4 + length) is {
+        case ended: fail: protocol_error = reason("the server's SFTP ended")
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    start := channel.inbox_start + 4
+    body = copy_bytes(channel.inbox[start:start + length])
+    channel.inbox_start = start + length
+}
+
+// The request's id, the next one.
+next_request :: (session: *Session -> u32) {
+    session.sftp_request = u32''(u64'session.sftp_request + 1)
+    return session.sftp_request
+}
+
+// A request (its type, a new id, then `fields`) sent, and its answer
+// waited for: the answer's type, and its body after its type and id, in the
+// current arena.
+call :: (session: *Session, type: u8, fields: [] u8 -> answer_type: u8, answer: [] u8) [protocol_error: Reason, os_error: System_Error] {
+    answer_type = 0
+    answer = ⟨⟩
+    if session.start_sftp() is {
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    id := session.next_request()
+    with scratch.rewind() {
+        *body: [..] u8
+        `scratch {
+            body.put_byte(type)
+            body.put_u32(id)
+            body.append(fields)
+        }
+
+        if session.send_sftp(session.sftp, body) is {
+            case protocol_error: fail: protocol_error
+            case os_error: fail: os_error
+        }
+    }
+
+    *got: [] u8
+    if b := session.receive_sftp(session.sftp) is protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    got = b
+    *r := Bytes.reader_of(got)
+    answer_type = r.take_u8()
+    answered := r.take_u32()
+    if r.overran or answered != id
+        fail: protocol_error = reason("the server's SFTP answered another request")
+
+    answer = got[r.at:]
+}
+
+// - Answers
+
+// A STATUS answer's failure, as the file calls' fail states (FX_OK returns).
+check_status :: (answer: [] u8) [absent, denied, refused: Reason] {
+    *r := Bytes.reader_of(answer)
+    code := r.take_u32()
+    message := r.take_text()
+    if code is {
+        case FX_OK: return
+        case FX_NO_SUCH_FILE: fail: absent
+        case FX_PERMISSION_DENIED: fail: denied
+        case: _
+    }
+
+    if message != "" then fail: refused = reason(message)
+
+    fail: refused = reason(`scratch "SFTP status «code»")
+}
+
+// An answer that should have been of `wanted`: a STATUS's failure, or the
+// protocol broken.
+check_type :: (answer_type: u8, answer: [] u8, wanted: u8) [absent, denied, refused: Reason, protocol_error: Reason] {
+    if answer_type == wanted then return
+
+    if answer_type == SFTP_STATUS {
+        if check_status(answer) is {
+            case absent: fail: absent
+            case denied: fail: denied
+            case refused: fail: refused
+        }
+    }
+
+    fail: protocol_error = reason(`scratch "the server's SFTP answered with packet «answer_type», not «wanted»")
+}
+
+// A request whose answer is a STATUS.
+status_call :: (session: *Session, type: u8, fields: [] u8) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    if answer_type, answer := `scratch session.call(type, fields) is protocol_error {
+        fail: protocol_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    if check_type(answer_type, answer, SFTP_STATUS) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+    }
+
+    if check_status(answer) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+    }
+}
+
+// Attributes, as SFTP writes them: those `flags` says follow.
+put_attributes :: (out: *[..] u8, flags: u32, permissions: u32 = 0, modified: i64 = 0) #pure {
+    out.put_u32(flags)
+    if flags & ATTRIBUTE_PERMISSIONS != 0 then out.put_u32(permissions)
+    if flags & ATTRIBUTE_TIMES != 0 {
+        out.put_u32(u32''modified)
+        out.put_u32(u32''modified)
+    }
+}
+
+take_attributes :: (r: *Bytes.Reader -> info: File_Info) #pure {
+    info = ⟨kind: .OTHER⟩
+    flags := r.take_u32()
+    if flags & ATTRIBUTE_SIZE != 0 then info.size = r.take_u64()
+    if flags & ATTRIBUTE_OWNERS != 0 {
+        _ := r.take_u32()
+        _ := r.take_u32()
+    }
+
+    if flags & ATTRIBUTE_PERMISSIONS != 0 {
+        mode := r.take_u32()
+        info.permissions = mode & 0xFFF
+        info.kind = if mode & 0xF000 is {
+            case 0x8000: File_Kind.FILE
+            case 0x4000: .FOLDER
+            case 0xA000: .LINK
+            case: .OTHER
+        }
+    }
+
+    if flags & ATTRIBUTE_TIMES != 0 {
+        _ := r.take_u32()
+        info.modified = Time.from_unix_seconds(i64'r.take_u32())
+    }
+
+    if flags & ATTRIBUTE_EXTENDED != 0 {
+        count := r.take_u32()
+        for 1 <= i64'count {
+            if r.overran then break
+
+            _ := r.take_string()
+            _ := r.take_string()
+        }
+    }
+}
+
+// - Handles
+
+// A file (OPEN, with its flags, and its permissions where it's made) or a
+// folder (OPENDIR) opened: its handle, in the current arena.
+open_handle :: (session: *Session, type: u8, path: string, flags: u32 = 0, permissions: u32 = 0 -> handle: [] u8) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    handle = ⟨⟩
+    *fields: [..] u8
+    *answer_type: u8 = 0
+    *answer: [] u8
+    `scratch {
+        fields.put_string(path)
+        if type == SFTP_OPEN {
+            fields.put_u32(flags)
+            attributes := if flags & OPEN_CREATE != 0 then ATTRIBUTE_PERMISSIONS else 0
+            fields.put_attributes(attributes, permissions: permissions)
+        }
+    }
+
+    if t, a := `scratch session.call(type, fields) is protocol_error {
+        fail: protocol_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    answer_type = t
+    answer = a
+
+    if check_type(answer_type, answer, SFTP_HANDLE) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+    }
+
+    *r := Bytes.reader_of(answer)
+    given := r.take_string()
+    if r.overran then fail: protocol_error = reason("the server's SFTP handle couldn't be read")
+
+    handle = copy_bytes(given)
+}
+
+close_handle :: (session: *Session, handle: [] u8) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    *fields: [..] u8
+    `scratch fields.put_string(handle)
+    if session.status_call(SFTP_CLOSE, fields) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+// - The interface's file calls
+
+read_file :: (session: *Session, path: string -> bytes: [] u8) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    bytes = ⟨⟩
+    *handle: [] u8
+    if h := `scratch session.open_handle(SFTP_OPEN, path, flags: OPEN_READ) is absent { fail: absent }
+    else if denied { fail: denied }
+    else if refused { fail: refused }
+    else if protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    handle = h
+
+    // (closed however it ends: what closing says matters only where all
+    // else succeeded)
+    *done := false
+    defer {
+        if !done {
+            if session.close_handle(handle) is { case absent, denied, refused, protocol_error, os_error: _ }
+        }
+    }
+
+    // (read into an arena of its own, as each piece's temporaries are let go;
+    // copied to the current arena once it's all there)
+    *work := arena()
+    *all: [..] u8
+    *offset: u64 = 0
+    loop {
+        with scratch.rewind()
+
+        *fields: [..] u8
+        `scratch {
+            fields.put_string(handle)
+            fields.put_u64(offset)
+            fields.put_u32(SFTP_PIECE)
+        }
+
+        *answer_type: u8 = 0
+        *answer: [] u8
+        if t, a := `scratch session.call(SFTP_READ, fields) is protocol_error {
+            fail: protocol_error
+        }
+        else if os_error {
+            fail: os_error
+        }
+
+        answer_type = t
+        answer = a
+
+        if answer_type == SFTP_STATUS {
+            *r := Bytes.reader_of(answer)
+            if r.take_u32() == FX_EOF
+                break
+        }
+
+        if check_type(answer_type, answer, SFTP_DATA) is {
+            case absent: fail: absent
+            case denied: fail: denied
+            case refused: fail: refused
+            case protocol_error: fail: protocol_error
+        }
+
+        *r := Bytes.reader_of(answer)
+        data := r.take_string()
+        if r.overran or data.count == 0
+            fail: protocol_error = reason("the server's SFTP data couldn't be read")
+
+        `work all.append(data)
+        offset += u64'data.count
+    }
+
+    done = true
+    if session.close_handle(handle) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    bytes = copy_bytes(all)
+}
+
+write_file :: (session: *Session, path: string, bytes: [] u8, permissions: u32 = 0x1A4) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    *handle: [] u8
+    if h := `scratch session.open_handle(SFTP_OPEN, path, flags: OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE, permissions: permissions) is absent { fail: absent }
+    else if denied { fail: denied }
+    else if refused { fail: refused }
+    else if protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    handle = h
+
+    *done := false
+    defer {
+        if !done {
+            if session.close_handle(handle) is { case absent, denied, refused, protocol_error, os_error: _ }
+        }
+    }
+
+    if session.write_all(handle, bytes) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    done = true
+    if session.close_handle(handle) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+// The bytes written through the handle, up to WRITES_AHEAD sent before
+// their answers are waited for. Every answer is waited for, even after one
+// that failed (whose failure is given once they've all come).
+write_all :: (session: *Session, handle: [] u8, bytes: [] u8) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    *offset: i64 = 0
+    *waiting: i64 = 0
+    first_id := u32''(u64'session.sftp_request + 1)
+    *failed := false
+    *failed_absent := false
+    *failed_denied := false
+    *failed_refused: Reason
+    while offset < bytes.count or waiting > 0 {
+        with scratch.rewind()
+
+        if offset < bytes.count and waiting < WRITES_AHEAD and !failed {
+            *n := bytes.count - offset
+            if n > SFTP_PIECE then n = SFTP_PIECE
+            id := session.next_request()
+            *body: [..] u8
+            `scratch {
+                body.put_byte(SFTP_WRITE)
+                body.put_u32(id)
+                body.put_string(handle)
+                body.put_u64(u64'offset)
+                body.put_string(bytes[offset:offset + n])
+            }
+
+            if session.send_sftp(session.sftp, body) is {
+                case protocol_error: fail: protocol_error
+                case os_error: fail: os_error
+            }
+
+            offset += n
+            waiting += 1
+            continue
+        }
+
+        if waiting == 0 then break
+
+        *got: [] u8
+        if b := `scratch session.receive_sftp(session.sftp) is protocol_error { fail: protocol_error }
+        else if os_error { fail: os_error }
+
+        got = b
+        waiting -= 1
+        *r := Bytes.reader_of(got)
+        type := r.take_u8()
+        id := r.take_u32()
+        if r.overran or type != SFTP_STATUS or id < first_id or id > session.sftp_request
+            fail: protocol_error = reason(`scratch "the server's SFTP answered WRITE with packet «type»")
+
+        if !failed {
+            if check_status(got[r.at:]) is {
+                case absent:
+                    failed = true
+                    failed_absent = true
+                case denied:
+                    failed = true
+                    failed_denied = true
+                case refused:
+                    failed = true
+                    failed_refused = refused
+            }
+        }
+    }
+
+    if failed {
+        if failed_absent then fail: absent
+        if failed_denied then fail: denied
+
+        fail: refused = failed_refused
+    }
+}
+
+file_info :: (session: *Session, path: string -> info: File_Info) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    info = ⟨⟩
+    *fields: [..] u8
+    `scratch fields.put_string(path)
+    *answer_type: u8 = 0
+    *answer: [] u8
+    if t, a := `scratch session.call(SFTP_STAT, fields) is protocol_error {
+        fail: protocol_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    answer_type = t
+    answer = a
+
+    if check_type(answer_type, answer, SFTP_ATTRS) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+    }
+
+    *r := Bytes.reader_of(answer)
+    info = r.take_attributes()
+    if r.overran then fail: protocol_error = reason("the server's SFTP attributes couldn't be read")
+}
+
+folder_entries :: (session: *Session, path: string -> entries: [] Entry) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    entries = ⟨⟩
+    *handle: [] u8
+    if h := `scratch session.open_handle(SFTP_OPENDIR, path) is absent { fail: absent }
+    else if denied { fail: denied }
+    else if refused { fail: refused }
+    else if protocol_error { fail: protocol_error }
+    else if os_error { fail: os_error }
+
+    handle = h
+
+    *done := false
+    defer {
+        if !done {
+            if session.close_handle(handle) is { case absent, denied, refused, protocol_error, os_error: _ }
+        }
+    }
+
+    // (gathered in an arena of its own, as each READDIR's temporaries are let
+    // go; copied to the current arena once they're all there)
+    *work := arena()
+    *list: [..] Entry
+    loop {
+        with scratch.rewind()
+
+        *fields: [..] u8
+        `scratch fields.put_string(handle)
+        *answer_type: u8 = 0
+        *answer: [] u8
+        if t, a := `scratch session.call(SFTP_READDIR, fields) is protocol_error {
+            fail: protocol_error
+        }
+        else if os_error {
+            fail: os_error
+        }
+
+        answer_type = t
+        answer = a
+
+        if answer_type == SFTP_STATUS {
+            *r := Bytes.reader_of(answer)
+            if r.take_u32() == FX_EOF
+                break
+        }
+
+        if check_type(answer_type, answer, SFTP_NAME) is {
+            case absent: fail: absent
+            case denied: fail: denied
+            case refused: fail: refused
+            case protocol_error: fail: protocol_error
+        }
+
+        *r := Bytes.reader_of(answer)
+        count := r.take_u32()
+        for named: 1 <= i64'count {
+            name := r.take_text()
+            _ := r.take_string()
+            info := r.take_attributes()
+            if r.overran then fail: protocol_error = reason("the server's SFTP names couldn't be read")
+
+            if name == "." or name == ".."
+                continue named
+
+            `work list.add(⟨`work String.copy(name), info⟩)
+        }
+    }
+
+    done = true
+    if session.close_handle(handle) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+
+    *kept: [list.count] Entry in #arena
+    for entry, i: list { kept[i] = ⟨String.copy(entry.name), entry.info⟩ }
+    entries = kept
+}
+
+// A request about a path (or two) whose answer is a STATUS.
+path_call :: (session: *Session, type: u8, path: string, second: string = "", flags: u32 = 0, permissions: u32 = 0, modified: i64 = 0) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    *fields: [..] u8
+    `scratch {
+        fields.put_string(path)
+        if type is {
+            case SFTP_RENAME: fields.put_string(second)
+            case SFTP_MKDIR, SFTP_SETSTAT: fields.put_attributes(flags, permissions: permissions, modified: modified)
+            case: _
+        }
+    }
+
+    if session.status_call(type, fields) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+make_folder :: (session: *Session, path: string, permissions: u32 = 0x1ED) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    if session.path_call(SFTP_MKDIR, path, flags: ATTRIBUTE_PERMISSIONS, permissions: permissions) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+delete_file :: (session: *Session, path: string) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    if session.path_call(SFTP_REMOVE, path) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+delete_folder :: (session: *Session, path: string) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    if session.path_call(SFTP_RMDIR, path) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+rename :: (session: *Session, from: string, to: string) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    if session.path_call(SFTP_RENAME, from, second: to) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+set_modified :: (session: *Session, path: string, modified: Time.Timestamp) [absent, denied, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    if session.path_call(SFTP_SETSTAT, path, flags: ATTRIBUTE_TIMES, modified: Time.unix_seconds(modified)) is {
+        case absent: fail: absent
+        case denied: fail: denied
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}

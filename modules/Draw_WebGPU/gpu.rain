@@ -1,0 +1,559 @@
+// The GPU's side: Draw_WebGPU's commands to the page's device, its textures,
+// and the batch drawn (what Draw_Batch's renderer.rain asks of a renderer).
+//
+// Nothing here holds a WebGPU object: each texture and pipeline is a number
+// of Draw_WebGPU's, which the commands make, use and let go of, a list of
+// u32s sent to the page (OS_Web's gpu_send), whose loader runs them in the
+// order they're written. A flush is the draws waiting, written after their
+// vertices (and the polygons' edges and the grids' cells), and sent with
+// whatever was written before them (a texture made, pixels written); it isn't
+// waited for. The page's queue orders what's drawn into a canvas before what
+// samples it after, and pixels written into a texture after what was drawn
+// from it before, so nothing waits but the device's making and a canvas
+// read back. Nothing that a draw waiting in the batch refers to (a texture) is
+// let go of until it's flushed.
+
+UNSUPPORTED :: Draw_Error.ENODEV // no WebGPU
+BAD_FONT :: Draw_Error.EINVAL
+NO_MEMORY :: Draw_Error.ENOMEM
+TARGET :: Shader.Target.WGSL
+MAX_DRAWS :: 0x7FFF_FFFF // (a batch takes as many as come)
+
+// (4096: a big life total's digits, turned for each player round a table,
+// filled 2048's in about 130 glyphs, and it began again over and over)
+ATLAS :: 4096
+
+////////////////////////////////
+// The device, and the commands
+
+start_failed: bool
+
+// The commands written since the last were sent, and the next number a
+// texture or a pipeline takes. (They hold a whole flush, its vertices and its
+// cells, whatever a program's preset has its [..]s reserve: twice
+// `WAITING_BYTES`, 64 MB.)
+commands: [..] u32 = ⟨max_count: 2 * WAITING_BYTES / #size_of(u32)⟩
+next_id: u32 = 1
+
+// What a command is (the loader's numbers), and what a binding of a draw is.
+Command :: enum u32 {
+    TEXTURE :: 1 // its number, width, height, kind
+    FREE_TEXTURE :: 2 // its number
+    WRITE_TEXTURE :: 3 // its number, x, y, width, height, the bytes a row, the bytes' count, the bytes
+    PIPELINE :: 4 // its number, the word told once it's compiled (0: none), its stages' text's sizes, its vertex, its bindings, the text
+    DATA :: 5 // which (`Data`), the bytes' count, the bytes
+    DRAW :: 6 // its canvas, clip, pipeline, vertices and bindings
+    SHOW :: 7 // a canvas's number, where it goes, how much of it
+    MARK :: 13 // a span's start or end: its place among its frame's marks, whether it ends
+    FRAME :: 14 // a frame's marks' count, its number, where their times go, and the word then told
+}
+
+Texture_Kind :: enum u32 {
+    CANVAS :: 0 // BGRA8, drawn into and sampled; black as it's made
+    MASK :: 1 // a byte a texel (R8)
+    IMAGE :: 2 // BGRA8, sampled
+}
+
+Data :: enum u32 {
+    VERTICES :: 0
+    EDGES :: 1
+    CELLS :: 2
+}
+
+// (a pipeline's bindings have these numbers too: loader_binding)
+Draw_Binding :: enum u32 {
+    UNIFORMS :: 0 // the size, then the bytes
+    TEXTURE :: 1 // its number
+    SAMPLER :: 2 // NEAREST or LINEAR
+    COMPARISON_SAMPLER :: 3 // (a pipeline's alone: no draw of these has one)
+    STORAGE :: 4 // which `Data`
+}
+
+// The loader's number for a binding of a shader's code: never Binding_Kind's
+// own, which moves as Shader gains kinds. (Push constants are a uniform block
+// in WGSL; what it hasn't, the compiler's refused.)
+loader_binding :: (kind: Shader.Binding_Kind -> Draw_Binding) #pure {
+    return if kind is {
+        case .UNIFORMS, .PUSH_CONSTANTS: .UNIFORMS
+        case .TEXTURE, .TEXTURE_TABLE: .TEXTURE
+        case .SAMPLER: .SAMPLER
+        case .COMPARISON_SAMPLER: .COMPARISON_SAMPLER
+        case .STORAGE, .IMAGE, .ACCELERATION_STRUCTURE: .STORAGE
+    }
+}
+
+// The page's samplers: a canvas's and the atlas's texels as they are, and
+// an image's scaled bilinearly.
+NEAREST :: 0
+LINEAR :: 1
+
+put :: (word: u32) {
+    `global commands.add(word)
+}
+
+put_i32 :: (value: i32) {
+    put(u32''value)
+}
+
+// Bytes after their count, as whole words (the last padded with zeros).
+put_bytes :: (bytes: [] u8) {
+    put(u32'bytes.count)
+    whole := bytes.count / 4
+    `global commands.append(view_from(^u32'bytes.data, whole))
+    if bytes.count % 4 != 0 {
+        *last: u32 = 0
+        for k: whole * 4 < bytes.count { last |= u32'bytes[k] << u32'(8 * (k - whole * 4)) }
+        put(last)
+    }
+}
+
+// The commands written so far to the page; `shows`, ending with a frame shown,
+// paced as OS_Web's present is.
+send :: (shows := false) {
+    if commands.count == 0 then return
+
+    OS_Web.gpu_send([] u8''commands, shows)
+    commands.clear()
+}
+
+// The shaders (Draw_Batch's: WGSL made from them while compiling, compiled by
+// the browser as their pipelines are made).
+BATCH :: Shaders.Batch(.WGSL)
+BATCH_PATTERNED :: Shaders.Batch.patterned(.WGSL)
+GRID :: Shaders.Grid(.WGSL)
+
+Pipeline :: #alias u32 // a pipeline's number
+
+batch_pipeline: u32
+grid_pipeline: u32
+patterned_pipeline: u32 // made the first time a patterned gradient's drawn (0 till then)
+
+// The device, the pipelines and the atlas, made the first time anything is:
+// `UNSUPPORTED` without WebGPU (and every time after, once it's failed). No
+// `window` is needed: the page has one.
+start :: (window: Window_Handle = ⟨⟩) [os_error: Draw_Error] {
+    if started then return
+    if start_failed then fail: os_error = UNSUPPORTED
+
+    if OS_Web.gpu_start(if COMPATIBILITY then .COMPATIBILITY else .ANY) is os_error {
+        start_failed = true
+        fail: os_error = UNSUPPORTED
+    }
+
+    started = true
+    batch_pipeline = make_pipeline(BATCH.code)
+    grid_pipeline = make_pipeline(GRID.code)
+
+    // (the atlas: WebGPU's textures are made clear)
+    atlas = make_texture(⟨ATLAS, ATLAS⟩, .MASK)
+}
+
+// A shader's pipeline, its stages compiled by the browser as the page makes
+// it, drawing premultiplied colour over a canvas, its bindings its code's (a
+// group's, 0); its number. (One that doesn't compile is told on the page's
+// console, and what it draws isn't drawn.) With `ready`, the browser compiles
+// it away from the page's thread, and says in that word when it's done: 1, or
+// `NOT_COMPILED`.
+make_pipeline :: (code: Shader.Code, ready: ^i64 = null -> u32) {
+    id := next_id
+    next_id += 1
+    put(u32'Command.PIPELINE)
+    put(id)
+    put(u32'u64'ready)
+    put(u32'code.vertex.count)
+    put(u32'code.fragment.count)
+    put(u32'code.stride)
+    put(u32'code.attribute_count)
+    for a: code.attributes[:code.attribute_count] {
+        put_i32(a.location)
+        put(u32'i32'a.format)
+        put(u32'a.offset)
+    }
+
+    put(u32'code.binding_count)
+    for b: code.bindings[:code.binding_count] {
+        put_i32(b.slot)
+        put(u32'loader_binding(b.kind))
+        put(u32'i32'b.shape)
+        written: u32 = if b.written then 1 else 0
+        put(written)
+    }
+
+    // (the text, each stage's padded to a word, its size before)
+    for text: [2] string⟦code.vertex, code.fragment⟧ {
+        bytes := [] u8'text
+        whole := bytes.count / 4
+        `global commands.append(view_from(^u32'bytes.data, whole))
+        if bytes.count % 4 != 0 {
+            *last: u32 = 0
+            for k: whole * 4 < bytes.count { last |= u32'bytes[k] << u32'(8 * (k - whole * 4)) }
+            put(last)
+        }
+    }
+
+    return id
+}
+
+pipeline_of :: (code: Shader.Code -> made: Pipeline) [failed: string] {
+    made = 0
+
+    // (one compiling already is waited for)
+    if slot := compiling_slot(code) is not absent {
+        while Atomics.load(^compiling[slot].ready) == 0 { OS_Web.sleep(1) }
+        if Atomics.load(^compiling[slot].ready) != NOT_COMPILED then made = compiling[slot].made
+        compiling[slot] = ⟨⟩
+    }
+
+    if made == 0 then made = make_pipeline(code)
+
+    return
+
+    unreachable failed // (the page says if one fails)
+}
+
+// Programs' shaders the browser's compiling (Draw's `shader_ready`): each its
+// stages' text, its pipeline's number, and the word the page tells.
+Compiling :: struct {
+    vertex: ^u8
+    fragment: ^u8
+    name: string
+    made: Pipeline // 0: a free place
+    ready: i64 // 0 until it's done
+}
+
+MAX_COMPILING :: 8
+NOT_COMPILED :: 2
+compiling: [MAX_COMPILING] Compiling
+
+// Where a shader's being compiled in `compiling`.
+compiling_slot :: (code: Shader.Code -> slot: i64) [absent] {
+    for c, i: compiling {
+        if c.made != 0 and c.vertex == code.vertex.data and c.fragment == code.fragment.data
+            return i
+    }
+
+    fail: absent
+}
+
+shader_ready :: (code: Shader.Code -> bool) {
+    if !started then return true // (nothing's drawn yet: the first draw makes it)
+
+    if program_index(code) >= 0
+        return true
+
+    if slot := compiling_slot(code) is not absent {
+        c := compiling[slot]
+        done := Atomics.load(^compiling[slot].ready)
+        if done == 0 then return false
+
+        // (one that failed is made again as it's drawn, so the page says why)
+        if done != NOT_COMPILED then `global programs.add(⟨c.vertex, c.fragment, c.made, c.name⟩)
+        compiling[slot] = ⟨⟩
+
+        return true
+    }
+
+    for *c: compiling {
+        if c.made != 0 then continue
+
+        c = ⟨code.vertex.data, code.fragment.data, code.name, 0, 0⟩
+        c.made = make_pipeline(code, ^c.ready)
+        send()
+
+        return false
+    }
+
+    // (MAX_COMPILING at once already: its turn comes)
+    return false
+}
+
+////////////////////////////////
+// Textures
+
+operator? :: (t: Gpu_Texture -> bool) { return t.id != 0 }
+operator== :: (a: Gpu_Texture, b: Gpu_Texture -> bool) { return a.id == b.id }
+
+make_texture :: (size: Wide.i32x2, kind: Texture_Kind -> made: Gpu_Texture) {
+    made = ⟨next_id, size⟩
+    next_id += 1
+    put(u32'Command.TEXTURE)
+    put(made.id)
+    put(u32'size[0])
+    put(u32'size[1])
+    put(u32'kind)
+}
+
+// Bytes (premultiplied 0xAARRGGBB pixels, or a mask's, `per` bytes a texel)
+// into a texture's `size` from `at`, after what's written before: a big one
+// in strips of rows, each sent as it's written, so the commands never hold
+// much more of them than `STRIP_BYTES` (wasm32's memory is small).
+write_texture :: (texture: Gpu_Texture, at: Wide.i32x2, size: Wide.i32x2, bytes: [] u8, per: i64) {
+    row := i64'size[0] * per
+    *rows_each := if row > 0 then STRIP_BYTES / row else 1
+    if rows_each < 1 then rows_each = 1
+    *y: i64 = 0
+    while y < i64'size[1] {
+        rows := if rows_each < i64'size[1] - y then rows_each else i64'size[1] - y
+        put(u32'Command.WRITE_TEXTURE)
+        put(texture.id)
+        put(u32'at[0])
+        put(u32'(i64'at[1] + y))
+        put(u32'size[0])
+        put(u32'rows)
+        put(u32'row)
+        put_bytes(bytes[y * row: (y + rows) * row])
+        if commands.count * 4 >= STRIP_BYTES then send()
+        y += rows
+    }
+}
+
+STRIP_BYTES :: 4 * 1024 * 1024
+
+// A texture of pixels (or a mask's bytes), for the shader to read.
+texture_of :: (size: Wide.i32x2, texels: Texels, bytes: [] u8 -> made: Gpu_Texture) {
+    kind: Texture_Kind = if texels == .PIXELS then .IMAGE else .MASK
+    per := if texels == .PIXELS then 4 else 1
+    made = make_texture(size, kind)
+    write_texture(made, ⟨0, 0⟩, size, bytes, per)
+}
+
+// An image's pixels, changed for the draws after it.
+update_texture :: (t: Gpu_Texture, bytes: [] u8) {
+    write_texture(t, ⟨0, 0⟩, t.size, bytes, 4)
+}
+
+// A glyph's mask (its bytes) put in the atlas, for the draws after it (those
+// waiting don't use it).
+write_atlas :: (at: Wide.i32x2, size: Wide.i32x2, coverage: [] u8) {
+    write_texture(atlas, at, size, coverage, 1)
+}
+
+// A glyph's in colour (its pixels) put in `pictures`, likewise.
+write_pictures :: (at: Wide.i32x2, size: Wide.i32x2, pixels: [] u32) {
+    write_texture(pictures, at, size, [] u8''pixels, 4)
+}
+
+// A canvas's texture, drawn into and sampled, and black.
+make_canvas_texture :: (size: Wide.i32x2 -> Gpu_Texture) {
+    return make_texture(size, .CANVAS)
+}
+
+// (what draws from it was flushed first: the page lets it go after what was
+// sent before)
+free_texture :: (t: *Gpu_Texture) {
+    if t.id != 0 {
+        put(u32'Command.FREE_TEXTURE)
+        put(t.id)
+    }
+
+    t = ⟨⟩
+}
+
+// A canvas's or an image's texture's pixels (premultiplied 0xAARRGGBB, its
+// top row first), read back, in the current arena (what's drawn into it was
+// flushed first: it's waited for).
+read_texture :: (texture: Gpu_Texture -> pixels: [] u32) [os_error: Draw_Error] {
+    pixels = ⟨⟩
+    if !texture then fail: os_error = .EINVAL
+
+    send()
+    size := texture.size
+    *read: [i64'size[0] * i64'size[1]] u32 in #arena
+    if OS_Web.gpu_read(texture.id, 0, 0, size[0], size[1], read) is os_error
+        fail: os_error
+
+    pixels = read
+}
+
+// What's drawn, shown: the canvas's `size` from its top-left in the page's
+// canvas at `at`.
+present_canvas :: (canvas: *Canvas, window: Window_Handle, at: Wide.i32x2, size: Wide.i32x2, vsync: bool) {
+    if window == null then return
+
+    time_mark(.PRESENT, canvas.label, size, false)
+    put(u32'Command.SHOW)
+    put(canvas.native.texture.id)
+    put_i32(at[0])
+    put_i32(at[1])
+    put(u32'size[0])
+    put(u32'size[1])
+    time_mark(.PRESENT, "", ⟨0, 0⟩, true)
+    end_timed_frame()
+    send(shows: true)
+}
+
+////////////////////////////////
+// Timing the GPU's work (Draw's gpu_frame)
+//
+// WebGPU writes its timestamps only where a pass begins or ends, so each mark
+// ends the page's pass: nothing's marked until a program first asks for the
+// GPU's times. The page writes a frame's times into `mark_times` once the GPU's
+// done with it, then says so in its place's `told`: twice the frame's number,
+// and one more where they couldn't be read.
+
+timing: Draw_Renderer.Gpu_Timing
+timed: bool // the GPU's times asked for (gpu_frame's first call): marked from then on
+timing_failed: bool // ...but the page's device can't time
+mark_times: [Draw_Renderer.GPU_FRAMES * Draw_Renderer.GPU_MARKS] i64 // each mark's, in nanoseconds
+told: [Draw_Renderer.GPU_FRAMES] i64
+CANT_TIME :: 0x7FFF_FFFF
+
+// A span's start (or its end) marked.
+time_mark :: (work: Draw_Renderer.Gpu_Work, label: string, size: Wide.i32x2, ends: bool) {
+    if !timed or timing_failed
+        return
+
+    k := Draw_Renderer.gpu_mark(timing, ⟨work, label, size, ends⟩)
+    if k < 0 then return
+
+    ending: u32 = if ends then 1 else 0
+    put(u32'Command.MARK)
+    put(u32'(k % Draw_Renderer.GPU_MARKS))
+    put(ending)
+}
+
+// The frame presented: its times asked for, the next begun, and those the
+// page has told of since taken, the oldest first, with no wait.
+end_timed_frame :: () {
+    if !timed or timing_failed
+        return
+
+    // (one that'll be let go, as the next place is waiting still, asks for
+    // none)
+    place := timing.recording % Draw_Renderer.GPU_FRAMES
+    kept := !timing.full[place] and !timing.waiting[(place + 1) % Draw_Renderer.GPU_FRAMES]
+    put(u32'Command.FRAME)
+    put(if kept then u32'timing.counts[place] else 0)
+    put(u32'(timing.recording + timing.skipped))
+    put(u32'u64'^mark_times[place * Draw_Renderer.GPU_MARKS])
+    put(u32'u64'^told[place])
+    _ := Draw_Renderer.gpu_end_frame(timing)
+    loop {
+        if frame := Draw_Renderer.gpu_oldest_waiting(timing) is absent
+            return
+
+        said := Atomics.load(^told[frame])
+        if said == CANT_TIME {
+            timing_failed = true
+            timing = ⟨⟩
+
+            return
+        }
+
+        // (what an older frame in its place was told isn't this one's)
+        if said / 2 != timing.numbers[frame]
+            return
+
+        from := frame * Draw_Renderer.GPU_MARKS
+        count := if said % 2 == 0 then timing.counts[frame] else 0
+        Draw_Renderer.gpu_finished(timing, frame, mark_times[from:from + count])
+    }
+}
+
+gpu_frame :: (-> frame: Draw_Renderer.Gpu_Frame) {
+    timed = true
+    frame = Draw_Renderer.gpu_last_frame(timing)
+}
+
+gpu_frames :: (-> frames: [] Draw_Renderer.Gpu_Frame) {
+    timed = true
+    frames = Draw_Renderer.gpu_frames(timing)
+}
+
+////////////////////////////////
+// The batch, drawn
+
+// What's waiting, written as commands (the vertices, edges and cells, then
+// each draw in order), and sent with what was written before it.
+draw_batch :: () {
+    if batch.count > 0 then write_draws()
+    send()
+}
+
+// A uniform's bytes, at its binding.
+put_uniforms :: (slot: i32, bytes: [] u8) {
+    put_i32(slot)
+    put(u32'Draw_Binding.UNIFORMS)
+    put_bytes(bytes)
+}
+
+put_binding :: (slot: i32, kind: Draw_Binding, value: u32) {
+    put_i32(slot)
+    put(u32'kind)
+    put(value)
+}
+
+write_draws :: () {
+    put_data :: (which: Data, bytes: [] u8) {
+        put(u32'Command.DATA)
+        put(u32'which)
+        put_bytes(bytes)
+    }
+
+    put_data(.VERTICES, [] u8''batch)
+    put_data(.EDGES, [] u8''polygon_edges)
+    put_data(.CELLS, [] u8''grid_cells)
+    *open: u32 = 0 // the canvas being drawn into (its run of draws' span)
+    for d, i: draws {
+        end := end_of(i)
+        if end <= d.first or d.clip_size[0] <= 0 or d.clip_size[1] <= 0
+            continue
+
+        if d.target.id != open {
+            if open != 0 then time_mark(.DRAWS, "", ⟨0, 0⟩, true)
+            time_mark(.DRAWS, d.label, d.size, false)
+            open = d.target.id
+        }
+
+        if d.patterned and patterned_pipeline == 0 then patterned_pipeline = make_pipeline(BATCH_PATTERNED.code)
+        pipeline := if d.program >= 0 then programs[d.program].made else if d.grid then grid_pipeline else if d.patterned then patterned_pipeline else batch_pipeline
+        if d.program >= 0 then time_mark(.SHADER, programs[d.program].name, d.clip_size, false)
+        put(u32'Command.DRAW)
+        put(d.target.id)
+        put(u32'd.size[0])
+        put(u32'd.size[1])
+        put(u32'd.clip_at[0])
+        put(u32'd.clip_at[1])
+        put(u32'd.clip_size[0])
+        put(u32'd.clip_size[1])
+        put(pipeline)
+        put(u32'd.first)
+        put(u32'(end - d.first))
+        if d.program >= 0 {
+            // its params and its sampled texture, if it takes them
+            *count: u32 = 0
+            if d.params_size > 0 then count += 1
+            if d.texture_slot >= 0 then count += 2
+            put(count)
+            if d.params_size > 0 then put_uniforms(d.params_slot, program_params[d.params_at:d.params_at + d.params_size])
+            if d.texture_slot >= 0 {
+                put_binding(d.texture_slot, .TEXTURE, d.source.texture.id)
+                put_binding(d.sampler_slot, .SAMPLER, LINEAR)
+            }
+
+            time_mark(.SHADER, "", ⟨0, 0⟩, true)
+        }
+        else if d.grid {
+            // its frame, the atlas's tiles and the cells
+            frame := d.grid_frame
+            put(4)
+            put_uniforms(GRID.bindings.frame.slot, view_from(^u8'^frame, #size_of(Grid_Frame)))
+            put_binding(GRID.bindings.tiles.slot, .TEXTURE, atlas.id)
+            put_binding(GRID.bindings.pictures.slot, .TEXTURE, pictures_or_atlas().id)
+            put_binding(GRID.bindings.cells.slot, .STORAGE, u32'Data.CELLS)
+        }
+        else {
+            // its frame, what it samples (the atlas, if nothing), how, and the
+            // polygons' edges
+            *frame := Batch_Frame⟨⟨f32'd.size[0], f32'd.size[1]⟩⟩
+            source := sampled(d)
+            put(4)
+            put_uniforms(BATCH.bindings.frame.slot, view_from(^u8'^frame, #size_of(Batch_Frame)))
+            put_binding(BATCH.bindings.canvas_texture.slot, .TEXTURE, source.texture.id)
+            put_binding(BATCH.bindings.filter.slot, .SAMPLER, if source.linear then LINEAR else NEAREST)
+            put_binding(BATCH.bindings.edges.slot, .STORAGE, u32'Data.EDGES)
+        }
+    }
+
+    if open != 0 then time_mark(.DRAWS, "", ⟨0, 0⟩, true)
+}

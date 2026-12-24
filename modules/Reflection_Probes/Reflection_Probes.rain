@@ -1,0 +1,357 @@
+// Reflection_Probes: what stands round a place, captured once and mirrored by
+// whatever smooth passes it: a car's bonnet and glass in a street. A probe is
+// six square faces about a point fixed in the world, and a box about it that
+// says how far off what it sees is, so what's mirrored slides as it should as
+// the car goes by (a parallax-corrected cube map: Lagarde and Zanuttini 2012).
+//
+// What's kept of each texel isn't light but what it does with light: its
+// albedo, the way it faces, how near it is to street lamps, and its own
+// emission, each times how much of the texel is solid (a hole is where the sky
+// shows). So one capture serves at any hour: the sun, the sky and the lamps
+// are the frame's own as it's read, with nothing captured again.
+//
+// Six faces and their blurred levels are laid out in a 2D atlas (a graph's
+// pass writes no cube's layers or levels), each with an edge of one texel
+// worked out by its direction, so they join with no seam.
+//
+//     bank.begin(wanted, seconds)               // each frame, by priority
+//     if bank.next() is {
+//         case none: _
+//         case capture: ... draw its face, write its texels ...
+//         case filter: graph.add_filter(pipelines, raw, atlas, filter)
+//     }
+//     ... the graph submitted ...
+//     bank.finish(work)
+//     pair := bank.choose(car.at)               // a car's, for this frame
+//
+// Renderer_3D reads them where it's imported with REFLECTIONS: true.
+//
+// Axes are the engine's: y up, right-handed; metres; linear light. The
+// declarations in its module block are the interface.
+
+
+Reflection_Probes :: module {
+    #import LWC
+    #import Math
+    #import Render_Graph
+    #import Shader
+
+    V2 :: #alias Math.Vector2(f32)
+    V3 :: #alias Math.Vector3(f32)
+    V4 :: #alias Math.Vector4(f32)
+
+    ////////////////////////////////
+    // The atlas
+
+    // A face's texels a side, and its levels, each half the one before (64 to
+    // 2) and blurred for a surface of roughness level / (LEVELS - 1).
+    FACE_SIDE :: 64
+    LEVELS :: 6
+    FACES :: 6
+
+    // The probes resident at once.
+    SLOTS :: 32
+
+    // What's kept of a texel, a page each, all times how much of it is solid:
+    // its albedo, and that share (w); the way it faces, and how lit it is by
+    // the lamps, 0 to 1 (w); and what it gives off.
+    Page :: enum { ALBEDO; FACING; GLOW }
+
+    // A face with its levels and their edges; a slot's pages of six, two
+    // across; and the atlas, four slots across.
+    FACE_WIDTH :: 100
+    FACE_HEIGHT :: 66
+    SLOT_WIDTH :: FACE_WIDTH * 2 * #values_of(Page).count
+    SLOT_HEIGHT :: FACE_HEIGHT * 3
+    ATLAS_WIDTH :: SLOT_WIDTH * 4
+    ATLAS_HEIGHT :: SLOT_HEIGHT * (SLOTS / 4)
+    ATLAS_FORMAT :: Shader.Texel_Format.RGBA16F
+
+    // A texel as it's captured, a V4 a page, FACE_SIDE × FACE_SIDE a face,
+    // rows from the top: `raw_index`'s place among a probe's.
+    Raw_Texel :: struct {
+        albedo: V4
+        facing: V4
+        glow: V4
+    }
+
+    RAW_TEXELS :: FACE_SIDE * FACE_SIDE * FACES
+    raw_index :: (face: i32, x: i32, y: i32 -> i32) #pure
+
+    // The way through a texel of a face of so many a side (0 +x, 1 -x, 2 +y,
+    // 3 -y, 4 +z, 5 -z, as Shader's cubes), not of length 1; a texel past the
+    // face's edge is on past it. And the face a way goes through, and where
+    // on it, 0 to 1 across and down.
+    face_way :: (face: i32, x: i32, y: i32, side: i32 -> V3) #pure
+    face_of :: (way: V3 -> face: i32, uv: V2) #pure
+
+    // The camera a face is drawn by: a square picture 90 degrees across, the
+    // way it looks and the way its top is. A cube's faces are seen from
+    // outside, so a picture's columns are the face's the other way round:
+    // the pixel (x, y) is the texel (FACE_SIDE - 1 - x, y).
+    face_camera :: (face: i32 -> forward: V3, up: V3) #pure
+
+    // Where a level of a slot's face starts in the atlas, its edge left out.
+    level_corner :: (slot: i32, page: Page, face: i32, level: i32 -> x: i32, y: i32) #pure
+
+    ////////////////////////////////
+    // Probes
+
+    // Which probe it is: of what world (its seed, its generator's version),
+    // which way through it, how far along, and on which level where one road
+    // is over another. Never by where the camera is.
+    Key :: struct {
+        world: i64
+        path: i64
+        step: i32
+        level: i32
+    }
+
+    // Where a probe is captured from, and the box it stands for: its middle,
+    // its axes (unit, square to each other: across the road, up from it and
+    // along it), and half its size along each. Its floor is the road. Along the
+    // road it gives way to the probes `before` and `after` it, that far off;
+    // one at a junction gives way that far all round (`round`).
+    Probe :: struct {
+        at: LWC.World_Point
+        centre: LWC.World_Point
+        across: V3 = ⟨1, 0, 0⟩
+        up: V3 = ⟨0, 1, 0⟩
+        along: V3 = ⟨0, 0, -1⟩
+        half: V3
+        before: f32
+        after: f32
+        round: bool
+    }
+
+    // One that's wanted, as it is now: a capture of another revision (a wall
+    // has come down) is let go.
+    Wanted :: struct {
+        key: Key
+        probe: Probe
+        revision: u32
+    }
+
+    // How much a probe has to say of a place, 0 to 1: nothing off its road or
+    // on another level, and less the nearer the place is to the probes that
+    // take over.
+    influence :: (probe: Probe, at: LWC.World_Point -> f32) #pure
+
+    ////////////////////////////////
+    // The bank
+
+    Slot_State :: enum { EMPTY; CAPTURING; FILTERING; READY }
+
+    Slot :: struct {
+        key: Key
+        probe: Probe
+        revision: u32
+        state: Slot_State
+        stale: bool // what it shows isn't there now: fading out, to be captured again
+        done: i32 // faces captured, or filtered
+        fade: f32 // how far it's shown, 0 to 1
+        used: i64 // the last frame that wanted it
+    }
+
+    // The probes resident, at most one of them being captured: plain data.
+    Bank :: struct {
+        slots: [SLOTS] Slot
+        making: i32 = -1
+        frame: i64
+        begun: i64 // how many have been, in all, the one under way the last
+        captured: i64
+        cancelled: i64
+    }
+
+    // The seconds a capture takes to fade in, or out where what it shows has
+    // gone.
+    FADE :: f32'0.25
+
+    // A frame begun, `seconds` after the last: what's wanted, the most first.
+    // What's stale fades out; a capture under way that's no longer wanted, or
+    // is of what's gone, is cancelled, and none of it is ever shown; and where
+    // nothing's under way, the first wanted that hasn't one is begun, in a
+    // slot of its own, one that's empty, or was wanted longest ago (none that's
+    // wanted now).
+    begin :: (bank: *Bank, wanted: [] Wanted, seconds: f32)
+
+    // Every capture let go: another world, or its generator's another version.
+    forget :: (bank: *Bank) #pure
+
+    Face_Work :: struct {
+        slot: i32
+        face: i32
+        count: i32 = 1
+        number: i64 // which capture's, of all the bank has begun
+    }
+
+    // What's to be done next for the capture under way: a face drawn and its
+    // texels written, or faces filtered into the atlas (every one's texels
+    // being there). A capture isn't shown till all of it's done.
+    Work :: union {
+        none
+        capture: Face_Work
+        filter: Face_Work
+    }
+
+    // How many faces are filtered at once.
+    FILTERED_AT_ONCE :: i32'2
+
+    next :: (bank: Bank -> Work) #pure
+
+    // The work done, once its graph's been submitted. (Not calling it, for a
+    // face that couldn't be drawn yet, asks for it again next frame.) Work for
+    // a capture that's been cancelled since counts for nothing, though
+    // another's under way in its slot.
+    finish :: (bank: *Bank, work: Work)
+
+    // The probes a thing at a place mirrors, two at most: their slots (-1 for
+    // none) and how much each has to say, together 0 to 1, what's left being
+    // the sky's alone. It goes by the place alone, and never jumps as that
+    // moves: one says nothing till it has TIE more to say than the third most,
+    // so none comes in or goes at once, however often two change places; and
+    // where three are about alike (the two past the third by less than SURE,
+    // together), what's mirrored goes back toward the sky.
+    Pair :: struct {
+        slots: [2] i32 = ⟦-1, -1⟧
+        weights: [2] f32
+    }
+
+    TIE :: f32'0.03
+    SURE :: f32'0.15
+
+    choose :: (bank: Bank, at: LWC.World_Point -> Pair) #pure
+
+    ////////////////////////////////
+    // Read by a shader
+
+    // The most things a frame has that mirror by a pair of their own. A
+    // pixel says which is its by a number from 1 (0: it mirrors by none).
+    MOST_RECEIVERS :: 126
+
+    // The number kept in a G-buffer's byte (Materials.Slab.mirrored_emission,
+    // 0 to 1), in place of the share of its emission that a surface with none
+    // mirrors: a byte's upper half are receivers', the lower half shares, in
+    // 127ths. In a frame with reflections, every pixel's is one or the other.
+    pack_receiver :: (receiver: u32 -> f32) #pure
+    pack_share :: (share: f32 -> f32) #pure
+    is_receiver :: (kept: f32 -> bool) #pure
+    receiver_of :: (kept: f32 -> u32) #pure
+    share_of :: (kept: f32 -> f32) #pure // 0 for a receiver
+
+    // The light on what was captured: the sky's, what comes of it off a white
+    // surface; the lamps', the same right under one; the sun's off one facing
+    // it, and the way to it; and how bright what gives light is, 1 as it was
+    // captured.
+    Relight :: struct {
+        sky: V3
+        lamps: V3
+        sun: V3
+        toward_sun: V3 = ⟨0, 1, 0⟩
+        glow: f32
+    }
+
+    // A layer of cloud, for the sky a smooth thing mirrors: how high above it,
+    // how big its shapes are (metres), how far it's drifted (in shapes), and
+    // the light it gives where it's thickest. None where `size` is 0.
+    Cloud_Layer :: struct {
+        height: f32 = 420
+        size: f32
+        drift: V2
+        light: V3
+    }
+
+    // How much of the sky is cloud along a unit way from a place (x and z, in
+    // metres), 0 to 1: none at the horizon or below it.
+    cloud_cover :: (from: V2, way: V3, height: f32, size: f32, drift: V2 -> f32) #pure
+
+    // A frame's, as a renderer takes it: the atlas, the bank's probes, the
+    // receivers' pairs, the light, and the clouds. With no atlas, nothing's
+    // mirrored but the sky.
+    Frame :: struct {
+        enabled: bool
+        atlas: Render_Graph.External_Texture
+        bank: ^Bank
+        receivers: [] Pair
+        light: Relight
+        clouds: Cloud_Layer
+        camera: LWC.World_Point
+    }
+
+    // A probe as the GPU has it: what's kept for a slot that isn't shown has
+    // no size.
+    Gpu_Probe :: struct {
+        at: V4 // frame-relative
+        centre: V4 // frame-relative
+        across: V4 // w: half the box's size that way
+        up: V4
+        along: V4
+    }
+
+    // What's the same for every receiver: the light, and the clouds.
+    Surroundings :: struct {
+        sky: V4 // w: not 0 where there are any
+        lamps: V4
+        sun: V4
+        toward_sun: V4 // w: how bright what gives light is
+        clouds: V4 // the height, the size, the drift
+        cloud_light: V4
+        place: V4 // the frame's origin, x and z (metres)
+    }
+
+    // Some 4.6 KB. A stage gives a procedure its uniforms' own, which it reads
+    // there: a local copy of it would be copied for every pixel.
+    Uniforms :: struct {
+        probes: [SLOTS] Gpu_Probe
+        receivers: [MOST_RECEIVERS + 2] V4 // by its number: the slots, then the weights
+        about: Surroundings
+    }
+
+    uniforms :: (frame: Frame, origin: LWC.Frame_Origin -> made: Uniforms)
+
+    // Where a ray from `p` leaves a box about the origin of half size `half`:
+    // how far along it, or -1 where `p` is outside it, or it's no box. An axis
+    // the ray barely moves along (1e-5) is passed over.
+    box_exit :: (p: V3, ray: V3, half: V3 -> f32) #pure
+
+    // What a surface at `at` (frame-relative) mirrors along the unit `way`, for
+    // the receiver's number: the street's light, the share of the sky's that's
+    // seen past it, and how much the probes have to say of it at all, 0 to 1
+    // (the rest being the caller's own sky). The caller's surface takes its
+    // share of the three together, once.
+    mirrored_at :: (u: Uniforms, atlas: Shader.Texture_2D(f32), atlas_filter: Shader.Sampler, receiver: u32, at: V3, way: V3, roughness: f32 -> local: V3, sky: f32, known: f32)
+
+    // One probe's share of that, a slot's, as much as the pair's `weight`:
+    // mirrored_at is the two of its receiver's pair together.
+    mirrored_by :: (about: Surroundings, probe: Gpu_Probe, slot: i32, weight: f32, atlas: Shader.Texture_2D(f32), atlas_filter: Shader.Sampler, at: V3, way: V3, roughness: f32 -> local: V3, sky: f32, known: f32)
+
+    // A slot's texel in the atlas read by way and roughness, a page's.
+    read_page :: (atlas: Shader.Texture_2D(f32), atlas_filter: Shader.Sampler, slot: i32, page: Page, way: V3, roughness: f32 -> V4)
+
+    // The clouds a surface at `at` (frame-relative) mirrors along `way`.
+    mirrored_clouds :: (about: Surroundings, at: V3, way: V3 -> V3) #pure
+
+    ////////////////////////////////
+    // The filter
+
+    Pipelines :: struct { filter: Render_Graph.Pipeline }
+
+    create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines)
+
+    // The atlas, its texels 0, for a graph's imported one, and the buffer a
+    // capture's texels go in (RAW_TEXELS of Raw_Texel).
+    create_atlas :: (device: *Render_Graph.Device -> atlas: Render_Graph.External_Texture, raw: Render_Graph.External_Buffer) [os_error: Render_Graph.Graph_Error]
+
+    // Faces of a capture filtered from its texels into its slot, every level:
+    // the first as it is, each after blurred by GGX's lobe about the way it
+    // faces, SAMPLES of it, the same every time.
+    SAMPLES :: 64
+
+    add_filter :: (graph: *Render_Graph.Graph, pipelines: Pipelines, raw: Render_Graph.Buffer_Handle, atlas: Render_Graph.Texture_Handle, work: Face_Work)
+}
+
+
+#include "atlas.rain"
+#include "bank.rain"
+#include "mirrored.rain"

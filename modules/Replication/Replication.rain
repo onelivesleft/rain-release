@@ -1,0 +1,386 @@
+// One ordered stream per observer. A stable slot in the game's snapshot
+// identifies an object. Publish deltas against the last successful send.
+// Start with empty baselines on both ends of a new connection.
+//
+// A packet is a header of eight bytes, little-endian (0x5201, the stream's
+// sequence as a u32, how many updates as a u16), then the updates as fields
+// of bits, each byte's least significant first: a slot's index (16 bits),
+// which of its fields follow (4: x, y, z, flags; none for an object leaving),
+// each coordinate in centimetres offset by 2^23 (24 bits), the flags (16),
+// and zeros to the end of the last byte.
+
+
+Replication :: module {
+    #import Math
+    #import Network
+    #import Peer
+
+    ////////////////////////////////
+    // Streams
+
+    // Positions in metres relative to a shared origin. Active positions
+    // must fit signed 24-bit centimetres. Higher priorities get more
+    // bandwidth, but every dirty slot accrues credit each poll.
+    Object :: struct {
+        active: bool
+        position: Math.Vector3(f64)
+        flags: u16
+        priority: u8 = 1
+    }
+
+    // Per-connection state, allocated in the caller's arena: what the other
+    // end has of each slot, and the sequence of the next packet.
+    Stream :: struct #sealed {
+        slots: [] *Slot
+        sequence: u32
+    }
+
+    // Allocate one slot per object. Both ends use the same capacity,
+    // between 1 and 65535, otherwise bad_size.
+    stream :: (capacity: i64 -> Stream) [bad_size]
+
+    // Last delivered value at a slot, or absent outside the stream or
+    // while inactive. Priority is sender-side metadata.
+    object :: (state: Stream, index: i64 -> Object) [absent]
+
+    ////////////////////////////////
+    // Packets
+
+    // Poll the whole snapshot, accumulating priorities. Write a packet into the
+    // current arena with as many changes as fit the byte budget (22..65535).
+    // Fails with bad_snapshot where the snapshot's count isn't the stream's,
+    // the budget is outside 22..65535, the radius is negative or not finite,
+    // the eye isn't finite, or a coordinate is outside 24 bits of centimetres,
+    // and unchanged when there is nothing to send. After successful transport
+    // apply the same packet locally to advance the baseline.
+    poll :: (state: *Stream, snapshot: [] Object, eye: Math.Vector3(f64), radius: f64, budget: i64 = 1200 -> [] u8) [bad_snapshot, unchanged]
+
+    // Validate and apply one complete ordered message. No partial writes on
+    // malformed input (bad_packet) or missing/replayed packets (out_of_order).
+    apply :: (state: *Stream, packet: [] u8) [bad_packet, out_of_order]
+
+    ////////////////////////////////
+    // Transport
+
+    // Send a packet from poll and advance the sender only on success.
+    // A Peer message goes directly to the receiving stream's apply.
+    send :: (state: *Stream, connection: Peer.Connection, packet: [] u8) [unconnected, os_error: Peer.System_Error, bad_packet, out_of_order]
+
+    // TCP carries each packet with a two-byte little-endian length.
+    // Close the connection on transport failure.
+    send :: (state: *Stream, connection: Network.Connection, packet: [] u8) [os_error: Network.System_Error, bad_packet, out_of_order]
+
+    // Receive exactly one TCP frame, even when split across reads.
+    receive :: (state: *Stream, connection: Network.Connection) [ended, os_error: Network.System_Error, bad_packet, out_of_order]
+}
+
+
+#import Array
+#import Bytes
+
+Point :: #alias Math.Vector3(f64)
+
+// The first two bytes of every packet.
+MAGIC :: u16'0x5201
+
+// How many bytes a packet's header is: the magic, the sequence and the count.
+HEADER_BYTES :: 8
+
+// Which of an update's fields follow its index, its mask's 4 bits: each
+// coordinate's and the flags'. None is an object leaving; a new one sends
+// them all.
+Fields :: enum flags u8 { X; Y; Z; FLAGS; ALL :: X | Y | Z | FLAGS }
+
+// Each coordinate's field, by its place in a `Packed`'s cm.
+COORDINATES :: [3] Fields⟦.X, .Y, .Z⟧
+
+// The bits of an update's index and mask, before its fields.
+UPDATE_BITS :: 20
+
+// What a slot holds as it's sent: centimetres offset by 2^23.
+Packed :: struct {
+    active: bool
+    cm: [3] u32
+    flags: u16
+}
+
+// A slot: what the other end has, and the credit it's earned unsent.
+Slot :: struct { value: Packed; credit: i64 }
+
+// One slot's change, waiting to be sent or applied.
+Update :: struct { index: i64; value: Packed; mask: Fields; credit: i64 }
+
+////////////////////////////////
+// Streams
+
+stream :: (capacity: i64 -> Stream) [bad_size] {
+    if capacity < 1 or capacity > 65535
+        fail: bad_size
+
+    *slots: [capacity] Slot in #arena
+
+    return ⟨slots: slots⟩
+}
+
+// A packed coordinate as metres.
+metres :: (value: u32 -> f64) #pure { return (f64'value - 8388608) / 100 }
+
+object :: (state: Stream, index: i64 -> Object) [absent] {
+    if index < 0 or index >= state.slots.count
+        fail: absent
+
+    value := state.slots[index].value
+    if !value.active then fail: absent
+
+    return ⟨active: true, position: ⟨metres(value.cm[0]), metres(value.cm[1]), metres(value.cm[2])⟩, flags: value.flags⟩
+}
+
+////////////////////////////////
+// Packets
+
+// An object as it's sent from an eye: inactive outside the radius;
+// `bad_snapshot` for a coordinate outside 24 bits of centimetres.
+pack :: (item: Object, eye: Point, radius: f64 -> Packed) [bad_snapshot] #pure {
+    if !item.active then return ⟨⟩
+
+    p := item.position
+    *value := Packed⟨active: true, flags: item.flags⟩
+    for coordinate, i: [3] f64⟦p.x, p.y, p.z⟧ {
+        cm := Math.round(coordinate * 100) + 8388608
+        if !(cm >= 0 and cm < 16777216)
+            fail: bad_snapshot
+
+        value.cm[i] = u32'cm
+    }
+
+    if Math.length(p - eye) > radius
+        return ⟨⟩
+
+    return value
+}
+
+// The fields of `value` that differ from `old`. Zero means leaving
+// relevance. A new object always sends all fields.
+dirty :: (old: Packed, value: Packed -> Fields) #pure {
+    if !value.active then return ⟨⟩
+    if !old.active then return .ALL
+
+    *mask: Fields
+    mask.FLAGS = old.flags != value.flags
+    for cm, i: value.cm { if old.cm[i] != cm then mask |= COORDINATES[i] }
+
+    return mask
+}
+
+// How many bits an update of these fields is.
+bits :: (mask: Fields -> i64) #pure {
+    *size := UPDATE_BITS
+    for field: COORDINATES { if mask & field then size += 24 }
+    if mask.FLAGS then size += 16
+
+    return size
+}
+
+// Whether `a` is sent before `b`: the more credit, then the lower slot.
+before :: (a: Update, b: Update -> bool) #pure {
+    return a.credit > b.credit or a.credit == b.credit and a.index < b.index
+}
+
+poll :: (state: *Stream, snapshot: [] Object, eye: Point, radius: f64, budget: i64 = 1200 -> [] u8) [bad_snapshot, unchanged] {
+    if snapshot.count != state.slots.count or budget < 22 or budget > 65535 or !(radius >= 0 and Math.is_finite(radius)) or !Math.is_finite(eye)
+        fail: bad_snapshot
+
+    *work := arena()
+    *pending: [snapshot.count] Update in work
+    *count := 0
+    for item, i: snapshot {
+        if value := pack(item, eye, radius) is bad_snapshot
+            fail: bad_snapshot
+
+        old := state.slots[i]
+        mask := dirty(old.value, value)
+        if mask != ⟨⟩ or old.value.active != value.active {
+            credit := Math.min(old.credit, 1000000000) + 1 + i64'item.priority
+            pending[count] = ⟨i, value, mask, credit⟩
+            count += 1
+        }
+    }
+
+    for *slot: state.slots { slot.credit = 0 }
+    if count == 0 then fail: unchanged
+
+    for update: pending[:count] { state.slots[update.index].credit = update.credit }
+    `work Array.pdq_sort(pending[:count], before)
+    *packet: [budget] u8 in #arena
+    *w := Bytes.bit_writer_of(packet, .LEAST_FIRST, at: HEADER_BYTES)
+    *sent := 0
+    for update: pending[:count] {
+        if w.bits_written() + bits(update.mask) > budget * 8
+            continue
+
+        w.put_bits(u32'update.index, 16)
+        w.put_bits(u32'update.mask, 4)
+        for cm, i: update.value.cm { if update.mask & COORDINATES[i] then w.put_bits(cm, 24) }
+        if update.mask.FLAGS then w.put_bits(u32'update.value.flags, 16)
+        sent += 1
+    }
+
+    w.align_to_byte()
+    Bytes.store_u16_le(packet, 0, MAGIC)
+    Bytes.store_u32_le(packet, 2, state.sequence)
+    Bytes.store_u16_le(packet, 6, u16'sent)
+
+    return packet[:w.at]
+}
+
+// A packet's updates, each slot's value as it will be, checked whole
+// before any is applied.
+decode :: (state: Stream, packet: [] u8 -> [] Update) [bad_packet, out_of_order] {
+    if packet.count < HEADER_BYTES or packet.count > 65535
+        fail: bad_packet
+
+    if Bytes.load_u16_le(packet, 0) != MAGIC
+        fail: bad_packet
+
+    if Bytes.load_u32_le(packet, 2) != state.sequence
+        fail: out_of_order
+
+    count := i64'Bytes.load_u16_le(packet, 6)
+    *r := Bytes.bit_reader_of(packet, .LEAST_FIRST, at: HEADER_BYTES)
+    if count == 0 or count > state.slots.count or count * UPDATE_BITS > r.bits_left()
+        fail: bad_packet
+
+    *updates: [count] Update in #arena
+    *seen: [state.slots.count] bool in scratch
+    for *update: updates {
+        if r.bits_left() < UPDATE_BITS
+            fail: bad_packet
+
+        i := i64'r.take_bits(16)
+        mask := Fields'r.take_bits(4)
+        if i >= state.slots.count or seen[i] or bits(mask) - UPDATE_BITS > r.bits_left()
+            fail: bad_packet
+
+        seen[i] = true
+        *value := state.slots[i].value
+        if !value.active and mask != .ALL
+            fail: bad_packet
+
+        value.active = mask != ⟨⟩
+        for *cm, j: value.cm { if mask & COORDINATES[j] then cm = r.take_bits(24) }
+        if mask.FLAGS then value.flags = u16'r.take_bits(16)
+        update = ⟨index: i, value: value⟩
+    }
+
+    // Only the last byte's padding is left, and it's zeros.
+    left := r.bits_left()
+    if left >= 8 or r.take_bits(left) != 0
+        fail: bad_packet
+
+    return updates
+}
+
+// The decoded updates made the stream's, and its sequence moved on.
+advance :: (state: *Stream, updates: [] Update) {
+    for update: updates { state.slots[update.index] = ⟨value: update.value⟩ }
+    state.sequence = u32''(u64'state.sequence + 1)
+}
+
+apply :: (state: *Stream, packet: [] u8) [bad_packet, out_of_order] {
+    with scratch.rewind()
+
+    if updates := `scratch decode(state, packet) is bad_packet {
+        fail: bad_packet
+    }
+    else if out_of_order {
+        fail: out_of_order
+    }
+
+    advance(state, updates)
+}
+
+////////////////////////////////
+// Transport
+
+send :: (state: *Stream, connection: Peer.Connection, packet: [] u8) [unconnected, os_error: Peer.System_Error, bad_packet, out_of_order] {
+    with scratch.rewind()
+
+    if updates := `scratch decode(state, packet) is bad_packet {
+        fail: bad_packet
+    }
+    else if out_of_order {
+        fail: out_of_order
+    }
+
+    if Peer.send(connection, packet) is unconnected {
+        fail: unconnected
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    advance(state, updates)
+}
+
+send :: (state: *Stream, connection: Network.Connection, packet: [] u8) [os_error: Network.System_Error, bad_packet, out_of_order] {
+    with scratch.rewind()
+
+    if updates := `scratch decode(state, packet) is bad_packet {
+        fail: bad_packet
+    }
+    else if out_of_order {
+        fail: out_of_order
+    }
+
+    *prefix: [2] u8
+    Bytes.store_u16_le(prefix, 0, u16'packet.count)
+    if Network.send(connection, prefix) is os_error
+        fail: os_error
+
+    if Network.send(connection, packet) is os_error
+        fail: os_error
+
+    advance(state, updates)
+}
+
+// The bytes filled from the connection, however many reads it takes.
+fill :: (connection: Network.Connection, bytes: [] *u8) [ended, os_error: Network.System_Error] {
+    *at := 0
+    while at < bytes.count {
+        if n := Network.receive(connection, bytes[at:]) is ended {
+            fail: ended
+        }
+        else if os_error {
+            fail: os_error
+        }
+
+        at += n
+    }
+}
+
+receive :: (state: *Stream, connection: Network.Connection) [ended, os_error: Network.System_Error, bad_packet, out_of_order] {
+    with scratch.rewind()
+
+    *prefix: [2] u8
+    if fill(connection, prefix) is ended {
+        fail: ended
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    *bytes: [i64'Bytes.load_u16_le(prefix, 0)] u8 in scratch
+    if fill(connection, bytes) is ended {
+        fail: ended
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    if apply(state, bytes) is bad_packet {
+        fail: bad_packet
+    }
+    else if out_of_order {
+        fail: out_of_order
+    }
+}

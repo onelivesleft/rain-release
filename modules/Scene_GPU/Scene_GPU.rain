@@ -1,0 +1,911 @@
+// Scene_GPU: the scene's data as the GPU rendering modules share it
+// (Virtual_Geometry, Virtual_Shadows, Materials, Global_Illumination,
+// Stochastic_Lighting and Renderer_3D).
+//
+// It owns the std140/std430 layouts uploaded to the GPU, rebasing LWC's 64-bit
+// world onto a frame's origin, frustum culling, a frame's models as they're
+// drawn by triangles (and which of them a view draws), the Hierarchical-Z (HZB)
+// min/max pyramid and the one mapping of a place to its texels, the visibility
+// buffer's packing, the frustum-clustered light grid, the camera's ray through
+// a pixel, one evaluation of a light at a surface for every kind (`light_at`,
+// on the CPU and in a shader's stage alike), and the scene's instances'
+// bounding volume tree packed in 32-byte nodes for the GPU (built by Bvh).
+//
+// Every struct here is laid out for upload as it is, into Shader.Uniforms,
+// Shader.Push_Constants and Shader.Storage, on every target. Pixels are
+// counted from the top left, rows from the top, as rain's textures' are.
+//
+// The declarations in its module block are the interface.
+
+
+Scene_GPU :: module {
+    #import Bvh
+    #import LWC
+    #import Math
+    #import Render_Graph
+
+    V2 :: #alias Math.Vector2(f32)
+    V3 :: #alias Math.Vector3(f32)
+    V4 :: #alias Math.Vector4(f32)
+    U4 :: #alias Math.Vector4(u32)
+    M4 :: #alias Math.Matrix4(f32)
+
+    ////////////////////////////////
+    // Limits
+
+    // The most levels an HZB pyramid has (4096 × 4096 down to 1 × 1).
+    HZB_MAX_LEVELS :: 12
+
+    // A visibility buffer's vis_hi where nothing was drawn (the sky).
+    VIS_EMPTY : u32 : 0
+
+    // The side, in pixels, of a light grid cluster's tile on the screen.
+    LIGHT_GRID_TILE_SIZE :: 16
+
+    // The light grid's slices in depth, unless given.
+    LIGHT_GRID_Z_SLICES :: 16
+
+    // The most lights a light grid cluster lists, unless given.
+    LIGHT_GRID_MAX_PER_CLUSTER :: 256
+
+    // The room for a grid's lists, in lights a cluster, unless given: half is
+    // each cluster's own, half shared by the crowded ones.
+    LIGHT_GRID_ROOM_PER_CLUSTER :: 64
+
+    // The entries a traversal of the instances' tree needs on its stack, on
+    // the CPU or the GPU: Bvh builds no deeper than its MAX_DEPTH.
+    BVH_STACK_SIZE :: Bvh.STACK_SIZE
+
+    ////////////////////////////////
+    // The view and its camera (std140)
+
+    // How a view's depth goes (a projection's kind its matrix says).
+    View_Flags :: enum flags u32 {
+        REVERSE_Z :: 1 << 0
+    }
+
+    // Per-view camera uniforms in camera-relative single precision (rebased
+    // from `LWC.Frame_Origin`), including normalized inward frustum planes.
+    // `world_from_clip` is clip_from_world's inverse, worked out once a view
+    // for pixel_ray.
+    View_Uniforms :: struct {
+        view_from_world: M4
+        clip_from_view: M4
+        clip_from_world: M4
+        world_from_clip: M4
+        prev_clip_from_world: M4
+        camera_pos_near: V4 // xyz = camera relative to frame origin, w = near
+        origin_delta_far: V4 // xyz = prev_origin - cur_origin, w = far
+        viewport_inv_size: V4 // xy = width, height; zw = 1/width, 1/height
+        jitter_cur_prev: V4 // xy = current jitter px, zw = previous jitter px
+        frustum_planes: [6] V4 // inward unit planes: dot(n, p) + d >= 0
+        frame_index: u32
+        instance_count: u32
+        light_count: u32
+        flags: u32
+    }
+
+    // A view's uniforms: the camera rebased onto `frame_origin`, the origin's
+    // move since `prev_origin`, the matrices and their product, the viewport
+    // (a size of 0 taken as 1), and the frustum's planes.
+    make_view_uniforms :: (
+        frame_origin: LWC.Frame_Origin,
+        prev_origin: LWC.Frame_Origin,
+        camera_world: LWC.World_Point,
+        view_from_world: M4,
+        clip_from_view: M4,
+        prev_clip_from_world: M4,
+        width: i32,
+        height: i32,
+        near_plane: f32,
+        far_plane: f32,
+        frame_index: u32,
+        instance_count: u32 = 0,
+        light_count: u32 = 0,
+        flags: View_Flags = .REVERSE_Z,
+        jitter: V2 = ⟨0, 0⟩,
+        prev_jitter: V2 = ⟨0, 0⟩,
+        -> View_Uniforms) #pure
+
+    // A view of a camera alone, at the frame's origin: its two matrices,
+    // their product and its inverse, and the frustum's planes (for what
+    // reads only those: pixel_ray, culling). A 1 × 1 viewport.
+    make_camera_view :: (view_from_world: M4, clip_from_view: M4 -> View_Uniforms) #pure
+
+    // The ray through a place on a `size` image of the view, `at` in pixels
+    // from its top left corner (rows from the top, as rain's textures'; a
+    // pixel's centre is its corner + 0.5), in the view's camera-relative
+    // space: from the camera (for an orthographic view, from the camera's
+    // plane), its direction of length 1. Any projection and view matrices,
+    // jittered or off-centre too, by the view's world_from_clip (no inverse
+    // worked out a call); usable in a shader's stage.
+    pixel_ray :: (view: View_Uniforms, at: V2, size: V2 -> origin: V3, direction: V3) #pure
+
+    // The ray through the centre of the pixel `pixel` of a `size` image.
+    pixel_ray :: (view: View_Uniforms, pixel: Math.Vector2(i32), size: Math.Vector2(i32) -> origin: V3, direction: V3) #pure
+
+    // Extracts the 6 inward-pointing normalized frustum planes (left, right,
+    // bottom, top, near, far) from a Vulkan/rain [0, 1] depth clip matrix.
+    extract_frustum_planes :: (clip_from_world: M4 -> [6] V4) #pure
+
+    // Whether a sphere or a box may be inside the frustum `planes` (an
+    // object straddling a plane is in): the same on the CPU and the GPU.
+    sphere_in_frustum :: (planes: [6] V4, center: V3, radius: f32 -> bool) #pure
+    aabb_in_frustum :: (planes: [6] V4, bmin: V3, bmax: V3 -> bool) #pure
+
+    ////////////////////////////////
+    // Instances (LWC's on the CPU, std430 on the GPU)
+
+    // What an instance is: drawn, casting shadows, static, drawn by
+    // Virtual_Geometry, lighting the scene's indirect light.
+    Instance_Flags :: enum flags u32 {
+        VISIBLE :: 1 << 0
+        CAST_SHADOW :: 1 << 1
+        STATIC :: 1 << 2
+        VIRTUAL_GEOMETRY :: 1 << 3
+        AFFECTS_GI :: 1 << 4
+    }
+
+    // Authoritative 64-bit world-space instance record on the CPU.
+    Instance_World :: struct {
+        transform: LWC.World_Transform
+        prev_transform: LWC.World_Transform
+        local_bounds: LWC.Local_Bounds // in its own space
+        mesh_id: u32
+        cluster_root_offset: u32
+        material_id: u32
+        flags: Instance_Flags = .VISIBLE | .CAST_SHADOW | .AFFECTS_GI
+    }
+
+    // Rebased 192-byte std430 GPU instance record shared by culling, VSM,
+    // Nanite, Lumen, and MegaLights. Both current and previous transforms are
+    // expressed in the current frame's origin for jitter-free motion vectors.
+    Gpu_Instance :: struct {
+        world_from_local: M4
+        prev_world_from_local: M4
+        bounds_center_radius: V4 // xyz = camera-relative center, w = radius
+        bounds_min_pad: V4 // xyz = camera-relative world AABB min
+        bounds_max_pad: V4 // xyz = camera-relative world AABB max
+        mesh_id: u32
+        cluster_root_offset: u32
+        material_id: u32
+        flags: u32
+    }
+
+    // An instance rebased onto `origin`: its matrices, and its box placed by
+    // its transform in 64 bits (LWC's transform_bounds) before it's rebased.
+    rebase_instance :: (world: Instance_World, origin: LWC.Frame_Origin -> Gpu_Instance) #pure
+
+    // Each of `worlds` rebased into the same place of `out`, which must be of
+    // the same count (an assert).
+    rebase_instances :: (worlds: [] Instance_World, origin: LWC.Frame_Origin, out: [] *Gpu_Instance) #pure
+
+    ////////////////////////////////
+    // Models drawn as triangles (Model_Scene's, by a profile with no rays)
+
+    // A model placed in a frame, as a stage reads it: its turn and its place
+    // from the frame's origin, how far it's moved since last frame, where its
+    // corners start in their buffer (three a triangle), and a number of the
+    // program's own.
+    Placed_Model :: struct {
+        world_from_model: M4
+        moved: V3
+        first_corner: u32
+        note: u32
+        pad_a: u32
+        pad_b: u32
+        pad_c: u32
+    }
+
+    // A placed model as it's drawn: its corners in the buffer, its place
+    // among the frame's Placed_Models (the draw's instance), which views draw
+    // it (those whose mask shares a bit with `mask`), and a sphere it's in
+    // (from the frame's origin).
+    Model_Draw :: struct {
+        first: i32
+        count: i32
+        instance: i32
+        mask: u32
+        middle: V3
+        radius: f32
+    }
+
+    // A frame's models, for a pass that draws them: their corners' places in
+    // the models' own space (a V3 each, the vertex buffer), the frame's
+    // Placed_Models, and what's drawn.
+    Drawn_Models :: struct {
+        places: Render_Graph.External_Buffer
+        placed: Render_Graph.External_Buffer
+        draws: [] Model_Draw
+    }
+
+    // The draws of a view: of those that share a bit with `mask`, the ones
+    // whose sphere may be inside the view of `clip_from_world`, in their
+    // order, one model placed several times running drawn as instances of one
+    // range. With `casters`, those nearer than the view's near end too: what
+    // a light's view draws, where they cast into it from there.
+    ranges_in_view :: (draws: [] Model_Draw, clip_from_world: M4, mask: u32 = 0xFFFF_FFFF, casters: bool = false -> [] Render_Graph.Draw_Range)
+
+    ////////////////////////////////
+    // The Hierarchical-Z (HZB) min/max depth pyramid
+
+    // Per-mip RGBA32F chain storing (min_depth, max_depth, 0, 1), the current
+    // frame's, for Virtual_Geometry's occlusion cull (one pass) and Global
+    // Illumination's screen trace, each mapping a place by hzb_texel.
+    Hzb_Pyramid :: struct {
+        levels: [HZB_MAX_LEVELS] Render_Graph.Texture_Handle
+        level_count: i32
+        base_width: i32
+        base_height: i32
+    }
+
+    // A level's size: the base's halved `level` times, at least 1 × 1.
+    hzb_level_size :: (base_width: i32, base_height: i32, level: i32 -> Math.Vector2(i32)) #pure
+
+    // How many levels reach 1 × 1 from `width` × `height` (at most
+    // HZB_MAX_LEVELS).
+    hzb_level_count :: (width: i32, height: i32 -> i32) #pure
+
+    // The texel of level `level` that holds the place `p`, in pixels of the
+    // pyramid's `base` (from the top left; between pixels too): the
+    // pyramid's own mapping. Each texel is the 2 × 2 of the level below it,
+    // a level's last column and row taking an odd one left over, so texel c
+    // holds the pixels from c × 2^level, its last to the screen's edge; a
+    // place's share of the level's size (floor(uv × size)) isn't its texel
+    // at an odd size. What tests a place against the pyramid maps it so.
+    // Usable in a shader's stage.
+    hzb_texel :: (p: V2, base: Math.Vector2(i32), level: i32 -> Math.Vector2(i32)) #pure
+
+    // The base's pixels the texel `texel` of level `level` holds, as
+    // hzb_texel maps them: from `low` to `high` (its last column's and row's
+    // to the screen's edge). Usable in a shader's stage.
+    hzb_texel_bounds :: (texel: Math.Vector2(i32), base: Math.Vector2(i32), level: i32 -> low: V2, high: V2) #pure
+
+    // Picks the coarsest HZB level where the screen-space UV rectangle covers
+    // at most 2x2 texels (mapped by hzb_texel).
+    hzb_select_mip :: (rect_min_uv: V2, rect_max_uv: V2, base_width: i32, base_height: i32, level_count: i32 -> i32) #pure
+
+    // Returns true when an object's nearest projected depth is strictly behind
+    // the HZB cell's farthest depth (reverse-Z: near=1, far=0; standard-Z:
+    // near=0, far=1).
+    hzb_is_occluded :: (bounds_near_depth: f32, hzb_farthest_depth: f32, reverse_z: bool = true -> bool) #pure
+
+    ////////////////////////////////
+    // The visibility buffer's packing
+
+    // Decoded per-pixel primitive visibility record.
+    Vis_Sample :: struct {
+        instance_id: u32
+        cluster_id: u32
+        triangle_id: u32
+        valid: bool
+    }
+
+    // The first cluster id, and the first triangle id within a cluster, that
+    // pack_vis_lo can't hold.
+    VIS_CLUSTER_LIMIT : u32 : 1 << 25
+    VIS_TRIANGLE_LIMIT : u32 : 1 << 7
+
+    // Whether pack_vis_lo holds these ids: what makes clusters (on the CPU)
+    // asserts it of every cluster and triangle it makes, as a shader's stage
+    // (where packing happens) can't assert.
+    vis_ids_fit :: (cluster_id: u32, triangle_id: u32 -> bool) #pure
+
+    // A visibility buffer's two 32-bit ids a pixel: lo packs 25-bit
+    // cluster_id + 7-bit triangle_id (up to 128 triangles/cluster); hi
+    // stores instance_id + 1 (0 = sky/empty). Ids past their limits
+    // (vis_ids_fit) lose their high bits.
+    pack_vis_lo :: (cluster_id: u32, triangle_id: u32 -> u32) #pure
+    pack_vis_hi :: (instance_id: u32 -> u32) #pure
+    unpack_vis :: (lo: u32, hi: u32 -> Vis_Sample) #pure
+
+    // Packs a 32-bit depth bit pattern and 32-bit visibility payload into one
+    // 64-bit integer key for atomic max (reverse-Z) software rasterization.
+    pack_depth_vis64 :: (depth_bits: u32, vis_payload: u32 -> u64) #pure
+    unpack_depth_vis64 :: (packed: u64 -> depth_bits: u32, vis_payload: u32) #pure
+
+    ////////////////////////////////
+    // Lights
+
+    // What a light is: the sun's (parallel rays along its direction); a
+    // point's; a spot's (a point's within a cone about its direction); or a
+    // rectangle's, emitting from its front (along its direction) as a
+    // Lambertian surface does.
+    Light_Kind :: enum u32 {
+        DIRECTIONAL :: 0
+        POINT :: 1
+        SPOT :: 2
+        RECT :: 3
+    }
+
+    // 96-byte std430 light record shared by tiled lighting, VSM, Lumen, and
+    // MegaLights. Positions are camera-relative f32 rebased from LWC. A
+    // light's radius is how far it reaches (its light falls to 0 there); its
+    // direction is the way its light goes (a sun's rays, a spot's axis, a
+    // rectangle's front); its intensity is a point's luminous intensity (its
+    // light at 1 m), or a rectangle's straight out from its front. A point or
+    // spot light's source radius makes it a sphere, and a rectangle's half
+    // sizes are along its right axis and along direction × right. A spot is
+    // round unless it's given a width over 1: then it's that many times as wide
+    // along its right axis (of length 1, square to its direction) as its cone
+    // is high, as a car's dipped beam is.
+    Gpu_Light :: struct {
+        position_radius: V4 // xyz = camera-relative position, w = radius
+        direction: V3 // unit
+        kind: Light_Kind
+        color_intensity: V4 // xyz = linear RGB, w = intensity
+        spot_and_rect: V4 // x = cos_inner, y = cos_outer, z = half_w (a spot's: times as wide as high), w = half_h
+        shadow_ids: U4 // x = a shadow map's, y = a virtual shadow map's (the caller's own); z, w unused
+        right_and_source: V4 // xyz = area light or wide spot right axis, w = source_radius
+    }
+
+    // The nearest a light's falloff takes a surface to be, 1 cm (Frostbite's
+    // 0.01 m, Lagarde and de Rousiers 2014): what keeps 1 / d² finite at a
+    // light's own position.
+    LIGHT_MIN_DISTANCE : f32 : 0.01
+
+    // The distance light_at gives for a directional light: past anything a
+    // scene's shadow ray needs to reach.
+    DIRECTIONAL_DISTANCE : f32 : 1_000_000.0
+
+    // What `light` gives the surface at `position` (camera-relative, as the
+    // light is): `direction`, of length 1, from the surface toward the light
+    // (toward the point it's lit from); `distance` to that point
+    // (DIRECTIONAL_DISTANCE for the sun); and `radiance`, its colour ×
+    // intensity × attenuation, 0 where it doesn't reach. The surface's own
+    // cosine (N · L) and BRDF are the caller's.
+    //
+    // One falloff for every kind, the inverse square law windowed smoothly
+    // to 0 at the light's radius (Karis 2013, as Unreal and Frostbite have
+    // it): window = saturate(1 - (d / r)^4)^2, attenuation = window /
+    // max(d², LIGHT_MIN_DISTANCE²). A spot is cut by its cone, smoothly
+    // from cos_inner to cos_outer about its axis, squared (Frostbite's). A
+    // rectangle (or a point or spot with a source radius, a sphere) is lit
+    // from its representative point (Karis 2013): the point of its shape
+    // nearest the ray from the surface along `toward`, the normal for
+    // diffuse light, or the reflection vector for specular (a rectangle's,
+    // where that ray misses its plane, nearest the surface's projection on
+    // it), so a surface near a big light is lit from its near part, not from
+    // its centre; a rectangle's light is then its intensity × the cosine
+    // from its front to that point. Usable in a shader's stage.
+    light_at :: (light: Gpu_Light, position: V3, toward: V3 -> direction: V3, distance: f32, radiance: V3) #pure
+
+    // How far from `light.position_radius`'s xyz a surface can be and still be
+    // lit by it (its radius, and a rectangle's half diagonal or a sphere's
+    // source radius): a light grid's culling sphere. The sun's reaches
+    // everything (an infinity's stand-in, DIRECTIONAL_DISTANCE).
+    light_reach :: (light: Gpu_Light -> f32) #pure
+
+    // A way out of a wide spot, brought in sideways to where a round spot of
+    // its height has the same light: `wide` times nearer its middle along
+    // `right` (of length 1, square to the spot's direction).
+    drawn_in :: (out: V3, right: V3, wide: f32 -> V3) #pure
+
+    ////////////////////////////////
+    // The frustum-clustered light grid
+
+    // A light grid's shape, as its culling pass takes it in push constants.
+    Light_Grid_Params :: struct {
+        cluster_x: u32
+        cluster_y: u32
+        cluster_z: u32
+        light_count: u32
+        near_plane: f32
+        far_plane: f32
+        screen_width: f32
+        screen_height: f32
+        inv_proj_x: f32 // 1 / proj[0][0] = tan(fov_x / 2)
+        inv_proj_y: f32 // 1 / proj[1][1] = tan(fov_y / 2)
+        max_per_cluster: u32
+        room: u32 // how many lights all the clusters' lists hold together
+    }
+
+    // Where a cluster's lights are in the grid's index buffer: `count` of
+    // them, the first `own` from `offset`, any more than that from `more`
+    // (all from `offset`, unless given). light_grid_place says where each is.
+    Light_Cluster_Header :: struct {
+        offset: u32
+        count: u32
+        own: u32 = 0xFFFF_FFFF
+        more: u32
+    }
+
+    // Where the `k`-th light of a cluster's list (from 0) is in the grid's
+    // index buffer.
+    light_grid_place :: (header: Light_Cluster_Header, k: u32 -> u32) #pure
+
+    // A frame's light grid: each cluster's header and the light indexes.
+    Light_Grid :: struct {
+        headers: Render_Graph.Buffer_Handle // Storage(Light_Cluster_Header)
+        indices: Render_Graph.Buffer_Handle // Storage(u32)
+        config: Light_Grid_Params
+    }
+
+    // A grid over a `width` × `height` screen in tiles of
+    // LIGHT_GRID_TILE_SIZE, sliced in depth from `near_plane` to
+    // `far_plane` logarithmically. A cluster lists `max_per_cluster` lights
+    // at most, in order, in room for `room_per_cluster` a cluster (4 bytes a
+    // light): half of it a cluster's own, the rest shared by those with more
+    // lights than that, for what's past their own. So every cluster can list
+    // `room_per_cluster` at once; past that, where the shared part's full,
+    // which clusters' lists are cut short can differ from run to run.
+    make_light_grid_params :: (
+        width: i32,
+        height: i32,
+        near_plane: f32,
+        far_plane: f32,
+        fov_y_radians: f32,
+        light_count: u32,
+        z_slices: u32 = LIGHT_GRID_Z_SLICES,
+        max_per_cluster: u32 = LIGHT_GRID_MAX_PER_CLUSTER,
+        room_per_cluster: u32 = LIGHT_GRID_ROOM_PER_CLUSTER,
+        -> Light_Grid_Params) #pure
+
+    // How many clusters a grid has.
+    light_grid_cluster_count :: (cfg: Light_Grid_Params -> u32) #pure
+
+    // The depth slice a view-space depth (positive, from the camera) is in.
+    light_grid_z_slice :: (linear_depth: f32, near_plane: f32, far_plane: f32, slices: u32 -> u32) #pure
+
+    // The cluster of the pixel (`pixel_y` from the top) at a depth.
+    light_grid_cluster_index :: (pixel_x: u32, pixel_y: u32, linear_depth: f32, cfg: Light_Grid_Params -> u32) #pure
+
+    // A cluster's box in view space (looking down -z, y up): cluster row
+    // `cy` from the top of the screen, as light_grid_cluster_index counts
+    // them.
+    light_grid_cluster_aabb :: (cx: u32, cy: u32, cz: u32, cfg: Light_Grid_Params -> bmin: V3, bmax: V3) #pure
+
+    // Whether a sphere reaches into a box (touching counts).
+    sphere_intersects_aabb :: (center: V3, radius: f32, bmin: V3, bmax: V3 -> bool) #pure
+
+    ////////////////////////////////
+    // The ray scene: instances' tree in 32-byte GPU nodes
+
+    // A 32-byte node of the instances' tree as the GPU reads it: Bvh's packed
+    // node (a leaf's instances from left_or_first where count > 0, an inner
+    // node's children left_or_first and the next where count is 0). A tree's
+    // depth is within Bvh's MAX_DEPTH, so a traversal's stack of
+    // BVH_STACK_SIZE suffices.
+    Bvh_Node :: #alias Bvh.Packed_Node
+
+    // The tree over the instances' camera-relative boxes (Bvh's, packed as
+    // Bvh_Nodes), and each leaf's instances' indexes, in the current arena.
+    build_instance_bvh :: (instances: [] Gpu_Instance -> nodes: [] Bvh_Node, indices: [] u32)
+
+    // The instance whose box a ray, from `origin` along `dir`, enters first
+    // between `t_min` and `t_max`, and where; absent where it enters none.
+    // Bvh's walk (next_leaf) of the packed nodes, as a shader's is.
+    nearest_instance :: (
+        nodes: [] Bvh_Node,
+        indices: [] u32,
+        instances: [] Gpu_Instance,
+        origin: V3,
+        dir: V3,
+        t_min: f32 = 0.0001,
+        t_max: f32 = 1_000_000.0,
+        -> instance_id: u32, t_hit: f32) [absent] #pure
+
+    ////////////////////////////////
+    // Render graph passes
+
+    // Scene_GPU's compute pipelines: the HZB's two passes and the light
+    // grid's two, its lights placed in view and its culling.
+    Pipelines :: struct {
+        hzb_init: Render_Graph.Pipeline
+        hzb_downsample: Render_Graph.Pipeline
+        light_grid_prepare: Render_Graph.Pipeline
+        light_grid_cull: Render_Graph.Pipeline
+    }
+
+    // Scene_GPU's pipelines on `device`, destroyed by destroy_pipelines, or
+    // by the `with` form as its block ends (nothing made, where one fails).
+    create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines)
+
+    // Adds the HZB mip-0 init pass and 2x2 conservative min/max reduction
+    // chain to `g`, returning the full `Hzb_Pyramid`.
+    add_hzb_passes :: (g: *Render_Graph.Graph, pipelines: Pipelines, depth_src: Render_Graph.Texture_Handle, width: i32, height: i32 -> Hzb_Pyramid)
+
+    // Push-constant block for each HZB compute pass (16 bytes).
+    Hzb_Pass_Params :: struct {
+        src_width: u32
+        src_height: u32
+        dst_width: u32
+        dst_height: u32
+    }
+
+    // Adds the frustum-clustered light binning compute passes to `g`, one that
+    // places the lights in view and one in which each cluster of `cfg`'s grid
+    // lists the lights of `lights` (a Storage of Gpu_Lights) that reach into
+    // it, seen from `view`. The rest of a crowded cluster's list is wherever it
+    // took its room, another place from run to run. They're ASYNC_COMPUTE
+    // passes, as Unreal's light grid can be: they run on the async queue (where
+    // the device has one) beside the graphics queue's work once the lights are
+    // written, until a pass reads the grid.
+    add_light_grid_pass :: (g: *Render_Graph.Graph, pipelines: Pipelines, lights: Render_Graph.Buffer_Handle, view: View_Uniforms, cfg: Light_Grid_Params -> Light_Grid)
+
+    // n / d rounded up (for both positive): a dispatch's groups for n
+    // invocations of groups of d.
+    div_up_i32 :: (n: i32, d: i32 -> i32) #pure
+}
+
+
+#import Shader
+
+#include "bvh.rain"
+#include "lights.rain"
+#include "passes.rain"
+
+////////////////////////////////
+// The view, the frustum and rebasing
+
+// A plane scaled so its normal is of length 1 (all 0s for none).
+normalize_plane :: (p: V4 -> V4) #pure {
+    size := Math.length(p.xyz)
+    if size <= 1e-8 then return ⟨0, 0, 0, 0⟩
+
+    return p * (1.0 / size)
+}
+
+extract_frustum_planes :: (clip_from_world: M4 -> [6] V4) #pure {
+    rows := Math.transpose(clip_from_world).columns
+
+    // Vulkan/rain clip volume: -w <= x <= w, -w <= y <= w, 0 <= z <= w.
+    return [6] V4⟦
+        normalize_plane(rows[3] + rows[0]), // left
+        normalize_plane(rows[3] - rows[0]), // right
+        normalize_plane(rows[3] + rows[1]), // bottom
+        normalize_plane(rows[3] - rows[1]), // top
+        normalize_plane(rows[2]), // near (z >= 0)
+        normalize_plane(rows[3] - rows[2]), // far (z <= w)
+    ⟧
+}
+
+make_view_uniforms :: (
+    frame_origin: LWC.Frame_Origin,
+    prev_origin: LWC.Frame_Origin,
+    camera_world: LWC.World_Point,
+    view_from_world: M4,
+    clip_from_view: M4,
+    prev_clip_from_world: M4,
+    width: i32,
+    height: i32,
+    near_plane: f32,
+    far_plane: f32,
+    frame_index: u32,
+    instance_count: u32 = 0,
+    light_count: u32 = 0,
+    flags: View_Flags = .REVERSE_Z,
+    jitter: V2 = ⟨0, 0⟩,
+    prev_jitter: V2 = ⟨0, 0⟩,
+    -> View_Uniforms) #pure {
+    cam_rel := LWC.to_relative(camera_world, frame_origin)
+    delta := LWC.origin_delta(frame_origin, prev_origin)
+    vp := clip_from_view * view_from_world
+    w := if width > 0 then f32'width else 1.0
+    h := if height > 0 then f32'height else 1.0
+
+    return ⟨
+        view_from_world: view_from_world,
+        clip_from_view: clip_from_view,
+        clip_from_world: vp,
+        world_from_clip: Math.inverse(vp),
+        prev_clip_from_world: prev_clip_from_world,
+        camera_pos_near: ⟨cam_rel, near_plane⟩,
+        origin_delta_far: ⟨delta, far_plane⟩,
+        viewport_inv_size: ⟨w, h, 1.0 / w, 1.0 / h⟩,
+        jitter_cur_prev: ⟨jitter, prev_jitter⟩,
+        frustum_planes: extract_frustum_planes(vp),
+        frame_index: frame_index,
+        instance_count: instance_count,
+        light_count: light_count,
+        flags: u32'flags,
+    ⟩
+}
+
+make_camera_view :: (view_from_world: M4, clip_from_view: M4 -> View_Uniforms) #pure {
+    vp := clip_from_view * view_from_world
+
+    return ⟨
+        view_from_world: view_from_world,
+        clip_from_view: clip_from_view,
+        clip_from_world: vp,
+        world_from_clip: Math.inverse(vp),
+        prev_clip_from_world: vp,
+        viewport_inv_size: ⟨1, 1, 1, 1⟩,
+        frustum_planes: extract_frustum_planes(vp),
+        flags: u32'View_Flags.REVERSE_Z,
+    ⟩
+}
+
+pixel_ray :: (view: View_Uniforms, at: V2, size: V2 -> origin: V3, direction: V3) #pure {
+    // Normalized device coordinates: x right, y up, so row 0 is y = 1.
+    ndc_x := at.x / size.x * 2 - 1
+    ndc_y := 1 - at.y / size.y * 2
+
+    // Two points on the ray, at depths between any near and far plane,
+    // standard or reversed (and short of an infinite far plane's 0 or 1).
+    near_clip := view.world_from_clip * V4⟨ndc_x, ndc_y, 0.25, 1⟩
+    far_clip := view.world_from_clip * V4⟨ndc_x, ndc_y, 0.75, 1⟩
+    a := near_clip.xyz / near_clip.w
+    b := far_clip.xyz / far_clip.w
+
+    // Away from the camera: toward the view's -z (its matrix's third row).
+    rows := view.view_from_world.columns
+    forward := -V3⟨rows[0].z, rows[1].z, rows[2].z⟩
+    along := Math.normalize(b - a)
+    direction = if Math.dot(along, forward) < 0 then -along else along
+
+    // Back along it to the camera's plane (view z = 0): the camera itself,
+    // through which a perspective view's rays all go, or for an orthographic
+    // view, the ray's own place on that plane.
+    view_z := rows[3].z - Math.dot(forward, a)
+    origin = a + direction * (view_z / Math.dot(forward, direction))
+}
+
+pixel_ray :: (view: View_Uniforms, pixel: Math.Vector2(i32), size: Math.Vector2(i32) -> origin: V3, direction: V3) #pure {
+    origin, direction = pixel_ray(view, V2⟨f32'pixel.x + 0.5, f32'pixel.y + 0.5⟩, V2⟨f32'size.x, f32'size.y⟩)
+}
+
+sphere_in_frustum :: (planes: [6] V4, center: V3, radius: f32 -> bool) #pure {
+    for p: planes {
+        if Math.dot(p.xyz, center) + p.w < -radius
+            return false
+    }
+
+    return true
+}
+
+aabb_in_frustum :: (planes: [6] V4, bmin: V3, bmax: V3 -> bool) #pure {
+    for p: planes {
+        // The corner farthest along the plane's normal.
+        px := if p.x >= 0 then bmax.x else bmin.x
+        py := if p.y >= 0 then bmax.y else bmin.y
+        pz := if p.z >= 0 then bmax.z else bmin.z
+        if Math.dot(p.xyz, V3⟨px, py, pz⟩) + p.w < 0
+            return false
+    }
+
+    return true
+}
+
+ranges_in_view :: (draws: [] Model_Draw, clip_from_world: M4, mask: u32 = 0xFFFF_FFFF, casters: bool = false -> [] Render_Graph.Draw_Range) {
+    *planes := extract_frustum_planes(clip_from_world)
+    if casters then planes[4] = ⟨0, 0, 0, 0⟩ // (the near end's: nothing is outside it)
+    *ranges: [..] Render_Graph.Draw_Range
+    for d: draws {
+        if (d.mask & mask) == 0 or d.count == 0 or !sphere_in_frustum(planes, d.middle, d.radius)
+            continue
+
+        if ranges.count > 0 {
+            last := ^ranges[# - 1]
+            if last.first == d.first and last.count == d.count and last.first_instance + last.instances == d.instance {
+                last.instances += 1
+                continue
+            }
+        }
+
+        ranges.add(⟨first: d.first, count: d.count, first_instance: d.instance⟩)
+    }
+
+    return ranges[:]
+}
+
+rebase_instance :: (world: Instance_World, origin: LWC.Frame_Origin -> Gpu_Instance) #pure {
+    cur := LWC.relative_matrix(world.transform, origin)
+    prev := LWC.relative_matrix(world.prev_transform, origin)
+
+    // The local box placed in 64 bits (Arvo's tight box of a turned box),
+    // then rebased.
+    local := LWC.World_Bounds⟨min: LWC.to_double(world.local_bounds.min), max: LWC.to_double(world.local_bounds.max)⟩
+    placed := LWC.relative_bounds(LWC.transform_bounds(local, world.transform), origin)
+    center := (placed.min + placed.max) * 0.5
+    radius := Math.length((placed.max - placed.min) * 0.5)
+
+    return ⟨
+        world_from_local: cur,
+        prev_world_from_local: prev,
+        bounds_center_radius: ⟨center, radius⟩,
+        bounds_min_pad: ⟨placed.min, 0⟩,
+        bounds_max_pad: ⟨placed.max, 0⟩,
+        mesh_id: world.mesh_id,
+        cluster_root_offset: world.cluster_root_offset,
+        material_id: world.material_id,
+        flags: u32'world.flags,
+    ⟩
+}
+
+rebase_instances :: (worlds: [] Instance_World, origin: LWC.Frame_Origin, out: [] *Gpu_Instance) #pure {
+    assert(worlds.count == out.count, "«worlds.count» instances rebased into «out.count» places")
+    for w, i: worlds {
+        out[i] = rebase_instance(w, origin)
+    }
+}
+
+////////////////////////////////
+// The HZB pyramid
+
+hzb_level_size :: (base_width: i32, base_height: i32, level: i32 -> Math.Vector2(i32)) #pure {
+    return ⟨Math.max(base_width >> level, 1), Math.max(base_height >> level, 1)⟩
+}
+
+hzb_level_count :: (width: i32, height: i32 -> i32) #pure {
+    *w := Math.max(width, 1)
+    *h := Math.max(height, 1)
+    *levels: i32 = 1
+    while (w > 1 or h > 1) and levels < HZB_MAX_LEVELS {
+        w = Math.max(w >> 1, 1)
+        h = Math.max(h >> 1, 1)
+        levels += 1
+    }
+
+    return levels
+}
+
+hzb_texel :: (p: V2, base: Math.Vector2(i32), level: i32 -> Math.Vector2(i32)) #pure {
+    size := hzb_level_size(base.x, base.y, level)
+    scale := f32'(i32'1 << level)
+
+    return ⟨Math.clamp(i32'Math.floor(p.x / scale), 0, size.x - 1), Math.clamp(i32'Math.floor(p.y / scale), 0, size.y - 1)⟩
+}
+
+hzb_texel_bounds :: (texel: Math.Vector2(i32), base: Math.Vector2(i32), level: i32 -> low: V2, high: V2) #pure {
+    size := hzb_level_size(base.x, base.y, level)
+    scale := f32'(i32'1 << level)
+    low = V2⟨f32'texel.x, f32'texel.y⟩ * scale
+    high_x := if texel.x >= size.x - 1 then f32'base.x else (f32'texel.x + 1) * scale
+    high_y := if texel.y >= size.y - 1 then f32'base.y else (f32'texel.y + 1) * scale
+    high = ⟨high_x, high_y⟩
+}
+
+hzb_select_mip :: (rect_min_uv: V2, rect_max_uv: V2, base_width: i32, base_height: i32, level_count: i32 -> i32) #pure {
+    if level_count <= 1 then return 0
+
+    span_x := Math.abs(rect_max_uv.x - rect_min_uv.x) * f32'base_width
+    span_y := Math.abs(rect_max_uv.y - rect_min_uv.y) * f32'base_height
+    span := Math.max(span_x, span_y)
+    if span <= 1.0 then return 0
+
+    return Math.clamp(i32'Math.ceil(Math.log2(span)), 0, level_count - 1)
+}
+
+hzb_is_occluded :: (bounds_near_depth: f32, hzb_farthest_depth: f32, reverse_z: bool = true -> bool) #pure {
+    if reverse_z
+        return bounds_near_depth < hzb_farthest_depth
+
+    return bounds_near_depth > hzb_farthest_depth
+}
+
+////////////////////////////////
+// The visibility buffer
+
+vis_ids_fit :: (cluster_id: u32, triangle_id: u32 -> bool) #pure {
+    return cluster_id < VIS_CLUSTER_LIMIT and triangle_id < VIS_TRIANGLE_LIMIT
+}
+
+pack_vis_lo :: (cluster_id: u32, triangle_id: u32 -> u32) #pure {
+    return (cluster_id << 7) | (triangle_id & 0x7F)
+}
+
+pack_vis_hi :: (instance_id: u32 -> u32) #pure {
+    return instance_id + 1
+}
+
+unpack_vis :: (lo: u32, hi: u32 -> Vis_Sample) #pure {
+    if hi == VIS_EMPTY
+        return ⟨valid: false⟩
+
+    return ⟨
+        instance_id: hi - 1,
+        cluster_id: lo >> 7,
+        triangle_id: lo & 0x7F,
+        valid: true,
+    ⟩
+}
+
+pack_depth_vis64 :: (depth_bits: u32, vis_payload: u32 -> u64) #pure {
+    return (u64'depth_bits << 32) | u64'vis_payload
+}
+
+unpack_depth_vis64 :: (packed: u64 -> depth_bits: u32, vis_payload: u32) #pure {
+    depth_bits = u32'(packed >> 32)
+    vis_payload = u32'(packed & 0xFFFF_FFFF)
+}
+
+////////////////////////////////
+// The light grid
+
+make_light_grid_params :: (
+    width: i32,
+    height: i32,
+    near_plane: f32,
+    far_plane: f32,
+    fov_y_radians: f32,
+    light_count: u32,
+    z_slices: u32 = LIGHT_GRID_Z_SLICES,
+    max_per_cluster: u32 = LIGHT_GRID_MAX_PER_CLUSTER,
+    room_per_cluster: u32 = LIGHT_GRID_ROOM_PER_CLUSTER,
+    -> Light_Grid_Params) #pure {
+    w := Math.max(width, 1)
+    h := Math.max(height, 1)
+    tan_half_y := Math.tan(fov_y_radians * 0.5)
+    *cfg := Light_Grid_Params⟨
+        cluster_x: u32'div_up_i32(w, LIGHT_GRID_TILE_SIZE),
+        cluster_y: u32'div_up_i32(h, LIGHT_GRID_TILE_SIZE),
+        cluster_z: Math.max(z_slices, 1),
+        light_count: light_count,
+        near_plane: near_plane,
+        far_plane: far_plane,
+        screen_width: f32'w,
+        screen_height: f32'h,
+        inv_proj_x: tan_half_y * (f32'w / f32'h),
+        inv_proj_y: tan_half_y,
+        max_per_cluster: max_per_cluster,
+    ⟩
+    cfg.room = light_grid_cluster_count(cfg) * Math.min(max_per_cluster, room_per_cluster)
+
+    return cfg
+}
+
+light_grid_cluster_count :: (cfg: Light_Grid_Params -> u32) #pure {
+    return cfg.cluster_x * cfg.cluster_y * cfg.cluster_z
+}
+
+light_grid_place :: (header: Light_Cluster_Header, k: u32 -> u32) #pure {
+    return if k < header.own then header.offset + k else header.more + (k - header.own)
+}
+
+light_grid_z_slice :: (linear_depth: f32, near_plane: f32, far_plane: f32, slices: u32 -> u32) #pure {
+    if slices <= 1 or linear_depth <= near_plane
+        return 0
+
+    if linear_depth >= far_plane
+        return slices - 1
+
+    t := Math.log(linear_depth / near_plane) / Math.log(far_plane / near_plane)
+
+    return u32'Math.clamp(i32'Math.floor(t * f32'slices), 0, i32'slices - 1)
+}
+
+light_grid_cluster_index :: (pixel_x: u32, pixel_y: u32, linear_depth: f32, cfg: Light_Grid_Params -> u32) #pure {
+    tx := Math.min(pixel_x / u32'LIGHT_GRID_TILE_SIZE, cfg.cluster_x - 1)
+    ty := Math.min(pixel_y / u32'LIGHT_GRID_TILE_SIZE, cfg.cluster_y - 1)
+    tz := light_grid_z_slice(linear_depth, cfg.near_plane, cfg.far_plane, cfg.cluster_z)
+
+    return (tz * cfg.cluster_y + ty) * cfg.cluster_x + tx
+}
+
+light_grid_cluster_aabb :: (cx: u32, cy: u32, cz: u32, cfg: Light_Grid_Params -> bmin: V3, bmax: V3) #pure {
+    // Right-handed view space: camera looks down -Z, so depth d > 0 maps to z =
+    // -d.
+    ratio := cfg.far_plane / cfg.near_plane
+    z_near := cfg.near_plane * Math.pow(ratio, f32'cz / f32'cfg.cluster_z)
+    z_far := cfg.near_plane * Math.pow(ratio, f32'(cz + 1) / f32'cfg.cluster_z)
+
+    // The cluster's edges in normalized device coordinates: its tile's
+    // pixels, LIGHT_GRID_TILE_SIZE a side as light_grid_cluster_index bins
+    // them (the last column and row cut at the screen's edge), x from the
+    // left and rows from the top, so row 0's top is y = 1.
+    tile := f32'LIGHT_GRID_TILE_SIZE
+    x0 := Math.min(f32'cx * tile, cfg.screen_width) / cfg.screen_width * 2 - 1
+    x1 := Math.min(f32'(cx + 1) * tile, cfg.screen_width) / cfg.screen_width * 2 - 1
+    y0 := 1 - Math.min(f32'cy * tile, cfg.screen_height) / cfg.screen_height * 2
+    y1 := 1 - Math.min(f32'(cy + 1) * tile, cfg.screen_height) / cfg.screen_height * 2
+
+    // The frustum slice's four edges' places at its near and far depths.
+    xs := V4⟨x0 * z_near, x1 * z_near, x0 * z_far, x1 * z_far⟩ * cfg.inv_proj_x
+    ys := V4⟨y0 * z_near, y1 * z_near, y0 * z_far, y1 * z_far⟩ * cfg.inv_proj_y
+    bmin = ⟨Math.min(Math.min(xs.x, xs.y), Math.min(xs.z, xs.w)), Math.min(Math.min(ys.x, ys.y), Math.min(ys.z, ys.w)), -z_far⟩
+    bmax = ⟨Math.max(Math.max(xs.x, xs.y), Math.max(xs.z, xs.w)), Math.max(Math.max(ys.x, ys.y), Math.max(ys.z, ys.w)), -z_near⟩
+}
+
+sphere_intersects_aabb :: (center: V3, radius: f32, bmin: V3, bmax: V3 -> bool) #pure {
+    d := center - Math.clamp(center, bmin, bmax)
+
+    return Math.dot(d, d) <= radius * radius
+}
+
+div_up_i32 :: (n: i32, d: i32 -> i32) #pure {
+    return (n + d - 1) / d
+}

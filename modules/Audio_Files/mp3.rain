@@ -1,0 +1,920 @@
+// MP3 (MPEG 1, 2 and 2.5, Layer III), read: a frame's header, its side
+// information, and its main data, which may begin in the frames before it (the
+// bit reservoir); its coefficients, Huffman coded and scaled by band, their two
+// channels parted (middle and side, or intensity), then back to samples by the
+// inverse MDCT and the synthesis filterbank. ID3 tags are skipped, and what
+// isn't a frame passed over. The silence an encoder puts before and after a
+// sound is left out, where the file says how much there is (a LAME tag). Not
+// read: Layers I and II, and frames whose header gives no bitrate.
+//
+// The arithmetic follows minimp3's (github.com/lieff/minimp3, in the public
+// domain). Audio_Files.rain #includes it.
+
+Mp3_Header :: struct {
+    mpeg1: bool // (else MPEG 2 or 2.5, whose frames are one granule, not two)
+    rate: i64
+    row: i64 // the rate's, in the band tables
+    channels: i64
+    middle_side: bool
+    intensity: bool
+    checked: bool // two bytes of CRC follow it
+    frames: i64 // of sound
+    size: i64 // in bytes, the header's four and all
+}
+
+MP3_KBPS :: [2] [15] i64⟦
+    ⟦0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160⟧, // MPEG 2 and 2.5
+    ⟦0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320⟧, // MPEG 1
+⟧
+
+MP3_RATES :: [3] i64⟦44100, 48000, 32000⟧
+
+MP3_LINE_COUNT :: 576 // a granule's coefficients, and its samples, a channel
+MP3_RESERVOIR_MOST :: 511 // how far back a frame's main data may begin
+
+// The frame header at `at`.
+read_mp3_header :: (bytes: [] u8, at: i64 -> header: Mp3_Header) [bad_sound] {
+    header = ⟨⟩
+    if at + 4 > bytes.count or bytes[at] != 0xFF or bytes[at + 1] & 0xE0 != 0xE0
+        fail: bad_sound
+
+    version := (bytes[at + 1] >> 3) & 3 // 0: 2.5, 2: 2, 3: 1
+    layer := (bytes[at + 1] >> 1) & 3 // 1: III
+    kbps_index := i64'(bytes[at + 2] >> 4)
+    rate_index := i64'((bytes[at + 2] >> 2) & 3)
+    if version == 1 or layer != 1 or kbps_index == 0 or kbps_index == 15 or rate_index == 3
+        fail: bad_sound
+
+    header.mpeg1 = version == 3
+    header.rate = MP3_RATES[rate_index]
+    if version != 3 then header.rate /= 2
+    if version == 0 then header.rate /= 2
+    header.row = rate_index
+    if version == 3 then header.row += 5
+    if version == 2 then header.row += 2
+    if version == 0 and rate_index > 0 then header.row -= 1
+
+    mode := bytes[at + 3] >> 6 // 0: stereo, 1: joint, 2: two sounds, 3: mono
+    header.channels = if mode == 3 then 1 else 2
+    header.middle_side = mode == 1 and bytes[at + 3] & 0x20 != 0
+    header.intensity = mode == 1 and bytes[at + 3] & 0x10 != 0
+    header.checked = bytes[at + 1] & 1 == 0
+    header.frames = if header.mpeg1 then 2 * MP3_LINE_COUNT else MP3_LINE_COUNT
+    padding := i64'((bytes[at + 2] >> 1) & 1)
+    kbps := MP3_KBPS[if header.mpeg1 then 1 else 0][kbps_index]
+    header.size = header.frames * kbps * 125 / header.rate + padding
+}
+
+// Whether two headers can be the same sound's: its bitrate may change, and how
+// its channels are joined, but no more.
+same_mp3 :: (a: Mp3_Header, b: Mp3_Header -> bool) {
+    return a.mpeg1 == b.mpeg1 and a.rate == b.rate and a.channels == b.channels
+}
+
+// The first frame from `from`, one with another after it, or that ends the file
+// (or its sound: a tag's after it).
+find_mp3_frame :: (bytes: [] u8, from: i64 -> at: i64, header: Mp3_Header) [bad_sound] {
+    at = from
+    header = ⟨⟩
+    while at + 4 <= bytes.count {
+        if found := read_mp3_header(bytes, at) is not bad_sound {
+            next := at + found.size
+            followed := if after := read_mp3_header(bytes, next) is bad_sound then next == bytes.count or is_mp3_tag(bytes, next) else same_mp3(found, after)
+            if followed {
+                header = found
+                return
+            }
+        }
+
+        at += 1
+    }
+
+    fail: bad_sound
+}
+
+is_mp3_tag :: (bytes: [] u8, at: i64 -> bool) {
+    return is_tag(bytes, at, "TAG\x01") or is_tag(bytes, at, "APET") or (at + 3 <= bytes.count and bytes[at] == "T" and bytes[at + 1] == "A" and bytes[at + 2] == "G")
+}
+
+// Past an ID3v2 tag at the start, if there is one.
+past_id3 :: (bytes: [] u8 -> i64) {
+    if bytes.count < 10 or bytes[0] != "I" or bytes[1] != "D" or bytes[2] != "3"
+        return 0
+
+    size := (i64'(bytes[6] & 0x7F) << 21) | (i64'(bytes[7] & 0x7F) << 14) | (i64'(bytes[8] & 0x7F) << 7) | i64'(bytes[9] & 0x7F)
+    footer: i64 = if bytes[5] & 0x10 != 0 then 10 else 0
+
+    return 10 + size + footer
+}
+
+is_mp3 :: (bytes: [] u8 -> bool) {
+    if past_id3(bytes) > 0
+        return true
+
+    if _ := read_mp3_header(bytes, 0) is bad_sound
+        return false
+
+    return true
+}
+
+// What an encoder's own first frame says (Xing's, with LAME's after it): that
+// it's one, and has no sound of its own, and how many frames of silence come
+// before the sound and after it.
+Mp3_Info :: struct {
+    is_info: bool
+    before: i64
+    after: i64
+}
+
+// How late the decoder's own filters make a sound (in frames), which LAME's
+// count of the silence before it leaves out, and of that after it takes in.
+MP3_DECODER_DELAY :: 529
+
+read_mp3_info :: (bytes: [] u8, at: i64, h: Mp3_Header -> info: Mp3_Info) {
+    info = ⟨⟩
+    side := side_size(h)
+    *p := at + 4 + side
+    if !is_tag(bytes, p, "Xing") and !is_tag(bytes, p, "Info") {
+        // (Fraunhofer's, always 32 bytes on)
+        info.is_info = is_tag(bytes, at + 36, "VBRI")
+
+        return
+    }
+
+    info.is_info = true
+    flags := Bytes.load_u32_be_or_zero(bytes, p + 4)
+    p += 8
+    if flags & 1 != 0 then p += 4 // the frames
+    if flags & 2 != 0 then p += 4 // the bytes
+    if flags & 4 != 0 then p += 100 // where to seek to
+    if flags & 8 != 0 then p += 4 // the quality
+
+    // (LAME's, and what else writes one as it does: its name in nine bytes,
+    // and twelve on, two numbers of 12 bits)
+    if p + 24 > bytes.count or bytes[p] == 0
+        return
+
+    before := (i64'bytes[p + 21] << 4) | i64'(bytes[p + 22] >> 4)
+    after := (i64'(bytes[p + 22] & 15) << 8) | i64'bytes[p + 23]
+    if before == 0 and after == 0
+        return
+
+    info.before = before + MP3_DECODER_DELAY
+    info.after = Math.max(after - MP3_DECODER_DELAY, 0)
+}
+
+// How many bytes a frame's side information is.
+side_size :: (h: Mp3_Header -> i64) {
+    if h.mpeg1
+        return if h.channels == 1 then 17 else 32
+
+    return if h.channels == 1 then 9 else 17
+}
+
+// A granule of a channel, as the side information says it's coded.
+Mp3_Granule :: struct {
+    bits: i64 // its scale factors' and its coefficients'
+    pairs: i64 // coefficients coded in twos (the rest in fours, or 0)
+    gain: i64
+    scale_sizes: i64 // which sizes its scale factors' bits are
+    block: i64 // 0: long, 1: a long one before short ones, 2: short, 3: a long one after
+    mixed: bool // short, its lowest two subbands long
+    tables: [3] i64 // each region's Huffman table
+    regions: [3] i64 // ...and how many bands it has, less one
+    window_gain: [3] i64
+    raised: bool // its high bands' scale factors are raised by a table
+    scale_shift: i64
+    flat_fours: bool
+    reuse: i64 // which of its scale factors are the granule before's (four bits)
+    long_bands: i64
+    short_bands: i64
+    bands: [40] u8 // how many coefficients each has (0 ends them)
+}
+
+// What's kept from one frame to the next, and what a granule is worked out in.
+Mp3_State :: struct {
+    main_data: [4096] u8 // the main data being read: what was left, and the frame's own
+    left: i64 // how much of it was left by the frames before
+    side: [4] Mp3_Granule
+    places: [2] [39] i64 // each channel's scale factors (the second's are where its sound is, with intensity stereo)
+    scales: [40] f32
+    lines: [2 * MP3_LINE_COUNT] f32 // the granule's coefficients, then its subbands' samples, by channel
+    overlap: [2 * 288] f32 // each channel's inverse MDCT's second half, for the next granule
+    filter: [33 * 64] f32 // the synthesis filterbank's: the last granule's last 15 rows, and this one's
+    powers: [8208] f32 // each value to the power of 4/3
+}
+
+// A frame's side information: where its main data begins, before its own.
+read_side :: (state: *Mp3_State, b: *Bits, h: Mp3_Header -> begins: i64) [bad_sound] {
+    granules := if h.mpeg1 then 2 * h.channels else h.channels
+    *reuse: i64 = 0
+    if h.mpeg1 {
+        begins = take_bits(b, 9)
+        reuse = take_bits(b, if h.channels == 1 then 9 else 11)
+    }
+    else {
+        begins = take_bits(b, 8)
+        _ := take_bits(b, h.channels)
+    }
+
+    for n: 0 < granules {
+        *g: Mp3_Granule = ⟨⟩
+        g.bits = take_bits(b, 12)
+        g.pairs = take_bits(b, 9)
+        if g.pairs > MP3_LINE_COUNT / 2
+            fail: bad_sound
+
+        g.gain = take_bits(b, 8)
+        g.scale_sizes = take_bits(b, if h.mpeg1 then 4 else 9)
+        if n >= h.channels then g.reuse = (reuse >> (4 * (granules - 1 - n))) & 15
+        g.long_bands = 22
+        for size, k: MP3_LONG_BANDS[h.row] { g.bands[k] = size }
+        if take_bits(b, 1) == 1 {
+            g.block = take_bits(b, 2)
+            if g.block == 0 then fail: bad_sound
+
+            g.mixed = take_bits(b, 1) == 1
+            g.regions = ⟦7, 255, 255⟧
+            if g.block == 2 {
+                // (short blocks' are never the granule before's, nor the next
+                // granule's them)
+                g.reuse = 0
+                if n < h.channels then reuse &= ~(i64'15 << (4 * (h.channels - 1 - n)))
+                if g.mixed {
+                    g.long_bands = if h.mpeg1 then 8 else 6
+                    g.short_bands = 30
+                    g.bands = MP3_MIXED_BANDS[h.row]
+                }
+                else {
+                    g.regions[0] = 8
+                    g.long_bands = 0
+                    g.short_bands = 39
+                    g.bands = MP3_SHORT_BANDS[h.row]
+                }
+            }
+
+            g.tables[0] = take_bits(b, 5)
+            g.tables[1] = take_bits(b, 5)
+            for k: 0 < 3 { g.window_gain[k] = take_bits(b, 3) }
+        }
+        else {
+            for k: 0 < 3 { g.tables[k] = take_bits(b, 5) }
+            g.regions = ⟦take_bits(b, 4), take_bits(b, 3), 255⟧
+        }
+
+        g.raised = if h.mpeg1 then take_bits(b, 1) == 1 else g.scale_sizes >= 500
+        g.scale_shift = take_bits(b, 1) + 1
+        g.flat_fours = take_bits(b, 1) == 1
+        state.side[n] = g
+    }
+}
+
+// How many scale factors there are of each size, for long, mixed and short
+// blocks: MPEG 1's first, then MPEG 2's, by which its sizes' number is.
+MP3_PARTS :: [3] [28] u8⟦
+    ⟦6, 5, 5, 5, 6, 5, 5, 5, 6, 5, 7, 3, 11, 10, 0, 0, 7, 7, 7, 0, 6, 6, 6, 3, 8, 8, 5, 0⟧,
+    ⟦8, 9, 6, 12, 6, 9, 9, 9, 6, 9, 12, 6, 15, 18, 0, 0, 6, 15, 12, 0, 6, 12, 9, 6, 6, 18, 9, 0⟧,
+    ⟦9, 9, 6, 12, 9, 9, 9, 9, 9, 9, 12, 6, 18, 18, 0, 0, 12, 12, 12, 0, 12, 9, 9, 6, 15, 12, 9, 0⟧,
+⟧
+
+MP3_SCALE_SIZES :: [16] i64⟦0, 1, 2, 3, 12, 5, 6, 7, 9, 10, 11, 13, 14, 15, 18, 19⟧ // MPEG 1's: the low bands' size << 2 | the high ones'
+MP3_LOW_RATE_SIZES :: [24] i64⟦5, 5, 4, 4, 5, 5, 4, 1, 4, 3, 1, 1, 5, 6, 6, 1, 4, 4, 4, 1, 4, 3, 1, 1⟧ // MPEG 2's: how many values each size may have
+MP3_RAISES :: [10] i64⟦1, 1, 1, 1, 2, 2, 3, 3, 3, 2⟧ // the bands from the 12th's
+
+// No place in the stereo image: as it's coded, not moved.
+MP3_NOWHERE :: 255
+
+// A granule's scale factors read, and `state.scales` made of them, each band's
+// coefficients' multiplier.
+read_scales :: (state: *Mp3_State, b: *Bits, h: Mp3_Header, g: Mp3_Granule, channel: i64) {
+    *sizes: [4] i64
+    *first := 0 // of its row in MP3_PARTS
+    second_intensity := h.intensity and channel == 1
+    if h.mpeg1 {
+        both := MP3_SCALE_SIZES[g.scale_sizes]
+        sizes = ⟦both >> 2, both >> 2, both & 3, both & 3⟧
+    }
+    else {
+        *rest := if second_intensity then g.scale_sizes >> 1 else g.scale_sizes
+        *k := if second_intensity then 12 else 0
+        while rest >= 0 {
+            *product: i64 = 1
+            for i: 3 >= 0 {
+                most := MP3_LOW_RATE_SIZES[k + i]
+                sizes[i] = rest / product % most
+                product *= most
+            }
+
+            rest -= product
+            k += 4
+        }
+
+        first = k
+    }
+
+    parts := if g.short_bands == 0 then 0 else if g.long_bands > 0 then 1 else 2
+    *factors: [40] i64
+    *at := 0
+    for part: 0 < 4 {
+        count := i64'MP3_PARTS[parts][first + part]
+        if count == 0 then break part
+
+        reused := g.reuse & (8 >> part) != 0 and h.mpeg1
+        most := if h.mpeg1 then -1 else (i64'1 << sizes[part]) - 1
+        for 1 <= count {
+            if reused {
+                factors[at] = state.places[channel][at]
+            }
+            else {
+                // (MPEG 2's highest says there's no place for the band)
+                value := take_bits(b, sizes[part])
+                factors[at] = value
+                state.places[channel][at] = if sizes[part] > 0 and value == most then MP3_NOWHERE else value
+            }
+
+            at += 1
+        }
+    }
+
+    if g.short_bands > 0 {
+        for i: 0 < g.short_bands { factors[g.long_bands + i] += g.window_gain[i % 3] << (3 - g.scale_shift) }
+    }
+    else if g.raised {
+        for raise, i: MP3_RAISES { factors[11 + i] += raise }
+    }
+
+    // (210 is where a gain's 1; and they go to the filterbank halved, as its
+    // window's twice what it would be)
+    gain := g.gain - 214 - (if h.middle_side then 2 else 0)
+    for i: 0 < g.long_bands + g.short_bands { state.scales[i] = f32'Math.pow(2.0, f64'(gain - (factors[i] << g.scale_shift)) / 4) }
+}
+
+pairs_entry :: (at: i64 -> i64) {
+    return i64'MP3_PAIRS[at >> 4][at & 15]
+}
+
+// A granule's coefficients read into `lines` (zeros where there are none), up
+// to the bit `limit`.
+read_lines :: (state: *Mp3_State, b: *Bits, g: Mp3_Granule, lines: [] *f32, limit: i64) {
+    *n := 0
+    *band := 0
+    *region := 0
+    *pairs := g.pairs
+    *scale: f32 = 0
+    while pairs > 0 and b.at <= limit {
+        table := g.tables[region]
+        base := i64'MP3_PAIRS_AT[table >> 4][table & 15]
+        more := i64'MP3_LINEAR_BITS[table >> 4][table & 15]
+        *bands_left := g.regions[region]
+        region += 1
+        while pairs > 0 and bands_left >= 0 {
+            in_band := i64'g.bands[band] / 2
+            scale = state.scales[band]
+            band += 1
+            for pair: 1 <= Math.min(pairs, in_band) {
+                if b.at > limit then break pair
+
+                *bits := 5
+                *entry := pairs_entry(base + peek_bits(b, bits))
+                while entry < 0 {
+                    b.at += bits
+                    bits = entry & 7
+                    entry = pairs_entry(base + peek_bits(b, bits) - (entry >> 3))
+                }
+
+                b.at += entry >> 8
+                for 1 <= 2 {
+                    *value := entry & 15
+                    if value == 15 and more > 0 then value += take_bits(b, more)
+                    if value != 0 {
+                        size := state.powers[value] * scale
+                        lines[n] = if take_bits(b, 1) == 1 then -size else size
+                    }
+
+                    n += 1
+                    entry >>= 4
+                }
+            }
+
+            pairs -= in_band
+            bands_left -= 1
+        }
+    }
+
+    // (fours, each value 0 or 1, till the granule's bits are all read: how many
+    // twos are left of the band, and the one being read)
+    *twos := 1 - pairs
+    loop fours: {
+        first := peek_bits(b, 4)
+        *entry := if g.flat_fours then i64'MP3_FLAT_FOURS[0][first] else i64'MP3_FOURS[0][first]
+        if entry & 8 == 0 {
+            extra := entry & 3
+            entry = i64'MP3_FOURS[0][(entry >> 3) + (peek_bits(b, 4 + extra) & ((i64'1 << extra) - 1))]
+        }
+
+        b.at += entry & 7
+        if b.at > limit then break fours
+
+        for half: 0 < 2 {
+            twos -= 1
+            if twos == 0 {
+                twos = i64'g.bands[band] / 2
+                if twos == 0 then break fours
+
+                scale = state.scales[band]
+                band += 1
+            }
+
+            for k: 0 < 2 {
+                if entry & (128 >> (2 * half + k)) != 0 then lines[n + k] = if take_bits(b, 1) == 1 then -scale else scale
+            }
+
+            n += 2
+        }
+    }
+
+    b.at = limit
+}
+
+// Middle and side made left and right.
+part_middle_side :: (left: [] *f32, right: [] *f32) {
+    for *l, i: left {
+        middle := l
+        side := right[i]
+        l = middle + side
+        right[i] = middle - side
+    }
+}
+
+// How much of a band's one sound each side has, by its place (MPEG 1's).
+MP3_PANS :: [7] [2] f32⟦⟦0, 1⟧, ⟦0.21132487, 0.78867513⟧, ⟦0.36602540, 0.63397460⟧, ⟦0.5, 0.5⟧, ⟦0.63397460, 0.36602540⟧, ⟦0.78867513, 0.21132487⟧, ⟦1, 0⟧⟧
+
+// Intensity stereo: each band above the right channel's last coefficient is the
+// left's, shared between the two by its place; the bands below are as they are,
+// or middle and side.
+part_intensity :: (state: *Mp3_State, h: Mp3_Header, g: Mp3_Granule, right_sizes: i64) {
+    left := state.lines[:MP3_LINE_COUNT]
+    right := state.lines[MP3_LINE_COUNT:]
+    band_count := g.long_bands + g.short_bands
+    windows := if g.short_bands > 0 then 3 else 1
+
+    // (the last band of each window with anything in the right channel)
+    *last := [3] i64⟦-1, -1, -1⟧
+    *at := 0
+    for i: 0 < band_count {
+        size := i64'g.bands[i]
+        for x: right[at:at + size] { if x != 0 then last[i % 3] = i }
+        at += size
+    }
+
+    if g.long_bands > 0 {
+        most := Math.max(Math.max(last[0], last[1]), last[2])
+        last = ⟦most, most, most⟧
+    }
+
+    // (the last band of each window has no place of its own: the one below's)
+    places := state.places[1][:]
+    for w: 0 < windows {
+        top := band_count - windows + w
+        below := top - windows
+        places[top] = if last[w] >= below { if h.mpeg1 then 3 else 0 } else { places[below] }
+    }
+
+    at = 0
+    for i: 0 < band_count {
+        size := i64'g.bands[i]
+        place := places[i]
+        if i > last[i % 3] and place < (if h.mpeg1 then 7 else 64) {
+            *to_left: f32 = 1
+            *to_right: f32 = 1
+            if h.mpeg1 {
+                to_left = MP3_PANS[place][0]
+                to_right = MP3_PANS[place][1]
+            }
+            else {
+                steps := ((place + 1) >> 1) << (right_sizes & 1)
+                less := f32'Math.pow(2.0, f64'(0 - steps) / 4)
+                if place & 1 == 1 then to_left = less else to_right = less
+            }
+
+            whole: f32 = if h.middle_side then 1.41421356 else 1
+            for k: at < at + size {
+                right[k] = left[k] * to_right * whole
+                left[k] = left[k] * to_left * whole
+            }
+        }
+        else if h.middle_side {
+            part_middle_side(left[at:at + size], right[at:at + size])
+        }
+
+        at += size
+    }
+}
+
+// Short blocks' coefficients, a window's after another's in each band, put
+// together by where they are in the subbands, the three windows' in turn.
+reorder_short :: (lines: [] *f32, bands: [] u8) {
+    *ordered: [MP3_LINE_COUNT] f32
+    *from := 0
+    *to := 0
+    *band := 0
+    while band < bands.count and bands[band] != 0 {
+        size := i64'bands[band]
+        if from + 3 * size > lines.count
+            break
+
+        for i: 0 < size {
+            for w: 0 < 3 { ordered[to + w] = lines[from + w * size + i] }
+            to += 3
+        }
+
+        from += 3 * size
+        band += 3
+    }
+
+    for i: 0 < to { lines[i] = ordered[i] }
+}
+
+MP3_ALIAS_KEEPS :: [8] f32⟦0.85749293, 0.88174200, 0.94962865, 0.98331459, 0.99551782, 0.99916056, 0.99989920, 0.99999316⟧
+MP3_ALIAS_CROSSES :: [8] f32⟦0.51449576, 0.47173197, 0.31337745, 0.18191320, 0.09457419, 0.04096558, 0.01419856, 0.00369997⟧
+
+// What the filterbank lets of each subband into its neighbours taken out,
+// across the first `edges` of them.
+remove_alias :: (lines: [] *f32, edges: i64) {
+    for edge: 1 <= edges {
+        at := edge * 18
+        for i: 0 < 8 {
+            up := lines[at + i]
+            down := lines[at - 1 - i]
+            lines[at + i] = up * MP3_ALIAS_KEEPS[i] - down * MP3_ALIAS_CROSSES[i]
+            lines[at - 1 - i] = up * MP3_ALIAS_CROSSES[i] + down * MP3_ALIAS_KEEPS[i]
+        }
+    }
+}
+
+// A DCT-III of nine.
+dct_of_9 :: (y: *[9] f32) {
+    half := y[0] + y[6] * 0.5
+    even := y[0] - y[6]
+    a4 := (y[4] + y[2]) * 0.93969262
+    a2 := (y[8] + y[2]) * 0.76604444
+    a6 := (y[4] - y[8]) * 0.17364818
+    middle := y[4] + y[8] - y[2]
+    e2 := even - middle * 0.5
+    e4 := middle + even
+    e8 := half - a2 + a6
+    e0 := half - a4 + a2
+    e6 := half + a4 - a6
+    b3 := y[3] * 0.86602540
+    b0 := (y[5] + y[1]) * 0.98480775
+    b4 := (y[5] - y[7]) * 0.34202014
+    b2 := (y[1] + y[7]) * 0.64278761
+    o1 := (y[1] - y[5] - y[7]) * 0.86602540
+    o5 := b0 - b3 - b2
+    o7 := b4 - b3 - b0
+    o3 := b4 + b3 - b2
+    y = ⟦e6 - o7, e2 + o1, e0 - o3, e8 + o5, e4, e8 - o5, e0 + o3, e2 - o1, e6 + o7⟧
+}
+
+MP3_TWIDDLES :: [18] f32⟦0.73727734, 0.79335334, 0.84339145, 0.88701083, 0.92387953, 0.95371695, 0.97629601, 0.99144486, 0.99904822, 0.67559021, 0.60876143, 0.53729961, 0.46174861, 0.38268343, 0.30070580, 0.21643961, 0.13052619, 0.04361938⟧
+MP3_LONG_WINDOW :: [18] f32⟦0.99904822, 0.99144486, 0.97629601, 0.95371695, 0.92387953, 0.88701083, 0.84339145, 0.79335334, 0.73727734, 0.04361938, 0.13052619, 0.21643961, 0.30070580, 0.38268343, 0.46174861, 0.53729961, 0.60876143, 0.67559021⟧
+MP3_STOP_WINDOW :: [18] f32⟦1, 1, 1, 1, 1, 1, 0.99144486, 0.92387953, 0.79335334, 0, 0, 0, 0, 0, 0, 0.13052619, 0.38268343, 0.60876143⟧
+
+// A long block's subband of 18 coefficients back to its samples, its first half
+// added to the last granule's second (`overlap`), its second kept there.
+long_block :: (lines: [] *f32, overlap: [] *f32, window: [18] f32) {
+    *co: [9] f32
+    *si: [9] f32
+    co[0] = -lines[0]
+    si[0] = lines[17]
+    for i: 0 < 4 {
+        si[8 - 2 * i] = lines[4 * i + 1] - lines[4 * i + 2]
+        co[1 + 2 * i] = lines[4 * i + 1] + lines[4 * i + 2]
+        si[7 - 2 * i] = lines[4 * i + 4] - lines[4 * i + 3]
+        co[2 + 2 * i] = -(lines[4 * i + 3] + lines[4 * i + 4])
+    }
+
+    dct_of_9(co)
+    dct_of_9(si)
+    for i: 0 < 4 { si[2 * i + 1] = -si[2 * i + 1] }
+    for i: 0 < 9 {
+        before := overlap[i]
+        sum := co[i] * MP3_TWIDDLES[9 + i] + si[i] * MP3_TWIDDLES[i]
+        overlap[i] = co[i] * MP3_TWIDDLES[i] - si[i] * MP3_TWIDDLES[9 + i]
+        lines[i] = before * window[i] - sum * window[9 + i]
+        lines[17 - i] = before * window[9 + i] + sum * window[i]
+    }
+}
+
+dct_of_3 :: (a: f32, b: f32, c: f32 -> [3] f32) {
+    across := b * 0.86602540
+    middle := a - c * 0.5
+
+    return ⟦middle + across, a + c, middle - across⟧
+}
+
+MP3_SHORT_TWIDDLES :: [6] f32⟦0.79335334, 0.92387953, 0.99144486, 0.60876143, 0.38268343, 0.13052619⟧
+
+// One of a short block's three windows (its six coefficients every third of
+// `x`'s from `first`), into six samples of `out` and three of `overlap`.
+short_window :: (x: [18] f32, first: i64, out: [] *f32, overlap: [] *f32) {
+    co := dct_of_3(-x[first], x[first + 6] + x[first + 3], x[first + 12] + x[first + 9])
+    *si := dct_of_3(x[first + 15], x[first + 12] - x[first + 9], x[first + 6] - x[first + 3])
+    si[1] = -si[1]
+    for i: 0 < 3 {
+        before := overlap[i]
+        sum := co[i] * MP3_SHORT_TWIDDLES[3 + i] + si[i] * MP3_SHORT_TWIDDLES[i]
+        overlap[i] = co[i] * MP3_SHORT_TWIDDLES[i] - si[i] * MP3_SHORT_TWIDDLES[3 + i]
+        out[i] = before * MP3_SHORT_TWIDDLES[2 - i] - sum * MP3_SHORT_TWIDDLES[5 - i]
+        out[5 - i] = before * MP3_SHORT_TWIDDLES[5 - i] + sum * MP3_SHORT_TWIDDLES[2 - i]
+    }
+}
+
+short_block :: (lines: [] *f32, overlap: [] *f32) {
+    *x: [18] f32
+    for i: 0 < 18 { x[i] = lines[i] }
+    for i: 0 < 6 { lines[i] = overlap[i] }
+    short_window(x, 0, lines[6:12], overlap[6:9])
+    short_window(x, 1, lines[12:18], overlap[6:9])
+    short_window(x, 2, overlap[0:6], overlap[6:9])
+}
+
+MP3_SECANTS :: [24] f32⟦10.19000816, 0.50060302, 0.50241929, 3.40760851, 0.50547093, 0.52249861, 2.05778098, 0.51544732, 0.56694406, 1.48416460, 0.53104258, 0.64682180, 1.16943991, 0.55310392, 0.78815460, 0.97256821, 0.58293498, 1.06067765, 0.83934963, 0.62250412, 1.72244716, 0.74453628, 0.67480832, 5.10114861⟧
+
+// The DCT-II of 32 the synthesis filterbank begins with: a time slot's 32
+// subbands' samples, each 18 on from the last, in place.
+dct_of_32 :: (y: [] *f32) {
+    *t: [32] f32
+    for i: 0 < 8 {
+        x0 := y[i * 18]
+        x1 := y[(15 - i) * 18]
+        x2 := y[(16 + i) * 18]
+        x3 := y[(31 - i) * 18]
+        t0 := x0 + x3
+        t1 := x1 + x2
+        t2 := (x1 - x2) * MP3_SECANTS[3 * i]
+        t3 := (x0 - x3) * MP3_SECANTS[3 * i + 1]
+        t[i] = t0 + t1
+        t[8 + i] = (t0 - t1) * MP3_SECANTS[3 * i + 2]
+        t[16 + i] = t3 + t2
+        t[24 + i] = (t3 - t2) * MP3_SECANTS[3 * i + 2]
+    }
+
+    for row: 0 < 4 {
+        *x := t[row * 8:row * 8 + 8]
+        s0 := x[0] + x[7]
+        d0 := x[0] - x[7]
+        s1 := x[1] + x[6]
+        d1 := x[1] - x[6]
+        s2 := x[2] + x[5]
+        d2 := x[2] - x[5]
+        s3 := x[3] + x[4]
+        d3 := x[3] - x[4]
+        c4 := s0 - s3
+        c0 := s0 + s3
+        c3 := s1 - s2
+        c1 := s1 + s2
+        x[0] = c0 + c1
+        x[4] = (c0 - c1) * 0.70710677
+        *e5 := d3 + d2
+        e6 := (d2 + d1) * 0.70710677
+        *e7 := d1 + d0
+        e3 := (c3 + c4) * 0.70710677
+
+        // (turned by an eighth of a half turn)
+        e5 -= e7 * 0.198912367
+        e7 += e5 * 0.382683432
+        e5 -= e7 * 0.198912367
+        f0 := d0 - e6
+        f1 := d0 + e6
+        x[1] = (f1 + e7) * 0.50979561
+        x[2] = (c4 + e3) * 0.54119611
+        x[3] = (f0 - e5) * 0.60134488
+        x[5] = (f0 + e5) * 0.89997619
+        x[6] = (c4 - e3) * 1.30656302
+        x[7] = (f1 - e7) * 2.56291556
+    }
+
+    for i: 0 < 7 {
+        at := i * 4 * 18
+        y[at] = t[i]
+        y[at + 18] = t[16 + i] + t[24 + i] + t[24 + i + 1]
+        y[at + 2 * 18] = t[8 + i] + t[8 + i + 1]
+        y[at + 3 * 18] = t[16 + i + 1] + t[24 + i] + t[24 + i + 1]
+    }
+
+    y[28 * 18] = t[7]
+    y[29 * 18] = t[16 + 7] + t[24 + 7]
+    y[30 * 18] = t[8 + 7]
+    y[31 * 18] = t[24 + 7]
+}
+
+MP3_FULL :: 1.0 / 32768
+
+// The two samples of a time slot's 32 the window's middle row makes.
+middle_samples :: (z: [] f32, out: [] *f32, at: i64, channels: i64) {
+    *a := (z[14 * 64] - z[0]) * 29
+    a += (z[64] + z[13 * 64]) * 213
+    a += (z[12 * 64] - z[2 * 64]) * 459
+    a += (z[3 * 64] + z[11 * 64]) * 2037
+    a += (z[10 * 64] - z[4 * 64]) * 5153
+    a += (z[5 * 64] + z[9 * 64]) * 6574
+    a += (z[8 * 64] - z[6 * 64]) * 37489
+    a += z[7 * 64] * 75038
+    out[at] = a * MP3_FULL
+    a = z[14 * 64 + 2] * 104
+    a += z[12 * 64 + 2] * 1567
+    a += z[10 * 64 + 2] * 9727
+    a += z[8 * 64 + 2] * 64019
+    a -= z[6 * 64 + 2] * 9975
+    a -= z[4 * 64 + 2] * 45
+    a += z[2 * 64 + 2] * 146
+    a -= z[2] * 5
+    out[at + 16 * channels] = a * MP3_FULL
+}
+
+// Two time slots (`slot` and the next) windowed into 64 samples a channel, at
+// `at` in `out`.
+two_slots :: (state: *Mp3_State, slot: i64, out: [] *f32, at: i64, channels: i64) {
+    filter := state.filter[slot * 64:]
+    z := 15 * 64 // (where this pair's begins in it, past the 15 rows before)
+    left := state.lines[slot:]
+    right := state.lines[slot + MP3_LINE_COUNT * (channels - 1):]
+    right_at := at + channels - 1
+    filter[z + 60] = left[18 * 16]
+    filter[z + 61] = right[18 * 16]
+    filter[z + 62] = left[0]
+    filter[z + 63] = right[0]
+    filter[z + 124] = left[1 + 18 * 16]
+    filter[z + 125] = right[1 + 18 * 16]
+    filter[z + 126] = left[1]
+    filter[z + 127] = right[1]
+    middle_samples(filter[61:], out, right_at, channels)
+    middle_samples(filter[60 + 64 + 1:], out, right_at + 32 * channels, channels)
+    middle_samples(filter[60:], out, at, channels)
+    middle_samples(filter[60 + 64:], out, at + 32 * channels, channels)
+    for i: 14 >= 0 {
+        filter[z + 4 * i] = left[18 * (31 - i)]
+        filter[z + 4 * i + 1] = right[18 * (31 - i)]
+        filter[z + 4 * i + 2] = left[1 + 18 * (31 - i)]
+        filter[z + 4 * i + 3] = right[1 + 18 * (31 - i)]
+        filter[z + 4 * (i + 16)] = left[1 + 18 * (1 + i)]
+        filter[z + 4 * (i + 16) + 1] = right[1 + 18 * (1 + i)]
+        filter[z + 4 * (i - 16) + 2] = left[18 * (1 + i)]
+        filter[z + 4 * (i - 16) + 3] = right[18 * (1 + i)]
+        *a: [4] f32
+        *b: [4] f32
+        window := MP3_WINDOW[14 - i]
+        for k: 0 < 8 {
+            w0 := window[2 * k]
+            w1 := window[2 * k + 1]
+            near_row := z + 4 * i - k * 64
+            far_row := z + 4 * i - (15 - k) * 64
+            sign: f32 = if k & 1 == 0 then 1 else -1
+            for j: 0 < 4 {
+                b[j] += filter[near_row + j] * w1 + filter[far_row + j] * w0
+                a[j] += (filter[near_row + j] * w0 - filter[far_row + j] * w1) * sign
+            }
+        }
+
+        out[right_at + (15 - i) * channels] = a[1] * MP3_FULL
+        out[right_at + (17 + i) * channels] = b[1] * MP3_FULL
+        out[at + (15 - i) * channels] = a[0] * MP3_FULL
+        out[at + (17 + i) * channels] = b[0] * MP3_FULL
+        out[right_at + (47 - i) * channels] = a[3] * MP3_FULL
+        out[right_at + (49 + i) * channels] = b[3] * MP3_FULL
+        out[at + (47 - i) * channels] = a[2] * MP3_FULL
+        out[at + (49 + i) * channels] = b[2] * MP3_FULL
+    }
+}
+
+// A granule: its channels' coefficients read from `b`, and its samples made,
+// 576 frames into `out`.
+decode_granule :: (state: *Mp3_State, b: *Bits, h: Mp3_Header, first: i64, out: [] *f32) {
+    for *x: state.lines { x = 0 }
+    for c: 0 < h.channels {
+        g := state.side[first + c]
+        limit := b.at + g.bits
+        read_scales(state, b, h, g, c)
+        read_lines(state, b, g, state.lines[c * MP3_LINE_COUNT: (c + 1) * MP3_LINE_COUNT], limit)
+    }
+
+    if h.intensity { part_intensity(state, h, state.side[first], state.side[first + 1].scale_sizes) }
+    else if h.middle_side { part_middle_side(state.lines[:MP3_LINE_COUNT], state.lines[MP3_LINE_COUNT:]) }
+
+    for c: 0 < h.channels {
+        g := state.side[first + c]
+        lines := state.lines[c * MP3_LINE_COUNT: (c + 1) * MP3_LINE_COUNT]
+        overlap := state.overlap[c * 288: (c + 1) * 288]
+
+        // (a mixed block's lowest subbands long: 36 coefficients, or 8000 Hz's
+        // 72)
+        long := if !g.mixed then 0 else if h.row == 1 then 4 else 2
+        if g.block == 2 then reorder_short(lines[long * 18:], g.bands[g.long_bands:])
+        remove_alias(lines, if g.block == 2 then long - 1 else 31)
+        for band: 0 < 32 {
+            of_band := lines[band * 18: (band + 1) * 18]
+            over := overlap[band * 9: (band + 1) * 9]
+            if band < long { long_block(of_band, over, MP3_LONG_WINDOW) }
+            else if g.block == 2 { short_block(of_band, over) }
+            else if g.block == 3 { long_block(of_band, over, MP3_STOP_WINDOW) }
+            else { long_block(of_band, over, MP3_LONG_WINDOW) }
+
+            // (every other subband is the other way up)
+            if band & 1 == 1 {
+                for i: 0 < 9 { of_band[2 * i + 1] = -of_band[2 * i + 1] }
+            }
+        }
+
+        for slot: 0 < 18 { dct_of_32(lines[slot:]) }
+    }
+
+    for pair: 0 < 9 { two_slots(state, 2 * pair, out, 64 * pair * h.channels, h.channels) }
+    for i: 0 < 15 * 64 { state.filter[i] = state.filter[18 * 64 + i] }
+}
+
+// A frame's samples, into `out` (silence, if its main data's begins in frames
+// the file hasn't).
+decode_mp3_frame :: (state: *Mp3_State, frame: [] u8, h: Mp3_Header, out: [] *f32) {
+    *side: Bits = ⟨frame⟩
+    side.at = if h.checked then 48 else 32
+    if begins := read_side(state, side, h) is bad_sound {
+        state.left = 0
+        return
+    }
+
+    // (its main data: what it needs of what was left, then its own)
+    own := frame[Math.min(side.at / 8, frame.count):]
+    have := Math.min(state.left, begins)
+    for i: 0 < have { state.main_data[i] = state.main_data[state.left - have + i] }
+    for byte, i: own { state.main_data[have + i] = byte }
+    main_size := have + own.count
+    *b: Bits = ⟨state.main_data[:main_size]⟩
+    if have == begins {
+        granules := if h.mpeg1 then 2 else 1
+        for g: 0 < granules { decode_granule(state, b, h, g * h.channels, out[g * MP3_LINE_COUNT * h.channels:]) }
+    }
+
+    // (and what's left of it, for the next)
+    read := Math.min((b.at + 7) / 8, main_size)
+    from := if have == begins then Math.max(read, main_size - MP3_RESERVOIR_MOST) else Math.max(main_size - MP3_RESERVOIR_MOST, 0)
+    state.left = main_size - from
+    for i: 0 < state.left { state.main_data[i] = state.main_data[from + i] }
+}
+
+// Where each frame is, added to `frames`, found before any's decoded, so the
+// samples are made once, at their size; the first's header, and which frames of
+// sound are the sound's own.
+find_mp3_frames :: (bytes: [] u8, frames: *[..] i64 -> header: Mp3_Header, from: i64, to: i64) [bad_sound] {
+    from = 0
+    to = 0
+    if first_at, first := find_mp3_frame(bytes, Math.min(past_id3(bytes), bytes.count)) is bad_sound
+        fail: bad_sound
+
+    header = first
+    info := read_mp3_info(bytes, first_at, first)
+    *at := if info.is_info then first_at + first.size else first_at
+    while at + 4 <= bytes.count {
+        if h := read_mp3_header(bytes, at) is not bad_sound {
+            if same_mp3(first, h) and at + h.size <= bytes.count {
+                frames.add(at)
+                at += h.size
+                continue
+            }
+        }
+
+        // (lost: on to the next that's one of its frames)
+        if found_at, _ := find_mp3_frame(bytes, at + 1) is bad_sound
+            break
+
+        at = found_at
+    }
+
+    if frames.count == 0 then fail: bad_sound
+
+    all_frames := frames.count * first.frames
+    from = Math.min(info.before, all_frames)
+    to = Math.max(all_frames - info.after, from)
+}
+
+decode_mp3 :: (bytes: [] u8 -> sound: Sound) [bad_sound] {
+    sound = ⟨⟩
+    *work := arena()
+    *frames: [..] i64
+    if first, from, to := `scratch find_mp3_frames(bytes, frames) is bad_sound
+        fail: bad_sound
+
+    channels := first.channels
+    frame_samples := first.frames * channels
+    *out: [frames.count * frame_samples] f32 in #arena
+    *state: Mp3_State in work
+    for *p, i: state.powers { p = f32'Math.pow(f64'i, 4.0 / 3) }
+    for frame_at, k: frames {
+        if h := read_mp3_header(bytes, frame_at) is bad_sound
+            continue frame_at
+
+        decode_mp3_frame(state, bytes[frame_at:frame_at + h.size], h, out[k * frame_samples: (k + 1) * frame_samples])
+    }
+
+    sound = ⟨i32'first.rate, i32'channels, out[from * channels:to * channels]⟩
+}

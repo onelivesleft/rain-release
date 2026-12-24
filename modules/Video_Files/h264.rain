@@ -1,0 +1,459 @@
+// H.264 (ITU-T H.264, MPEG-4 part 10) written: the Constrained Baseline
+// profile, each picture predicted from the one before it or, at a key
+// picture, from itself; 4:2:0, its levels by CAVLC; in slices, coded at once
+// by a thread each; its quantizer chosen a picture at a time to come to the
+// bitrate. Video_Files.rain #includes it.
+
+#include "h264_bits.rain"
+#include "h264_deblock.rain"
+#include "h264_lanes.rain"
+#include "h264_motion.rain"
+#include "h264_predict.rain"
+#include "h264_rate.rain"
+#include "h264_slice.rain"
+#include "h264_transform.rain"
+
+// What a slice's rows of macroblocks may be at fewest, and how many slices a
+// picture is of at most. (They're the picture's alone, not the computer's, so
+// the same frames are the same bytes anywhere.)
+SLICE_ROWS :: 5
+MOST_SLICES :: 16
+
+// A key picture comes at least this often, so a player can start from near
+// anywhere, and not sooner after the last than a quarter of it for a change
+// of scene alone.
+KEY_SECONDS :: 4
+
+// The finest and the coarsest it quantizes: finer than the first, a level can
+// be past what the profile's codes hold.
+FINEST :: 12
+COARSEST :: 51
+
+// A picture as it'll be decoded, for the next to be predicted from: the
+// planes of a `Reference`, to be written.
+Picture :: struct {
+    luma: [4] [] *u8
+    chroma: [2] [] *u8
+}
+
+H264 :: struct {
+    size: Wide.i32x2 // as given
+    macroblocks_size: Wide.i32x2 // in macroblocks, the picture's edges filled out to them
+    frame_rate: i64
+    bitrate: i64
+    level: Level
+    slices: i64
+    threaded: bool
+    source: [3] [] *u8
+    pictures: [2] Picture // the one being made, and the one before it, in turn
+    current: i64
+    stride: i64
+    chroma_stride: i64
+    macroblocks: [] *Macroblock
+    analyses: [] *Analysis
+    vectors: [] *Vector // each macroblock's, of the picture before
+    bits: [] *u8 // the slices' bits, as many bytes for each row of macroblocks
+    lengths: [MOST_SLICES] i64
+    frames: i64
+    since_key: i64
+    keys: i64
+    rate: Rate_Control
+}
+
+// A level (Table A-1): what a decoder must manage, by macroblocks a second
+// and a picture, and thousands of bits a second.
+Level :: struct {
+    number: i64
+    a_second: i64
+    a_picture: i64
+    bitrate: i64
+}
+
+LEVELS :: [] Level⟦
+    ⟨10, 1485, 99, 64⟩,
+    ⟨11, 3000, 396, 192⟩,
+    ⟨12, 6000, 396, 384⟩,
+    ⟨13, 11880, 396, 768⟩,
+    ⟨20, 11880, 396, 2000⟩,
+    ⟨21, 19800, 792, 4000⟩,
+    ⟨22, 20250, 1620, 4000⟩,
+    ⟨30, 40500, 1620, 10000⟩,
+    ⟨31, 108000, 3600, 14000⟩,
+    ⟨32, 216000, 5120, 20000⟩,
+    ⟨40, 245760, 8192, 20000⟩,
+    ⟨41, 245760, 8192, 50000⟩,
+    ⟨42, 522240, 8704, 50000⟩,
+    ⟨50, 589824, 22080, 135000⟩,
+    ⟨51, 983040, 36864, 240000⟩,
+    ⟨52, 2073600, 36864, 240000⟩,
+    ⟨60, 4177920, 139264, 240000⟩,
+    ⟨61, 8355840, 139264, 480000⟩,
+    ⟨62, 16711680, 139264, 800000⟩,
+⟧
+
+// The least level that holds a video: its size in macroblocks, how many
+// pictures a second, and its bitrate.
+level_for :: (size: Wide.i32x2, frame_rate: i64, bitrate: i64 -> level: Level) [absent] #pure {
+    count := i64'size.x * i64'size.y
+    for l: LEVELS {
+        widest := l.a_picture * 8
+        if i64'size.x * i64'size.x > widest or i64'size.y * i64'size.y > widest
+            continue
+
+        if count <= l.a_picture and count * frame_rate <= l.a_second and bitrate <= l.bitrate * 1000
+            return l
+    }
+
+    fail: absent
+}
+
+// An encoder of pictures of `size`, its memory in the current arena.
+h264_encoder :: (size: Wide.i32x2, frame_rate: i64, bitrate: i64, threaded: bool -> e: H264) [absent] {
+    in_macroblocks := (size + 15) / 16
+    if level := level_for(in_macroblocks, frame_rate, bitrate) is absent
+        fail: absent
+
+    wide := i64'in_macroblocks.x
+    high := i64'in_macroblocks.y
+    stride := wide * 16 + 2 * MARGIN
+    chroma_stride := wide * 8 + MARGIN
+    e = ⟨size: size, macroblocks_size: in_macroblocks, frame_rate: frame_rate, bitrate: bitrate, level: level, slices: Math.clamp(high / SLICE_ROWS, 1, MOST_SLICES), threaded: threaded, stride: stride, chroma_stride: chroma_stride⟩
+    count := wide * high
+    *luma: [count * 256] u8 in #arena
+    *cb: [count * 64] u8 in #arena
+    *cr: [count * 64] u8 in #arena
+    e.source = [3] [] *u8⟦luma, cb, cr⟧
+    for *p: e.pictures {
+        for *plane: p.luma {
+            *made: [stride * (high * 16 + 2 * MARGIN)] u8 in #arena
+            plane = made
+        }
+
+        for *plane: p.chroma {
+            *made: [chroma_stride * (high * 8 + MARGIN)] u8 in #arena
+            plane = made
+        }
+    }
+
+    *macroblocks: [count] Macroblock in #arena
+    *analyses: [count] Analysis in #arena
+    *vectors: [count] Vector in #arena
+    *bits: [count * MOST_BYTES] u8 in #arena
+    e.macroblocks = macroblocks
+    e.analyses = analyses
+    e.vectors = vectors
+    e.bits = bits
+    e.rate = rate_control(frame_rate, bitrate)
+}
+
+// As many bytes as a macroblock can come to: every level there can be, each
+// with its longest code, and the rest of it.
+MOST_BYTES :: 1600
+
+////////////////////////////////
+// What a decoder's told first
+
+// The sequence's parameters (7.3.2.1.1), as a unit's bytes.
+sequence_parameters :: (e: H264 -> [] u8) {
+    *bytes: [128] u8
+    *w := bit_writer(bytes)
+    w.put_bits(66, 8) // profile_idc: Baseline
+    w.put_bits(0b1100_0000, 8) // constraint_set0 and 1: what Main decodes too
+    w.put_bits(u32'e.level.number, 8)
+    put_unsigned(w, 0) // seq_parameter_set_id
+    put_unsigned(w, 4) // log2_max_frame_num_minus4: 8 bits
+    put_unsigned(w, 2) // pic_order_cnt_type: shown in the order they're sent
+    put_unsigned(w, 1) // max_num_ref_frames
+    w.put_bits(0, 1) // gaps_in_frame_num_value_allowed_flag
+    put_unsigned(w, i64'e.macroblocks_size.x - 1)
+    put_unsigned(w, i64'e.macroblocks_size.y - 1)
+    w.put_bits(0b11, 2) // frame_mbs_only_flag, direct_8x8_inference_flag
+    cut := (e.macroblocks_size * 16 - e.size) / 2 // (in chroma's samples)
+    if cut == ⟨0, 0⟩ {
+        w.put_bits(0, 1)
+    }
+    else {
+        w.put_bits(1, 1) // frame_cropping_flag: off its right and bottom
+        put_unsigned(w, 0)
+        put_unsigned(w, i64'cut.x)
+        put_unsigned(w, 0)
+        put_unsigned(w, i64'cut.y)
+    }
+
+    w.put_bits(1, 1) // vui_parameters_present_flag
+    w.put_bits(0b00, 2) // aspect_ratio_info, overscan_info
+    w.put_bits(1, 1) // video_signal_type_present_flag
+    w.put_bits(5, 3) // video_format: unspecified
+    w.put_bits(0, 1) // video_full_range_flag: 16 to 235
+    w.put_bits(1, 1) // colour_description_present_flag: BT.709's primaries, curve and matrix
+    w.put_bits(1, 8)
+    w.put_bits(1, 8)
+    w.put_bits(1, 8)
+    w.put_bits(1, 1) // chroma_loc_info_present_flag: in the middle of each four pixels
+    put_unsigned(w, 1)
+    put_unsigned(w, 1)
+    w.put_bits(1, 1) // timing_info_present_flag: two ticks a frame
+    w.put_bits(1, 32)
+    w.put_bits(u32'(e.frame_rate * 2), 32)
+    w.put_bits(1, 1) // fixed_frame_rate_flag
+    w.put_bits(0b000, 3) // no nal or vcl hrd_parameters, pic_struct_present_flag
+    w.put_bits(1, 1) // bitstream_restriction_flag: none held back to be put in order
+    w.put_bits(1, 1) // motion_vectors_over_pic_boundaries_flag
+    put_unsigned(w, 0) // max_bytes_per_pic_denom: no limit
+    put_unsigned(w, 0) // max_bits_per_mb_denom
+    put_unsigned(w, 11) // log2_max_mv_length_horizontal
+    put_unsigned(w, 11) // and vertical
+    put_unsigned(w, 0) // max_num_reorder_frames
+    put_unsigned(w, 1) // max_dec_frame_buffering
+    finish_bits(w)
+
+    return unit_of(0x67, bytes[:w.at])
+}
+
+// A picture's (7.3.2.2).
+picture_parameters :: (-> [] u8) {
+    *bytes: [16] u8
+    *w := bit_writer(bytes)
+    put_unsigned(w, 0) // pic_parameter_set_id
+    put_unsigned(w, 0) // seq_parameter_set_id
+    w.put_bits(0b00, 2) // entropy_coding_mode_flag: CAVLC; bottom_field_pic_order_in_frame_present_flag
+    put_unsigned(w, 0) // num_slice_groups_minus1
+    put_unsigned(w, 0) // num_ref_idx_l0_default_active_minus1
+    put_unsigned(w, 0) // and l1
+    w.put_bits(0b000, 3) // weighted_pred_flag, weighted_bipred_idc
+    put_signed(w, 0) // pic_init_qp_minus26
+    put_signed(w, 0) // pic_init_qs_minus26
+    put_signed(w, 0) // chroma_qp_index_offset
+    w.put_bits(0b100, 3) // deblocking_filter_control_present_flag, constrained_intra_pred_flag, redundant_pic_cnt_present_flag
+    finish_bits(w)
+
+    return unit_of(0x68, bytes[:w.at])
+}
+
+unit_of :: (header: u8, payload: [] u8 -> [] u8) {
+    *out: [..] u8 = ⟨max_count: payload.count * 2 + 1⟩
+    append_escaped(out, header, payload)
+
+    return out
+}
+
+////////////////////////////////
+// A picture
+
+// The next frame coded: its units, each after its length, in the current
+// arena, and whether it's a key one.
+encode_picture :: (e: *H264, pixels: [] u32 -> units: [] u8, key: bool) {
+    read_colours(e, pixels)
+    reference := reading(e, 1 - e.current)
+    key = e.frames == 0 or e.since_key >= e.frame_rate * KEY_SECONDS
+
+    // (what it costs to predict from the picture before, which a change of
+    // scene makes as much as predicting it from itself)
+    quantizer := e.rate.last_quantizer
+    analyse(e, reference, quantizer, key)
+    *cost, intra_cost := picture_costs(e, key)
+    if !key and cost * 10 >= intra_cost * 9 and e.since_key * 4 >= e.frame_rate * KEY_SECONDS {
+        key = true
+        cost = intra_cost
+    }
+
+    if key {
+        e.since_key = 0
+        e.keys += 1
+    }
+
+    chosen := e.rate.choose_quantizer(cost, key)
+    code_slices(e, reference, chosen, key)
+    *total := bytes_coded(e)
+
+    // (nothing says what the first takes but coding it, and every one after is
+    // predicted from it, so it's coded again till it's near the size one
+    // should be)
+    if e.frames == 0 {
+        for 1 <= MOST_TRIES {
+            over := f64'(total * 8) / (e.rate.a_picture * FIRST_PICTURES)
+            if over > 0.8 and over < 1.25
+                break
+
+            again := Math.clamp(e.rate.last_quantizer + i64'Math.round(6 * Math.log2(over)), FINEST, COARSEST)
+            if again == e.rate.last_quantizer then break
+
+            e.rate.last_quantizer = again
+            code_slices(e, reference, again, key)
+            total = bytes_coded(e)
+        }
+    }
+
+    // (its bits, and the picture made ready to predict the next from)
+    wide := i64'e.macroblocks_size.x
+    *out: [..] u8 = ⟨max_count: total * 3 / 2 + 16 * e.slices⟩
+    for k: 0 < e.slices {
+        from, _ := slice_rows(e, k)
+        append_unit(out, if key then 0x65 else 0x61, e.bits[from * wide * MOST_BYTES:][:e.lengths[k]])
+    }
+
+    units = out
+    e.rate.count_picture(out.count * 8)
+    for m, k: e.macroblocks { e.vectors[k] = m.vectors[0] }
+    finish_picture(e)
+    e.current = 1 - e.current
+    e.frames += 1
+    e.since_key += 1
+}
+
+// How many times the first is coded again to come near its size.
+MOST_TRIES :: 4
+
+bytes_coded :: (e: H264 -> total: i64) {
+    total = 0
+    for length: e.lengths[:e.slices] { total += length }
+}
+
+// The rows of macroblocks of the k-th slice: from which, and how many.
+slice_rows :: (e: H264, k: i64 -> first: i64, rows: i64) {
+    high := i64'e.macroblocks_size.y
+    first = high * k / e.slices
+    rows = high * (k + 1) / e.slices - first
+}
+
+reading :: (e: H264, which: i64 -> reference: Reference) {
+    p := e.pictures[which]
+    reference = ⟨stride: e.stride, chroma_stride: e.chroma_stride⟩
+    for plane, k: p.luma { reference.luma[k] = plane }
+    for plane, k: p.chroma { reference.chroma[k] = plane }
+}
+
+// Every macroblock's analysis, a thread to a slice's rows.
+analyse :: (e: *H264, reference: Reference, quantizer: i64, key: bool) {
+    wide := i64'e.macroblocks_size.x
+    *threads: Thread_Group
+    with thread_group(threads) {
+        for k: 0 < e.slices {
+            first, rows := slice_rows(e, k)
+            job := Analysis_Job⟨source: e.source[0], stride: wide * 16, reference: reference, size: e.macroblocks_size, first_row: first, rows: rows, most_down: most_down(e), quantizer: quantizer, intra: key, before: e.vectors, out: e.analyses[first * wide:][:rows * wide]⟩
+            if e.threaded then threads.start(analyse_rows(job)) else analyse_rows(job)
+        }
+    }
+}
+
+// How far up or down a vector may say at the level (Table A-1), in quarters.
+most_down :: (e: H264 -> i64) {
+    number := e.level.number
+
+    return 4 * (if number <= 10 then 64 else if number <= 20 then 128 else if number <= 30 then 256 else 512)
+}
+
+// What the picture would cost predicted as each macroblock best is, and from
+// itself.
+picture_costs :: (e: H264, key: bool -> cost: i64, intra_cost: i64) {
+    cost = 0
+    intra_cost = 0
+    for a: e.analyses {
+        intra_cost += a.intra_cost
+        least := if key then a.intra_cost else Math.min(a.intra_cost, Math.min(a.cost, a.quarters_cost))
+        cost += least
+    }
+}
+
+code_slices :: (e: *H264, reference: Reference, quantizer: i64, key: bool) {
+    wide := i64'e.macroblocks_size.x
+    p := e.pictures[e.current]
+    *threads: Thread_Group
+    with thread_group(threads) {
+        for k: 0 < e.slices {
+            first, rows := slice_rows(e, k)
+            job := Slice_Job⟨
+                key: key,
+                quantizer: quantizer,
+                picture_number: e.since_key,
+                key_number: e.keys,
+                size: e.macroblocks_size,
+                first_row: first,
+                rows: rows,
+                most_down: most_down(e),
+                source: [3] [] u8⟦e.source[0], e.source[1], e.source[2]⟧,
+                source_stride: wide * 16,
+                reference: reference,
+                analyses: e.analyses[first * wide:][:rows * wide],
+                planes: [3] [] *u8⟦p.luma[0][(MARGIN + first * 16) * e.stride:][:rows * 16 * e.stride], p.chroma[0][(MARGIN / 2 + first * 8) * e.chroma_stride:][:rows * 8 * e.chroma_stride], p.chroma[1][(MARGIN / 2 + first * 8) * e.chroma_stride:][:rows * 8 * e.chroma_stride]⟧,
+                stride: e.stride,
+                chroma_stride: e.chroma_stride,
+                macroblocks: e.macroblocks[first * wide:][:rows * wide],
+                bytes: e.bits[first * wide * MOST_BYTES:][:rows * wide * MOST_BYTES],
+                length: e.lengths[k:][:1],
+            ⟩
+            if e.threaded then threads.start(code_slice(job)) else code_slice(job)
+        }
+    }
+}
+
+// The picture just coded made whole for the next to be predicted from: its
+// edges gone on past, and what's between its samples.
+finish_picture :: (e: *H264) {
+    p := e.pictures[e.current]
+    width := i64'e.macroblocks_size.x * 16
+    height := i64'e.macroblocks_size.y * 16
+    extend_edges(p.luma[0], e.stride, width, height, MARGIN)
+    for plane: p.chroma { extend_edges(plane, e.chroma_stride, width / 2, height / 2, MARGIN / 2) }
+    all_rows := height + 2 * MARGIN
+    *threads: Thread_Group
+    with thread_group(threads) {
+        for k: 0 < e.slices {
+            from := all_rows * k / e.slices
+            to := all_rows * (k + 1) / e.slices
+            across := p.luma[HALF_ACROSS][from * e.stride:to * e.stride]
+            down := p.luma[HALF_DOWN][from * e.stride:to * e.stride]
+            both := p.luma[HALF_BOTH][from * e.stride:to * e.stride]
+            if e.threaded then threads.start(fill_between(p.luma[0], e.stride, from, to, across, down, both)) else fill_between(p.luma[0], e.stride, from, to, across, down, both)
+        }
+    }
+}
+
+////////////////////////////////
+// Colours
+
+// The frame's pixels as the planes coded, a thread to a slice's rows, its
+// right and bottom edges gone on to whole macroblocks.
+read_colours :: (e: *H264, pixels: [] u32) {
+    wide := i64'e.macroblocks_size.x
+    *threads: Thread_Group
+    with thread_group(threads) {
+        for k: 0 < e.slices {
+            first, rows := slice_rows(e, k)
+            luma := e.source[0][first * wide * 256:][:rows * wide * 256]
+            cb := e.source[1][first * wide * 64:][:rows * wide * 64]
+            cr := e.source[2][first * wide * 64:][:rows * wide * 64]
+            if e.threaded then threads.start(read_colour_rows(pixels, e.size, wide * 16, first * 16, luma, cb, cr)) else read_colour_rows(pixels, e.size, wide * 16, first * 16, luma, cb, cr)
+        }
+    }
+}
+
+// BT.709's luma (16 to 235) and chroma (16 to 240, the mean of each four
+// pixels') of rows of 0xAARRGGBB pixels from `from`, each sum in 65536ths.
+read_colour_rows :: (pixels: [] u32, size: Wide.i32x2, stride: i64, from: i64, luma: [] *u8, cb: [] *u8, cr: [] *u8) {
+    width := i64'size.x
+    height := i64'size.y
+    for pair: 0 < luma.count / stride / 2 {
+        for across: 0 < stride / 2 {
+            *red: i32 = 0
+            *green: i32 = 0
+            *blue: i32 = 0
+            for k: 0 < 4 {
+                x := across * 2 + k % 2
+                y := pair * 2 + k / 2
+                p := pixels[Math.min(from + y, height - 1) * width + Math.min(x, width - 1)]
+                r := i32'((p >> 16) & 0xFF)
+                g := i32'((p >> 8) & 0xFF)
+                b := i32'(p & 0xFF)
+                luma[y * stride + x] = u8'((11966 * r + 40254 * g + 4064 * b + (16 << 16) + 32768) >> 16)
+                red += r
+                green += g
+                blue += b
+            }
+
+            at := pair * (stride / 2) + across
+            cb[at] = u8'((-6596 * red - 22188 * green + 28784 * blue + (128 << 18) + 131072) >> 18)
+            cr[at] = u8'((28784 * red - 26145 * green - 2639 * blue + (128 << 18) + 131072) >> 18)
+        }
+    }
+}

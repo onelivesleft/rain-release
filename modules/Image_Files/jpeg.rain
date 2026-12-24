@@ -1,0 +1,1648 @@
+// JPEG (JFIF and Exif files), read: baseline, extended and progressive
+// (SOF0, SOF1, SOF2), Huffman-coded, 8 bits a sample; one component (grey),
+// three (YCbCr, or RGB as Adobe's marker says), or four (CMYK, or YCCK, as
+// Adobe writes them, inverted); any sampling (chroma at half or a quarter,
+// scaled up by repeating), and restart intervals. Every block's coefficients
+// are kept as the scans fill them (a progressive file's come in several),
+// then each block is dequantized, inverse-transformed and coloured. Not read:
+// arithmetic coding, 12-bit samples, lossless JPEG. An Exif orientation isn't
+// applied: the pixels are as they're stored. A file cut short is read as far
+// as it goes, what its data doesn't reach left grey (or, in a progressive
+// one, as the scans before left it), as libjpeg leaves it. Image_Files.rain
+// #includes it.
+
+is_jpeg :: (bytes: [] u8 -> bool) {
+    return bytes.count >= 4 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF
+}
+
+// A component of the frame: its sampling, quantization table, and the
+// Huffman tables a scan gives it; its coefficients, 64 a block, for a grid
+// of blocks_across x blocks_down (padded to whole MCUs).
+Jpeg_Component :: struct {
+    id: u8
+    h: i64
+    v: i64
+    quant: i64
+    dc_table: i64
+    ac_table: i64
+    blocks_across: i64
+    blocks_down: i64
+    coefficients: [] *i16
+    dc_prediction: i32
+}
+
+// A Huffman table: canonical codes by their lengths (as JPEG sends them,
+// highest bit first), and a code of 9 bits or fewer looked up by them.
+Jpeg_Huffman :: struct {
+    fast: [512] u16 // symbol << 4 | length, or 0
+    // An AC coefficient whose code and its value's bits are 9 bits or fewer
+    // in all, decoded at once by them: value << 8 | run << 4 | its bits, or 0
+    // (stb_image's fast AC table).
+    fast_ac: [512] i16
+    mincode: [17] i32
+    maxcode: [17] i32 // -1 where there's none of that length
+    valptr: [17] i32
+    symbols: [256] u8
+    defined: bool
+}
+
+// The entropy-coded data's bits, highest first, its 0xFF 0x00 stuffing
+// undone; at a marker or the data's end, zeros (and the marker stays where
+// it is), `padded` of them so far.
+Jpeg_Bits :: struct {
+    data: [] u8
+    at: i64
+    bits: u64
+    count: i64
+    marker: bool
+    padded: i64
+}
+
+Jpeg :: struct {
+    width: i64
+    height: i64
+    progressive: bool
+    components: [4] Jpeg_Component
+    component_count: i64
+    h_max: i64
+    v_max: i64
+    mcus_across: i64
+    mcus_down: i64
+    quant: [4] [64] u16
+    dc: [4] Jpeg_Huffman
+    ac: [4] Jpeg_Huffman
+    restart_interval: i64
+    adobe: bool
+    adobe_transform: i64
+    jfif: bool
+    eob_run: i64
+    blocks: i64 // all its components'
+    refined: i64 // the work its refining scans have been (read_scan's)
+}
+
+// Where each coefficient of a block is, in the order they're sent.
+ZIGZAG :: [80] u8⟦0,
+    1,
+    8,
+    16,
+    9,
+    2,
+    3,
+    10,
+    17,
+    24,
+    32,
+    25,
+    18,
+    11,
+    4,
+    5,
+    12,
+    19,
+    26,
+    33,
+    40,
+    48,
+    41,
+    34,
+    27,
+    20,
+    13,
+    6,
+    7,
+    14,
+    21,
+    28,
+    35,
+    42,
+    49,
+    56,
+    57,
+    50,
+    43,
+    36,
+    29,
+    22,
+    15,
+    23,
+    30,
+    37,
+    44,
+    51,
+    58,
+    59,
+    52,
+    45,
+    38,
+    31,
+    39,
+    46,
+    53,
+    60,
+    61,
+    54,
+    47,
+    55,
+    62,
+    63,
+    // (past 63, for a corrupt run: harmlessly the last)
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+    63,
+⟧
+
+// A JPEG's size, from its frame header (any SOF: of any precision and
+// coding, as only its size is read), the segments before it skipped. A scan
+// or the end before one is `bad_image`, as is a height of 0 (one a DNL
+// segment after the first scan gives).
+jpeg_header_size :: (bytes: [] u8 -> Wide.i32x2) [bad_image] {
+    if !is_jpeg(bytes) then fail: bad_image
+
+    *at: i64 = 2
+    loop {
+        if at + 2 > bytes.count or bytes[at] != 0xFF
+            fail: bad_image
+
+        marker := bytes[at + 1]
+        if marker == 0xFF {
+            at += 1 // a fill byte
+            continue
+        }
+
+        at += 2
+        if marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7)
+            continue // TEM, a stray RST: no length
+
+        if marker == 0xD9 or marker == 0xDA
+            fail: bad_image
+
+        if at + 2 > bytes.count
+            fail: bad_image
+
+        length := i64'Bytes.load_u16_be_or_zero(bytes, at)
+        if length < 2 or at + length > bytes.count
+            fail: bad_image
+
+        frame := marker >= 0xC0 and marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC // (not DHT, JPG or DAC)
+        if frame {
+            if length < 8 then fail: bad_image
+
+            height := i64'Bytes.load_u16_be_or_zero(bytes, at + 3)
+            width := i64'Bytes.load_u16_be_or_zero(bytes, at + 5)
+            if !size_fits(width, height) then fail: bad_image
+
+            return ⟨i32'width, i32'height⟩
+        }
+
+        at += length
+    }
+}
+
+decode_jpeg :: (bytes: [] u8 -> size: Wide.i32x2, pixels: [] u32) [bad_image] {
+    size = ⟨0, 0⟩
+    pixels = ⟨⟩
+    if !is_jpeg(bytes) then fail: bad_image
+
+    // The coefficients, in an arena of their own, gone once the pixels are
+    // made (a big photo's are many megabytes).
+    *work := arena()
+    *j: Jpeg
+    *at: i64 = 2
+    *framed := false
+    *scanned := false // whether a scan has had any data
+    loop {
+        // The next marker (fill bytes 0xFF before it are skipped). A file
+        // cut short after its first scan is read as far as it goes.
+        if at + 2 > bytes.count {
+            if framed then break
+
+            fail: bad_image
+        }
+
+        if bytes[at] != 0xFF then fail: bad_image
+
+        marker := bytes[at + 1]
+        at += 2
+        if marker == 0xFF {
+            at -= 1
+            continue
+        }
+
+        if marker == 0xD9 then break // EOI
+
+        if marker >= 0xD0 and marker <= 0xD7
+            continue // a stray RST
+
+        if at + 2 > bytes.count
+            fail: bad_image
+
+        length := i64'Bytes.load_u16_be_or_zero(bytes, at)
+        if length < 2 or at + length > bytes.count
+            fail: bad_image
+
+        segment := bytes[at + 2:at + length]
+        if marker is {
+            case 0xC0, 0xC1, 0xC2:
+                if framed then fail: bad_image
+
+                framed = true
+                j.progressive = marker == 0xC2
+                `work {
+                    if read_frame(j, segment, bytes.count) is bad_image
+                        fail: bad_image
+                }
+            case 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF:
+                fail: bad_image // lossless, hierarchical or arithmetic
+            case 0xC4:
+                if read_huffman_tables(j, segment) is bad_image
+                    fail: bad_image
+            case 0xDB:
+                if read_quant_tables(j, segment) is bad_image
+                    fail: bad_image
+            case 0xDD:
+                if segment.count < 2 then fail: bad_image
+
+                j.restart_interval = i64'Bytes.load_u16_be_or_zero(segment, 0)
+            case 0xE0:
+                if segment.count >= 5 and segment[0] == 0x4A and segment[1] == 0x46 and segment[2] == 0x49 and segment[3] == 0x46 and segment[4] == 0 then j.jfif = true
+            case 0xEE:
+                if segment.count >= 12 and segment[0] == 0x41 and segment[1] == 0x64 and segment[2] == 0x6F and segment[3] == 0x62 and segment[4] == 0x65 {
+                    j.adobe = true
+                    j.adobe_transform = i64'segment[11]
+                }
+            case 0xDA:
+                if !framed then fail: bad_image
+
+                if !has_huffman_tables(j) then standard_huffman_tables(j)
+                data_at := at + length
+                if end := read_scan(j, segment, bytes, data_at) is bad_image
+                    fail: bad_image
+
+                if end > data_at then scanned = true
+                at = end
+                continue
+            case: _
+        }
+
+        at += length
+    }
+
+    if !scanned then fail: bad_image
+
+    *out: [j.width * j.height] u32 in #arena
+    `work { make_pixels(j, out) }
+    size = ⟨i32'j.width, i32'j.height⟩
+    pixels = out
+}
+
+// The most blocks a file may say it has for each of its bytes. A block takes a
+// bit of the file at least, so a whole one has 8 at most, and a photo far fewer
+// than one: so a photo cut to a twentieth of itself is read, and a few bytes
+// that ask for a gigabyte aren't.
+BLOCKS_A_BYTE :: 16
+
+// SOF: its size, and each component's sampling and quantization table; the
+// coefficients made, zeroed, for each (if the file, of `file_size` bytes, can
+// hold so many).
+read_frame :: (j: *Jpeg, s: [] u8, file_size: i64) [bad_image] {
+    if s.count < 6 or s[0] != 8
+        fail: bad_image // 8 bits a sample
+
+    j.height = i64'Bytes.load_u16_be_or_zero(s, 1)
+    j.width = i64'Bytes.load_u16_be_or_zero(s, 3)
+    j.component_count = i64's[5]
+    if j.width == 0 or j.height == 0 or j.width * j.height > 1 << 28
+        fail: bad_image
+
+    if j.component_count != 1 and j.component_count != 3 and j.component_count != 4
+        fail: bad_image
+
+    if s.count < 6 + 3 * j.component_count
+        fail: bad_image
+
+    j.h_max = 1
+    j.v_max = 1
+    for i: 0 < j.component_count {
+        h := i64'(s[7 + 3 * i] >> 4)
+        v := i64'(s[7 + 3 * i] & 15)
+        quant := i64's[8 + 3 * i]
+        if h < 1 or h > 4 or v < 1 or v > 4 or quant > 3
+            fail: bad_image
+
+        j.components[i].id = s[6 + 3 * i]
+        j.components[i].h = h
+        j.components[i].v = v
+        j.components[i].quant = quant
+        j.h_max = Math.max(j.h_max, h)
+        j.v_max = Math.max(j.v_max, v)
+    }
+
+    j.mcus_across = (j.width + 8 * j.h_max - 1) / (8 * j.h_max)
+    j.mcus_down = (j.height + 8 * j.v_max - 1) / (8 * j.v_max)
+    for i: 0 < j.component_count {
+        across := j.mcus_across * j.components[i].h
+        down := j.mcus_down * j.components[i].v
+        j.components[i].blocks_across = across
+        j.components[i].blocks_down = down
+        j.blocks += across * down
+    }
+
+    if j.blocks > file_size * BLOCKS_A_BYTE
+        fail: bad_image
+
+    for i: 0 < j.component_count {
+        *coefficients: [j.components[i].blocks_across * j.components[i].blocks_down * 64] i16 in #arena
+        j.components[i].coefficients = coefficients
+    }
+}
+
+read_quant_tables :: (j: *Jpeg, s: [] u8) [bad_image] {
+    *at: i64 = 0
+    while at < s.count {
+        precision := s[at] >> 4
+        table := i64'(s[at] & 15)
+        at += 1
+        if table > 3 then fail: bad_image
+
+        for k: 0 < 64 {
+            if precision == 0 {
+                if at >= s.count then fail: bad_image
+
+                j.quant[table][ZIGZAG[k]] = u16's[at]
+                at += 1
+            }
+            else {
+                if at + 2 > s.count
+                    fail: bad_image
+
+                j.quant[table][ZIGZAG[k]] = Bytes.load_u16_be_or_zero(s, at)
+                at += 2
+            }
+        }
+    }
+}
+
+read_huffman_tables :: (j: *Jpeg, s: [] u8) [bad_image] {
+    *at: i64 = 0
+    while at < s.count {
+        if at + 17 > s.count
+            fail: bad_image
+
+        class := s[at] >> 4
+        table := i64'(s[at] & 15)
+        if class > 1 or table > 3
+            fail: bad_image
+
+        *counts: [17] i64
+        *total: i64 = 0
+        for l: 1 <= 16 {
+            counts[l] = i64's[at + l]
+            total += counts[l]
+        }
+
+        at += 17
+        if total > 256 or at + total > s.count
+            fail: bad_image
+
+        symbols := s[at:at + total]
+        is_a_code := if class == 0 then build_jpeg_huffman(j.dc[table], counts, symbols, false) else build_jpeg_huffman(j.ac[table], counts, symbols, true)
+        if !is_a_code then fail: bad_image
+
+        at += total
+    }
+}
+
+has_huffman_tables :: (j: Jpeg -> bool) {
+    for k: 0 < 4 {
+        if j.dc[k].defined or j.ac[k].defined
+            return true
+    }
+
+    return false
+}
+
+// The standard's own tables (ITU T.81's Annex K.3), for a file that gives
+// none: a camera's MJPEG frames leave them out (as AVI1's do), expecting
+// these, as libjpeg gives them. Table 0 is luminance's, 1 chrominance's.
+DC_LUMINANCE_COUNTS :: [17] i64⟦0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0⟧
+DC_CHROMINANCE_COUNTS :: [17] i64⟦0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0⟧
+DC_SYMBOLS :: [12] u8⟦0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11⟧
+AC_LUMINANCE_COUNTS :: [17] i64⟦0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7D⟧
+
+AC_LUMINANCE_SYMBOLS :: [162] u8⟦
+    0x01,
+    0x02,
+    0x03,
+    0x00,
+    0x04,
+    0x11,
+    0x05,
+    0x12,
+    0x21,
+    0x31,
+    0x41,
+    0x06,
+    0x13,
+    0x51,
+    0x61,
+    0x07,
+    0x22,
+    0x71,
+    0x14,
+    0x32,
+    0x81,
+    0x91,
+    0xA1,
+    0x08,
+    0x23,
+    0x42,
+    0xB1,
+    0xC1,
+    0x15,
+    0x52,
+    0xD1,
+    0xF0,
+    0x24,
+    0x33,
+    0x62,
+    0x72,
+    0x82,
+    0x09,
+    0x0A,
+    0x16,
+    0x17,
+    0x18,
+    0x19,
+    0x1A,
+    0x25,
+    0x26,
+    0x27,
+    0x28,
+    0x29,
+    0x2A,
+    0x34,
+    0x35,
+    0x36,
+    0x37,
+    0x38,
+    0x39,
+    0x3A,
+    0x43,
+    0x44,
+    0x45,
+    0x46,
+    0x47,
+    0x48,
+    0x49,
+    0x4A,
+    0x53,
+    0x54,
+    0x55,
+    0x56,
+    0x57,
+    0x58,
+    0x59,
+    0x5A,
+    0x63,
+    0x64,
+    0x65,
+    0x66,
+    0x67,
+    0x68,
+    0x69,
+    0x6A,
+    0x73,
+    0x74,
+    0x75,
+    0x76,
+    0x77,
+    0x78,
+    0x79,
+    0x7A,
+    0x83,
+    0x84,
+    0x85,
+    0x86,
+    0x87,
+    0x88,
+    0x89,
+    0x8A,
+    0x92,
+    0x93,
+    0x94,
+    0x95,
+    0x96,
+    0x97,
+    0x98,
+    0x99,
+    0x9A,
+    0xA2,
+    0xA3,
+    0xA4,
+    0xA5,
+    0xA6,
+    0xA7,
+    0xA8,
+    0xA9,
+    0xAA,
+    0xB2,
+    0xB3,
+    0xB4,
+    0xB5,
+    0xB6,
+    0xB7,
+    0xB8,
+    0xB9,
+    0xBA,
+    0xC2,
+    0xC3,
+    0xC4,
+    0xC5,
+    0xC6,
+    0xC7,
+    0xC8,
+    0xC9,
+    0xCA,
+    0xD2,
+    0xD3,
+    0xD4,
+    0xD5,
+    0xD6,
+    0xD7,
+    0xD8,
+    0xD9,
+    0xDA,
+    0xE1,
+    0xE2,
+    0xE3,
+    0xE4,
+    0xE5,
+    0xE6,
+    0xE7,
+    0xE8,
+    0xE9,
+    0xEA,
+    0xF1,
+    0xF2,
+    0xF3,
+    0xF4,
+    0xF5,
+    0xF6,
+    0xF7,
+    0xF8,
+    0xF9,
+    0xFA,
+⟧
+
+AC_CHROMINANCE_COUNTS :: [17] i64⟦0, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77⟧
+
+AC_CHROMINANCE_SYMBOLS :: [162] u8⟦
+    0x00,
+    0x01,
+    0x02,
+    0x03,
+    0x11,
+    0x04,
+    0x05,
+    0x21,
+    0x31,
+    0x06,
+    0x12,
+    0x41,
+    0x51,
+    0x07,
+    0x61,
+    0x71,
+    0x13,
+    0x22,
+    0x32,
+    0x81,
+    0x08,
+    0x14,
+    0x42,
+    0x91,
+    0xA1,
+    0xB1,
+    0xC1,
+    0x09,
+    0x23,
+    0x33,
+    0x52,
+    0xF0,
+    0x15,
+    0x62,
+    0x72,
+    0xD1,
+    0x0A,
+    0x16,
+    0x24,
+    0x34,
+    0xE1,
+    0x25,
+    0xF1,
+    0x17,
+    0x18,
+    0x19,
+    0x1A,
+    0x26,
+    0x27,
+    0x28,
+    0x29,
+    0x2A,
+    0x35,
+    0x36,
+    0x37,
+    0x38,
+    0x39,
+    0x3A,
+    0x43,
+    0x44,
+    0x45,
+    0x46,
+    0x47,
+    0x48,
+    0x49,
+    0x4A,
+    0x53,
+    0x54,
+    0x55,
+    0x56,
+    0x57,
+    0x58,
+    0x59,
+    0x5A,
+    0x63,
+    0x64,
+    0x65,
+    0x66,
+    0x67,
+    0x68,
+    0x69,
+    0x6A,
+    0x73,
+    0x74,
+    0x75,
+    0x76,
+    0x77,
+    0x78,
+    0x79,
+    0x7A,
+    0x82,
+    0x83,
+    0x84,
+    0x85,
+    0x86,
+    0x87,
+    0x88,
+    0x89,
+    0x8A,
+    0x92,
+    0x93,
+    0x94,
+    0x95,
+    0x96,
+    0x97,
+    0x98,
+    0x99,
+    0x9A,
+    0xA2,
+    0xA3,
+    0xA4,
+    0xA5,
+    0xA6,
+    0xA7,
+    0xA8,
+    0xA9,
+    0xAA,
+    0xB2,
+    0xB3,
+    0xB4,
+    0xB5,
+    0xB6,
+    0xB7,
+    0xB8,
+    0xB9,
+    0xBA,
+    0xC2,
+    0xC3,
+    0xC4,
+    0xC5,
+    0xC6,
+    0xC7,
+    0xC8,
+    0xC9,
+    0xCA,
+    0xD2,
+    0xD3,
+    0xD4,
+    0xD5,
+    0xD6,
+    0xD7,
+    0xD8,
+    0xD9,
+    0xDA,
+    0xE2,
+    0xE3,
+    0xE4,
+    0xE5,
+    0xE6,
+    0xE7,
+    0xE8,
+    0xE9,
+    0xEA,
+    0xF2,
+    0xF3,
+    0xF4,
+    0xF5,
+    0xF6,
+    0xF7,
+    0xF8,
+    0xF9,
+    0xFA,
+⟧
+
+standard_huffman_tables :: (j: *Jpeg) {
+    dc := build_jpeg_huffman(j.dc[0], DC_LUMINANCE_COUNTS, DC_SYMBOLS[:], false) and build_jpeg_huffman(j.dc[1], DC_CHROMINANCE_COUNTS, DC_SYMBOLS[:], false)
+    ac := build_jpeg_huffman(j.ac[0], AC_LUMINANCE_COUNTS, AC_LUMINANCE_SYMBOLS[:], true) and build_jpeg_huffman(j.ac[1], AC_CHROMINANCE_COUNTS, AC_CHROMINANCE_SYMBOLS[:], true)
+    assert(dc and ac, "the standard's tables are codes")
+}
+
+// The table of `counts` codes of each length, for the `symbols` in order:
+// false where there are more codes than their lengths have room for. (An AC
+// table's fast_ac too: a DC table's symbols aren't run and size.)
+build_jpeg_huffman :: (h: *Jpeg_Huffman, counts: [17] i64, symbols: [] u8, ac: bool -> bool) {
+    *taken: i64 = 0
+    for l: 1 <= 16 {
+        taken = taken * 2 + counts[l]
+        if taken > i64'1 << l
+            return false
+    }
+
+    h = ⟨⟩
+    for i, k: symbols { h.symbols[k] = i }
+    *code: i32 = 0
+    *k: i32 = 0
+    for l: 1 <= 16 {
+        h.valptr[l] = k
+        h.mincode[l] = code
+        code += i32'counts[l]
+        k += i32'counts[l]
+        h.maxcode[l] = if counts[l] > 0 then code - 1 else -1
+        code <<= 1
+    }
+
+    // The fast table: each code of 9 bits or fewer, in every entry it begins.
+    *c: i64 = 0
+    *s: i64 = 0
+    for l: 1 <= 16 {
+        for 1 <= counts[l] {
+            if l <= 9 {
+                entry := u16'((i64'h.symbols[s] << 4) | l)
+                from := c << (9 - l)
+                to := (c + 1) << (9 - l)
+                for e: from < to { h.fast[e] = entry }
+            }
+
+            c += 1
+            s += 1
+        }
+
+        c <<= 1
+    }
+
+    // The AC coefficients its fast entries decode whole: a code of l bits,
+    // then s more for the value, l + s of the 9.
+    h.defined = true
+    if !ac then return true
+
+    for i: 0 < 512 {
+        entry := i64'h.fast[i]
+        if entry == 0 then continue
+
+        rs := entry >> 4
+        l := entry & 15
+        run := (rs >> 4) & 15
+        size := rs & 15
+        if size == 0 or l + size > 9
+            continue
+
+        bits := (i >> (9 - l - size)) & ((i64'1 << size) - 1)
+        value := if bits < (i64'1 << (size - 1)) then bits - (i64'1 << size) + 1 else bits
+        if value < -128 or value > 127
+            continue
+
+        h.fast_ac[i] = i16''((value << 8) | (run << 4) | (l + size))
+    }
+
+    return true
+}
+
+// Bits from the data, as many as fit (zeros once at a marker or its end).
+fill_bits :: (b: *Jpeg_Bits) {
+    while b.count <= 56 {
+        *byte: u64 = 0
+        if !b.marker and b.at < b.data.count {
+            value := b.data[b.at]
+            if value == 0xFF {
+                next := if b.at + 1 < b.data.count then b.data[b.at + 1] else 0xD9
+                if next == 0 {
+                    byte = 0xFF
+                    b.at += 2
+                }
+                else {
+                    b.marker = true // (left for the scan to find)
+                }
+            }
+            else {
+                byte = u64'value
+                b.at += 1
+            }
+        }
+        else {
+            b.marker = true
+        }
+
+        if b.marker then b.padded += 8
+        b.bits = (b.bits << 8) | byte
+        b.count += 8
+    }
+}
+
+// Whether every bit of the data's been taken: what's left is zeros.
+is_dry :: (b: Jpeg_Bits -> bool) #pure {
+    return b.marker and b.count <= b.padded
+}
+
+get_bits :: (b: *Jpeg_Bits, n: i64 -> u32) {
+    if n == 0 then return 0
+
+    if b.count < n then fill_bits(b)
+    value := u32'((b.bits >> u64'(b.count - n)) & ((u64'1 << u64'n) - 1))
+    b.count -= n
+
+    return value
+}
+
+// n bits as a signed value, as JPEG writes a difference or coefficient.
+receive_extend :: (b: *Jpeg_Bits, n: i64 -> i32) {
+    if n == 0 then return 0
+
+    v := i32'get_bits(b, n)
+    if v < i32'1 << i32'(n - 1)
+        return v - (i32'1 << i32'n) + 1
+
+    return v
+}
+
+decode_huffman :: (b: *Jpeg_Bits, h: Jpeg_Huffman -> i64) {
+    if b.count < 16 then fill_bits(b)
+    top9 := i64'((b.bits >> u64'(b.count - 9)) & 511)
+    entry := h.fast[top9]
+    if entry != 0 {
+        b.count -= i64'(entry & 15)
+        return i64'(entry >> 4)
+    }
+
+    top16 := i32'((b.bits >> u64'(b.count - 16)) & 0xFFFF)
+    for l: 10 <= 16 {
+        code := top16 >> i32'(16 - l)
+        if h.maxcode[l] >= 0 and code <= h.maxcode[l] {
+            b.count -= l
+            return i64'h.symbols[h.valptr[l] + code - h.mincode[l]]
+        }
+    }
+
+    return -1
+}
+
+// The most work a file's refining scans may be, for each block: enough for
+// each of its coefficients to be refined as often as it has bits (13 times), a
+// block of a scan counted as the coefficients it may change and 16 more.
+REFINED_A_BLOCK :: 1024
+
+// SOS: which components, their tables, and the spectral and approximation
+// bounds; then its entropy-coded data, from data_at: where it ends. Its blocks
+// cost what its data does: those past the data's end, or in a run with
+// nothing new in them, are passed over, not read; but a refining scan's run
+// is (its blocks' coefficients each corrected by a bit), so those are counted.
+// A progressive scan that isn't one (of the DC and the AC together, of the
+// AC of several components, or refined by more than a bit) is `bad_image`.
+read_scan :: (j: *Jpeg, s: [] u8, bytes: [] u8, data_at: i64 -> end: i64) [bad_image] {
+    end = data_at
+    if s.count < 1 then fail: bad_image
+
+    count := i64's[0]
+    if count < 1 or count > j.component_count or s.count < 4 + 2 * count
+        fail: bad_image
+
+    *in_scan: [4] i64
+    for k: 0 < count {
+        id := s[1 + 2 * k]
+        tables := s[2 + 2 * k]
+        *found: i64 = -1
+        for i: 0 < j.component_count { if j.components[i].id == id then found = i }
+        if found < 0 then fail: bad_image
+
+        in_scan[k] = found
+        j.components[found].dc_table = i64'(tables >> 4)
+        j.components[found].ac_table = i64'(tables & 15)
+        if j.components[found].dc_table > 3 or j.components[found].ac_table > 3
+            fail: bad_image
+    }
+
+    *spectral_start := i64's[1 + 2 * count]
+    *spectral_end := i64's[2 + 2 * count]
+    *high := i64'(s[3 + 2 * count] >> 4)
+    *low := i64'(s[3 + 2 * count] & 15)
+    if !j.progressive {
+        spectral_start = 0
+        spectral_end = 63
+        high = 0
+        low = 0
+    }
+
+    if spectral_start > 63 or spectral_end > 63 or spectral_start > spectral_end
+        fail: bad_image
+
+    if low > 13 or (high != 0 and low != high - 1)
+        fail: bad_image
+
+    if j.progressive and ((spectral_start == 0 and spectral_end != 0) or (spectral_start > 0 and count > 1))
+        fail: bad_image
+
+    *b := Jpeg_Bits⟨data: bytes, at: data_at⟩
+    for k: 0 < count { j.components[in_scan[k]].dc_prediction = 0 }
+    j.eob_run = 0
+
+    // One component: its own blocks, by its own size; several: by MCUs.
+    *across := j.mcus_across
+    *down := j.mcus_down
+    if count == 1 {
+        c := j.components[in_scan[0]]
+        across = (Math.max((j.width * c.h + j.h_max - 1) / j.h_max, 1) + 7) / 8
+        down = (Math.max((j.height * c.v + j.v_max - 1) / j.v_max, 1) + 7) / 8
+    }
+
+    total := across * down
+    refines := high != 0 and spectral_start > 0
+    *restart_at := if j.restart_interval > 0 then j.restart_interval else total
+    *mcu: i64 = 0
+    while mcu < total {
+        if mcu == restart_at {
+            if !restart(j, b, in_scan, count) then break
+
+            restart_at = Math.min(restart_at + j.restart_interval, total)
+        }
+
+        if is_dry(b) {
+            mcu = restart_at
+            continue
+        }
+
+        if j.eob_run > 0 and !refines {
+            passed := Math.min(j.eob_run, Math.min(restart_at, total) - mcu)
+            j.eob_run -= passed
+            mcu += passed
+            continue
+        }
+
+        mx := mcu % across
+        my := mcu / across
+        if count == 1 {
+            if refines {
+                j.refined += spectral_end - spectral_start + 1 + 16
+                if j.refined > j.blocks * REFINED_A_BLOCK
+                    fail: bad_image
+            }
+
+            index := in_scan[0]
+            at := (my * j.components[index].blocks_across + mx) * 64
+            if decode_block(j, b, index, at, spectral_start, spectral_end, high, low) is bad_image
+                fail: bad_image
+        }
+        else {
+            for k: 0 < count {
+                index := in_scan[k]
+                c := j.components[index]
+                for y: 0 < c.v {
+                    for x: 0 < c.h {
+                        at := ((my * c.v + y) * c.blocks_across + mx * c.h + x) * 64
+                        if decode_block(j, b, index, at, spectral_start, spectral_end, high, low) is bad_image
+                            fail: bad_image
+                    }
+                }
+            }
+        }
+
+        mcu += 1
+    }
+
+    // The scan's data ends at the next marker that isn't a restart's.
+    *at := b.at
+    loop {
+        if at + 1 >= bytes.count {
+            at = bytes.count
+            break
+        }
+
+        if bytes[at] == 0xFF and bytes[at + 1] != 0 and !(bytes[at + 1] >= 0xD0 and bytes[at + 1] <= 0xD7) and bytes[at + 1] != 0xFF
+            break
+
+        at += 1
+    }
+
+    end = at
+}
+
+// At a restart interval's end: the RST marker passed over, the bits and
+// predictions started again. False where the next marker isn't one: the
+// scan's data ends there.
+restart :: (j: *Jpeg, b: *Jpeg_Bits, in_scan: [4] i64, count: i64 -> bool) {
+    *at := b.at
+    while at + 1 < b.data.count and (b.data[at] != 0xFF or b.data[at + 1] == 0 or b.data[at + 1] == 0xFF) { at += 1 }
+    if at + 1 >= b.data.count or b.data[at + 1] < 0xD0 or b.data[at + 1] > 0xD7 {
+        b.at = at
+        return false
+    }
+
+    b.at = at + 2
+    b.bits = 0
+    b.count = 0
+    b.marker = false
+    b.padded = 0
+    for k: 0 < count { j.components[in_scan[k]].dc_prediction = 0 }
+    j.eob_run = 0
+
+    return true
+}
+
+// A coefficient with one more bit: a step further from 0, unless it has that
+// bit. (Only a broken file's is past an i16's range: it wraps.)
+corrected :: (value: i16, step: i16 -> i16) #pure {
+    if value & step != 0
+        return value
+
+    return i16''(if value >= 0 then i32'value + i32'step else i32'value - i32'step)
+}
+
+// A block's part of a scan, into its coefficients (natural order): all of
+// it for a sequential scan, or the spectral band and bit a progressive one
+// sends.
+decode_block :: (j: *Jpeg, b: *Jpeg_Bits, index: i64, at: i64, start: i64, finish: i64, high: i64, low: i64) [bad_image] {
+    block := j.components[index].coefficients[at:at + 64]
+    if start == 0 {
+        // DC: its first bits, or one more.
+        if high == 0 {
+            table := j.components[index].dc_table
+            if !j.dc[table].defined then fail: bad_image
+
+            t := decode_huffman(b, j.dc[table])
+            if t < 0 or t > 16
+                fail: bad_image
+
+            // (kept to an i16's range, as a good file's is)
+            j.components[index].dc_prediction = i32'i16''(j.components[index].dc_prediction + receive_extend(b, t))
+            block[0] = i16''(j.components[index].dc_prediction * (i32'1 << i32'low))
+        }
+        else {
+            if get_bits(b, 1) != 0 then block[0] = block[0] | i16''(i32'1 << i32'low)
+        }
+
+        if finish == 0 then return
+
+        // (a sequential scan goes on to the AC coefficients)
+    }
+
+    first := if start == 0 then 1 else start
+    ac_table := j.components[index].ac_table
+    if !j.ac[ac_table].defined then fail: bad_image
+
+    if high == 0 {
+        // AC, the band's first bits (all of them, sequentially).
+        *k := first
+        while k <= finish {
+            // Most coefficients at once, by the fast AC table.
+            if b.count < 16 then fill_bits(b)
+            fast := i64'j.ac[ac_table].fast_ac[i64'((b.bits >> u64'(b.count - 9)) & 511)]
+            if fast != 0 {
+                b.count -= fast & 15
+                k += (fast >> 4) & 15
+                if k > 63 then fail: bad_image
+
+                block[ZIGZAG[k]] = i16''(i32'(fast >> 8) * (i32'1 << i32'low))
+                k += 1
+                continue
+            }
+
+            rs := decode_huffman(b, j.ac[ac_table])
+            if rs < 0 then fail: bad_image
+
+            run := rs >> 4
+            bits := rs & 15
+            if bits == 0 {
+                if run < 15 {
+                    // End of band, for this block and (progressive) 2^run - 1
+                    // more (which read_scan passes over).
+                    if j.progressive then j.eob_run = (i64'1 << run) - 1 + i64'get_bits(b, run)
+
+                    return
+                }
+
+                k += 16
+                continue
+            }
+
+            k += run
+            if k > 63 then fail: bad_image
+
+            block[ZIGZAG[k]] = i16''(receive_extend(b, bits) * (i32'1 << i32'low))
+            k += 1
+        }
+
+        return
+    }
+
+    // AC, one more bit of the band: corrections to what's there, and new
+    // coefficients of ±1 in the zeros.
+    p := i16''(i32'1 << i32'low)
+    m := i16''(i32'-1 << i32'low)
+    *k := first
+    if j.eob_run == 0 {
+        while k <= finish {
+            rs := decode_huffman(b, j.ac[ac_table])
+            if rs < 0 then fail: bad_image
+
+            *run := rs >> 4
+            bits := rs & 15
+            *value: i16 = 0
+            if bits == 0 {
+                if run < 15 {
+                    j.eob_run = i64'1 << run
+                    if run > 0 then j.eob_run += i64'get_bits(b, run)
+                    break // the rest is corrections only
+                }
+
+                // ZRL: sixteen zeros (correcting the non-zeros passed)
+            }
+            else {
+                if bits != 1 then fail: bad_image
+
+                value = if get_bits(b, 1) != 0 then p else m
+            }
+
+            while skip: k <= finish {
+                z := ZIGZAG[k]
+                if block[z] != 0 {
+                    if get_bits(b, 1) != 0 then block[z] = corrected(block[z], p)
+                }
+                else {
+                    if run == 0 {
+                        if value != 0 then block[z] = value
+                        k += 1
+                        break skip
+                    }
+
+                    run -= 1
+                }
+
+                k += 1
+            }
+        }
+    }
+
+    if j.eob_run > 0 {
+        // In the end-of-band run: corrections to the non-zeros left.
+        while k <= finish {
+            z := ZIGZAG[k]
+            if block[z] != 0 and get_bits(b, 1) != 0 then block[z] = corrected(block[z], p)
+
+            k += 1
+        }
+
+        j.eob_run -= 1
+    }
+}
+
+// Each component's blocks dequantized and inverse-transformed into planes
+// of samples, then each pixel's colour from them.
+make_pixels :: (j: *Jpeg, out: [] *u32) {
+    with scratch.rewind()
+
+    *planes: [4] [] *u8
+    for i: 0 < j.component_count {
+        c := j.components[i]
+        width := c.blocks_across * 8
+        *plane: [width * c.blocks_down * 8] u8 in scratch
+        q := j.quant[c.quant]
+        *dequantized: [64] i32
+        for by: 0 < c.blocks_down {
+            for bx: 0 < c.blocks_across {
+                base := (by * c.blocks_across + bx) * 64
+
+                // (a row of the block at a time, each coefficient by its step)
+                for k: 0 < 8 {
+                    coefficients := Wide.i32x8'c.coefficients.load(Wide.i16x8, base + k * 8)
+                    steps := Wide.i32x8'q[:].load(Wide.u16x8, k * 8)
+                    dequantized[:].store(k * 8, coefficients * steps)
+                }
+
+                inverse_dct(dequantized, plane, (by * 8) * width + bx * 8, width)
+            }
+        }
+
+        planes[i] = plane
+    }
+
+    // Colour: a component at a lower sampling is repeated (where each
+    // column's and row's sample is, worked out once).
+    *columns: [4] [] *i64
+    for i: 0 < j.component_count {
+        c := j.components[i]
+        *across: [j.width] i64 in scratch
+        for x: 0 < j.width { across[x] = x * c.h / j.h_max }
+        columns[i] = across
+    }
+
+    rgb := j.component_count == 3 and ((j.adobe and j.adobe_transform == 0) or (!j.jfif and !j.adobe and j.components[0].id == 0x52 and j.components[1].id == 0x47 and j.components[2].id == 0x42))
+
+    // (YCbCr with Y at full sampling: Cb and Cr each a row of the image's
+    // width, repeated from a lower sampling once a row of theirs, so eight
+    // pixels are converted at a time from three loads)
+    ycc := j.component_count == 3 and !rgb
+    wide := ycc and j.components[0].h == j.h_max
+    *cb_full: [] *u8
+    *cr_full: [] *u8
+    *filled_from: [2] i64 = ⟦-1, -1⟧
+    if wide {
+        *cb_row: [j.width] u8 in scratch
+        *cr_row: [j.width] u8 in scratch
+        cb_full = cb_row
+        cr_full = cr_row
+    }
+
+    for y: 0 < j.height {
+        *rows_at: [4] i64
+        for i: 0 < j.component_count {
+            c := j.components[i]
+            rows_at[i] = (y * c.v / j.v_max) * c.blocks_across * 8
+        }
+
+        row := y * j.width
+        if ycc {
+            // YCbCr, the commonest: its conversion in line, by fixed point.
+            ys := planes[0][rows_at[0]:]
+            cbs := planes[1][rows_at[1]:]
+            crs := planes[2][rows_at[2]:]
+            across_y := columns[0]
+            across_cb := columns[1]
+            across_cr := columns[2]
+            *x: i64 = 0
+            if wide {
+                // (each chroma row at the image's width, made again only when
+                // it's another row of the plane: every other row, for 4:2:0)
+                *cb_line := cbs
+                *cr_line := crs
+                if j.components[1].h != j.h_max {
+                    if filled_from[0] != rows_at[1] {
+                        for p: 0 < j.width { cb_full[p] = cbs[across_cb[p]] }
+                        filled_from[0] = rows_at[1]
+                    }
+
+                    cb_line = cb_full
+                }
+
+                if j.components[2].h != j.h_max {
+                    if filled_from[1] != rows_at[2] {
+                        for p: 0 < j.width { cr_full[p] = crs[across_cr[p]] }
+                        filled_from[1] = rows_at[2]
+                    }
+
+                    cr_line = cr_full
+                }
+
+                while x + 8 <= j.width {
+                    y8 := #inline ys.load(Wide.u8x8, x)
+                    cb8 := #inline cb_line.load(Wide.u8x8, x)
+                    cr8 := #inline cr_line.load(Wide.u8x8, x)
+                    base := (Wide.i32x8'y8 << 20) + (1 << 19)
+                    fb := Wide.i32x8'cb8 - 128
+                    fr := Wide.i32x8'cr8 - 128
+                    r := #inline samples_of((base + fr * FIXED_R) >> 20)
+                    g := #inline samples_of((base - fr * FIXED_G_CR + ((-fb * FIXED_G_CB) & -65536)) >> 20)
+                    b := #inline samples_of((base + fb * FIXED_B) >> 20)
+                    packed := Wide.u32x8'((r << 16) | (g << 8) | b) | 0xFF00_0000
+                    #inline out.store(row + x, packed)
+                    x += 8
+                }
+            }
+
+            // (the rest one at a time: the last few, or all with Y at a
+            // lower sampling)
+            while x < j.width {
+                r, g, b := ycc_to_rgb(ys[across_y[x]], cbs[across_cb[x]], crs[across_cr[x]])
+                out[row + x] = 0xFF00_0000 | (u32'r << 16) | (u32'g << 8) | u32'b
+                x += 1
+            }
+
+            continue
+        }
+
+        for x: 0 < j.width {
+            *samples: [4] u8
+            for i: 0 < j.component_count { samples[i] = planes[i][rows_at[i] + columns[i][x]] }
+            *r: u8 = 0
+            *g: u8 = 0
+            *bl: u8 = 0
+            if j.component_count is {
+                case 1:
+                    r = samples[0]
+                    g = samples[0]
+                    bl = samples[0]
+                case 3:
+                    // RGB: Adobe says it's untransformed, or its components are
+                    // named R, G, B with no JFIF (YCbCr goes the way above).
+                    r = samples[0]
+                    g = samples[1]
+                    bl = samples[2]
+                case:
+                    // Adobe's CMYK is inverted; its YCCK's three are YCbCr.
+                    *cc := samples[0]
+                    *mm := samples[1]
+                    *yy := samples[2]
+                    if j.adobe_transform == 2 {
+                        cr, cg, cb := ycc_to_rgb(samples[0], samples[1], samples[2])
+                        cc = 255 - cr
+                        mm = 255 - cg
+                        yy = 255 - cb
+                    }
+
+                    kk := u32'samples[3]
+                    r = u8'(u32'cc * kk / 255)
+                    g = u8'(u32'mm * kk / 255)
+                    bl = u8'(u32'yy * kk / 255)
+            }
+
+            out[y * j.width + x] = 0xFF00_0000 | (u32'r << 16) | (u32'g << 8) | u32'bl
+        }
+    }
+}
+
+////////////////////////////////
+// The inverse DCT, in integers: libjpeg's jidctint (the LLM factorization),
+// as stb_image writes it, its constants in units of 1/4096. Columns first
+// (a column of no AC coefficients, most of them, is its DC alone), then
+// rows; the result has 3 bits more than samples, taken off as it's rounded,
+// with 128 added and kept to 0 to 255.
+
+fixed_4096 :: (x: f64 -> i32) #pure { return i32'(x * 4096 + 0.5) }
+
+K_0541 :: fixed_4096(0.5411961)
+K_1847 :: fixed_4096(-1.847759065)
+K_0765 :: fixed_4096(0.765366865)
+K_1175 :: fixed_4096(1.175875602)
+K_0298 :: fixed_4096(0.298631336)
+K_2053 :: fixed_4096(2.053119869)
+K_3072 :: fixed_4096(3.072711026)
+K_1501 :: fixed_4096(1.501321110)
+K_0899 :: fixed_4096(-0.899976223)
+K_2562 :: fixed_4096(-2.562915447)
+K_1961 :: fixed_4096(-1.961570560)
+K_0390 :: fixed_4096(-0.390180644)
+
+// A block's 64 dequantized coefficients (natural order) into samples, its
+// rows stride apart from at in plane: the columns' pass, then the rows',
+// each one dimension of the IDCT on eight lanes at once (Wide's i32x8: a
+// lane a column, then a row).
+inverse_dct :: (block: [64] i32, plane: [] *u8, at: i64, stride: i64) {
+    // 1 << 17 to take off (4096, the 4 kept, and 8 from the two
+    // dimensions), rounded, with 128 added before.
+    bias: i32 = 65536 + (128 << 17)
+    *rows: [8] Wide.i32x8
+    for k: 0 < 8 { rows[k] = block[:].load(Wide.i32x8, k * 8) }
+    keep_in_range(rows)
+
+    // Every coefficient but the DC, or'd together: none, and every sample is
+    // the same.
+    *ac := rows[0]
+    ac[0] = 0
+    for k: 1 < 8 { ac = ac | rows[k] }
+    if ac == ⟨⟩ {
+        flat := sample_of((rows[0][0] * 4 * 4096 + bias) >> 17)
+        for row: 0 < 8 { for i: 0 < 8 { plane[at + row * stride + i] = flat } }
+
+        return
+    }
+
+    // (scaled by 4096: back down, keeping 2 more bits)
+    columns := idct_lanes(rows, 512)
+
+    // Lane r of across[j] is row r's sample j's coefficient.
+    *across: [8] Wide.i32x8
+    for r: 0 < 8 {
+        down := columns[r] >> 10
+        for j: 0 < 8 { across[j][r] = down[j] }
+    }
+
+    keep_in_range(across)
+    samples := idct_lanes(across, bias)
+    for j: 0 < 8 {
+        s := samples_of(samples[j] >> 17)
+        for r: 0 < 8 { plane[at + r * stride + j] = u8's[r] }
+    }
+}
+
+// Each lane of `rows` kept from -IDCT_MOST to IDCT_MOST - 1, within which
+// idct_lanes can't overflow an i32 (its sums come to 22 * 4096 times their
+// greatest lane at most, and the bias). A picture's coefficients are under
+// 1,500 and what its columns' pass gives under 10,000, so only a broken
+// file's are changed: seen at once, by a bit past those IDCT_MOST * 2 has
+// in any lane moved up by IDCT_MOST.
+keep_in_range :: (rows: *[8] Wide.i32x8) {
+    *seen := rows[0] + IDCT_MOST
+    for k: 1 < 8 { seen = seen | (rows[k] + IDCT_MOST) }
+    if seen & ~(IDCT_MOST * 2 - 1) == NO_LANES
+        return
+
+    for *row: rows {
+        above := Wide.select(Wide.less_than(row, NO_LANES - IDCT_MOST), NO_LANES - IDCT_MOST, row)
+        row = Wide.select(Wide.greater_than(above, NO_LANES + (IDCT_MOST - 1)), NO_LANES + (IDCT_MOST - 1), above)
+    }
+}
+
+IDCT_MOST : i32 : 1 << 14
+
+NO_LANES :: Wide.i32x8⟨⟩
+FULL_LANES :: Wide.i32x8⟦255, 255, 255, 255, 255, 255, 255, 255⟧
+
+// sample_of on eight lanes at once: each clamped to 0 to 255.
+samples_of :: (v: Wide.i32x8 -> Wide.i32x8) #pure {
+    above := Wide.select(Wide.less_than(v, NO_LANES), NO_LANES, v)
+    return Wide.select(Wide.greater_than(above, FULL_LANES), FULL_LANES, above)
+}
+
+// One dimension of the IDCT on eight lanes at once: each s[k] the eight
+// lanes' kth coefficient, by the even half (x0 to x3) and the odd (t0 to
+// t3), whose sums and differences are its outputs, in order (scaled by
+// 4096 and the bias added, not yet shifted down).
+idct_lanes :: (s: [8] Wide.i32x8, bias: i32 -> [8] Wide.i32x8) #pure {
+    p1 := (s[2] + s[6]) * K_0541
+    even2 := p1 + s[6] * K_1847
+    even3 := p1 + s[2] * K_0765
+    even0 := (s[0] + s[4]) * 4096
+    even1 := (s[0] - s[4]) * 4096
+    x0 := even0 + even3 + bias
+    x3 := even0 - even3 + bias
+    x1 := even1 + even2 + bias
+    x2 := even1 - even2 + bias
+    q3 := s[7] + s[3]
+    q4 := s[5] + s[1]
+    p5 := (q3 + q4) * K_1175
+    r1 := p5 + (s[7] + s[1]) * K_0899
+    r2 := p5 + (s[5] + s[3]) * K_2562
+    r3 := q3 * K_1961
+    r4 := q4 * K_0390
+    t0 := s[7] * K_0298 + r1 + r3
+    t1 := s[5] * K_2053 + r2 + r4
+    t2 := s[3] * K_3072 + r2 + r3
+    t3 := s[1] * K_1501 + r1 + r4
+
+    return ⟦x0 + t3, x1 + t2, x2 + t1, x3 + t0, x3 - t0, x2 - t1, x1 - t2, x0 - t3⟧
+}
+
+sample_of :: (v: i32 -> u8) #pure {
+    if v < 0 then return 0
+    if v > 255 then return 255
+
+    return u8'v
+}
+
+// YCbCr to RGB in fixed point (20 bits of fraction), as stb_image does it.
+FIXED_R :: i32'(1.40200 * 4096 + 0.5) << 8
+FIXED_G_CR :: i32'(0.71414 * 4096 + 0.5) << 8
+FIXED_G_CB :: i32'(0.34414 * 4096 + 0.5) << 8
+FIXED_B :: i32'(1.77200 * 4096 + 0.5) << 8
+
+// (make_pixels does eight at a time in line, the same way.)
+ycc_to_rgb :: (y: u8, cb: u8, cr: u8 -> r: u8, g: u8, b: u8) #pure {
+    base := (i32'y << 20) + (1 << 19)
+    fb := i32'cb - 128
+    fr := i32'cr - 128
+    r = sample_of((base + fr * FIXED_R) >> 20)
+    g = sample_of((base - fr * FIXED_G_CR + ((-fb * FIXED_G_CB) & -65536)) >> 20) // (0xFFFF_0000)
+    b = sample_of((base + fb * FIXED_B) >> 20)
+}
+
+// The tests' JPEGs, 96 x 64, made by Pillow (12.1, libjpeg's) from a photo,
+// each with Pillow's own decoding of it as RGB bytes beside it: progressive
+// 4:2:0, baseline 4:4:4, grey, 4:2:0 with restart markers, and CMYK
+// (Adobe's, inverted).
+PROGRESSIVE :: #data "test_images/progressive.jpg"
+PROGRESSIVE_RGB :: #data "test_images/progressive.rgb"
+BASELINE :: #data "test_images/baseline444.jpg"
+BASELINE_RGB :: #data "test_images/baseline444.rgb"
+GREY :: #data "test_images/grey.jpg"
+GREY_RGB :: #data "test_images/grey.rgb"
+RESTARTS :: #data "test_images/restarts.jpg"
+RESTARTS_RGB :: #data "test_images/restarts.rgb"
+CMYK :: #data "test_images/cmyk.jpg"
+CMYK_RGB :: #data "test_images/cmyk.rgb"
+
+// Whether a JPEG decodes to within tolerance of libjpeg's pixels, on
+// average and at worst.
+matches_libjpeg :: (jpeg: [] u8, rgb: [] u8, mean_tolerance: f64, worst_tolerance: i64 -> bool) {
+    with scratch.rewind()
+
+    *matched := false
+    if size, pixels := `scratch decode_jpeg(jpeg) is not bad_image {
+        if size == ⟨96, 64⟩ and rgb.count == 96 * 64 * 3 {
+            *total: i64 = 0
+            *worst: i64 = 0
+            for p, i: pixels {
+                for channel: 0 < 3 {
+                    mine := i64'((p >> u32'(16 - 8 * channel)) & 0xFF)
+                    theirs := i64'rgb[i * 3 + channel]
+                    d := if mine > theirs then mine - theirs else theirs - mine
+                    total += d
+                    if d > worst then worst = d
+                }
+            }
+
+            matched = f64'total / f64'(pixels.count * 3) <= mean_tolerance and worst <= worst_tolerance
+        }
+    }
+
+    return matched
+}
+
+jpegs_are_read :: () #test {
+    // (libjpeg upsamples chroma smoothly and its inverse DCT is an integer
+    // one, where this repeats and uses floats: a level or two apart, more at
+    // a sharp edge of colour)
+    assert(matches_libjpeg(BASELINE, BASELINE_RGB, 1, 8), "baseline 4:4:4")
+    assert(matches_libjpeg(GREY, GREY_RGB, 1, 8), "grey")
+    assert(matches_libjpeg(PROGRESSIVE, PROGRESSIVE_RGB, 3, 64), "progressive 4:2:0")
+    assert(matches_libjpeg(RESTARTS, RESTARTS_RGB, 3, 64), "restart markers")
+    assert(matches_libjpeg(CMYK, CMYK_RGB, 2, 16), "CMYK")
+
+    // What isn't a JPEG, or is cut short before its frame, isn't read.
+    if _, _ := decode_jpeg(PROGRESSIVE[:200]) is not bad_image then assert(false, "a JPEG cut short")
+    if _, _ := decode_jpeg([] u8⟦0xFF, 0xD8, 0xFF, 0xD9⟧) is not bad_image then assert(false, "no frame")
+}
+
+// A JPEG's bytes without its DHT segments (those before its first scan;
+// what follows that is copied as it is), as a camera's MJPEG frame is sent.
+without_huffman_tables :: (bytes: [] u8 -> [] u8) {
+    *out: [..] u8
+    out.append(bytes[:2])
+    *at: i64 = 2
+    while at + 4 <= bytes.count and bytes[at] == 0xFF {
+        marker := bytes[at + 1]
+        if marker == 0xDA then break
+
+        length := i64'Bytes.load_u16_be_or_zero(bytes, at + 2)
+        if marker != 0xC4 then out.append(bytes[at:at + 2 + length])
+        at += 2 + length
+    }
+
+    out.append(bytes[at:])
+
+    return out
+}
+
+// Pillow (libjpeg) writes the standard's tables unless asked to make its
+// own, so its files read the same with their tables left out.
+the_standard_tables_stand_in :: () #test {
+    for jpeg: [] [] u8⟦BASELINE[:], GREY[:], RESTARTS[:]⟧ {
+        with scratch.rewind()
+
+        bare := `scratch without_huffman_tables(jpeg)
+        assert(bare.count < jpeg.count, "the tables were taken out")
+        if size, pixels := `scratch decode_jpeg(jpeg) {
+            if bare_size, bare_pixels := `scratch decode_jpeg(bare) {
+                assert(bare_size == size, "the same size")
+                *differing: i64 = 0
+                for p, i: pixels { if bare_pixels[i] != p then differing += 1 }
+                assert(differing == 0, "the standard tables are the file's: «differing» pixels differ")
+            }
+            else if bad_image {
+                assert(false, "a JPEG without its tables isn't read")
+            }
+        }
+        else if bad_image {
+            assert(false, "a test JPEG isn't read")
+        }
+    }
+}

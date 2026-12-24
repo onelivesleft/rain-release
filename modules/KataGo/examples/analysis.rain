@@ -1,0 +1,1653 @@
+// analysis: KataGo's analysis engine, its JSON protocol, for a program that
+// asks about many positions at once through it (KaTrain, or a review of
+// every move of a game):
+//
+//     rain -run -release modules/KataGo/examples/analysis.rain kata1-b18c384nbt.bin.gz
+//
+// Each line of its input is a query, a JSON object, and each position a
+// query asks about is answered with a line of JSON once it's searched, the
+// highest priority first, as KataGo's analysis engine answers (its
+// docs/Analysis_Engine.md). Its values are black's unless -report_as says
+// otherwise (as KataGo's analysis_example.cfg has it), and with a
+// human-style network a query's humanSLProfile (or -profile) gives each
+// move's humanPrior. It searches one position at a time, its evaluations on
+// the GPU, the system's own (Direct3D 11 on Windows, Metal on macOS, Vulkan
+// on Linux), where there is one, else split among every processor (-cpu
+// keeps them there). On the GPU a search evaluates 8 positions at once, its
+// playouts steered apart as KataGo's search threads are: -batch: says how
+// many (KataGo's numSearchThreadsPerAnalysisThread; 1 as the CPU searches),
+// or a query's overrideSettings, numSearchThreads. What KataGo's does and
+// this one doesn't yet: symHash, and settings that aren't the search's
+// (playoutDoublingAdvantage: a warning).
+
+
+// Built through LLVM, debug or release: an evaluation takes 14 times as
+// long built by rain's own backend.
+Analysis_Engine :: program {
+    rain: "0.0.1"
+    optimization: .SPEED
+}
+
+
+#import Arguments
+#import Array
+#import Compute(BACKEND: .GPU)
+#import Console
+#import File
+#import Go
+#import Json
+#import KataGo
+#import Math
+#import String
+#import System
+#import Time
+
+#include "engine/engine.rain"
+
+Options :: struct {
+    model: string ⌈positional, required, help: "the network: a KataGo .bin.gz, .bin, .txt.gz or .txt"⌋
+    human_model: string ⌈help: "a human-style network (b18c384nbt-humanv0), for a query's humanSLProfile"⌋
+    profile: string ⌈help: "the human-style network's players where a query doesn't say: rank_5k (9d to 20k), preaz_5k, proyear_1990"⌋
+    visits: i64 = 500 ⌈help: "the visits a position's search makes where its query doesn't give maxVisits"⌋
+    threads: i64 = 0 ⌈help: "the threads an evaluation on the CPU is split among (0 for one a processor)"⌋
+    cpu: bool ⌈help: "evaluate the networks on the CPU, not the GPU"⌋
+    batch: i64 = 0 ⌈help: "the positions a search evaluates at once, as KataGo's numSearchThreadsPerAnalysisThread (0 for 8 on the GPU, 1 on the CPU; a query's overrideSettings may give numSearchThreads)"⌋
+    report_as: string = "black" ⌈help: "whose values are given: black, white, or side (the player to move's)"⌋
+    quit_without_waiting: bool ⌈help: "when the input ends, stop rather than finish the queries left"⌋
+    seed: i64 = 0 ⌈help: "the search's random numbers' seed (0 for the system's)"⌋
+}
+
+// Whose view a query's values are from (reportAnalysisWinratesAs).
+Perspective :: enum u8 { BLACK; WHITE; SIDE }
+
+VERSION :: "1.18.1"
+
+// A move's line's length at most, unless a query says (analysisPVLen).
+LINE_LENGTH :: 15
+
+// The significant digits after the first that a value is given to
+// (KataGo's OUTPUT_PRECISION).
+OUTPUT_PRECISION :: 8
+
+// How long a search goes on before the input's looked at again.
+CHUNK_SECONDS :: 0.1
+
+// The longest line read (a longer one is refused), how many may wait, and the
+// longest query id kept.
+LINE_LIMIT :: 1 << 15
+LINES_WAITING :: 16
+ID_LIMIT :: 1024
+
+// A query: the game it gives, and how to search and report each position
+// of it it asks about.
+Query :: struct {
+    id: String.Array_String(ID_LIMIT)
+    x_size: i64
+    y_size: i64
+    stones_from: i64 // its initial stones, in `Engine.stones`
+    stones_count: i64
+    moves_from: i64 // its moves, in `Engine.moves`
+    moves_count: i64
+    initial_player: Go.Player
+    rules: Go.Rules
+    settings: KataGo.Search_Settings
+    profile: KataGo.Metadata
+    perspective: Perspective
+    line_length: i64
+    ownership: bool
+    ownership_stdev: bool
+    moves_ownership: bool
+    moves_ownership_stdev: bool
+    policy: bool
+    line_visits: bool
+    no_result: bool
+    report_every: f64 // seconds between reports during its search (0: none)
+    first_report_after: f64
+    // the moves each player avoids (avoidMoves, allowMoves), as the search
+    // takes them
+    avoid_until: [Go.Player] [Go.MAX_PLACES] i32
+    avoiding: [Go.Player] bool
+}
+
+// A position to search: a query's, after its first `turn` moves.
+Job :: struct {
+    query: i64 // in `Engine.queries`
+    turn: i64
+    priority: i64
+    order: i64 // the jobs before it, ever: of one priority, the earlier's first
+    // its focus (focusMoves, or a set_focus action's), in `Engine.focus`
+    focus_from: i64
+    focus_count: i64
+    focus_probability: f64
+}
+
+// A focus's share of the playouts where a query doesn't give one.
+FOCUS_PROBABILITY :: 0.5
+
+Engine :: struct {
+    options: Options
+    search: KataGo.Search
+    // what a query starts from
+    settings: KataGo.Search_Settings
+    profile: KataGo.Metadata
+    perspective: Perspective
+    // the queries with jobs left, and their stones and moves (all cleared
+    // once there are none)
+    queries: [..] Query
+    stones: [..] Go.Move
+    moves: [..] Go.Move
+    focus: [..] KataGo.Focus_Move
+    jobs: [..] Job
+    orders: i64
+    // the position searched
+    board: Go.Board
+    history: Go.History
+    player: Go.Player
+    // the job searched, and whether it's been terminated
+    running: bool
+    current: Job
+    stop_current: bool
+    input_ended: bool
+}
+
+// A query's field that's wrong, and why.
+Bad_Field :: struct {
+    field: string
+    message: string
+}
+
+// The answers that aren't analyses, written by Json in their fields' order,
+// as KataGo writes them.
+Error_Answer :: struct {
+    error: string
+}
+
+Field_Error :: struct {
+    error: string
+    field: string
+    id: string
+}
+
+Field_Warning :: struct {
+    warning: string
+    field: string
+    id: string
+}
+
+No_Results :: struct {
+    id: string
+    is_during_search: bool ⌈json: "isDuringSearch"⌋
+    no_results: bool ⌈json: "noResults"⌋
+    turn_number: i64 ⌈json: "turnNumber"⌋
+}
+
+// A network, as query_models describes it.
+Model_Answer :: struct {
+    name: string
+    internal_name: string ⌈json: "internalName"⌋
+    max_batch_size: i64 = 1 ⌈json: "maxBatchSize"⌋
+    uses_human_sl_profile: bool ⌈json: "usesHumanSLProfile"⌋
+    version: i64
+    using_fp16: string = "false" ⌈json: "usingFP16"⌋
+}
+
+////////////////////////////////
+// Reading JSON
+
+list_of :: (v: Json.Json_Value -> [] Json.Json_Value) [wrong] {
+    if v is list then return list
+
+    fail: wrong
+}
+
+text_of :: (v: Json.Json_Value -> string) [wrong] {
+    if v is text then return text
+
+    fail: wrong
+}
+
+integer_of :: (v: Json.Json_Value -> i64) [wrong] {
+    if v is number {
+        if n := number.to_i64() is invalid or too_big
+            fail: wrong
+
+        return n
+    }
+
+    fail: wrong
+}
+
+real_of :: (v: Json.Json_Value -> f64) [wrong] {
+    if v is number {
+        if x := number.to_f64() is invalid
+            fail: wrong
+
+        return x
+    }
+
+    fail: wrong
+}
+
+field_names :: (input: Json.Json_Value -> [] string) {
+    if input is object
+        return object.names
+
+    return ⟦⟧
+}
+
+has :: (input: Json.Json_Value, field: string -> bool) {
+    if _ := Json.member(input, field) is absent
+        return false
+
+    return true
+}
+
+// A member that's text: absent where there's none, wrong where it's another
+// kind.
+text_member :: (input: Json.Json_Value, field: string -> string) [absent, wrong] {
+    if value := Json.member(input, field) is absent
+        fail: absent
+
+    if text := text_of(value) is wrong
+        fail: wrong
+
+    return text
+}
+
+// A member that's an integer from `low` to `high`, or `default` where
+// there's none.
+integer_member :: (input: Json.Json_Value, field: string, low: i64, high: i64, message: string, default: i64 -> i64) [bad: Bad_Field] {
+    if value := Json.member(input, field) is absent
+        return default
+
+    if n := integer_of(value) is wrong
+        fail: bad = ⟨field, message⟩
+
+    if n < low or n > high
+        fail: bad = ⟨field, message⟩
+
+    return n
+}
+
+// A member that's a number from `low` to `high`, or `default` where
+// there's none.
+real_member :: (input: Json.Json_Value, field: string, low: f64, high: f64, message: string, default: f64 -> f64) [bad: Bad_Field] {
+    if value := Json.member(input, field) is absent
+        return default
+
+    if x := real_of(value) is wrong
+        fail: bad = ⟨field, message⟩
+
+    if x < low or x > high
+        fail: bad = ⟨field, message⟩
+
+    return x
+}
+
+boolean_member :: (input: Json.Json_Value, field: string, default: bool -> bool) [bad: Bad_Field] {
+    if value := Json.member(input, field) is absent
+        return default
+
+    if value is boolean then return boolean
+
+    fail: bad = ⟨field, "Must be a boolean"⟩
+}
+
+// A member that's a list of integers: whether it's there, and them.
+integers_member :: (input: Json.Json_Value, field: string, message: string -> given: bool, numbers: [] i64) [bad: Bad_Field] {
+    given = false
+    numbers = ⟦⟧
+    if value := Json.member(input, field) is absent
+        return
+
+    if items := list_of(value) is wrong
+        fail: bad = ⟨field, message⟩
+
+    *read: [items.count] i64 in #arena
+    for item, i: items {
+        if n := integer_of(item) is wrong
+            fail: bad = ⟨field, message⟩
+
+        read[i] = n
+    }
+
+    given = true
+    numbers = read
+}
+
+parse_perspective :: (name: string -> Perspective) [absent] {
+    return if `scratch name.to_lower() is {
+        case "b", "black": .BLACK
+        case "w", "white": .WHITE
+        case "side", "sidetomove": .SIDE
+        case: fail: absent
+    }
+}
+
+// A field's moves, [player, place] pairs.
+parse_moves :: (input: Json.Json_Value, field: string, x_size: i64, y_size: i64, allow_pass: bool -> moves: [] Go.Move) [bad: Bad_Field] {
+    pairs_error := #"Must be an array of pairs of the form: ["b" or "w", GTP board vertex]"#
+    if value := Json.member(input, field) is absent
+        fail: bad = ⟨field, pairs_error⟩
+
+    if items := list_of(value) is wrong
+        fail: bad = ⟨field, pairs_error⟩
+
+    *read: [items.count] Go.Move in #arena
+    for item, i: items {
+        if pair := list_of(item) is wrong
+            fail: bad = ⟨field, pairs_error⟩
+
+        if pair.count != 2 then fail: bad = ⟨field, pairs_error⟩
+
+        if player_name := text_of(pair[0]) is wrong
+            fail: bad = ⟨field, pairs_error⟩
+
+        if vertex := text_of(pair[1]) is wrong
+            fail: bad = ⟨field, pairs_error⟩
+
+        if player := parse_player(player_name) is absent
+            fail: bad = ⟨field, "Could not parse player: «player_name»"⟩
+
+        if place := Go.parse_place(vertex, x_size, y_size) is bad_place
+            fail: bad = ⟨field, "Could not parse board location: «vertex»"⟩
+
+        if place == Go.NO_PLACE or (!allow_pass and place == Go.PASS)
+            fail: bad = ⟨field, "Could not parse board location: «vertex»"⟩
+
+        read[i] = ⟨place: place, player: player⟩
+    }
+
+    moves = read
+}
+
+// A field's places, GTP's vertices (KataGo's parseBoardLocs).
+parse_places :: (input: Json.Json_Value, field: string, x_size: i64, y_size: i64 -> places: [] Go.Place) [bad: Bad_Field] {
+    vertices_error := "Must be an array of GTP board vertices"
+    if value := Json.member(input, field) is absent
+        fail: bad = ⟨field, vertices_error⟩
+
+    if items := list_of(value) is wrong
+        fail: bad = ⟨field, vertices_error⟩
+
+    *read: [items.count] Go.Place in #arena
+    for item, i: items {
+        if vertex := text_of(item) is wrong
+            fail: bad = ⟨field, vertices_error⟩
+
+        if place := Go.parse_place(vertex, x_size, y_size) is bad_place
+            fail: bad = ⟨field, "Could not parse board location: «vertex»"⟩
+
+        if place == Go.NO_PLACE then fail: bad = ⟨field, "Could not parse board location: «vertex»"⟩
+
+        read[i] = place
+    }
+
+    places = read
+}
+
+// focusWeights: as many positive numbers as there are `count` focus moves.
+parse_focus_weights :: (input: Json.Json_Value, count: i64 -> weights: [] f64) [bad: Bad_Field] {
+    weights_error := "Must be an array of positive numbers with the same length as focusMoves"
+    if value := Json.member(input, "focusWeights") is absent
+        fail: bad = ⟨"focusWeights", weights_error⟩
+
+    if items := list_of(value) is wrong
+        fail: bad = ⟨"focusWeights", weights_error⟩
+
+    if items.count != count then fail: bad = ⟨"focusWeights", weights_error⟩
+
+    *read: [count] f64 in #arena
+    for item, i: items {
+        if weight := real_of(item) is wrong
+            fail: bad = ⟨"focusWeights", weights_error⟩
+
+        if weight <= 0 or weight > 1e308
+            fail: bad = ⟨"focusWeights", weights_error⟩
+
+        read[i] = weight
+    }
+
+    weights = read
+}
+
+// A focus's moves and weights, together.
+focus_of :: (places: [] Go.Place, weights: [] f64 -> focus: [] KataGo.Focus_Move) {
+    *made: [places.count] KataGo.Focus_Move in #arena
+    for *m, i: made { m = ⟨places[i], weights[i]⟩ }
+    focus = made
+}
+
+////////////////////////////////
+// Queries
+
+// The fields a query may have (KataGo's expectedKeys).
+FIELDS :: [] string⟦
+    "id",
+    "action",
+    "moves",
+    "initialStones",
+    "initialPlayer",
+    "rules",
+    "komi",
+    "whiteHandicapBonus",
+    "boardXSize",
+    "boardYSize",
+    "analyzeTurns",
+    "maxVisits",
+    "rootFpuReductionMax",
+    "rootPolicyTemperature",
+    "analysisPVLen",
+    "includeOwnership",
+    "includeOwnershipStdev",
+    "includeMovesOwnership",
+    "includeMovesOwnershipStdev",
+    "includePolicy",
+    "includePVVisits",
+    "includeNoResultValue",
+    "avoidMoves",
+    "allowMoves",
+    "focusMoves",
+    "focusWeights",
+    "focusProb",
+    "overrideSettings",
+    "reportDuringSearchEvery",
+    "firstReportDuringSearchAfter",
+    "priority",
+    "priorities",
+⟧
+
+SIZE_ERROR :: "Must provide an integer from 2 to 19"
+RULES_ERROR :: #"Must specify rules string, such as "chinese" or "tromp-taylor", or a JSON object with detailed rules parameters."#
+KOMI_ERROR :: "Must be a integer or half-integer from -400.0 to 400.0"
+PRIORITY_LIMIT :: 0x3FFF_FFFF_FFFF_FFFF
+
+rules_of :: (value: Json.Json_Value -> r: Go.Rules) [bad: Bad_Field] {
+    if value is text {
+        if named := Go.parse_rules(text) is bad_rules
+            fail: bad = ⟨"rules", "Could not parse rules: «text»"⟩
+
+        r = named
+
+        return
+    }
+
+    if value is object {
+        written := `scratch Json.to_json(value)
+        if given := Go.parse_rules(written) is bad_rules
+            fail: bad = ⟨"rules", "Could not parse rules: «written»"⟩
+
+        r = given
+
+        return
+    }
+
+    fail: bad = ⟨"rules", RULES_ERROR⟩
+}
+
+// One of overrideSettings' search parameters given its value, by KataGo's
+// name for it (cpuctExploration is `KataGo.Search_Settings.cpuct_exploration`).
+apply_setting :: (settings: *KataGo.Search_Settings, key: string, value: Json.Json_Value) [unknown, bad: string] {
+    snake := `scratch String.to_snake_case(key)
+    name := if snake is {
+        case "root_num_symmetries_to_sample": "root_symmetries_to_sample"
+        case "max_time": "seconds"
+        case "num_search_threads", "num_search_threads_per_analysis_thread": "batch_size"
+        case: snake
+    }
+
+    // a value as KataGo's config takes it: JSON's own, or its text
+    given := if value is {
+        case text: text
+        case boolean: if boolean then "true" else "false"
+        case number: number
+        case none, list, object: fail: bad = "«key» isn't a number, a boolean or text"
+    }
+
+    #unroll for field: #fields_of(KataGo.Search_Settings) {
+        CONFIG :: #if #has_note(field, config) { field.notes.config } #else { field.name }
+        if name == CONFIG {
+            #if field.type == f64 {
+                if x := given.to_f64() is invalid
+                    fail: bad = "«key» isn't a number: «given»"
+
+                if !(x >= f64'field.notes.least and x <= f64'field.notes.most)
+                    fail: bad = "«key» is from «field.notes.least» to «field.notes.most», not «given»"
+
+                settings.$field = x
+            }
+            #elseif field.type == i64 {
+                if n := given.to_i64() is invalid or too_big
+                    fail: bad = "«key» isn't an integer: «given»"
+
+                if n < field.notes.least or n > field.notes.most
+                    fail: bad = "«key» is from «field.notes.least» to «field.notes.most», not «given»"
+
+                settings.$field = n
+            }
+            #elseif field.type == bool {
+                if given != "true" and given != "false"
+                    fail: bad = "«key» isn't true or false: «given»"
+
+                settings.$field = given == "true"
+            }
+            #else {
+                fail: unknown
+            }
+
+            return
+        }
+    }
+
+    fail: unknown
+}
+
+// A board set up with stones: `invalid` where two are on one place, or a
+// chain has no liberties.
+set_up :: (x_size: i64, y_size: i64, stones: [] Go.Move -> b: Go.Board) [invalid] {
+    b = Go.new_board(x_size, y_size)
+    *placements: [stones.count] Go.Placement in scratch
+    for m, i: stones { placements[i] = ⟨place: m.place, color: m.player⟩ }
+    if b.set_stones_if_alive(placements) is repeated or off_board or dead
+        fail: invalid
+}
+
+// A move played as KataGo's analysis engine plays them, if the board allows
+// it (it leaves superko to the program asking): the history begun again where
+// a player moves out of turn (`player` whose turn it is, before and after).
+play :: (h: *Go.History, b: *Go.Board, player: *Go.Player, m: Go.Move) [illegal] {
+    if m.player != player {
+        b.clear_simple_ko()
+        h.clear_history(b, m.player, h.rules, h.encore_phase)
+        h.set_assume_multiple_starting_black_moves_are_handicap(true)
+    }
+
+    if h.make_move_tolerant(b, m.place, m.player, prevent_encore: true) is illegal
+        fail: illegal
+
+    player = m.player.opponent()
+}
+
+// The first of the moves the board doesn't allow, played from `start`: absent
+// where it allows them all.
+first_illegal :: (start: Go.Board, first_player: Go.Player, rules: Go.Rules, moves: [] Go.Move -> i64) [absent] {
+    with scratch.rewind()
+
+    *b := start
+    *player := first_player
+    `scratch {
+        *h := Go.new_history(b, player, rules)
+        h.set_assume_multiple_starting_black_moves_are_handicap(true)
+        for m, turn: moves {
+            if play(h, b, player, m) is illegal
+                return turn
+        }
+    }
+
+    fail: absent
+}
+
+// A query read: it, its initial stones and moves, the turns it asks about
+// with their priorities, ascending, and its focus; with the warnings for
+// what it gives that's ignored written as they're found.
+parse_query :: (e: Engine, input: Json.Json_Value, id: string -> q: Query, stones: [] Go.Move, moves: [] Go.Move, turns: [] i64, priorities: [] i64, focus: [] KataGo.Focus_Move, focus_probability: f64) [bad: Bad_Field] {
+    q = ⟨settings: e.settings, profile: e.profile, perspective: e.perspective, line_length: LINE_LENGTH⟩
+    stones = ⟦⟧
+    focus = ⟦⟧
+    focus_probability = FOCUS_PROBABILITY
+    if q.id.try_set(id) is full
+        fail: bad = ⟨"id", "Must be at most «ID_LIMIT» bytes"⟩
+
+    for name: field_names(input) {
+        if !Array.contains(FIELDS, name) then warn(id, name, "Unexpected or unused field, do you have a typo?")
+    }
+
+    if !has(input, "boardXSize") then fail: bad = ⟨"boardXSize", SIZE_ERROR⟩
+    if !has(input, "boardYSize") then fail: bad = ⟨"boardYSize", SIZE_ERROR⟩
+
+    if x_size := integer_member(input, "boardXSize", 2, Go.MAX_SIZE, SIZE_ERROR, 0) is bad
+        fail: bad
+
+    if y_size := integer_member(input, "boardYSize", 2, Go.MAX_SIZE, SIZE_ERROR, 0) is bad
+        fail: bad
+
+    q.x_size = x_size
+    q.y_size = y_size
+    if has(input, "initialStones") {
+        if placed := parse_moves(input, "initialStones", x_size, y_size, false) is bad
+            fail: bad
+
+        stones = placed
+    }
+
+    if !has(input, "moves") then fail: bad = ⟨"moves", "Must specify an array of [player,location] pairs"⟩
+
+    if played := parse_moves(input, "moves", x_size, y_size, true) is bad
+        fail: bad
+
+    moves = played
+
+    if b := set_up(x_size, y_size, stones) is invalid
+        fail: bad = ⟨"initialStones", "Must be stones each on a location of its own, every group with a liberty"⟩
+
+    q.initial_player = if moves.count > 0 then moves[0].player else if b.handicap_stones_on_board() > 0 then .WHITE else .BLACK
+    if player_value := Json.member(input, "initialPlayer") is not absent {
+        if player_name := text_of(player_value) is wrong then player_name = ""
+        if player := parse_player(player_name) is absent
+            fail: bad = ⟨"initialPlayer", #"Must be "b" or "w""#⟩
+
+        q.initial_player = player
+    }
+
+    turns_error := "Must specify an array of integers indicating turns to analyze"
+    if turns_given, asked := integers_member(input, "analyzeTurns", turns_error) is bad
+        fail: bad
+
+    *chosen: [moves.count + 1] bool in scratch
+    if turns_given {
+        for turn: asked {
+            if turn < 0 or turn > moves.count
+                fail: bad = ⟨"analyzeTurns", "Invalid turn number: «turn»"⟩
+
+            chosen[turn] = true
+        }
+    }
+    else {
+        chosen[moves.count] = true
+    }
+
+    if priority := integer_member(input, "priority", -PRIORITY_LIMIT, PRIORITY_LIMIT, "Must be a number between -2^62 and 2^62", 0) is bad
+        fail: bad
+
+    *priority_of: [moves.count + 1] i64 in scratch
+    for *p: priority_of { p = priority }
+    if priorities_given, listed := integers_member(input, "priorities", "Must specify an array of integers indicating priorities") is bad
+        fail: bad
+
+    if priorities_given {
+        if has(input, "priority") then fail: bad = ⟨"priority", "Cannot specify both priority and priorities"⟩
+        if !turns_given then fail: bad = ⟨"priorities", "Can only specify when also specifying analyzeTurns"⟩
+        if listed.count != asked.count then fail: bad = ⟨"priorities", "Must be of matching length to analyzeTurns"⟩
+
+        for p, i: listed {
+            if p < -PRIORITY_LIMIT or p > PRIORITY_LIMIT
+                fail: bad = ⟨"priorities", "Invalid priority: «p»"⟩
+
+            priority_of[asked[i]] = p
+        }
+    }
+
+    if rules_value := Json.member(input, "rules") is absent
+        fail: bad = ⟨"rules", RULES_ERROR⟩
+
+    if rules := rules_of(rules_value) is bad
+        fail: bad
+
+    q.rules = rules
+    if has(input, "komi") {
+        if komi := real_member(input, "komi", Go.MIN_USER_KOMI, Go.MAX_USER_KOMI, KOMI_ERROR, 0) is bad
+            fail: bad
+
+        if !Go.komi_is_integer_or_half_integer(f32'komi)
+            fail: bad = ⟨"komi", KOMI_ERROR⟩
+
+        q.rules.komi = f32'komi
+    }
+
+    if bonus_value := Json.member(input, "whiteHandicapBonus") is not absent {
+        if bonus := text_of(bonus_value) is wrong
+            fail: bad = ⟨"whiteHandicapBonus", "Must be a string"⟩
+
+        if updated := `scratch q.rules.update_rules("whiteHandicapBonus", bonus) is bad_rules
+            fail: bad = ⟨"whiteHandicapBonus", bad_rules⟩
+
+        q.rules = updated
+    }
+
+    if settings := Json.member(input, "overrideSettings") is not absent {
+        if settings is object {
+            for value, key: object {
+                if key is {
+                    case "humanSLProfile":
+                        if profile_name := text_of(value) is wrong then profile_name = ""
+                        if e.search.human_network.version == 0 and e.search.network.metadata_inputs == 0
+                            fail: bad = ⟨"overrideSettings", "Could not set settings: humanSLProfile needs a human-style network (-human_model)"⟩
+
+                        if profile := KataGo.profile(profile_name) is bad_profile
+                            fail: bad = ⟨"overrideSettings", "Could not set settings: «bad_profile»"⟩
+
+                        q.profile = profile
+                    case "reportAnalysisWinratesAs":
+                        if view := text_of(value) is wrong then view = ""
+                        if perspective := parse_perspective(view) is absent
+                            fail: bad = ⟨"overrideSettings", "Could not set settings: reportAnalysisWinratesAs is BLACK, WHITE or SIDETOMOVE"⟩
+
+                        q.perspective = perspective
+                    case:
+                        if apply_setting(q.settings, key, value) is unknown {
+                            warn(id, "overrideSettings", "Unknown config params: «key»")
+                        }
+                        else if bad {
+                            fail: bad = ⟨"overrideSettings", "Could not set settings: «bad»"⟩
+                        }
+                }
+            }
+        }
+        else {
+            fail: bad = ⟨"overrideSettings", "Must be an object"⟩
+        }
+    }
+
+    if e.search.network.metadata_inputs > 0 and !q.profile.initialized
+        fail: bad = ⟨"overrideSettings", "Must give humanSLProfile, as the network is a human-style one (or the engine -profile)"⟩
+
+    if visits := integer_member(input, "maxVisits", 1, 1 << 50, "Must be an integer from 1 to 2^50", q.settings.max_visits) is bad
+        fail: bad
+
+    if line_length := integer_member(input, "analysisPVLen", 1, 1000, "Must be an integer from 1 to 1000", q.line_length) is bad
+        fail: bad
+
+    if fpu := real_member(input, "rootFpuReductionMax", 0, 2, "Must be a number from 0.0 to 2.0", q.settings.root_fpu_reduction_max) is bad
+        fail: bad
+
+    q.settings.max_visits = visits
+    q.line_length = line_length
+    q.settings.root_fpu_reduction_max = fpu
+    if has(input, "rootPolicyTemperature") {
+        if temperature := real_member(input, "rootPolicyTemperature", 0.01, 100, "Must be a number from 0.01 to 100.0", 1) is bad
+            fail: bad
+
+        q.settings.root_policy_temperature = temperature
+        q.settings.root_policy_temperature_early = temperature
+    }
+
+    if moves_ownership := boolean_member(input, "includeMovesOwnership", false) is bad
+        fail: bad
+
+    if moves_ownership_stdev := boolean_member(input, "includeMovesOwnershipStdev", false) is bad
+        fail: bad
+
+    if ownership := boolean_member(input, "includeOwnership", false) is bad
+        fail: bad
+
+    if ownership_stdev := boolean_member(input, "includeOwnershipStdev", false) is bad
+        fail: bad
+
+    if policy := boolean_member(input, "includePolicy", false) is bad
+        fail: bad
+
+    if line_visits := boolean_member(input, "includePVVisits", false) is bad
+        fail: bad
+
+    if no_result := boolean_member(input, "includeNoResultValue", false) is bad
+        fail: bad
+
+    q.moves_ownership = moves_ownership
+    q.moves_ownership_stdev = moves_ownership_stdev
+    q.ownership = ownership
+    q.ownership_stdev = ownership_stdev
+    q.policy = policy
+    q.line_visits = line_visits
+    q.no_result = no_result
+
+    report_error := "Must be number of seconds from 0.001 to 1000000.0"
+    if every := real_member(input, "reportDuringSearchEvery", 0.001, 1_000_000, report_error, 0) is bad
+        fail: bad
+
+    if first := real_member(input, "firstReportDuringSearchAfter", 0.001, 1_000_000, report_error, every) is bad
+        fail: bad
+
+    q.report_every = every
+    q.first_report_after = first
+    if has(input, "firstReportDuringSearchAfter") and every == 0 then q.report_every = 1e30
+
+    allowing := has(input, "allowMoves")
+    if allowing and has(input, "avoidMoves")
+        fail: bad = ⟨"allowMoves", "Cannot specify both allowMoves and avoidMoves"⟩
+
+    if allowing or has(input, "avoidMoves") {
+        field := if allowing then "allowMoves" else "avoidMoves"
+        shape_error := "Must be a list of dicts with subfields 'player', 'moves', 'untilDepth'"
+        *entries: [] Json.Json_Value = ⟦⟧
+        if avoid_list := Json.member(input, field) is not absent {
+            if items := list_of(avoid_list) is wrong
+                fail: bad = ⟨field, shape_error⟩
+
+            entries = items
+        }
+
+        if allowing and entries.count > 2
+            fail: bad = ⟨field, "Currently allowMoves only allows at most one entry per player"⟩
+
+        *allowed: [Go.Player] bool
+        for entry: entries {
+            if !has(entry, "moves") or !has(entry, "untilDepth") or !has(entry, "player")
+                fail: bad = ⟨field, shape_error⟩
+
+            if player_name := text_member(entry, "player") is absent or wrong then player_name = ""
+            if player := parse_player(player_name) is absent
+                fail: bad = ⟨"player", #"Must be "b" or "w""#⟩
+
+            if places := parse_places(entry, "moves", x_size, y_size) is bad
+                fail: bad
+
+            if until_depth := integer_member(entry, "untilDepth", 1, 1_000_000_000, "Must be a positive integer", 1) is bad
+                fail: bad
+
+            if !q.avoiding[player] {
+                for *until: q.avoid_until[player] { until = 0 }
+                q.avoiding[player] = true
+            }
+
+            if allowing {
+                if allowed[player] then fail: bad = ⟨field, "Cannot specify allowMoves more than once for the same player"⟩
+
+                allowed[player] = true
+                for *until: q.avoid_until[player] { until = i32'until_depth }
+                for place: places { q.avoid_until[player][place] = 0 }
+            }
+            else {
+                for place: places { q.avoid_until[player][place] = i32'until_depth }
+            }
+        }
+    }
+
+    *focus_places: [] Go.Place = ⟦⟧
+    if has(input, "focusMoves") {
+        if places := parse_places(input, "focusMoves", x_size, y_size) is bad
+            fail: bad
+
+        focus_places = places
+    }
+
+    *focus_weights: [focus_places.count] f64 in scratch
+    for *w: focus_weights { w = 1 }
+    if has(input, "focusWeights") {
+        if weights := parse_focus_weights(input, focus_places.count) is bad
+            fail: bad
+
+        for *w, i: focus_weights { w = weights[i] }
+    }
+
+    if probability := real_member(input, "focusProb", 0, 1, "Must be a number from 0.0 to 1.0", FOCUS_PROBABILITY) is bad
+        fail: bad
+
+    focus = focus_of(focus_places, focus_weights[:])
+    focus_probability = probability
+
+    if illegal := first_illegal(b, q.initial_player, q.rules, moves) is not absent
+        fail: bad = ⟨"moves", "Illegal move «illegal»: «Go.place_text(moves[illegal].place, x_size, y_size)»"⟩
+
+    *count := 0
+    for c: chosen { if c then count += 1 }
+    *asked_turns: [count] i64 in #arena
+    *asked_priorities: [count] i64 in #arena
+    *k := 0
+    for c, turn: chosen {
+        if c {
+            asked_turns[k] = turn
+            asked_priorities[k] = priority_of[turn]
+            k += 1
+        }
+    }
+
+    turns = asked_turns
+    priorities = asked_priorities
+}
+
+////////////////////////////////
+// Writing JSON
+
+say_error :: (message: string) {
+    with scratch.rewind()
+
+    echo(`scratch Json.to_json(Error_Answer⟨message⟩))
+}
+
+// An error for a query's field.
+field_error :: (id: string, field: string, message: string) {
+    with scratch.rewind()
+
+    echo(`scratch Json.to_json(Field_Error⟨message, field, id⟩))
+}
+
+warn :: (id: string, field: string, message: string) {
+    with scratch.rewind()
+
+    echo(`scratch Json.to_json(Field_Warning⟨message, field, id⟩))
+}
+
+// A number as KataGo gives it: rounded to OUTPUT_PRECISION digits after
+// its first (Global::roundDynamic).
+round_dynamic :: (x: f64 -> f64) {
+    size := Math.abs(x)
+    if size <= 1e-60 then return x
+
+    magnitude := i64'Math.floor(Math.log10(size)) - OUTPUT_PRECISION
+    if magnitude >= 0
+        return Math.round(x)
+
+    scale := Math.pow(10.0, f64'(-magnitude))
+
+    return Math.round(x * scale) / scale
+}
+
+add_number :: (out: *String.Builder, x: f64) {
+    if x != x or x > 1e308 or x < -1e308 {
+        out.add("null")
+
+        return
+    }
+
+    out.add("«round_dynamic(x)»")
+}
+
+// A hash as KataGo writes one: 32 hexadecimal digits.
+hash_text :: (h: Go.Hash -> string) {
+    return "«u128'h, ⟨base: 16, upper: true, width: 32, pad: "0"⟩»"
+}
+
+// A position's analysis, as the analysis engine reports it: each move the
+// search looked at, the position's own values, and what the query asked
+// for.
+report :: (e: *Engine, q: Query, job: Job, during: bool) {
+    with scratch.rewind()
+
+    moves := `scratch e.search.analyse(line_depth: q.line_length)
+    s := ^e.search
+    x_size := e.board.x_size
+    y_size := e.board.y_size
+    flip := q.perspective == .BLACK or (q.perspective == .SIDE and e.player == .BLACK)
+    sign := if flip then -1.0 else 1.0
+    *out: String.Builder
+    *first := true
+
+    name :: (key: string) {
+        if first then first = false else out.add(",")
+        out.add("\"", key, "\":")
+    }
+
+    begin_object :: () {
+        out.add("{")
+        first = true
+    }
+
+    end_object :: () {
+        out.add("}")
+        first = false
+    }
+
+    real :: (key: string, x: f64) {
+        name(key)
+        add_number(out, x)
+    }
+
+    integer :: (key: string, n: i64) {
+        name(key)
+        out.add("«n»")
+    }
+
+    words :: (key: string, value: string) {
+        name(key)
+        Json.write_json_text(out, value)
+    }
+
+    reals :: (key: string, values: [] f64, scale: f64) {
+        name(key)
+        out.add("[")
+        for x, i: values {
+            if i > 0 then out.add(",")
+            add_number(out, scale * x)
+        }
+
+        out.add("]")
+    }
+
+    integers :: (key: string, numbers: [] i64) {
+        name(key)
+        out.add("[")
+        for n, i: numbers {
+            if i > 0 then out.add(",")
+            out.add("«n»")
+        }
+
+        out.add("]")
+    }
+
+    policy_of :: (key: string, evaluation: KataGo.Evaluation_Index) {
+        name(key)
+        out.add("[")
+        at := s.evaluations[evaluation].policy_at
+        for i: 0 < x_size * y_size + 1 {
+            if i > 0 then out.add(",")
+            add_number(out, f64's.policies[at + i])
+        }
+
+        out.add("]")
+    }
+
+    begin_object()
+    words("id", q.id.as_string())
+    searching := if during then "true" else "false"
+    name("isDuringSearch")
+    out.add(searching)
+    name("moveInfos")
+    out.add("[")
+    for m, i: moves {
+        if i > 0 then out.add(",")
+        begin_object()
+        winrate, lcb := winrates_of(m, s.settings, e.player, flip)
+        words("move", `scratch Go.place_text(m.place, x_size, y_size))
+        integer("visits", m.child_visits)
+        real("weight", m.weight)
+        real("utility", sign * m.utility)
+        real("winrate", winrate)
+        real("scoreMean", sign * m.lead)
+        real("scoreSelfplay", sign * m.score_mean)
+        real("scoreLead", sign * m.lead)
+        real("scoreStdev", m.score_stdev)
+        if q.no_result then real("noResultValue", m.no_result)
+        real("prior", m.prior)
+        if s.human_evaluation != KataGo.NO_EVALUATION then real("humanPrior", Math.max(0, m.human_prior))
+        real("lcb", lcb)
+        real("utilityLcb", sign * m.lcb)
+        integer("order", m.order)
+        integer("edgeVisits", m.visits)
+        real("edgeWeight", m.weight)
+        real("playSelectionValue", m.play_selection_value)
+        name("pv")
+        out.add("[")
+        for place, k: m.line {
+            if k > 0 then out.add(",")
+            Json.write_json_text(out, `scratch Go.place_text(place, x_size, y_size))
+        }
+
+        out.add("]")
+        if q.line_visits {
+            integers("pvVisits", m.line_visits)
+            integers("pvEdgeVisits", m.line_edge_visits)
+        }
+
+        if q.moves_ownership or q.moves_ownership_stdev {
+            node := if m.node != KataGo.NO_NODE then m.node else s.root
+            owned, spread := `scratch e.search.tree_ownership(node)
+            if q.moves_ownership then reals("ownership", owned, sign)
+            if q.moves_ownership_stdev then reals("ownershipStdev", spread, 1)
+        }
+
+        end_object()
+    }
+
+    out.add("]")
+    root := e.search.pruned_root_values()
+    raw := e.search.raw_root_values()
+    evaluation := s.evaluations[s.nodes[s.root].evaluation]
+    name("rootInfo")
+    begin_object()
+    integer("visits", root.visits)
+    real("weight", root.weight)
+    real("winrate", 0.5 + 0.5 * root.win_loss * sign)
+    real("scoreSelfplay", root.score_mean * sign)
+    real("scoreLead", root.lead * sign)
+    real("scoreStdev", root.score_stdev)
+    real("utility", root.utility * sign)
+    real("rawWinrate", 0.5 + 0.5 * raw.win_loss * sign)
+    real("rawLead", raw.lead * sign)
+    real("rawScoreSelfplay", raw.score_mean * sign)
+    real("rawScoreSelfplayStdev", raw.score_stdev)
+    real("rawNoResultProb", raw.no_result)
+    real("rawStWrError", f64'evaluation.short_term_win_loss_error * 0.5)
+    real("rawStScoreError", f64'evaluation.short_term_score_error)
+    if s.human_evaluation != KataGo.NO_EVALUATION {
+        human := s.evaluations[s.human_evaluation]
+        mean := f64'human.white_score_mean
+        real("humanWinrate", 0.5 + 0.5 * (f64'human.white_win - f64'human.white_loss) * sign)
+        real("humanScoreMean", mean * sign)
+        real("humanScoreStdev", Math.sqrt(Math.max(0, f64'human.white_score_mean_square - mean * mean)))
+        real("humanStWrError", f64'human.short_term_win_loss_error * 0.5)
+        real("humanStScoreError", f64'human.short_term_score_error)
+    }
+
+    words("thisHash", `scratch hash_text(e.board.situation_and_simple_ko_hash(e.player)))
+    current := if e.player == .BLACK then "B" else "W"
+    words("currentPlayer", current)
+    end_object()
+
+    if q.policy {
+        policy_of("policy", s.nodes[s.root].evaluation)
+        if s.human_evaluation != KataGo.NO_EVALUATION then policy_of("humanPolicy", s.human_evaluation)
+    }
+
+    if q.ownership or q.ownership_stdev {
+        owned, spread := `scratch e.search.tree_ownership()
+        if q.ownership then reals("ownership", owned, sign)
+        if q.ownership_stdev then reals("ownershipStdev", spread, 1)
+    }
+
+    integer("turnNumber", job.turn)
+    end_object()
+    echo(`scratch out.build_and_reset())
+}
+
+// What a job terminated before its search started gives.
+report_no_results :: (q: Query, job: Job) {
+    with scratch.rewind()
+
+    // (the id copied into scratch: as_string's view is of q's own bytes,
+    // and the JSON's tree is made in scratch)
+    id := `scratch String.copy(q.id.as_string())
+    echo(`scratch Json.to_json(No_Results⟨id: id, no_results: true, turn_number: job.turn⟩))
+}
+
+////////////////////////////////
+// Running
+
+// The position a query gives after its first `turns` moves.
+set_up_turn :: (e: *Engine, q: Query, turns: i64) {
+    if *b := set_up(q.x_size, q.y_size, e.stones[q.stones_from:q.stones_from + q.stones_count]) is invalid then unreachable "a query's initialStones were set up as it was read"
+
+    *player := q.initial_player
+    e.history.clear_history(b, player, q.rules)
+    e.history.set_assume_multiple_starting_black_moves_are_handicap(true)
+    for m: e.moves[q.moves_from:q.moves_from + turns] {
+        if play(e.history, b, player, m) is illegal then unreachable "a query's moves were played as it was read"
+    }
+
+    e.board = b
+    e.player = player
+}
+
+// Whether a job is one an action names: its query's id (any, if
+// `all_queries`), and one of `turns` (any, if `all_turns`).
+names_job :: (e: Engine, job: Job, id: string, all_queries: bool, all_turns: bool, turns: [] i64 -> bool) {
+    if !all_queries and e.queries[job.query].id.as_string() != id
+        return false
+
+    return all_turns or turns.contains(job.turn)
+}
+
+// A set_focus action: the focus of each job it names, waiting or searched,
+// changed (its moves read against each one's board, and none changed if
+// one can't be), and the action given back as it came (`written`).
+set_focus :: (e: *Engine, input: Json.Json_Value, id: string, written: string) {
+    if target := text_member(input, "targetId") is absent or wrong {
+        field_error(id, "targetId", #"Requests for a set_focus action must have a string "targetId" field"#)
+
+        return
+    }
+
+    if turns_given, turns := `scratch integers_member(input, "turnNumbers", "If provided, must be an array of integers indicating turns to change the focus of") is bad {
+        field_error(id, bad.field, bad.message)
+
+        return
+    }
+
+    // the moves' text, read against each job's board
+    *texts: [] string = ⟦⟧
+    if listed := Json.member(input, "focusMoves") is not absent {
+        if items := list_of(listed) is wrong {
+            field_error(id, "focusMoves", "Must be an array of GTP board vertices")
+
+            return
+        }
+
+        *read: [items.count] string in scratch
+        for item, i: items {
+            if text := text_of(item) is wrong {
+                field_error(id, "focusMoves", "Must be an array of GTP board vertices")
+
+                return
+            }
+
+            read[i] = text
+        }
+
+        texts = read
+    }
+
+    *weights: [texts.count] f64 in scratch
+    for *w: weights { w = 1 }
+    if has(input, "focusWeights") {
+        if given := `scratch parse_focus_weights(input, texts.count) is bad {
+            field_error(id, bad.field, bad.message)
+
+            return
+        }
+
+        for *w, i: weights { w = given[i] }
+    }
+
+    if probability := real_member(input, "focusProb", 0, 1, "Must be a number from 0.0 to 1.0", FOCUS_PROBABILITY) is bad {
+        field_error(id, bad.field, bad.message)
+
+        return
+    }
+
+    // a job's moves, or the text that isn't one of its board's places
+    places_for :: (job: Job -> places: [] Go.Place) [unreadable: string] {
+        q := e.queries[job.query]
+        *read: [texts.count] Go.Place in #arena
+        for text, i: texts {
+            if place := Go.parse_place(text, q.x_size, q.y_size) is bad_place
+                fail: unreadable = text
+
+            if place == Go.NO_PLACE then fail: unreadable = text
+
+            read[i] = place
+        }
+
+        places = read
+    }
+
+    is_named :: (job: Job -> bool) {
+        return e.names_job(job, target, false, !turns_given, turns)
+    }
+
+    current_named := e.running and is_named(e.current)
+    for job: e.jobs {
+        if !is_named(job) then continue
+
+        if _ := `scratch places_for(job) is unreadable {
+            field_error(id, "focusMoves", "Could not parse board location: «unreadable»")
+
+            return
+        }
+    }
+
+    if current_named {
+        if _ := `scratch places_for(e.current) is unreadable {
+            field_error(id, "focusMoves", "Could not parse board location: «unreadable»")
+
+            return
+        }
+    }
+
+    // a job given its focus, kept in `Engine.focus`
+    refocused :: (job: Job -> changed: Job) {
+        if places := `scratch places_for(job) is unreadable then unreachable "each job's places were read"
+
+        changed = job
+        changed.focus_from = e.focus.count
+        changed.focus_count = places.count
+        changed.focus_probability = probability
+        focused := `scratch focus_of(places, weights[:])
+        `global e.focus.append(focused)
+    }
+
+    for i: 0 < e.jobs.count {
+        if is_named(e.jobs[i]) then e.jobs[i] = refocused(e.jobs[i])
+    }
+
+    if current_named {
+        e.current = refocused(e.current)
+        e.focus_on(e.current)
+    }
+
+    echo(written)
+}
+
+// An action (a query with `action`) done and answered.
+act :: (e: *Engine, input: Json.Json_Value, id: string, action: string) {
+    // the action's own JSON, its fields as they came, for its answer
+    written := `scratch Json.to_json(input)
+    if action is {
+        case "query_version":
+            echo("«written[:# - 1]»,\"version\":\"«VERSION»\",\"git_hash\":\"<omitted>\"}")
+        case "query_models":
+            *out: String.Builder
+            out.add(written[:# - 1], #","models":["#)
+
+            model :: (path: string, n: KataGo.Network) {
+                about := Model_Answer⟨
+                    name: `scratch path.file_name(),
+                    internal_name: n.name,
+                    uses_human_sl_profile: n.metadata_inputs > 0,
+                    version: n.version,
+                ⟩
+                Json.write_json(out, about)
+            }
+
+            model(e.options.model, e.search.network)
+            if e.search.human_network.version != 0 {
+                out.add(",")
+                model(e.options.human_model, e.search.human_network)
+            }
+
+            out.add("]}")
+            echo(`scratch out.build_and_reset())
+        case "clear_cache":
+            // each search's evaluations are its own, gone as the next starts
+            echo(written)
+        case "terminate", "terminate_all":
+            target := if action == "terminate" {
+                if named := text_member(input, "terminateId") is absent or wrong {
+                    field_error(id, "terminateId", #"Requests for a terminate action must have a string "terminateId" field"#)
+
+                    return
+                }
+
+                named
+            }
+            else {
+                ""
+            }
+
+            if turns_given, turns := `scratch integers_member(input, "turnNumbers", "If provided, must be an array of integers indicating turns to terminate") is bad {
+                field_error(id, bad.field, bad.message)
+
+                return
+            }
+
+            // an id that's empty is no query's, as a terminate's must be one
+            if action == "terminate" and target.count == 0 {
+                echo(written)
+
+                return
+            }
+
+            all_queries := action == "terminate_all"
+            for job: e.jobs {
+                if e.names_job(job, target, all_queries, !turns_given, turns) {
+                    report_no_results(e.queries[job.query], job)
+                    remove job
+                }
+            }
+
+            if e.running and e.names_job(e.current, target, all_queries, !turns_given, turns) then e.stop_current = true
+            echo(written)
+        case "set_focus": set_focus(e, input, id, written)
+        case:
+            say_error("'action' field must be 'query_version' or 'query_models' or 'clear_cache' or 'terminate' or 'terminate_all' or 'set_focus'")
+    }
+}
+
+// A line of input: a query, queued, or an action, done (what it reads in
+// scratch: its caller rewinds it).
+handle :: (e: *Engine, line: Line) {
+    if line.too_long {
+        say_error("Request line is longer than «LINE_LIMIT» bytes, ignoring")
+
+        return
+    }
+
+    request := `scratch line.text.as_string().trim()
+    if request.count == 0 then return
+
+    if input := `scratch Json.parse_json(request) is bad_json {
+        say_error("«bad_json.why» at byte «bad_json.at» - could not parse input line as json request: «request»")
+
+        return
+    }
+
+    if input is object {
+        if object.names.count == 0 {
+            say_error(#"Request must have a string "id" field"#)
+
+            return
+        }
+    }
+    else {
+        say_error("Request line was valid json but was not an object, ignoring: «request»")
+
+        return
+    }
+
+    if id := text_member(input, "id") is absent or wrong {
+        say_error(#"Request must have a string "id" field"#)
+
+        return
+    }
+
+    if action := text_member(input, "action") is not absent or wrong {
+        e.act(input, id, action)
+
+        return
+    }
+
+    if q, stones, moves, turns, priorities, focus, focus_probability := `scratch e.parse_query(input, id) is bad {
+        field_error(id, bad.field, bad.message)
+
+        return
+    }
+
+    *queued := q
+    queued.stones_from = e.stones.count
+    queued.stones_count = stones.count
+    queued.moves_from = e.moves.count
+    queued.moves_count = moves.count
+    focus_from := e.focus.count
+    `global e.stones.append(stones)
+    `global e.moves.append(moves)
+    `global e.focus.append(focus)
+    `global e.queries.add(queued)
+    for turn, i: turns {
+        `global e.jobs.add(⟨
+            query: e.queries.count - 1,
+            turn: turn,
+            priority: priorities[i],
+            order: e.orders,
+            focus_from: focus_from,
+            focus_count: focus.count,
+            focus_probability: focus_probability,
+        ⟩)
+        e.orders += 1
+    }
+}
+
+// Each line waiting handled.
+take_lines :: (e: *Engine) {
+    loop {
+        with scratch.rewind()
+
+        if _, line := lines.receive() is empty {
+            return
+        }
+        else if closed {
+            e.input_ended = true
+
+            return
+        }
+
+        e.handle(line)
+    }
+}
+
+// The search given a job's focus.
+focus_on :: (e: *Engine, job: Job) {
+    with scratch.rewind()
+
+    focus := e.focus[job.focus_from:job.focus_from + job.focus_count]
+    *places: [focus.count] Go.Place in scratch
+    *weights: [focus.count] f64 in scratch
+    for f, i: focus {
+        places[i] = f.place
+        weights[i] = f.weight
+    }
+
+    e.search.set_focus(places, weights, job.focus_probability)
+}
+
+// The queries with no job left forgotten, once they're most of those kept
+// (a program may never leave the engine with none): those left, their
+// stones, moves and focuses moved down into their places.
+forget_finished :: (e: *Engine) {
+    with scratch.rewind()
+
+    if e.queries.count < 2 * e.jobs.count + 64
+        return
+
+    *kept: [e.queries.count] bool in scratch
+    for job: e.jobs { kept[job.query] = true }
+    *moved_to: [e.queries.count] i64 in scratch
+    *count := 0
+    *stones := 0
+    *moves := 0
+    for k, i: kept {
+        if !k then continue
+
+        *q := e.queries[i]
+        for n: 0 < q.stones_count { e.stones[stones + n] = e.stones[q.stones_from + n] }
+        for n: 0 < q.moves_count { e.moves[moves + n] = e.moves[q.moves_from + n] }
+        q.stones_from = stones
+        q.moves_from = moves
+        stones += q.stones_count
+        moves += q.moves_count
+        e.queries[count] = q
+        moved_to[i] = count
+        count += 1
+    }
+
+    while e.queries.count > count
+        e.queries.pop()
+
+    while e.stones.count > stones
+        e.stones.pop()
+
+    while e.moves.count > moves
+        e.moves.pop()
+
+    // (a focus is its job's, or its query's jobs')
+    *focus: [e.focus.count] KataGo.Focus_Move in scratch
+    for *f, i: focus { f = e.focus[i] }
+    e.focus.clear()
+    for *job: e.jobs {
+        job.query = moved_to[job.query]
+        from := job.focus_from
+        job.focus_from = e.focus.count
+        `global e.focus.append(focus[from:from + job.focus_count])
+    }
+}
+
+// The most urgent job searched and reported, its search stopped now and
+// then to look at the input (which may terminate it).
+run_next :: (e: *Engine) {
+    *best := 0
+    for j, i: e.jobs {
+        b := e.jobs[best]
+        if j.priority > b.priority or (j.priority == b.priority and j.order < b.order) then best = i
+    }
+
+    job := e.jobs[best]
+    e.jobs[best] = e.jobs[# - 1]
+    e.jobs.pop()
+    q := e.queries[job.query]
+    e.set_up_turn(q, job.turn)
+    e.search.settings = q.settings
+    e.search.settings.tree_ownership = q.ownership or q.ownership_stdev or q.moves_ownership or q.moves_ownership_stdev
+    e.search.human_profile = q.profile
+    e.search.set_position(e.board, e.history, e.player)
+    e.search.avoid_until = q.avoid_until
+    e.search.avoiding = q.avoiding
+    e.running = true
+    e.current = job
+    e.stop_current = false
+    e.focus_on(job)
+    limit := q.settings.seconds
+    start := Time.instant()
+    *next_report := if q.report_every > 0 then q.first_report_after else 1e30
+    loop {
+        elapsed := Time.since(start).in_seconds()
+        if limit > 0 and elapsed >= limit
+            break
+
+        chunk := Math.min(CHUNK_SECONDS, Math.max(0.001, next_report - elapsed))
+        e.search.settings.seconds = if limit > 0 then Math.min(chunk, limit - elapsed) else chunk
+        e.search.run()
+        if e.search.root_values().visits >= q.settings.max_visits
+            break
+
+        if Time.since(start).in_seconds() >= next_report {
+            e.report(q, job, true)
+            next_report += q.report_every
+        }
+
+        e.take_lines()
+        if e.stop_current or (e.input_ended and e.options.quit_without_waiting)
+            break
+    }
+
+    e.running = false
+    e.report(q, job, false)
+}
+
+main :: (args: [] string) [usage: string, failed: string] {
+    if options := args.parse(Options) {
+        if options.visits < 1 then fail: usage = "a search needs a visit at least"
+
+        if perspective := parse_perspective(options.report_as) is absent
+            fail: usage = "-report_as:«options.report_as»: black, white or side"
+
+        if *network := load(options.model, !options.cpu) is failed
+            fail: failed
+
+        if options.profile.count > 0 and options.human_model.count == 0 and network.metadata_inputs == 0
+            fail: usage = "-profile needs a human-style network, -human_model"
+
+        *human_network: KataGo.Network
+        if options.human_model.count > 0 {
+            if human := load(options.human_model, !options.cpu) is failed
+                fail: failed
+
+            human_network = human
+        }
+
+        *profile: KataGo.Metadata
+        if options.profile.count > 0 {
+            if p := KataGo.profile(options.profile) is bad_profile
+                fail: usage = "-profile:«options.profile»: «bad_profile»"
+
+            profile = p
+        }
+
+        threads := if options.threads > 0 then options.threads else System.processor_count()
+        network.threads = threads
+        human_network.threads = threads
+        *e: Engine
+        e.options = options
+        e.perspective = perspective
+        e.profile = profile
+        e.settings = KataGo.analysis_settings()
+        e.settings.max_visits = options.visits
+        e.settings.batch_size = options.batch
+        e.search = KataGo.new_search(network, settings: e.settings, human_network: human_network, human_profile: profile, seed: u64'options.seed)
+        e.history = Go.new_history(Go.new_board(19, 19), .BLACK, Go.tromp_taylor_rules())
+
+        // (not joined: it's waiting for a line that may never come)
+        _ := thread(read_lines())
+        echo(.ERROR, "Started, ready to begin handling requests")
+        loop {
+            with scratch.rewind()
+
+            e.take_lines()
+            if e.input_ended and e.options.quit_without_waiting
+                break
+
+            if e.jobs.count > 0 {
+                e.forget_finished()
+                e.run_next()
+                continue
+            }
+
+            e.queries.clear()
+            e.stones.clear()
+            e.moves.clear()
+            e.focus.clear()
+            if e.input_ended then break
+
+            if _, line := lines.wait() {
+                e.handle(line)
+            }
+            else if closed {
+                e.input_ended = true
+            }
+        }
+
+        lines.close()
+    }
+    else if help {
+        write(help)
+    }
+    else if bad_arguments {
+        fail: usage = bad_arguments
+    }
+}

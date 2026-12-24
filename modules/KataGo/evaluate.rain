@@ -1,0 +1,977 @@
+////////////////////////////////
+// Evaluating a network on the CPU, layer by layer as KataGo's Eigen
+// backend does. A layer's activations are a row of channels a place of the
+// grid (NHWC), and one row more, of zeros, which a convolution's taps that
+// fall off the grid read.
+
+Grid :: struct {
+    x_size: i64
+    y_size: i64
+    area: i64
+    mask: [] f32 // a place each: 1 on the board, 0 off it (spatial input 0)
+    mask_sum: f32
+    places: [] i64 // 0 to area - 1: each place's own row
+    threads: i64 // the network's: how many a multiply is split among
+}
+
+// Activations of `channels` a place, and the row of zeros, in the current
+// arena.
+make_activations :: (grid: Grid, channels: i64 -> [] *f32) {
+    *a: [(grid.area + 1) * channels] f32 in #arena
+
+    return a
+}
+
+activate :: (x: f32, activation: Activation -> f32) {
+    return activate_lanes(splat(x), activation)[0]
+}
+
+activate_lanes :: (x: Wide.f32x8, activation: Activation -> Wide.f32x8) {
+    return if activation is {
+        case .IDENTITY: x
+        case .RELU:
+            zero := splat(0)
+            Wide.select(Wide.greater_than(x, zero), x, zero)
+        case .MISH:
+            // x tanh(log(1 + e^x)), as KataGo's kernel writes it, which keeps
+            // its precision for negative x
+            twenty := splat(20)
+            e := exp_lanes(Wide.select(Wide.less_than(x, twenty), x, twenty))
+            y := e * (e + 2)
+            x * (y / (y + 2))
+        case .SILU: x / (exp_lanes(-x) + 1)
+    }
+}
+
+splat :: (x: f32 -> Wide.f32x8) {
+    *v: Wide.f32x8
+    for l: 0 < 8 { v[l] = x }
+
+    return v
+}
+
+// e^x in each lane, as Cephes' expf works it out (and Eigen's, KataGo's CPU
+// backend's): a power of two times a polynomial, to about an ulp. Below
+// -87.3 it's e^-87.3, about 1e-38.
+exp_lanes :: (x: Wide.f32x8 -> Wide.f32x8) {
+    high := splat(88.37626)
+    low := splat(-87.3)
+    upper := Wide.select(Wide.less_than(x, high), x, high)
+    d := Wide.select(Wide.greater_than(upper, low), upper, low)
+
+    // n, the whole number nearest x / ln 2 (rounded by adding 1.5 * 2^23 and
+    // taking it away), then what's left of x after n ln 2
+    n := (d * 1.442695 + 12582912) - 12582912
+    f := d - n * 0.693359375 + n * 2.12194440e-4
+    *p := f * 1.9875691500e-4 + 1.3981999507e-3
+    p = p * f + 8.3334519073e-3
+    p = p * f + 4.1665795894e-2
+    p = p * f + 1.6666665459e-1
+    p = p * f + 5.0000001201e-1
+    p = p * (f * f) + f + 1
+
+    // times 2^n, made as a float's bits
+    *bits := (Wide.i32x8'n + 127) << 23
+
+    return p * (^Wide.f32x8'^bits)^
+}
+
+// `c` (a row of `n` a place of the grid) set to (or, `adding`, added to)
+// `a` (a row of `k` a place) times weights of `k` rows of `n`, `packed` as
+// `pack_weights` gives them.
+multiply :: (grid: Grid, a: [] f32, k: i64, packed: [] f32, n: i64, c: [] *f32, adding: bool) {
+    multiply_taps(grid.threads, a, grid.places, 1, k, packed, n, c, adding)
+}
+
+// Weights of `depth` rows of `n` as a multiply reads them: each 16 columns
+// (a panel, the last filled out with zeros) together, row after row. In the
+// current arena.
+pack_weights :: (weights: [] f32, depth: i64, n: i64 -> [] f32) {
+    panels := (n + PANEL - 1) / PANEL
+    *packed: [panels * depth * PANEL] f32 in #arena
+    for p: 0 < panels {
+        for d: 0 < depth {
+            at := (p * depth + d) * PANEL
+            for column: 0 < PANEL {
+                j := p * PANEL + column
+                if j < n then packed[at + column] = weights[d * n + j]
+            }
+        }
+    }
+
+    return packed
+}
+
+// Packed weights as they were, `depth` rows of `n`, into `weights`.
+unpack_weights :: (packed: [] f32, depth: i64, n: i64, weights: [] *f32) {
+    for d: 0 < depth {
+        for j: 0 < n { weights[d * n + j] = packed[(j / PANEL * depth + d) * PANEL + j % PANEL] }
+    }
+}
+
+// A multiply with fewer multiply-adds than this isn't split among threads.
+THREADED_WORK :: 1_000_000
+
+// A multiply's columns are taken 16 at a time (a panel), and its rows 6 at
+// a time: 12 sums of 8 lanes, which fit the processor's registers.
+PANEL :: 16
+PANEL_ROWS :: 6
+
+// The rows of `c` (`rows.count / taps` of `n`, m) set to (or, `adding`,
+// added to) a sum over `taps`: each tap's rows of `a` (each `k` long, row i's
+// `rows[tap * m + i]`) times its `k` rows of weights (`n` long, tap after
+// tap), `packed` as `pack_weights` gives them, so each step of the sum reads
+// them in order. Its rows are split among up to `threads` threads.
+multiply_taps :: (threads: i64, a: [] f32, rows: [] i64, taps: i64, k: i64, packed: [] f32, n: i64, c: [] *f32, adding: bool) {
+    m := rows.count / taps
+    depth := taps * k
+    blocks := (m + PANEL_ROWS - 1) / PANEL_ROWS
+    count := Math.min(threads, blocks)
+    if count <= 1 or m * depth * n < THREADED_WORK {
+        multiply_rows(a, rows, m, 0, m, taps, k, packed, n, c, adding)
+        return
+    }
+
+    // each thread a band of whole blocks of rows, and its rows of `c`
+    per := (blocks + count - 1) / count
+    *workers: Thread_Group
+    with thread_group(workers) {
+        *from := 0
+        while from < m {
+            to := Math.min(from + per * PANEL_ROWS, m)
+            workers.start(multiply_rows(a, rows, m, from, to, taps, k, packed, n, c[from * n:to * n], adding))
+            from = to
+        }
+    }
+}
+
+// Rows `from` to `to` of a multiply (`c` theirs alone), panel by panel.
+multiply_rows :: (a: [] f32, rows: [] i64, m: i64, from: i64, to: i64, taps: i64, k: i64, packed: [] f32, n: i64, c: [] *f32, adding: bool) {
+    depth := taps * k
+    panels := (n + PANEL - 1) / PANEL
+    for p: 0 < panels {
+        start := p * depth * PANEL
+        panel := packed[start:start + depth * PANEL]
+        *i := from
+        while i < to {
+            multiply_block(a, rows, m, i, Math.min(PANEL_ROWS, to - i), taps, k, panel, c, i - from, n, p * PANEL, adding)
+            i += PANEL_ROWS
+        }
+    }
+}
+
+// `count` (up to 6) rows of a multiply from row `i`, into `c` from its row
+// `c_row`, in the 16 columns from `column`, from a panel of the weights.
+multiply_block :: (a: [] f32, rows: [] i64, m: i64, i: i64, count: i64, taps: i64, k: i64, panel: [] f32, c: [] *f32, c_row: i64, n: i64, column: i64, adding: bool) {
+    *s00: Wide.f32x8
+    *s01: Wide.f32x8
+    *s10: Wide.f32x8
+    *s11: Wide.f32x8
+    *s20: Wide.f32x8
+    *s21: Wide.f32x8
+    *s30: Wide.f32x8
+    *s31: Wide.f32x8
+    *s40: Wide.f32x8
+    *s41: Wide.f32x8
+    *s50: Wide.f32x8
+    *s51: Wide.f32x8
+    last := count - 1
+    *at := 0
+    for tap: 0 < taps {
+        base := tap * m + i
+
+        // (rows past the last are the last again, not stored)
+        x0 := a[rows[base] * k:][:k]
+        x1 := a[rows[base + Math.min(1, last)] * k:][:k]
+        x2 := a[rows[base + Math.min(2, last)] * k:][:k]
+        x3 := a[rows[base + Math.min(3, last)] * k:][:k]
+        x4 := a[rows[base + Math.min(4, last)] * k:][:k]
+        x5 := a[rows[base + Math.min(5, last)] * k:][:k]
+        for t: 0 < k {
+            w0 := #inline panel.load(Wide.f32x8, at)
+            w1 := #inline panel.load(Wide.f32x8, at + 8)
+            v0 := x0[t]
+            s00 += w0 * v0
+            s01 += w1 * v0
+            v1 := x1[t]
+            s10 += w0 * v1
+            s11 += w1 * v1
+            v2 := x2[t]
+            s20 += w0 * v2
+            s21 += w1 * v2
+            v3 := x3[t]
+            s30 += w0 * v3
+            s31 += w1 * v3
+            v4 := x4[t]
+            s40 += w0 * v4
+            s41 += w1 * v4
+            v5 := x5[t]
+            s50 += w0 * v5
+            s51 += w1 * v5
+            at += PANEL
+        }
+    }
+
+    columns := Math.min(PANEL, n - column)
+    put_row(c, c_row * n + column, s00, s01, columns, adding)
+    if count > 1 then put_row(c, (c_row + 1) * n + column, s10, s11, columns, adding)
+    if count > 2 then put_row(c, (c_row + 2) * n + column, s20, s21, columns, adding)
+    if count > 3 then put_row(c, (c_row + 3) * n + column, s30, s31, columns, adding)
+    if count > 4 then put_row(c, (c_row + 4) * n + column, s40, s41, columns, adding)
+    if count > 5 then put_row(c, (c_row + 5) * n + column, s50, s51, columns, adding)
+}
+
+// A row's `columns` (up to 16) from two sums of 8.
+put_row :: (c: [] *f32, at: i64, low: Wide.f32x8, high: Wide.f32x8, columns: i64, adding: bool) {
+    if columns >= 8 {
+        put(c, at, low, adding)
+    }
+    else {
+        for l: 0 < columns { put_one(c, at + l, low[l], adding) }
+    }
+
+    if columns == 16 {
+        put(c, at + 8, high, adding)
+    }
+    else if columns > 8 {
+        for l: 0 < columns - 8 { put_one(c, at + 8 + l, high[l], adding) }
+    }
+}
+
+put :: (c: [] *f32, at: i64, s: Wide.f32x8, adding: bool) {
+    if adding then #inline c.store(at, #inline c.load(Wide.f32x8, at) + s) else #inline c.store(at, s)
+}
+
+put_one :: (c: [] *f32, at: i64, s: f32, adding: bool) {
+    if adding then c[at] += s else c[at] = s
+}
+
+// A convolution of the grid, its taps off the grid zeros, into `output`
+// (or, `adding`, added to it).
+convolve :: (grid: Grid, c: Convolution, input: [] f32, output: [] *f32, adding: bool) {
+    with scratch.rewind()
+
+    if c.size_y == 1 and c.size_x == 1 {
+        multiply(grid, input, c.inputs, c.packed, c.outputs, output, adding)
+        return
+    }
+
+    // each tap's rows: where it reads each place from
+    taps := c.size_y * c.size_x
+    *rows: [taps * grid.area] i64 in scratch
+    for ty: 0 < c.size_y {
+        dy := (ty - c.size_y / 2) * c.dilation_y
+        for tx: 0 < c.size_x {
+            dx := (tx - c.size_x / 2) * c.dilation_x
+            tap := ty * c.size_x + tx
+            for y: 0 < grid.y_size {
+                for x: 0 < grid.x_size {
+                    from_y := y + dy
+                    from_x := x + dx
+                    on := from_y >= 0 and from_y < grid.y_size and from_x >= 0 and from_x < grid.x_size
+                    rows[tap * grid.area + y * grid.x_size + x] = if on then from_y * grid.x_size + from_x else grid.area
+                }
+            }
+        }
+    }
+
+    multiply_taps(grid.threads, input, rows, taps, c.inputs, c.packed, c.outputs, output, adding)
+}
+
+// A batch norm and an activation, each place on the board's; 0 off it.
+norm_activate :: (grid: Grid, n: Norm, activation: Activation, input: [] f32, output: [] *f32) {
+    channels := n.channels
+    for p: 0 < grid.area {
+        at := p * channels
+        if grid.mask[p] == 0 {
+            for channel: 0 < channels { output[at + channel] = 0 }
+        }
+        else {
+            *channel := 0
+            while channel + 8 <= channels {
+                x := input.load(Wide.f32x8, at + channel) * n.scale.load(Wide.f32x8, channel) + n.bias.load(Wide.f32x8, channel)
+                output.store(at + channel, activate_lanes(x, activation))
+                channel += 8
+            }
+
+            while channel < channels {
+                output[at + channel] = activate(input[at + channel] * n.scale[channel] + n.bias[channel], activation)
+                channel += 1
+            }
+        }
+    }
+}
+
+// A transformer block's RMS norm: each place's channels over their root
+// mean square, times the weights; 0 off the board.
+transformer_norm :: (grid: Grid, n: Transformer_Norm, input: [] f32, output: [] *f32) {
+    channels := n.channels
+    for p: 0 < grid.area {
+        at := p * channels
+        if grid.mask[p] == 0 {
+            for channel: 0 < channels { output[at + channel] = 0 }
+        }
+        else {
+            *squares: f32 = 0
+            for channel: 0 < channels { squares += input[at + channel] * input[at + channel] }
+            rms := 1 / Math.sqrt(squares / f32'channels + n.epsilon)
+            for channel: 0 < channels { output[at + channel] = input[at + channel] * rms * n.weight[channel] }
+        }
+    }
+}
+
+// The trunk's last RMS norm, with its gamma, beta and activation: each
+// place's own root mean square, or (`n.spatial`) one of the whole board's.
+tip_rms_norm :: (grid: Grid, n: RMS_Norm, activation: Activation, input: [] f32, output: [] *f32) {
+    channels := n.channels
+    board_rms: f32 = if n.spatial {
+        *squares: f32 = 0
+        *count := 0
+        for p: 0 < grid.area {
+            if grid.mask[p] != 0 {
+                at := p * channels
+                for channel: 0 < channels { squares += input[at + channel] * input[at + channel] }
+                count += 1
+            }
+        }
+
+        1 / Math.sqrt(squares / (f32'count * f32'channels) + n.epsilon)
+    }
+    else {
+        0
+    }
+
+    for p: 0 < grid.area {
+        at := p * channels
+        if grid.mask[p] == 0 {
+            for channel: 0 < channels { output[at + channel] = 0 }
+        }
+        else {
+            rms := if n.spatial {
+                board_rms
+            }
+            else {
+                *squares: f32 = 0
+                for channel: 0 < channels { squares += input[at + channel] * input[at + channel] }
+                1 / Math.sqrt(squares / f32'channels + n.epsilon)
+            }
+
+            for channel: 0 < channels { output[at + channel] = activate(input[at + channel] * rms * n.gamma[channel] + n.beta[channel], activation) }
+        }
+    }
+}
+
+// Each channel's mean over the board, that scaled by the board's size, and
+// its greatest on the board: 3 * `channels`. The input is 0 off the board.
+pool :: (grid: Grid, input: [] f32, channels: i64, out: [] *f32) {
+    for channel: 0 < channels {
+        out[channel] = 0
+        out[2 * channels + channel] = -1
+    }
+
+    for p: 0 < grid.area {
+        // (off the board, -1: less than any activation gives)
+        shift := grid.mask[p] - 1
+        at := p * channels
+        for channel: 0 < channels {
+            v := input[at + channel]
+            out[channel] += v
+            out[2 * channels + channel] = Math.max(out[2 * channels + channel], v + shift)
+        }
+    }
+
+    root := Math.sqrt(grid.mask_sum)
+    for channel: 0 < channels {
+        mean := out[channel] / grid.mask_sum
+        out[channel] = mean
+        out[channels + channel] = mean * (root - 14) * 0.1
+    }
+}
+
+// The value head's pooling: each channel's mean, and that scaled twice by
+// the board's size.
+pool_value :: (grid: Grid, input: [] f32, channels: i64, out: [] *f32) {
+    for channel: 0 < channels { out[channel] = 0 }
+    for p: 0 < grid.area {
+        at := p * channels
+        for channel: 0 < channels { out[channel] += input[at + channel] }
+    }
+
+    root := Math.sqrt(grid.mask_sum)
+    for channel: 0 < channels {
+        mean := out[channel] / grid.mask_sum
+        out[channel] = mean
+        out[channels + channel] = mean * (root - 14) * 0.1
+        out[2 * channels + channel] = mean * ((root - 14) * (root - 14) * 0.01 - 0.1)
+    }
+}
+
+// y = x times m.
+times :: (m: Matrix, x: [] f32, y: [] *f32) {
+    for o: 0 < m.outputs { y[o] = 0 }
+    *first := 0
+    while first < m.outputs {
+        // a panel of outputs at a time
+        sums := y[first:Math.min(first + PANEL, m.outputs)]
+        panel := m.packed[first * m.inputs:]
+        for i: 0 < m.inputs {
+            xi := x[i]
+            row := i * PANEL
+            for *sum, o: sums { sum += xi * panel[row + o] }
+        }
+
+        first += PANEL
+    }
+}
+
+add_bias :: (b: Bias, y: [] *f32) {
+    for o: 0 < b.channels { y[o] += b.weights[o] }
+}
+
+activate_all :: (y: [] *f32, activation: Activation) {
+    for *v: y { v = activate(v, activation) }
+}
+
+// `bias` (a value a channel) added to every place's channels.
+add_to_places :: (grid: Grid, a: [] *f32, channels: i64, bias: [] f32) {
+    for p: 0 < grid.area {
+        at := p * channels
+        for channel: 0 < channels { a[at + channel] += bias[channel] }
+    }
+}
+
+// `added` times the mask added to `trunk`.
+add_on_board :: (grid: Grid, trunk: [] *f32, channels: i64, added: [] f32) {
+    for p: 0 < grid.area {
+        m := grid.mask[p]
+        at := p * channels
+        for channel: 0 < channels { trunk[at + channel] += added[at + channel] * m }
+    }
+}
+
+ordinary_block :: (grid: Grid, b: Ordinary_Block, trunk: [] *f32) {
+    with scratch.rewind()
+
+    normed := `scratch make_activations(grid, b.pre_norm.channels)
+    norm_activate(grid, b.pre_norm, b.pre_activation, trunk, normed)
+    mid := `scratch make_activations(grid, b.convolution.outputs)
+    convolve(grid, b.convolution, normed, mid, false)
+    mid_normed := `scratch make_activations(grid, b.convolution.outputs)
+    norm_activate(grid, b.mid_norm, b.mid_activation, mid, mid_normed)
+    convolve(grid, b.final_convolution, mid_normed, trunk, true)
+}
+
+pooling_block :: (grid: Grid, b: Pooling_Block, trunk: [] *f32) {
+    with scratch.rewind()
+
+    normed := `scratch make_activations(grid, b.pre_norm.channels)
+    norm_activate(grid, b.pre_norm, b.pre_activation, trunk, normed)
+    regular := `scratch make_activations(grid, b.convolution.outputs)
+    convolve(grid, b.convolution, normed, regular, false)
+    pooled_channels := b.pool_convolution.outputs
+    pooling := `scratch make_activations(grid, pooled_channels)
+    convolve(grid, b.pool_convolution, normed, pooling, false)
+    pooling_normed := `scratch make_activations(grid, pooled_channels)
+    norm_activate(grid, b.pool_norm, b.pool_activation, pooling, pooling_normed)
+    *pooled: [3 * pooled_channels] f32 in scratch
+    pool(grid, pooling_normed, pooled_channels, pooled)
+    *bias: [b.convolution.outputs] f32 in scratch
+    times(b.pool_to_bias, pooled, bias)
+    add_to_places(grid, regular, b.convolution.outputs, bias)
+    mid_normed := `scratch make_activations(grid, b.convolution.outputs)
+    norm_activate(grid, b.mid_norm, b.mid_activation, regular, mid_normed)
+    convolve(grid, b.final_convolution, mid_normed, trunk, true)
+}
+
+nested_block :: (grid: Grid, b: Nested_Block, trunk: [] *f32) {
+    with scratch.rewind()
+
+    normed := `scratch make_activations(grid, b.pre_norm.channels)
+    norm_activate(grid, b.pre_norm, b.pre_activation, trunk, normed)
+    mid := `scratch make_activations(grid, b.pre_convolution.outputs)
+    convolve(grid, b.pre_convolution, normed, mid, false)
+    run_blocks(grid, b.blocks, mid)
+    mid_normed := `scratch make_activations(grid, b.pre_convolution.outputs)
+    norm_activate(grid, b.post_norm, b.post_activation, mid, mid_normed)
+    convolve(grid, b.post_convolution, mid_normed, trunk, true)
+}
+
+// RoPE: each pair of a head's channels (2p, 2p + 1) turned by its angle at
+// each place, `table_heads` tables of [place][pair].
+rotate :: (data: [] *f32, heads: i64, head_size: i64, table_heads: i64, area: i64, cosines: [] f32, sines: [] f32) {
+    pairs := head_size / 2
+    width := heads * head_size
+    for place: 0 < area {
+        for h: 0 < heads {
+            table := (h * table_heads / heads * area + place) * pairs
+            at := place * width + h * head_size
+            for p: 0 < pairs {
+                x0 := data[at + 2 * p]
+                x1 := data[at + 2 * p + 1]
+                cosine := cosines[table + p]
+                sine := sines[table + p]
+                data[at + 2 * p] = x0 * cosine - x1 * sine
+                data[at + 2 * p + 1] = x0 * sine + x1 * cosine
+            }
+        }
+    }
+}
+
+// Each head's attention, its rows of values (a place each) one after
+// another in `out`, the heads split among the grid's threads.
+attend_heads :: (grid: Grid, b: Attention_Block, q: [] f32, k: [] f32, v: [] f32, out: [] *f32) {
+    count := Math.min(grid.threads, b.heads)
+    if count <= 1 {
+        attend(grid, b, q, k, v, 0, b.heads, out)
+        return
+    }
+
+    per := (b.heads + count - 1) / count
+    size := grid.area * b.value_head_size
+    *workers: Thread_Group
+    with thread_group(workers) {
+        *from := 0
+        while from < b.heads {
+            to := Math.min(from + per, b.heads)
+            workers.start(attend(grid, b, q, k, v, from, to, out[from * size:to * size]))
+            from = to
+        }
+    }
+}
+
+// Heads `from` to `to`'s attention, into `out` (theirs alone): each query on
+// the board's softmax over the keys on the board, as KataGo's, times their
+// values; a query off the board attends to nothing (its row is 0).
+attend :: (grid: Grid, b: Attention_Block, q: [] f32, k: [] f32, v: [] f32, from: i64, to: i64, out: [] *f32) {
+    with scratch.rewind()
+
+    area := grid.area
+    query_size := b.query_head_size
+    value_size := b.value_head_size
+    query_width := b.heads * query_size
+    key_width := b.key_value_heads * query_size
+    value_width := b.key_value_heads * value_size
+    group := b.heads / b.key_value_heads
+    scale := 1 / Math.sqrt(f32'query_size)
+    *queries: [area * query_size] f32 in scratch
+    *keys: [query_size * area] f32 in scratch // the keys' transpose
+    *values: [area * value_size] f32 in scratch
+    *scores: [area * area] f32 in scratch
+    for h: from < to {
+        key_value_head := h / group
+        for i: 0 < area {
+            for d: 0 < query_size {
+                queries[i * query_size + d] = q[i * query_width + h * query_size + d]
+                keys[d * area + i] = k[i * key_width + key_value_head * query_size + d]
+            }
+
+            for d: 0 < value_size { values[i * value_size + d] = v[i * value_width + key_value_head * value_size + d] }
+        }
+
+        packed_keys := `scratch pack_weights(keys, query_size, area)
+        multiply_rows(queries, grid.places, area, 0, area, 1, query_size, packed_keys, area, scores, false)
+        for i: 0 < area {
+            row := scores[i * area: (i + 1) * area]
+            if grid.mask[i] == 0 {
+                for *s: row { s = 0 }
+                continue i
+            }
+
+            *most: f32 = -1e30
+            for s, j: row {
+                if grid.mask[j] != 0 then most = Math.max(most, s)
+            }
+
+            // e^((s - most) / sqrt(query_size)) on the board, 0 off it
+            *total: f32 = 0
+            *j := 0
+            while j + 8 <= area {
+                e := exp_lanes((#inline row.load(Wide.f32x8, j) - most) * scale) * #inline grid.mask.load(Wide.f32x8, j)
+                #inline row.store(j, e)
+                for x: e { total += x }
+                j += 8
+            }
+
+            while j < area {
+                e := exp_lanes(splat((row[j] - most) * scale))[0] * grid.mask[j]
+                row[j] = e
+                total += e
+                j += 1
+            }
+
+            inverse := 1 / total
+            for *s: row { s *= inverse }
+        }
+
+        packed_values := `scratch pack_weights(values, area, value_size)
+        at := (h - from) * area * value_size
+        multiply_rows(scores, grid.places, area, 0, area, 1, area, packed_values, value_size, out[at:at + area * value_size], false)
+    }
+}
+
+attention_block :: (grid: Grid, b: Attention_Block, trunk: [] *f32) {
+    with scratch.rewind()
+
+    channels := b.norm.channels
+    area := grid.area
+    normed := `scratch make_activations(grid, channels)
+    transformer_norm(grid, b.norm, trunk, normed)
+    query_width := b.heads * b.query_head_size
+    key_width := b.key_value_heads * b.query_head_size
+    value_width := b.key_value_heads * b.value_head_size
+    q := `scratch make_activations(grid, query_width)
+    k := `scratch make_activations(grid, key_width)
+    v := `scratch make_activations(grid, value_width)
+    multiply(grid, normed, channels, b.query.packed, query_width, q, false)
+    multiply(grid, normed, channels, b.key.packed, key_width, k, false)
+    multiply(grid, normed, channels, b.value.packed, value_width, v, false)
+    if b.rope != .NONE {
+        pairs := b.query_head_size / 2
+        table_heads := if b.rope == .LEARNED then b.key_value_heads else 1
+        *cosines: [table_heads * area * pairs] f32 in scratch
+        *sines: [table_heads * area * pairs] f32 in scratch
+        rope_tables(b, grid.x_size, grid.y_size, table_heads, cosines, sines)
+        rotate(q, b.heads, b.query_head_size, table_heads, area, cosines, sines)
+        rotate(k, b.key_value_heads, b.query_head_size, table_heads, area, cosines, sines)
+    }
+
+    // each head's attention apart, then its values put in their place
+    out_width := b.heads * b.value_head_size
+    *heads: [b.heads * area * b.value_head_size] f32 in scratch
+    attend_heads(grid, b, q, k, v, heads)
+    attended := `scratch make_activations(grid, out_width)
+    for h: 0 < b.heads {
+        for i: 0 < area {
+            from := (h * area + i) * b.value_head_size
+            to := i * out_width + h * b.value_head_size
+            for d: 0 < b.value_head_size { attended[to + d] = heads[from + d] }
+        }
+    }
+
+    projected := `scratch make_activations(grid, channels)
+    multiply(grid, attended, out_width, b.out.packed, channels, projected, false)
+    add_on_board(grid, trunk, channels, projected)
+}
+
+// RoPE's angles' cosines and sines, `table_heads` tables of [place][pair],
+// for a grid `x_size` by `y_size`.
+rope_tables :: (b: Attention_Block, x_size: i64, y_size: i64, table_heads: i64, cosines: [] *f32, sines: [] *f32) {
+    area := x_size * y_size
+    pairs := b.query_head_size / 2
+    for h: 0 < table_heads {
+        for p: 0 < pairs {
+            for y: 0 < y_size {
+                for x: 0 < x_size {
+                    angle := if b.rope == .LEARNED {
+                        at := (h * pairs + p) * 2
+                        f32'x * b.rope_frequencies[at] + f32'y * b.rope_frequencies[at + 1]
+                    }
+                    else {
+                        // the first half of the pairs by row, the rest
+                        // by column
+                        half := pairs / 2
+                        if p < half {
+                            frequency := 1 / Math.pow(b.rope_theta, f32'(2 * p) / f32'pairs)
+                            f32'y * frequency
+                        }
+                        else {
+                            frequency := 1 / Math.pow(b.rope_theta, f32'(2 * (p - half)) / f32'pairs)
+                            f32'x * frequency
+                        }
+                    }
+
+                    at := (h * area + y * x_size + x) * pairs + p
+                    cosines[at] = Math.cos(angle)
+                    sines[at] = Math.sin(angle)
+                }
+            }
+        }
+    }
+}
+
+feed_forward_block :: (grid: Grid, b: Feed_Forward_Block, trunk: [] *f32) {
+    with scratch.rewind()
+
+    normed := `scratch make_activations(grid, b.channels)
+    transformer_norm(grid, b.norm, trunk, normed)
+    hidden := `scratch make_activations(grid, b.hidden)
+    gate := `scratch make_activations(grid, b.hidden)
+    multiply(grid, normed, b.channels, b.linear1.packed, b.hidden, hidden, false)
+    multiply(grid, normed, b.channels, b.gate.packed, b.hidden, gate, false)
+    *i := 0
+    count := grid.area * b.hidden
+    while i + 8 <= count {
+        hidden.store(i, activate_lanes(hidden.load(Wide.f32x8, i), .SILU) * gate.load(Wide.f32x8, i))
+        i += 8
+    }
+
+    while i < count {
+        hidden[i] = activate(hidden[i], .SILU) * gate[i]
+        i += 1
+    }
+
+    out := `scratch make_activations(grid, b.channels)
+    multiply(grid, hidden, b.hidden, b.linear2.packed, b.channels, out, false)
+    add_on_board(grid, trunk, b.channels, out)
+}
+
+run_blocks :: (grid: Grid, blocks: [] Block, trunk: [] *f32) {
+    for block: blocks {
+        if block is {
+            case ordinary: ordinary_block(grid, ordinary, trunk)
+            case pooling: pooling_block(grid, pooling, trunk)
+            case nested: nested_block(grid, nested, trunk)
+            case attention: attention_block(grid, attention, trunk)
+            case feed_forward: feed_forward_block(grid, feed_forward, trunk)
+        }
+    }
+}
+
+// The trunk's output, normed, from the inputs (already turned by the
+// symmetry).
+run_trunk :: (network: Network, grid: Grid, spatial: [] f32, global: [] f32, metadata: [] f32, out: [] *f32) {
+    with scratch.rewind()
+
+    t := network.trunk
+    trunk := `scratch make_activations(grid, t.channels)
+    convolve(grid, t.initial_convolution, spatial, trunk, false)
+    *bias: [t.channels] f32 in scratch
+    times(t.initial_global, global, bias)
+    add_to_places(grid, trunk, t.channels, bias)
+    if network.metadata_inputs > 0 {
+        e := t.metadata
+        *first: [e.first.outputs] f32 in scratch
+        times(e.first, metadata, first)
+        add_bias(e.first_bias, first)
+        activate_all(first, e.first_activation)
+        *second: [e.second.outputs] f32 in scratch
+        times(e.second, first, second)
+        add_bias(e.second_bias, second)
+        activate_all(second, e.second_activation)
+        times(e.third, second, bias)
+        add_to_places(grid, trunk, t.channels, bias)
+    }
+
+    run_blocks(grid, t.blocks, trunk)
+    if t.tip_rms then tip_rms_norm(grid, t.tip_rms_norm, t.tip_activation, trunk, out) else norm_activate(grid, t.tip_norm, t.tip_activation, trunk, out)
+}
+
+// The policy head's channels at each place (`policy`, [place][output]) and
+// for passing (`pass`, a value an output).
+run_policy_head :: (network: Network, grid: Grid, trunk: [] f32, policy: [] *f32, pass: [] *f32) {
+    with scratch.rewind()
+
+    h := network.policy
+    p1 := `scratch make_activations(grid, h.p1_convolution.outputs)
+    convolve(grid, h.p1_convolution, trunk, p1, false)
+    g1 := `scratch make_activations(grid, h.g1_convolution.outputs)
+    convolve(grid, h.g1_convolution, trunk, g1, false)
+    g1_normed := `scratch make_activations(grid, h.g1_convolution.outputs)
+    norm_activate(grid, h.g1_norm, h.g1_activation, g1, g1_normed)
+    *pooled: [3 * h.g1_convolution.outputs] f32 in scratch
+    pool(grid, g1_normed, h.g1_convolution.outputs, pooled)
+    *bias: [h.p1_convolution.outputs] f32 in scratch
+    times(h.pool_to_bias, pooled, bias)
+    add_to_places(grid, p1, h.p1_convolution.outputs, bias)
+    p1_normed := `scratch make_activations(grid, h.p1_convolution.outputs)
+    norm_activate(grid, h.p1_norm, h.p1_activation, p1, p1_normed)
+    convolve(grid, h.p2_convolution, p1_normed, policy, false)
+    if network.version >= 15 {
+        *passing: [h.pool_to_pass.outputs] f32 in scratch
+        times(h.pool_to_pass, pooled, passing)
+        add_bias(h.pass_bias, passing)
+        activate_all(passing, h.pass_activation)
+        times(h.pool_to_pass2, passing, pass)
+    }
+    else {
+        times(h.pool_to_pass, pooled, pass)
+    }
+}
+
+// The value head's win, loss and no-result logits, its score channels (as
+// many as its version has), and each place's ownership.
+run_value_head :: (network: Network, grid: Grid, trunk: [] f32, value: [] *f32, score: [] *f32, ownership: [] *f32) {
+    with scratch.rewind()
+
+    h := network.value
+    channels := h.v1_convolution.outputs
+    v1 := `scratch make_activations(grid, channels)
+    convolve(grid, h.v1_convolution, trunk, v1, false)
+    v1_normed := `scratch make_activations(grid, channels)
+    norm_activate(grid, h.v1_norm, h.v1_activation, v1, v1_normed)
+    *pooled: [3 * channels] f32 in scratch
+    pool_value(grid, v1_normed, channels, pooled)
+    *hidden: [h.v2.outputs] f32 in scratch
+    times(h.v2, pooled, hidden)
+    add_bias(h.v2_bias, hidden)
+    activate_all(hidden, h.v2_activation)
+    times(h.v3, hidden, value)
+    add_bias(h.v3_bias, value)
+    times(h.score, hidden, score)
+    add_bias(h.score_bias, score)
+    convolve(grid, h.ownership, v1_normed, ownership, false)
+}
+
+// A symmetry's bits, as KataGo numbers them: the grid flipped top to
+// bottom, left to right, and (a square one) transposed.
+FLIP_Y :: 1
+FLIP_X :: 2
+TRANSPOSE :: 4
+
+// Where KataGo's copyWithSymmetry puts the value at (y, x) of a grid
+// `height` by `width`: turned for a network's inputs, or turned back
+// (`reverse`) for its outputs. It transposes only a square grid.
+symmetric_place :: (symmetry: i64, reverse: bool, y: i64, x: i64, height: i64, width: i64 -> i64) {
+    transpose := (symmetry & TRANSPOSE) != 0 and height == width
+
+    // turning the inputs, the transpose comes after the flips, so each
+    // flips the other axis
+    swapped := transpose and !reverse
+    y_bit := if swapped then FLIP_X else FLIP_Y
+    x_bit := if swapped then FLIP_Y else FLIP_X
+    flip_y := (symmetry & y_bit) != 0
+    flip_x := (symmetry & x_bit) != 0
+    y_base := if flip_y then (height - 1) * width else 0
+    x_base := if flip_x then width - 1 else 0
+    y_stride := if flip_y then -width else width
+    x_stride := if flip_x then -1 else 1
+    row_stride := if transpose then x_stride else y_stride
+    column_stride := if transpose then y_stride else x_stride
+
+    return y_base + x_base + y * row_stride + x * column_stride
+}
+
+evaluate_raw :: (network: Network, inputs: Inputs, symmetry: i64 = 0, optimism: f32 = 0 -> output: Raw_Output) {
+    area := inputs.x_size * inputs.y_size
+    *policy: [area + 1] f32 in #arena
+    *ownership: [area] f32 in #arena
+    *made: [1] Raw_Output = ⟦⟨policy: policy, ownership: ownership⟩⟧
+    evaluate_batch_into(network, ⟦inputs⟧, ⟦symmetry⟧, ⟦optimism⟧, made, policy, ownership)
+    output = made[0]
+}
+
+evaluate_raw_batch :: (network: Network, inputs: [] Inputs, symmetries: [] i64, optimisms: [] f32 -> outputs: [] Raw_Output) {
+    count := inputs.count
+    area := if count > 0 then inputs[0].x_size * inputs[0].y_size else 0
+    *policies: [count * (area + 1)] f32 in #arena
+    *ownerships: [count * area] f32 in #arena
+    *made: [count] Raw_Output in #arena
+    for *o, i: made { o = ⟨policy: policies[i * (area + 1): (i + 1) * (area + 1)], ownership: ownerships[i * area: (i + 1) * area]⟩ }
+    evaluate_batch_into(network, inputs, symmetries, optimisms, made, policies, ownerships)
+    outputs = made
+}
+
+// The batch's outputs, into those made for them (each's policy and
+// ownership in turn in `policies` and `ownerships`): on the GPU together,
+// where `use_gpu` gave the network one, else (or where it fails) each on
+// the CPU.
+evaluate_batch_into :: (network: Network, inputs: [] Inputs, symmetries: [] i64, optimisms: [] f32, made: [] *Raw_Output, policies: [] *f32, ownerships: [] *f32) {
+    assert(symmetries.count == inputs.count and optimisms.count == inputs.count, "a batch has a symmetry and an optimism for each inputs")
+    if inputs.count == 0 then return
+
+    x_size := inputs[0].x_size
+    y_size := inputs[0].y_size
+    area := x_size * y_size
+    for each: inputs {
+        assert(each.x_size == x_size and each.y_size == y_size, "a batch's inputs are of one grid's size")
+        assert(each.spatial.count == area * network.spatial_inputs, "a network's spatial inputs are x_size * y_size * its spatial_inputs")
+        assert(each.global.count == network.global_inputs, "a network's global inputs are its global_inputs")
+        assert(network.metadata_inputs == 0 or each.metadata.count == network.metadata_inputs, "a human-style network's metadata inputs are its metadata_inputs")
+    }
+
+    if *gpu: in gpus[network.gpu] is not stale {
+        if evaluate_on_gpu(network, gpu, inputs, symmetries, optimisms, made, policies, ownerships) is not failed
+            return
+    }
+
+    for each, i: inputs { evaluate_on_cpu(network, each, symmetries[i], optimisms[i], made[i], policies[i * (area + 1): (i + 1) * (area + 1)], ownerships[i * area: (i + 1) * area]) }
+}
+
+// The inputs turned by `symmetry` into `spatial` ([place][channel]), and
+// the board's mask they give (spatial input 0) into `mask`: its sum.
+turn_inputs :: (network: Network, inputs: Inputs, symmetry: i64, spatial: [] *f32, mask: [] *f32 -> f32) {
+    width := inputs.x_size
+    height := inputs.y_size
+    channels := network.spatial_inputs
+    for y: 0 < height {
+        for x: 0 < width {
+            from := (y * width + x) * channels
+            to := symmetric_place(symmetry, false, y, x, height, width) * channels
+            for channel: 0 < channels { spatial[to + channel] = inputs.spatial[from + channel] }
+        }
+    }
+
+    *sum: f32 = 0
+    for *m, p: mask {
+        m = spatial[p * channels]
+        sum += m
+    }
+
+    return sum
+}
+
+// An evaluation on the CPU, into the output made for it (`policy` and
+// `ownership` its views).
+evaluate_on_cpu :: (network: Network, inputs: Inputs, symmetry: i64, optimism: f32, output: *Raw_Output, policy: [] *f32, ownership: [] *f32) {
+    with scratch.rewind()
+
+    width := inputs.x_size
+    height := inputs.y_size
+    area := width * height
+    *places: [area] i64 in scratch
+    for *p, i: places { p = i }
+    *mask: [area] f32 in scratch
+    *grid := Grid⟨x_size: width, y_size: height, area: area, mask: mask, places: places, threads: network.threads⟩
+    spatial := `scratch make_activations(grid, network.spatial_inputs)
+    grid.mask_sum = turn_inputs(network, inputs, symmetry, spatial, mask)
+    outputs := network.policy.outputs
+    *policies: [area * outputs] f32 in scratch
+    *passes: [outputs] f32 in scratch
+    *value: [3] f32
+    *score: [6] f32
+    *owned: [area] f32 in scratch
+    trunk := `scratch make_activations(grid, network.trunk.channels)
+    run_trunk(network, grid, spatial, inputs.global, inputs.metadata, trunk)
+    run_policy_head(network, grid, trunk, policies, passes)
+    run_value_head(network, grid, trunk, value, score[:network.value.score.outputs], owned)
+    finish_raw(network, width, height, symmetry, optimism, policies, passes, value, score[:network.value.score.outputs], owned, output, policy, ownership)
+}
+
+// A network's outputs (`policies` and `passes` each place's and pass's
+// policies, `score` its score outputs) into `output`, turned back by
+// `symmetry` (its policy `policy` and ownership `ownership`), the policy
+// mixed with the optimistic one (version 12 on) by `optimism`.
+finish_raw :: (network: Network, width: i64, height: i64, symmetry: i64, optimism: f32, policies: [] f32, passes: [] f32, value: [] f32, score: [] f32, owned: [] f32, output: *Raw_Output, policy: [] *f32, ownership: [] *f32) {
+    area := width * height
+    outputs := network.policy.outputs
+    for y: 0 < height {
+        for x: 0 < width {
+            from := y * width + x
+            to := symmetric_place(symmetry, true, y, x, height, width)
+            p := policies[from * outputs]
+            policy[to] = if outputs >= 2 then p + (policies[from * outputs + 1] - p) * optimism else p
+            ownership[to] = owned[from]
+        }
+    }
+
+    pass := passes[0]
+    policy[area] = if outputs >= 2 then pass + (passes[1] - pass) * optimism else pass
+
+    for *v, i: output.value { v = value[i] }
+
+    // score mean, its mean square, lead, time left's variance and the two
+    // short-term errors, as many as the version has (0 for the rest)
+    version := network.version
+    for *s, i: output.score { s = if i < score.count then score[i] else 0 }
+    if version < 8 {
+        output.score[2] = score[0]
+        output.score[3] = 0
+    }
+
+    if version < 9 {
+        output.score[4] = 0
+        output.score[5] = 0
+    }
+
+    if version < 4 then output.score[1] = score[0] * score[0]
+}

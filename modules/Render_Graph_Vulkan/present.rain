@@ -1,0 +1,506 @@
+// A picture presented to a window: the window's surface and swap chain, made
+// as it's first presented to and again as its size or pace changes, and the
+// picture's buffer copied to the chain's next image (through an image of its
+// own size, scaled, where the window's another), in a submission after all the
+// queue has been given.
+
+FOREVER : u64 : 0xFFFF_FFFF_FFFF_FFFF
+
+// The format a picture's words are as they lie in memory, 0xAARRGGBB: a swap
+// chain's where its surface has it.
+PICTURE_FORMAT :: Vulkan.Format.B8G8R8A8_UNORM
+
+// The colour of an image, whole.
+WHOLE :: Vulkan.Image_Subresource_Range⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩
+LAYER :: Vulkan.Image_Subresource_Layers⟨aspect_mask: .COLOR, layer_count: 1⟩
+
+present :: (device: *Device, window: Window_Handle, picture: Render_Graph_Backend.External_Buffer, width: i32, height: i32, vsync: bool) [unsupported, os_error: Graph_Error] {
+    if window == ⟨⟩
+        return
+
+    if !device.vk.has_windows then fail: unsupported
+
+    if from := buffer_of(device, picture, 0, i64'width * i64'height * 4) is os_error
+        fail: os_error
+
+    if place := screen_of(device, window) is unsupported { fail: unsupported }
+    else if vk_error { fail: os_error = vk_error }
+
+    size := Vulkan.Extent_2D⟨u32'width, u32'height⟩
+    for 1 <= 2 {
+        if ready := make_chain(device, device.screens.list[place], vsync) is vk_error
+            fail: os_error = vk_error
+
+        if !ready then return
+
+        // With vsync, the window's last present done first: one in flight, so
+        // frames start a refresh apart.
+        if vsync {
+            if in_time := wait_shown(device, device.screens.list[place]) is vk_error
+                fail: os_error = vk_error
+
+            if !in_time then continue
+        }
+
+        if shown := show(device, device.screens.list[place], from.gpu.buffer, size) is vk_error {
+            throw_away(device)
+            fail: os_error = vk_error
+        }
+
+        if shown then return
+    }
+}
+
+// How long a picture's waited for to be shown: one of a window that's covered
+// or minimised may never be.
+LONGEST_SHOWING :: 100 * Time.MILLISECOND
+
+// The slowest a screen's taken to be, how much slower than it was it's taken
+// to be a picture, how long before the next is due the driver's asked to wait
+// for it, how long it's asked to, and how long's slept between askings past
+// that.
+SLOWEST_PACE :: 17 * Time.MILLISECOND
+PACE_SLACK :: 50 * Time.MICROSECOND
+EARLY :: Time.MILLISECOND
+DRIVER_WAIT :: 3 * Time.MILLISECOND
+NAP :: Time.MILLISECOND / 2
+
+// The window's last picture waited for: until it's on the screen, or where the
+// device can't say, copied to the chain's image. False where the chain's out
+// of date, to be made again.
+wait_shown :: (device: *Device, screen: *Screen -> bool) [vk_error: Vulkan.Result] {
+    if screen.shown == 0 {
+        if device.vk.wait_for(screen.last_present) is vk_error
+            fail: vk_error
+
+        return true
+    }
+
+    // (a driver may wait by turning a processor over, as NVIDIA's does on
+    // Windows: so the thread sleeps until just before the picture can be
+    // shown, and is only then the driver's to wake)
+    began := Time.instant()
+    due := screen.pace - EARLY - (began - screen.shown_at)
+    if screen.pace > 0 and due > 0 then nap(device, due)
+    *patience := if can_nap(device) then DRIVER_WAIT else LONGEST_SHOWING
+    loop {
+        if status := device.vk.api.wait_for_present_khr(screen.chain, screen.shown, u64'i64'patience) is vk_error {
+            if vk_error != .ERROR_OUT_OF_DATE_KHR then fail: vk_error
+
+            screen.extent = ⟨⟩
+
+            return false
+        }
+
+        if status != .TIMEOUT or Time.since(began) > LONGEST_SHOWING
+            break
+
+        nap(device, NAP)
+        patience = 0
+    }
+
+    now := Time.instant()
+    screen.pace = next_pace(screen.pace, now - screen.shown_at)
+    screen.shown_at = now
+
+    return true
+}
+
+// How long the screen takes from one picture to the next, once `gap` has
+// passed between two: the shortest it's been, but a little longer each time,
+// so a slower screen's found too.
+next_pace :: (pace: Time.Duration, gap: Time.Duration -> Time.Duration) {
+    longest := if pace == 0 then SLOWEST_PACE else Math.min(pace + PACE_SLACK, SLOWEST_PACE)
+    return Math.min(gap, longest)
+}
+
+#if #program.os == .WINDOWS {
+    can_nap :: (device: *Device -> bool) {
+        if device.screens.timer == null {
+            if timer := OS_Windows.create_precise_timer() is not os_error then device.screens.timer = ^void'timer
+        }
+
+        return device.screens.timer != null
+    }
+
+    // The thread asleep so long, by a timer: Sleep's own is the system's tick,
+    // 15.6 ms.
+    nap :: (device: *Device, time: Time.Duration) {
+        if !can_nap(device) then return
+
+        timer := OS_Windows.Event_Handle'device.screens.timer
+        if OS_Windows.set_timer(timer, i64'time / 1000) is os_error
+            return
+
+        if _ := OS_Windows.wait_for_multiple_objects(⟦timer⟧, 50) is { case timed_out, os_error: _ }
+    }
+
+    destroy_timer :: (device: *Device) {
+        if device.screens.timer != null then OS_Windows.close_handle(OS_Windows.Event_Handle'device.screens.timer)
+        device.screens.timer = null
+    }
+}
+#else {
+    // (elsewhere the driver's left to wait)
+    can_nap :: (device: *Device -> bool) { return false }
+    nap :: (device: *Device, time: Time.Duration) { }
+    destroy_timer :: (device: *Device) { }
+}
+
+close_window :: (device: *Device, window: Window_Handle) {
+    if !device.screens.list.any((s) { s.window == window })
+        return
+
+    idle(device)
+    api := device.vk.api
+    instance_api := device.vk.instance_api
+    if api.device_wait_idle() is { case vk_error: _ }
+    for *screen: device.screens.list {
+        if screen.window == window {
+            destroy_screen(api, instance_api, screen)
+            remove screen
+        }
+    }
+}
+
+// The window's place among the device's, its surface made the first time.
+screen_of :: (device: *Device, window: Window_Handle -> i64) [unsupported, vk_error: Vulkan.Result] {
+    for screen, i: device.screens.list { if screen.window == window then return i }
+    #if #program.os == .ANDROID {
+        // (an app's one window: a surface that isn't this one is gone,
+        // Android having taken it while the app was hidden)
+        while device.screens.list.count > 0 { close_window(device, device.screens.list[0].window) }
+    }
+
+    if device.screens.pool == null {
+        if make_presenting(device) is vk_error
+            fail: vk_error
+    }
+
+    if surface := device.vk.instance_api.create_window_surface(window) is vk_error
+        fail: vk_error
+
+    if supported := device.vk.instance_api.get_physical_device_surface_support_khr(device.vk.physical, device.vk.family, surface) is vk_error {
+        device.vk.instance_api.destroy_surface_khr(surface)
+        fail: vk_error
+    }
+
+    if !supported {
+        device.vk.instance_api.destroy_surface_khr(surface)
+        fail: unsupported
+    }
+
+    `global device.screens.list.add(⟨window: window, surface: surface⟩)
+
+    return device.screens.list.count - 1
+}
+
+// What presenting to any window takes: a command buffer a submission slot,
+// and the semaphore its image is acquired by.
+make_presenting :: (device: *Device) [vk_error: Vulkan.Result] {
+    api := device.vk.api
+    if pool := api.create_command_pool(⟨flags: .RESET_COMMAND_BUFFER, queue_family_index: device.vk.family⟩) is vk_error
+        fail: vk_error
+
+    device.screens.pool = pool
+    if api.allocate_command_buffers(⟨command_pool: pool, level: .PRIMARY, command_buffer_count: RUNS_IN_FLIGHT⟩, device.screens.commands) is vk_error
+        fail: vk_error
+
+    for *semaphore: device.screens.acquired {
+        if made := api.create_semaphore(⟨⟩) is vk_error
+            fail: vk_error
+
+        semaphore = made
+    }
+}
+
+// The window's swap chain made, or made again for its size now or another
+// pace: false where its size is nothing (it's minimised).
+make_chain :: (device: *Device, screen: *Screen, vsync: bool -> bool) [vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    api := device.vk.api
+    *had: Vulkan.Surface_Capabilities_KHR
+    if device.vk.instance_api.get_physical_device_surface_capabilities_khr(device.vk.physical, screen.surface, had) is vk_error
+        fail: vk_error
+
+    extent := had.current_extent
+    if extent.width == 0 or extent.height == 0 or extent.width == 0xFFFF_FFFF
+        return false
+
+    if screen.chain != null and extent == screen.extent and vsync == screen.vsync
+        return true
+
+    if !screen.asked {
+        if ask_surface(device, screen) is vk_error
+            fail: vk_error
+    }
+
+    // (what's presented from the old one done with, before it goes)
+    if screen.chain != null {
+        idle(device)
+        if api.device_wait_idle() is vk_error
+            fail: vk_error
+    }
+
+    *count := had.min_image_count + 1
+    if had.max_image_count != 0 then count = Math.min(count, had.max_image_count)
+    *alpha: Vulkan.Composite_Alpha_Flag_Bits_KHR = .OPAQUE
+    for bit: [] Vulkan.Composite_Alpha_Flag_Bits_KHR⟦.OPAQUE, .PRE_MULTIPLIED, .POST_MULTIPLIED, .INHERIT⟧ {
+        if had.supported_composite_alpha & bit { alpha = bit; break }
+    }
+
+    info := Vulkan.Swapchain_Create_Info_KHR⟨
+        surface: screen.surface,
+        min_image_count: Math.min(count, MAX_IMAGES),
+        image_format: screen.format.format,
+        image_color_space: screen.format.color_space,
+        image_extent: extent,
+        image_array_layers: 1,
+        image_usage: .TRANSFER_DST,
+        image_sharing_mode: .EXCLUSIVE,
+        pre_transform: if had.supported_transforms.IDENTITY then .IDENTITY else had.current_transform,
+        composite_alpha: alpha,
+        present_mode: if vsync then .FIFO else screen.unpaced,
+        clipped: Vulkan.TRUE,
+        old_swapchain: screen.chain,
+    ⟩
+    if chain := api.create_swapchain_khr(info) is vk_error
+        fail: vk_error
+
+    destroy_chain(api, screen)
+    screen.chain = chain
+    screen.extent = extent
+    screen.vsync = vsync
+    if image_count, _ := api.get_swapchain_images_khr(chain, ⟨⟩) is vk_error
+        fail: vk_error
+
+    if image_count > MAX_IMAGES then fail: vk_error = .ERROR_INITIALIZATION_FAILED
+
+    if written, _ := api.get_swapchain_images_khr(chain, screen.images[:image_count]) is vk_error
+        fail: vk_error
+
+    screen.image_count = written
+    for *semaphore: screen.presented[:written] {
+        if made := api.create_semaphore(⟨⟩) is vk_error
+            fail: vk_error
+
+        semaphore = made
+    }
+
+    return true
+}
+
+// The surface's format (a picture's own, where it has it) and its quickest
+// present mode: a picture shown as soon as it's there (IMMEDIATE), else the
+// newest at each refresh (MAILBOX), else each in turn.
+ask_surface :: (device: *Device, screen: *Screen) [vk_error: Vulkan.Result] {
+    instance_api := device.vk.instance_api
+    if count, _ := `scratch instance_api.get_physical_device_surface_formats_khr(device.vk.physical, screen.surface, ⟨⟩) is vk_error
+        fail: vk_error
+
+    *formats: [count] Vulkan.Surface_Format_KHR in scratch
+    if written, _ := instance_api.get_physical_device_surface_formats_khr(device.vk.physical, screen.surface, formats) is vk_error
+        fail: vk_error
+
+    if written == 0 then fail: vk_error = .ERROR_FORMAT_NOT_SUPPORTED
+
+    screen.format = formats[0]
+    for f: formats[:written] {
+        if f.format == PICTURE_FORMAT { screen.format = f; break }
+    }
+
+    screen.unpaced = .FIFO
+    if mode_count, _ := `scratch instance_api.get_physical_device_surface_present_modes_khr(device.vk.physical, screen.surface, ⟨⟩) is vk_error
+        fail: vk_error
+
+    *modes: [mode_count] Vulkan.Present_Mode_KHR in scratch
+    if modes_written, _ := instance_api.get_physical_device_surface_present_modes_khr(device.vk.physical, screen.surface, modes) is vk_error
+        fail: vk_error
+
+    for m: modes[:modes_written] {
+        if m == .IMMEDIATE { screen.unpaced = m; break }
+        if m == .MAILBOX then screen.unpaced = m
+    }
+
+    screen.asked = true
+}
+
+// The picture copied to the chain's next image, and that presented: false
+// where the chain's out of date (the window's size just changed), to be made
+// again.
+show :: (device: *Device, screen: *Screen, picture: Vulkan.Buffer, size: Vulkan.Extent_2D -> bool) [vk_error: Vulkan.Result] {
+    api := device.vk.api
+    direct := size == screen.extent and screen.format.format == PICTURE_FORMAT
+    if !direct and device.screens.scaled_size != size {
+        if make_scaled(device, size) is vk_error
+            fail: vk_error
+    }
+
+    // (the slot's submission before done with, so its command buffer and its
+    // semaphore are free)
+    if device.vk.begin() is vk_error
+        fail: vk_error
+
+    k := device.vk.slot
+    acquired := device.screens.acquired[k]
+    if image, status := api.acquire_next_image_khr(screen.chain, FOREVER, acquired, null) is vk_error {
+        if vk_error != .ERROR_OUT_OF_DATE_KHR then fail: vk_error
+
+        screen.extent = ⟨⟩
+
+        return false
+    }
+
+    commands := device.screens.commands[k]
+    if api.begin_command_buffer(commands, ⟨flags: .ONE_TIME_SUBMIT⟩) is vk_error
+        fail: vk_error
+
+    // The picture as every run before it left it.
+    target := screen.images[image]
+    written := [1] Vulkan.Memory_Barrier2⟦⟨src_stage_mask: .ALL_COMMANDS, src_access_mask: .MEMORY_WRITE, dst_stage_mask: .ALL_TRANSFER, dst_access_mask: .TRANSFER_READ | .TRANSFER_WRITE⟩⟧
+    into := [1] Vulkan.Image_Memory_Barrier2⟦image_barrier(target, .UNDEFINED, .TRANSFER_DST_OPTIMAL, ⟨.ALL_TRANSFER, ⟨⟩⟩, ⟨.ALL_TRANSFER, .TRANSFER_WRITE⟩)⟧
+    api.cmd_pipeline_barrier2(commands, Vulkan.make_dependency_info(memory_barriers: written, image_memory_barriers: into))
+    copy := Vulkan.Buffer_Image_Copy⟨image_subresource: LAYER, image_extent: ⟨size.width, size.height, 1⟩⟩
+    if direct {
+        api.cmd_copy_buffer_to_image(commands, picture, target, .TRANSFER_DST_OPTIMAL, ⟦copy⟧)
+    }
+    else {
+        scaled := device.screens.scaled
+        taken := [1] Vulkan.Image_Memory_Barrier2⟦image_barrier(scaled, .UNDEFINED, .TRANSFER_DST_OPTIMAL, ⟨.ALL_TRANSFER, .TRANSFER_READ⟩, ⟨.ALL_TRANSFER, .TRANSFER_WRITE⟩)⟧
+        api.cmd_pipeline_barrier2(commands, Vulkan.make_dependency_info(image_memory_barriers: taken))
+        api.cmd_copy_buffer_to_image(commands, picture, scaled, .TRANSFER_DST_OPTIMAL, ⟦copy⟧)
+        given := [1] Vulkan.Image_Memory_Barrier2⟦image_barrier(scaled, .TRANSFER_DST_OPTIMAL, .TRANSFER_SRC_OPTIMAL, ⟨.ALL_TRANSFER, .TRANSFER_WRITE⟩, ⟨.ALL_TRANSFER, .TRANSFER_READ⟩)⟧
+        api.cmd_pipeline_barrier2(commands, Vulkan.make_dependency_info(image_memory_barriers: given))
+        region := Vulkan.Image_Blit⟨
+            src_subresource: LAYER,
+            src_offsets: ⟦⟨0, 0, 0⟩, ⟨i32'size.width, i32'size.height, 1⟩⟧,
+            dst_subresource: LAYER,
+            dst_offsets: ⟦⟨0, 0, 0⟩, ⟨i32'screen.extent.width, i32'screen.extent.height, 1⟩⟧,
+        ⟩
+        api.cmd_blit_image(commands, scaled, .TRANSFER_SRC_OPTIMAL, target, .TRANSFER_DST_OPTIMAL, ⟦region⟧, .LINEAR)
+    }
+
+    ready := [1] Vulkan.Image_Memory_Barrier2⟦image_barrier(target, .TRANSFER_DST_OPTIMAL, .PRESENT_SRC_KHR, ⟨.ALL_TRANSFER, .TRANSFER_WRITE⟩, ⟨.ALL_COMMANDS, ⟨⟩⟩)⟧
+    api.cmd_pipeline_barrier2(commands, Vulkan.make_dependency_info(image_memory_barriers: ready))
+    if api.end_command_buffer(commands) is vk_error
+        fail: vk_error
+
+    waits := [1] Vulkan.Semaphore_Submit_Info⟦⟨semaphore: acquired, stage_mask: .ALL_TRANSFER⟩⟧
+    signals := [1] Vulkan.Semaphore_Submit_Info⟦⟨semaphore: screen.presented[image], stage_mask: .ALL_COMMANDS⟩⟧
+    batch := Vulkan.Batch⟨queue: device.vk.queue, commands: commands, waits: waits, signals: signals⟩
+    if serial := device.vk.submit(⟨⟩, ⟦batch⟧) is vk_error
+        fail: vk_error
+
+    screen.last_present = serial
+    waited := [1] Vulkan.Semaphore⟦screen.presented[image]⟧
+    chains := [1] Vulkan.Swapchain_KHR⟦screen.chain⟧
+    indices := [1] u32⟦image⟧
+    if device.has_present_wait then screen.shown += 1
+    given_ids := [1] u64⟦screen.shown⟧
+    *id := Vulkan.make_present_id_khr(present_ids: given_ids)
+    numbered: ^void = if device.has_present_wait then ^void'^id else null
+    if presented := api.queue_present_khr(device.vk.queue, Vulkan.make_present_info_khr(next: numbered, wait_semaphores_value: waited, swapchains: chains, image_indices: indices)) is vk_error {
+        // (the window resized meanwhile: its next present makes the chain
+        // again)
+        if vk_error != .ERROR_OUT_OF_DATE_KHR then fail: vk_error
+
+        screen.extent = ⟨⟩
+
+        return true
+    }
+
+    // (one that no longer fits its window as well as it might is made again
+    // too, but Android's, whose turned screen says so each frame)
+    if #program.os != .ANDROID and (status == .SUBOPTIMAL_KHR or presented == .SUBOPTIMAL_KHR) then screen.extent = ⟨⟩
+
+    return true
+}
+
+image_barrier :: (image: Vulkan.Image, old: Vulkan.Image_Layout, new: Vulkan.Image_Layout, from: Sync, to: Sync -> Vulkan.Image_Memory_Barrier2) {
+    return ⟨
+        src_stage_mask: from.stage,
+        src_access_mask: from.access,
+        dst_stage_mask: to.stage,
+        dst_access_mask: to.access,
+        old_layout: old,
+        new_layout: new,
+        src_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED,
+        image: image,
+        subresource_range: WHOLE,
+    ⟩
+}
+
+// The image a picture of `size` is scaled from, made in place of the last.
+make_scaled :: (device: *Device, size: Vulkan.Extent_2D) [vk_error: Vulkan.Result] {
+    api := device.vk.api
+    idle(device)
+    destroy_scaled(device)
+    info := Vulkan.Image_Create_Info⟨
+        image_type: .VALUE_2D,
+        format: PICTURE_FORMAT,
+        extent: ⟨size.width, size.height, 1⟩,
+        mip_levels: 1,
+        array_layers: 1,
+        samples: .VALUE_1,
+        tiling: .OPTIMAL,
+        usage: .TRANSFER_SRC | .TRANSFER_DST,
+        sharing_mode: .EXCLUSIVE,
+        initial_layout: .UNDEFINED,
+    ⟩
+    if image := api.create_image(info) is vk_error
+        fail: vk_error
+
+    if memory := api.bound_memory(device.vk.memory, image, .DEVICE_LOCAL) is vk_error {
+        api.destroy_image(image)
+        fail: vk_error
+    }
+
+    device.screens.scaled = image
+    device.screens.scaled_memory = memory
+    device.screens.scaled_size = size
+}
+
+destroy_scaled :: (device: *Device) {
+    if device.screens.scaled != null then device.vk.api.destroy_image(device.screens.scaled)
+    if device.screens.scaled_memory != null then device.vk.api.free_memory(device.screens.scaled_memory)
+    device.screens.scaled = null
+    device.screens.scaled_memory = null
+    device.screens.scaled_size = ⟨⟩
+}
+
+// The window's swap chain destroyed, and the semaphores its presents wait on.
+destroy_chain :: (api: Vulkan.Device_Dispatch, screen: *Screen) {
+    for *semaphore: screen.presented {
+        if semaphore != null then api.destroy_semaphore(semaphore)
+        semaphore = null
+    }
+
+    if screen.chain != null then api.destroy_swapchain_khr(screen.chain)
+    screen.chain = null
+    screen.image_count = 0
+    screen.shown = 0
+    screen.pace = 0
+}
+
+destroy_screen :: (api: Vulkan.Device_Dispatch, instance_api: Vulkan.Instance_Dispatch, screen: *Screen) {
+    destroy_chain(api, screen)
+    if screen.surface != null then instance_api.destroy_surface_khr(screen.surface)
+    screen.surface = null
+}
+
+// Every window's let go, and what presenting takes (the device idle).
+destroy_screens :: (device: *Device) {
+    api := device.vk.api
+    instance_api := device.vk.instance_api
+    for *screen: device.screens.list { destroy_screen(api, instance_api, screen) }
+    device.screens.list.clear()
+    destroy_scaled(device)
+    destroy_timer(device)
+    for semaphore: device.screens.acquired {
+        if semaphore != null then api.destroy_semaphore(semaphore)
+    }
+
+    if device.screens.pool != null then api.destroy_command_pool(device.screens.pool)
+}

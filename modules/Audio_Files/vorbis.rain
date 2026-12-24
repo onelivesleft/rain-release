@@ -1,0 +1,1084 @@
+// Ogg Vorbis, read: Ogg's pages (RFC 3533), the first Vorbis stream's packets
+// joined from them; its three headers (Vorbis I's specification), the third its
+// codebooks, floors, residues, mappings and modes; then a block of sound a
+// packet: each channel's spectrum its floor (a curve through a few points, in
+// decibels) times its residue (vectors, coded by the codebooks in passes), the
+// channels coupled, back to samples by the inverse MDCT, and each block's end
+// faded into the next's start. Not read: floors of type 0 (no encoder has
+// written them since Vorbis's betas), and other sounds in Ogg (Opus, FLAC,
+// Speex). A file cut short is read as far as it goes. Audio_Files.rain
+// #includes it.
+
+is_ogg :: (bytes: [] u8 -> bool) {
+    return is_tag(bytes, 0, "OggS")
+}
+
+// The most a file's samples are read to.
+VORBIS_SAMPLES_MOST :: 1 << 29
+
+// A stream's packets, one after another, and where each ends; and how many
+// frames of sound it has, as its last page says (-1: it doesn't).
+Ogg_Packets :: struct {
+    data: [] u8
+    ends: [] i64
+    frames: i64
+}
+
+ogg_packet :: (p: Ogg_Packets, n: i64 -> [] u8) {
+    return p.data[(if n > 0 then p.ends[n - 1] else 0):p.ends[n]]
+}
+
+// The packets of the first Vorbis stream, in the current arena.
+read_ogg :: (bytes: [] u8 -> packets: Ogg_Packets) [bad_sound] {
+    packets = ⟨frames: -1⟩
+    *data: [..] u8 = ⟨max_count: bytes.count⟩
+    *ends: [..] i64 = ⟨max_count: bytes.count⟩
+    *found := false
+    *serial: u32 = 0
+    *at := 0
+    while at + 27 <= bytes.count {
+        if !is_tag(bytes, at, "OggS") {
+            // (lost: on to the next page)
+            at += 1
+            continue
+        }
+
+        lacing := i64'bytes[at + 26]
+        *body := at + 27 + lacing
+        if body > bytes.count then break
+
+        its_serial := Bytes.load_u32_le_or_zero(bytes, at + 14)
+        if !found and bytes[at + 5] & 2 != 0 and is_tag(bytes, body, "\x01vor") {
+            found = true
+            serial = its_serial
+        }
+
+        ours := found and its_serial == serial
+
+        // (a page that goes on with a packet whose start's lost has none of it;
+        // and one that doesn't, after a packet left unended, ends it)
+        ended := if ends.count > 0 then ends[# - 1] else 0
+        if ours and bytes[at + 5] & 1 == 0 and data.count > ended then ends.add(data.count)
+        for k: 0 < lacing {
+            size := i64'bytes[at + 27 + k]
+            if body + size > bytes.count
+                break k
+
+            if ours {
+                data.append(bytes[body:body + size])
+                if size < 255 then ends.add(data.count)
+            }
+
+            body += size
+        }
+
+        if ours {
+            granule := Bytes.load_u64_le_or_zero(bytes, at + 6)
+            if granule < 1 << 40 then packets.frames = i64'granule
+        }
+
+        at = body
+    }
+
+    if ends.count < 3 then fail: bad_sound
+
+    packets.data = data
+    packets.ends = ends
+}
+
+// A codebook: the codes that give its entries, as a tree of what each bit leads
+// to, the first bits' looked up; and each entry's vector, if it's for them.
+Codebook :: struct {
+    dimensions: i64
+    entries: i64
+    fast: [] i32 // by the next FAST_BITS: an entry << 6 | its code's bits, else -1 - the node they lead to
+    tree: [] [2] i32 // each node's two ways: a node, or -1 - an entry (NO_CODE: none)
+    vectors: [] f32
+}
+
+FAST_BITS :: 9
+NO_CODE :: 0x7FFF_FFFF
+
+// The most entries, and values of vectors, a codebook's read with: Vorbis's own
+// have a few thousand.
+ENTRIES_MOST :: 1 << 20
+VALUES_MOST :: 1 << 22
+
+// The furthest from 0 a vector's values begin, or step by: no encoder's are
+// near it.
+VALUE_MOST :: 1e6
+
+Floor :: struct {
+    classes: [] u8 // each partition's
+    class_dimensions: [16] i64
+    class_bits: [16] i64
+    class_books: [16] i64
+    class_lists: [16] [8] i64 // (-1: no book, so 0)
+    multiplier: i64
+    places: [] i64 // where each point is across the spectrum, in the order they're coded
+    order: [] i64 // ...from the lowest
+    below: [] i64 // each point's neighbours among those coded before it
+    above: [] i64
+}
+
+Residue :: struct {
+    kind: i64
+    first: i64
+    end: i64
+    part_size: i64
+    kinds: i64 // how many kinds of part
+    book: i64
+    books: [64] [8] i64 // each kind's, by pass (-1: none)
+}
+
+Mapping :: struct {
+    magnitudes: [] i64 // each coupling's two channels
+    angles: [] i64
+    of_channel: [] i64 // each channel's submap
+    floors: [16] i64
+    residues: [16] i64
+}
+
+Mode :: struct {
+    long: bool
+    mapping: i64
+}
+
+Vorbis :: struct {
+    channels: i64
+    rate: i64
+    sizes: [2] i64 // a short block's and a long one's
+    books: [..] Codebook
+    floors: [..] Floor
+    residues: [..] Residue
+    mappings: [..] Mapping
+    modes: [..] Mode
+    transforms: [2] Transform
+}
+
+// How many bits a number takes (0: none).
+bits_of :: (n: i64 -> i64) {
+    return 64 - i64'Intrinsics.leading_zeros(u64'n)
+}
+
+// (Vorbis's own 32-bit floats: a sign, 10 bits of exponent and 21 of number)
+vorbis_float :: (x: i64 -> f64) {
+    size := f64'(x & 0x1F_FFFF) * Math.pow(2.0, f64'((x >> 21) & 0x3FF) - 788)
+
+    return if x >> 31 == 1 then -size else size
+}
+
+read_codebook :: (b: *Bits -> book: Codebook) [bad_sound] {
+    book = ⟨⟩
+    if take_low_bits(b, 24) != 0x564342
+        fail: bad_sound
+
+    book.dimensions = take_low_bits(b, 16)
+    book.entries = take_low_bits(b, 24)
+    if book.entries == 0 or book.entries > ENTRIES_MOST
+        fail: bad_sound
+
+    // (each entry's code's length; 0: it has none)
+    *lengths: [book.entries] u8 in #arena
+    if take_low_bits(b, 1) == 1 {
+        *length := take_low_bits(b, 5) + 1
+        *i := 0
+        while i < book.entries {
+            count := take_low_bits(b, bits_of(book.entries - i))
+            if length > 32 or i + count > book.entries or b.at > b.data.count * 8
+                fail: bad_sound
+
+            for *l: lengths[i:i + count] { l = u8'length }
+            i += count
+            length += 1
+        }
+    }
+    else {
+        sparse := take_low_bits(b, 1) == 1
+        for *l: lengths { if !sparse or take_low_bits(b, 1) == 1 then l = u8'(take_low_bits(b, 5) + 1) }
+        if b.at > b.data.count * 8
+            fail: bad_sound
+    }
+
+    if make_codes(book, lengths) is bad_sound
+        fail: bad_sound
+
+    lookup := take_low_bits(b, 4)
+    if lookup == 0 then return
+
+    if lookup > 2 or book.dimensions == 0 or book.entries * book.dimensions > VALUES_MOST
+        fail: bad_sound
+
+    least := vorbis_float(take_low_bits(b, 32))
+    step := vorbis_float(take_low_bits(b, 32))
+    value_bits := take_low_bits(b, 4) + 1
+    running := take_low_bits(b, 1) == 1
+    if Math.abs(least) > VALUE_MOST or Math.abs(step) > VALUE_MOST
+        fail: bad_sound
+
+    // (its values: a few, each entry the ones its number's digits are, or all
+    // of every entry's)
+    *count := book.entries * book.dimensions
+    if lookup == 1 {
+        count = i64'Math.floor(Math.pow(f64'book.entries, 1 / f64'book.dimensions))
+        while power_fits(count + 1, book.dimensions, book.entries) { count += 1 }
+        while !power_fits(count, book.dimensions, book.entries) { count -= 1 }
+    }
+
+    *values: [count] f64 in scratch
+    for *v: values { v = f64'take_low_bits(b, value_bits) * step + least }
+    *vectors: [book.entries * book.dimensions] f32 in #arena
+    for entry: 0 < book.entries {
+        *last := 0.0
+        *rest := entry
+        for k: 0 < book.dimensions {
+            value := (if lookup == 1 then values[rest % count] else values[entry * book.dimensions + k]) + last
+            rest /= count
+            vectors[entry * book.dimensions + k] = f32'value
+            if running then last = value
+        }
+    }
+
+    book.vectors = vectors
+}
+
+// Whether `x` to the power of `n` is `most` or less.
+power_fits :: (x: i64, n: i64, most: i64 -> bool) {
+    *product: i64 = 1
+    for 1 <= n {
+        product *= x
+        if product > most then return false
+
+        if x <= 1 then return true
+    }
+
+    return true
+}
+
+// Each entry's code: the lowest of its length not taken yet, nor begun by one
+// that is.
+make_codes :: (book: *Codebook, lengths: [] u8) [bad_sound] {
+    *tree: [..] [2] i32
+    tree.add(⟦NO_CODE, NO_CODE⟧)
+    *free: [33] u32 // the lowest code of each length still free (its bits from the highest; 0: none)
+    *used: i64 = 0
+    *only: i64 = 0
+    for length, entry: lengths {
+        if length == 0 then continue length
+
+        wanted := i64'length
+        *code: u32 = 0
+        if used == 0 {
+            for k: 1 <= wanted { free[k] = u32'1 << u32'(32 - k) }
+        }
+        else {
+            *from := wanted
+            while from > 0 and free[from] == 0 { from -= 1 }
+            if from == 0 then fail: bad_sound
+
+            code = free[from]
+            free[from] = 0
+            for k: from + 1 <= wanted { free[k] = code + (u32'1 << u32'(32 - k)) }
+        }
+
+        used += 1
+        only = entry
+        *node := 0
+        for k: 0 < wanted {
+            bit := i64'((code >> u32'(31 - k)) & 1)
+            if k == wanted - 1 {
+                tree[node][bit] = i32'(-1 - entry)
+            }
+            else {
+                if tree[node][bit] == NO_CODE {
+                    tree.add(⟦NO_CODE, NO_CODE⟧)
+                    tree[node][bit] = i32'(tree.count - 1)
+                }
+
+                node = i64'tree[node][bit]
+            }
+        }
+    }
+
+    // (one entry alone: whatever its bit is)
+    if used == 1 and lengths[only] == 1 then tree[0][1] = tree[0][0]
+
+    *fast: [1 << FAST_BITS] i32 in #arena
+    for *f, bits: fast {
+        *node := 0
+        f = NO_CODE
+        for k: 0 < FAST_BITS {
+            next := tree[node][(bits >> k) & 1]
+            if next == NO_CODE then break k
+
+            if next < 0 {
+                f = i32'(((-1 - i64'next) << 6) | (k + 1))
+                break k
+            }
+
+            node = i64'next
+            if k == FAST_BITS - 1 then f = i32'(-1 - node)
+        }
+    }
+
+    book.tree = tree
+    book.fast = fast
+}
+
+// The entry the next code gives.
+take_entry :: (b: *Bits, book: Codebook -> entry: i64) [ended] {
+    entry = 0
+    fast := i64'book.fast[peek_low_bits(b, FAST_BITS)]
+    if fast == NO_CODE then fail: ended
+
+    if fast >= 0 {
+        b.at += fast & 63
+        entry = fast >> 6
+    }
+    else {
+        b.at += FAST_BITS
+        *node := -1 - fast
+        loop {
+            next := i64'book.tree[node][take_low_bits(b, 1)]
+            if next == NO_CODE then fail: ended
+
+            if next < 0 {
+                entry = -1 - next
+                break
+            }
+
+            node = next
+        }
+    }
+
+    if b.at > b.data.count * 8
+        fail: ended
+}
+
+read_floor :: (b: *Bits, books: i64 -> floor: Floor) [bad_sound] {
+    floor = ⟨⟩
+    if take_low_bits(b, 16) != 1
+        fail: bad_sound
+
+    *classes: [take_low_bits(b, 5)] u8 in #arena
+    *highest: i64 = -1
+    for *c: classes {
+        c = u8'take_low_bits(b, 4)
+        highest = Math.max(highest, i64'c)
+    }
+
+    for c: 0 <= highest {
+        floor.class_dimensions[c] = take_low_bits(b, 3) + 1
+        floor.class_bits[c] = take_low_bits(b, 2)
+        if floor.class_bits[c] > 0 {
+            floor.class_books[c] = take_low_bits(b, 8)
+            if floor.class_books[c] >= books then fail: bad_sound
+        }
+
+        for k: 0 < i64'1 << floor.class_bits[c] {
+            floor.class_lists[c][k] = take_low_bits(b, 8) - 1
+            if floor.class_lists[c][k] >= books then fail: bad_sound
+        }
+    }
+
+    floor.multiplier = take_low_bits(b, 2) + 1
+    range_bits := take_low_bits(b, 4)
+    *places: [..] i64
+    places.add(0)
+    places.add(i64'1 << range_bits)
+    for c: classes {
+        for 1 <= floor.class_dimensions[c] { places.add(take_low_bits(b, range_bits)) }
+    }
+
+    *order: [places.count] i64 in #arena
+    *below: [places.count] i64 in #arena
+    *above: [places.count] i64 in #arena
+    for place, i: places {
+        // (put in where it goes among those before it)
+        *k := i
+        while k > 0 and places[order[k - 1]] > place {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+
+        order[k] = i
+
+        if i < 2 then continue place
+
+        above[i] = 1
+        for other, j: places[:i] {
+            if other == place then fail: bad_sound
+
+            if other < place and other > places[below[i]] then below[i] = j
+            if other > place and other < places[above[i]] then above[i] = j
+        }
+    }
+
+    floor.classes = classes
+    floor.places = places
+    floor.order = order
+    floor.below = below
+    floor.above = above
+}
+
+read_residue :: (b: *Bits, books: [] Codebook -> residue: Residue) [bad_sound] {
+    residue = ⟨⟩
+    residue.kind = take_low_bits(b, 16)
+    residue.first = take_low_bits(b, 24)
+    residue.end = take_low_bits(b, 24)
+    residue.part_size = take_low_bits(b, 24) + 1
+    residue.kinds = take_low_bits(b, 6) + 1
+    residue.book = take_low_bits(b, 8)
+    if residue.kind > 2 or residue.end < residue.first or residue.book >= books.count or books[residue.book].dimensions == 0
+        fail: bad_sound
+
+    *passes: [64] i64
+    for k: 0 < residue.kinds {
+        low := take_low_bits(b, 3)
+        high := if take_low_bits(b, 1) == 1 then take_low_bits(b, 5) else 0
+        passes[k] = (high << 3) | low
+    }
+
+    for k: 0 < residue.kinds {
+        for pass: 0 < 8 {
+            residue.books[k][pass] = -1
+            if passes[k] & (1 << pass) == 0
+                continue pass
+
+            book := take_low_bits(b, 8)
+            if book >= books.count or books[book].vectors.count == 0 or residue.part_size % books[book].dimensions != 0
+                fail: bad_sound
+
+            residue.books[k][pass] = book
+        }
+    }
+}
+
+read_mapping :: (b: *Bits, v: Vorbis -> mapping: Mapping) [bad_sound] {
+    mapping = ⟨⟩
+    if take_low_bits(b, 16) != 0
+        fail: bad_sound
+
+    submaps := if take_low_bits(b, 1) == 1 then take_low_bits(b, 4) + 1 else 1
+    couplings := if take_low_bits(b, 1) == 1 then take_low_bits(b, 8) + 1 else 0
+    *magnitudes: [couplings] i64 in #arena
+    *angles: [couplings] i64 in #arena
+    for k: 0 < couplings {
+        magnitudes[k] = take_low_bits(b, bits_of(v.channels - 1))
+        angles[k] = take_low_bits(b, bits_of(v.channels - 1))
+        if magnitudes[k] >= v.channels or angles[k] >= v.channels or magnitudes[k] == angles[k]
+            fail: bad_sound
+    }
+
+    if take_low_bits(b, 2) != 0
+        fail: bad_sound
+
+    *of_channel: [v.channels] i64 in #arena
+    if submaps > 1 {
+        for *submap: of_channel {
+            submap = take_low_bits(b, 4)
+            if submap >= submaps then fail: bad_sound
+        }
+    }
+
+    for k: 0 < submaps {
+        _ := take_low_bits(b, 8)
+        mapping.floors[k] = take_low_bits(b, 8)
+        mapping.residues[k] = take_low_bits(b, 8)
+        if mapping.floors[k] >= v.floors.count or mapping.residues[k] >= v.residues.count
+            fail: bad_sound
+    }
+
+    mapping.magnitudes = magnitudes
+    mapping.angles = angles
+    mapping.of_channel = of_channel
+}
+
+// The third header.
+read_setup :: (v: *Vorbis, packet: [] u8) [bad_sound] {
+    if packet.count < 8 or packet[0] != 5
+        fail: bad_sound
+
+    *b: Bits = ⟨packet, 56⟩
+    for 1 <= take_low_bits(b, 8) + 1 {
+        if book := read_codebook(b) is bad_sound
+            fail: bad_sound
+
+        v.books.add(book)
+    }
+
+    // (what happens in time: never anything)
+    for 1 <= take_low_bits(b, 6) + 1 {
+        if take_low_bits(b, 16) != 0
+            fail: bad_sound
+    }
+
+    for 1 <= take_low_bits(b, 6) + 1 {
+        if floor := read_floor(b, v.books.count) is bad_sound
+            fail: bad_sound
+
+        v.floors.add(floor)
+    }
+
+    for 1 <= take_low_bits(b, 6) + 1 {
+        if residue := read_residue(b, v.books) is bad_sound
+            fail: bad_sound
+
+        v.residues.add(residue)
+    }
+
+    for 1 <= take_low_bits(b, 6) + 1 {
+        if mapping := read_mapping(b, v) is bad_sound
+            fail: bad_sound
+
+        v.mappings.add(mapping)
+    }
+
+    for 1 <= take_low_bits(b, 6) + 1 {
+        long := take_low_bits(b, 1) == 1
+        kinds := take_low_bits(b, 32) // (its window's and its transform's: 0, the only ones)
+        mapping := take_low_bits(b, 8)
+        if kinds != 0 or mapping >= v.mappings.count
+            fail: bad_sound
+
+        v.modes.add(⟨long, mapping⟩)
+    }
+
+    if b.at > packet.count * 8
+        fail: bad_sound
+}
+
+////////////////////////////////
+// The inverse MDCT
+
+// What a block's size of it needs: a spectrum of `half` values made as many
+// samples by a DCT-IV, itself an FFT of half as many complex numbers, each
+// turned before it and after.
+Transform :: struct {
+    half: i64
+    turns: [] [2] f32 // each number's turn, before the FFT and after it
+    roots: [] [2] f32 // the FFT's
+    places: [] i32 // where each number goes first: its bits the other way round
+    window: [] f32 // how a block this size's start is faded in, as long as `half`
+}
+
+make_transform :: (size: i64 -> Transform) {
+    half := size / 2
+    count := half / 2
+    *turns: [count] [2] f32 in #arena
+    *roots: [count / 2] [2] f32 in #arena
+    *places: [count] i32 in #arena
+    *window: [half] f32 in #arena
+    for *t, i: turns {
+        angle := Math.PI * f64'(8 * i + 1) / f64'(8 * half)
+        t = ⟦f32'Math.cos(angle), f32'(-Math.sin(angle))⟧
+    }
+
+    for *r, i: roots {
+        angle := 2 * Math.PI * f64'i / f64'count
+        r = ⟦f32'Math.cos(angle), f32'(-Math.sin(angle))⟧
+    }
+
+    bits := bits_of(count) - 1
+    for *p, i: places {
+        *turned: i64 = 0
+        for k: 0 < bits { turned |= ((i >> k) & 1) << (bits - 1 - k) }
+        p = i32'turned
+    }
+
+    for *w, i: window {
+        rise := Math.sin((f64'i + 0.5) / f64'size * Math.PI)
+        w = f32'Math.sin(Math.PI / 2 * rise * rise)
+    }
+
+    return ⟨half, turns, roots, places, window⟩
+}
+
+times :: (a: [2] f32, b: [2] f32 -> [2] f32) {
+    return ⟦a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]⟧
+}
+
+// A spectrum of `t.half` values made a block of twice as many samples, in `out`
+// (`work` is half of `t.half` complex numbers).
+inverse_mdct :: (t: Transform, spectrum: [] f32, work: [] *[2] f32, out: [] *f32) {
+    half := t.half
+    count := half / 2
+    for turn, i: t.turns { work[t.places[i]] = times([2] f32⟦spectrum[2 * i], spectrum[half - 1 - 2 * i]⟧, turn) }
+
+    // (the FFT, by twos)
+    *reach := 1
+    while reach < count {
+        stride := count / (2 * reach)
+        for start: 0 < count / (2 * reach) {
+            low := start * 2 * reach
+            for k: 0 < reach {
+                a := work[low + k]
+                b := times(work[low + k + reach], t.roots[k * stride])
+                work[low + k] = ⟦a[0] + b[0], a[1] + b[1]⟧
+                work[low + k + reach] = ⟦a[0] - b[0], a[1] - b[1]⟧
+            }
+        }
+
+        reach *= 2
+    }
+
+    // (each gives two of the DCT's values, and each of those is two samples:
+    // the block's quarters are its second half, that and its first backwards
+    // and negated, and its first negated)
+    for turn, k: t.turns {
+        value := times(work[k], turn)
+        put_sample(out, half, 2 * k, value[0])
+        put_sample(out, half, half - 1 - 2 * k, -value[1])
+    }
+}
+
+put_sample :: (out: [] *f32, half: i64, at: i64, value: f32) {
+    if at >= half / 2 {
+        out[at - half / 2] = value
+        out[half * 3 / 2 - 1 - at] = -value
+    }
+    else {
+        out[half * 3 / 2 - 1 - at] = -value
+        out[half * 3 / 2 + at] = -value
+    }
+}
+
+////////////////////////////////
+// A block
+
+// What a block's worked out in.
+Vorbis_Block :: struct {
+    spectra: [] *f32 // each channel's, a long block's half of them apart
+    points: [] *i64 // each channel's floor's, FLOOR_POINTS apart
+    silent: [] *bool // the channel's floor is 0
+    unread: [] *bool // its residue isn't coded
+    kinds: [] *u8 // each part's kind, a channel's after another's
+    joined: [] *f32 // the channels' residues in one, a value of each in turn
+    work: [] *[2] f32
+    samples: [] *f32 // the block's, before it's faded in
+    ends: [] *f32 // each channel's last block's, from where the next begins
+}
+
+FLOOR_POINTS :: 256
+FLOOR_RANGES :: [4] i64⟦256, 128, 86, 64⟧
+
+// A channel's floor's points read into `y`, each as it's coded.
+read_points :: (b: *Bits, v: Vorbis, floor: Floor, y: [] *i64) [ended] {
+    if take_low_bits(b, 1) == 0
+        fail: ended
+
+    end_bits := bits_of(FLOOR_RANGES[floor.multiplier - 1] - 1)
+    y[0] = take_low_bits(b, end_bits)
+    y[1] = take_low_bits(b, end_bits)
+    *n := 2
+    for c: floor.classes {
+        *chosen: i64 = 0
+        if floor.class_bits[c] > 0 {
+            if entry := take_entry(b, v.books[floor.class_books[c]]) is ended
+                fail: ended
+
+            chosen = entry
+        }
+
+        for 1 <= floor.class_dimensions[c] {
+            book := floor.class_lists[c][chosen & ((i64'1 << floor.class_bits[c]) - 1)]
+            chosen >>= floor.class_bits[c]
+            y[n] = 0
+            if book >= 0 {
+                if entry := take_entry(b, v.books[book]) is ended
+                    fail: ended
+
+                y[n] = entry
+            }
+
+            n += 1
+        }
+    }
+}
+
+// How high the line from one point to another is at `x`.
+height_at :: (x0: i64, y0: i64, x1: i64, y1: i64, x: i64 -> i64) {
+    along := Math.abs(y1 - y0) * (x - x0) / (x1 - x0)
+
+    return if y1 < y0 then y0 - along else y0 + along
+}
+
+// A floor's height as what it multiplies by: 140 decibels in 256 steps, the
+// highest 1.
+floor_level :: (y: i64 -> f32) {
+    return f32'Math.exp((f64'Math.clamp(y, 0, 255) - 255) * 0.0629613)
+}
+
+// A channel's spectrum, its residue so far, times its floor: the points worked
+// out from how far each is from the line between its neighbours, and lines
+// drawn through them.
+apply_floor :: (floor: Floor, y: [] *i64, levels: [256] f32, spectrum: [] *f32) {
+    range := FLOOR_RANGES[floor.multiplier - 1]
+    *drawn: [FLOOR_POINTS] bool
+    drawn[0] = true
+    drawn[1] = true
+    for i: 2 < floor.places.count {
+        below := floor.below[i]
+        above := floor.above[i]
+        expected := height_at(floor.places[below], y[below], floor.places[above], y[above], floor.places[i])
+        coded := y[i]
+        y[i] = expected
+        if coded == 0 then continue i
+
+        drawn[below] = true
+        drawn[above] = true
+        drawn[i] = true
+        over := range - expected
+        room := 2 * Math.min(over, expected)
+        y[i] = if coded >= room { if over > expected then coded else expected - coded + over - 1 }
+        else if coded & 1 == 1 { expected - (coded + 1) / 2 }
+        else { expected + coded / 2 }
+    }
+
+    *x := 0
+    *height := y[0] * floor.multiplier
+    for i: floor.order[1:] {
+        if !drawn[i] then continue i
+
+        to := floor.places[i]
+        to_height := y[i] * floor.multiplier
+
+        // (a line in whole steps, as every decoder draws it)
+        across := to - x
+        slope := (to_height - height) / across
+        rest := Math.abs(to_height - height) - Math.abs(slope) * across
+        step: i64 = if to_height < height then slope - 1 else slope + 1
+        *error: i64 = 0
+        *now := height
+        for at: x < Math.min(to, spectrum.count) {
+            spectrum[at] *= levels[Math.clamp(now, 0, 255)]
+            error += rest
+            if error >= across {
+                error -= across
+                now += step
+            }
+            else {
+                now += slope
+            }
+        }
+
+        x = to
+        height = to_height
+    }
+
+    for at: x < spectrum.count { spectrum[at] *= levels[Math.clamp(height, 0, 255)] }
+}
+
+// The residues of `channels` vectors, each `size` long and `apart` from the
+// last in `vectors`, but for those `unread`, read in passes till the packet
+// ends.
+read_residues :: (b: *Bits, v: Vorbis, r: Residue, vectors: [] *f32, apart: i64, size: i64, channels: [] i64, unread: [] bool, kinds: [] *u8) {
+    first := Math.min(r.first, size)
+    parts := (Math.min(r.end, size) - first) / r.part_size
+    digits := v.books[r.book].dimensions
+    for pass: 0 < 8 {
+        *part := 0
+        while part < parts {
+            if pass == 0 {
+                // (the next few parts' kinds, a number's digits)
+                for c, n: channels {
+                    if unread[c] then continue c
+
+                    *number: i64 = 0
+                    if entry := take_entry(b, v.books[r.book]) is ended
+                        return
+
+                    number = entry
+                    for k: digits - 1 >= 0 {
+                        if part + k < parts then kinds[n * parts + part + k] = u8'(number % r.kinds)
+                        number /= r.kinds
+                    }
+                }
+            }
+
+            for digit: 1 <= digits {
+                if part >= parts then break digit
+
+                for c, n: channels {
+                    if unread[c] then continue c
+
+                    book := r.books[kinds[n * parts + part]][pass]
+                    if book < 0 then continue c
+
+                    from := c * apart + first + part * r.part_size
+                    if read_part(b, v.books[book], r.kind, vectors[from:from + r.part_size]) is ended
+                        return
+                }
+
+                part += 1
+            }
+        }
+    }
+}
+
+// A part's vectors added to it: each one's values side by side, or (kind 0)
+// spread through it.
+read_part :: (b: *Bits, book: Codebook, kind: i64, part: [] *f32) [ended] {
+    steps := part.count / book.dimensions
+    for step: 0 < steps {
+        if entry := take_entry(b, book) is ended
+            fail: ended
+
+        vector := book.vectors[entry * book.dimensions: (entry + 1) * book.dimensions]
+        if kind == 0 {
+            for x, k: vector { part[step + k * steps] += x }
+        }
+        else {
+            for x, k: vector { part[step * book.dimensions + k] += x }
+        }
+    }
+}
+
+// A packet's block made, and what of it's ready (up to where the next fades in)
+// added to `made`; its end kept in `block.ends`. How long that end is, given
+// the last's (0: there was none).
+decode_block :: (v: Vorbis, block: *Vorbis_Block, packet: [] u8, levels: [256] f32, last_end: i64, made: *[..] f32 -> end: i64) [bad_sound] {
+    end = last_end
+    *b: Bits = ⟨packet⟩
+    if packet.count == 0 or take_low_bits(b, 1) != 0
+        fail: bad_sound
+
+    mode_at := take_low_bits(b, bits_of(v.modes.count - 1))
+    if mode_at >= v.modes.count then fail: bad_sound
+
+    mode := v.modes[mode_at]
+    mapping := v.mappings[mode.mapping]
+    size := v.sizes[if mode.long then 1 else 0]
+    half := size / 2
+    after_long := mode.long and take_low_bits(b, 1) == 1
+    before_long := mode.long and take_low_bits(b, 1) == 1
+    apart := v.sizes[1] / 2
+    for *x: block.spectra { x = 0 }
+
+    // Each channel's floor, then which have anything in them: both of two that
+    // are coupled, if either has.
+    for c: 0 < v.channels {
+        floor := v.floors[mapping.floors[mapping.of_channel[c]]]
+        block.silent[c] = false
+        if read_points(b, v, floor, block.points[c * FLOOR_POINTS: (c + 1) * FLOOR_POINTS]) is ended then block.silent[c] = true
+        block.unread[c] = block.silent[c]
+    }
+
+    for m, k: mapping.magnitudes {
+        a := mapping.angles[k]
+        if !block.unread[m] or !block.unread[a] {
+            block.unread[m] = false
+            block.unread[a] = false
+        }
+    }
+
+    // The residues, each submap's channels'.
+    for submap: 0 < 16 {
+        *channels: [256] i64
+        *count := 0
+        *any := false
+        for c: 0 < v.channels {
+            if mapping.of_channel[c] != submap then continue c
+
+            channels[count] = c
+            count += 1
+            if !block.unread[c] then any = true
+        }
+
+        if !any then continue submap
+
+        r := v.residues[mapping.residues[submap]]
+        if r.kind == 2 {
+            // (all in one vector, a value of each in turn)
+            for *x: block.joined { x = 0 }
+            whole := [1] bool⟦false⟧
+            one := [1] i64⟦0⟧
+            read_residues(b, v, r, block.joined, 0, half * count, one, whole, block.kinds)
+            for c, n: channels[:count] {
+                for i: 0 < half { block.spectra[c * apart + i] = block.joined[i * count + n] }
+            }
+        }
+        else {
+            read_residues(b, v, r, block.spectra, apart, half, channels[:count], block.unread, block.kinds)
+        }
+    }
+
+    // Coupled channels parted, the last coupled first.
+    for k: mapping.magnitudes.count - 1 >= 0 {
+        ms := block.spectra[mapping.magnitudes[k] * apart:][:half]
+        as := block.spectra[mapping.angles[k] * apart:][:half]
+        for *m, i: ms {
+            whole := m
+            apart_by := as[i]
+            if whole > 0 {
+                if apart_by > 0 {
+                    as[i] = whole - apart_by
+                }
+                else {
+                    as[i] = whole
+                    m = whole + apart_by
+                }
+            }
+            else {
+                if apart_by > 0 {
+                    as[i] = whole + apart_by
+                }
+                else {
+                    as[i] = whole
+                    m = whole - apart_by
+                }
+            }
+        }
+    }
+
+    // Where it fades in and out: over all of a half, or a short block's worth
+    // of a long one's, where the block beside it is short.
+    short := v.sizes[0]
+    *left_from := 0
+    *left_to := half
+    *right_from := half
+    *right_to := size
+    if mode.long and !after_long {
+        left_from = (size - short) / 4
+        left_to = (size + short) / 4
+    }
+
+    if mode.long and !before_long {
+        right_from = (size * 3 - short) / 4
+        right_to = (size * 3 + short) / 4
+    }
+
+    // (the first block fades in from nothing, so it's begun at its middle)
+    begun := last_end > 0
+    fade := Math.min(left_to - left_from, last_end)
+    from := if begun then left_from else half
+    first := made.count
+    for 1 <= (right_from - from) * v.channels { made.add(0) }
+    window := v.transforms[if left_to - left_from == v.sizes[1] / 2 then 1 else 0].window
+    for c: 0 < v.channels {
+        spectrum := block.spectra[c * apart:][:half]
+        if block.silent[c] {
+            for *x: spectrum { x = 0 }
+        }
+        else {
+            floor := v.floors[mapping.floors[mapping.of_channel[c]]]
+            apply_floor(floor, block.points[c * FLOOR_POINTS: (c + 1) * FLOOR_POINTS], levels, spectrum)
+        }
+
+        samples := block.samples[:size]
+        inverse_mdct(v.transforms[if mode.long then 1 else 0], spectrum, block.work, samples)
+        ends := block.ends[c * apart:][:apart]
+        for i: from < right_from {
+            *x := samples[i]
+            if begun and i < left_to {
+                k := i - left_from
+                x *= window[k]
+                if k < fade then x += ends[k] * window[left_to - left_from - 1 - k]
+            }
+
+            made[first + (i - from) * v.channels + c] = x
+        }
+
+        for i: right_from < right_to { ends[i - right_from] = samples[i] }
+    }
+
+    end = right_to - right_from
+}
+
+// What the first Vorbis stream in an Ogg file says of its sound: its rate and
+// channels, by its first page, and its frames, by its last (0: it doesn't say).
+vorbis_size :: (bytes: [] u8 -> rate: i64, channels: i64, frames: i64) [bad_sound] {
+    rate = 0
+    channels = 0
+    frames = 0
+    *serial: u32 = 0
+    for at: 0 <= bytes.count - 58 {
+        if !is_tag(bytes, at, "OggS") or bytes[at + 5] & 2 == 0
+            continue at
+
+        head := at + 27 + i64'bytes[at + 26]
+        if is_tag(bytes, head, "\x01vor") {
+            serial = Bytes.load_u32_le_or_zero(bytes, at + 14)
+            channels = i64'Bytes.load_u16_le_or_zero(bytes, head + 11) & 0xFF
+            rate = i64'Bytes.load_u32_le_or_zero(bytes, head + 12)
+            break at
+        }
+    }
+
+    if rate == 0 or channels == 0
+        fail: bad_sound
+
+    for at: bytes.count - 27 >= 0 {
+        if !is_tag(bytes, at, "OggS") or Bytes.load_u32_le_or_zero(bytes, at + 14) != serial
+            continue at
+
+        granule := Bytes.load_u64_le_or_zero(bytes, at + 6)
+        if granule < 1 << 40 {
+            frames = i64'granule
+            break at
+        }
+    }
+}
+
+decode_vorbis :: (bytes: [] u8 -> sound: Sound) [bad_sound] {
+    sound = ⟨⟩
+    *work := arena()
+    *packets: Ogg_Packets = ⟨⟩
+    *v: Vorbis = ⟨⟩
+    `work {
+        if read := read_ogg(bytes) is bad_sound
+            fail: bad_sound
+
+        packets = read
+        head := ogg_packet(packets, 0)
+        if head.count < 30 or head[0] != 1
+            fail: bad_sound
+
+        v.channels = i64'head[11]
+        v.rate = i64'Bytes.load_u32_le_or_zero(head, 12)
+        short_bits := head[28] & 15
+        long_bits := head[28] >> 4
+        if v.channels == 0 or v.rate == 0 or v.rate > 0x7FFF_FFFF or short_bits < 6 or long_bits < short_bits or long_bits > 13
+            fail: bad_sound
+
+        v.sizes = ⟦i64'1 << i64'short_bits, i64'1 << i64'long_bits⟧
+        if read_setup(v, ogg_packet(packets, 2)) is bad_sound
+            fail: bad_sound
+
+        v.transforms = ⟦make_transform(v.sizes[0]), make_transform(v.sizes[1])⟧
+    }
+
+    apart := v.sizes[1] / 2
+    *spectra: [v.channels * apart] f32 in work
+    *points: [v.channels * FLOOR_POINTS] i64 in work
+    *silent: [v.channels] bool in work
+    *unread: [v.channels] bool in work
+    *kinds: [v.channels * apart] u8 in work
+    *joined: [v.channels * apart] f32 in work
+    *complex: [apart / 2] [2] f32 in work
+    *samples: [v.sizes[1]] f32 in work
+    *ends: [v.channels * apart] f32 in work
+    *block: Vorbis_Block = ⟨spectra, points, silent, unread, kinds, joined, complex, samples, ends⟩
+    *levels: [256] f32
+    for *level, y: levels { level = floor_level(y) }
+
+    // (no more than its packets can have, nor than it says there are and what
+    // its last block has past them)
+    *most := Math.min((packets.ends.count - 3) * v.sizes[1] * v.channels, VORBIS_SAMPLES_MOST)
+    if packets.frames >= 0 then most = Math.min(most, (packets.frames + 2 * v.sizes[1]) * v.channels)
+    *made: [..] f32 = ⟨max_count: most⟩
+    *end: i64 = 0
+    for n: 3 < packets.ends.count {
+        if made.count + v.sizes[1] * v.channels > most
+            break n
+
+        if next := decode_block(v, block, ogg_packet(packets, n), levels, end, made) is not bad_sound then end = next
+    }
+
+    // (the last block's end, less what the file says is past the sound's)
+    frames := made.count / v.channels
+    kept := if packets.frames >= 0 then Math.min(frames, packets.frames) else frames
+    if kept == 0 then fail: bad_sound
+
+    sound = ⟨i32'v.rate, i32'v.channels, made[:kept * v.channels]⟩
+}

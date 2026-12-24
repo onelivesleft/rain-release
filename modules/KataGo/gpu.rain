@@ -1,0 +1,1503 @@
+////////////////////////////////
+// Evaluating a network on the GPU, through Compute: each layer a kernel of
+// its own, written below as a compute shader, over buffers laid out as the
+// CPU's activations are (a row of channels a place, NHWC, but no row of
+// zeros: a convolution's taps off the grid are skipped). For each size of
+// grid a plan is made the first time it's evaluated: every dispatch of an
+// evaluation, its buffers and its parameters, so an evaluation writes the
+// inputs, gives the dispatches and reads the outputs back, once.
+
+GPU_GROUP :: 64
+
+// A kernel's parameters are a buffer of i32s (and some a buffer of f32s),
+// as each says; an activation is IDENTITY 0, RELU 1, MISH 2, SILU 3.
+gpu_activate :: (x: f32, activation: i32 -> f32) {
+    return if activation is {
+        case 1: Math.max(x, 0)
+        case 2:
+            // x tanh(log(1 + e^x)), as KataGo's kernel writes it
+            e := Math.exp(Math.min(x, 20))
+            y := e * (e + 2)
+            x * (y / (y + 2))
+        case 3: x / (Math.exp(-x) + 1)
+        case: x
+    }
+}
+
+// A convolution's workgroup: CONVOLUTION_PLACES places' outputs,
+// CONVOLUTION_LANES * CONVOLUTION_OUTPUTS of them, each invocation summing
+// CONVOLUTION_PLACES places' CONVOLUTION_OUTPUTS outputs CONVOLUTION_LANES
+// apart (so a weight it loads is used for each place, and an input for each
+// output), over a slice of the inputs, at every tap; CONVOLUTION_SLICES
+// invocations to an output, side by side (a board's convolution has few outputs
+// for a GPU, 19 x 19 x 192, and each is a long sum, 3 x 3 x 192 products). The
+// stage writes out its four places and four outputs, so these are 4 and 4.
+CONVOLUTION_LANES :: 16
+CONVOLUTION_SLICES :: 16
+CONVOLUTION_PLACES :: 4
+CONVOLUTION_OUTPUTS :: 4
+CONVOLUTION_SUMS :: CONVOLUTION_PLACES * CONVOLUTION_OUTPUTS
+
+#assert(CONVOLUTION_SUMS % CONVOLUTION_SLICES == 0, "each slice's invocations add up as many of the sums")
+
+// Whether the batches of a convolution's z are each board's (a product's
+// heads, say), its boards' offsets BATCHES on: its boarded variant's.
+// (Fxc makes the plain one a third quicker without them.)
+CONVOLUTION_BOARDS :: false
+
+// Whether a convolution's sums are also normed and activated (the norm of
+// whatever's next, folded in), into a buffer of their own, as each is
+// finished: its normed variant's (each a dispatch the less to wait on).
+CONVOLUTION_NORMS :: false
+
+
+Gpu_Convolution :: shader {
+    compute: stage_convolution
+    workgroup: ⟨CONVOLUTION_LANES * CONVOLUTION_SLICES, 1, 1⟩
+    boarded { CONVOLUTION_BOARDS: true }
+    normed { CONVOLUTION_NORMS: true }
+}
+
+
+// A convolution's parameters, the words of `stage_convolution`'s params.
+Convolution_Parameter :: enum {
+    AREA
+    X_SIZE
+    INPUTS
+    OUTPUTS
+    SIZE_Y
+    SIZE_X
+    DILATION_Y
+    DILATION_X
+    ADDING
+    Y_SIZE
+    IN_STRIDE
+    IN_BATCH
+    WEIGHT_STRIDE
+    WEIGHT_BATCH
+    WEIGHT_GROUP
+    OUT_STRIDE
+    OUT_BATCH
+    BATCHES
+    IN_BOARD
+    WEIGHT_BOARD
+    OUT_BOARD
+    ACTIVATION
+    KEEPS
+}
+
+// Where a place's inputs at a tap start (y and x worked out from it), and 1
+// if it's on the grid, 0 (and its start the batch's) if not.
+tap_input :: (y: i32, x: i32, x_size: i32, y_size: i32, stride: i32, at: i32 -> base: i32, scale: f32) {
+    base = at
+    scale = 0
+    if y >= 0 and y < y_size and x >= 0 and x < x_size {
+        base = at + (y * x_size + x) * stride
+        scale = 1
+    }
+}
+
+// A place's y and x, or far off the grid for one past its area.
+y_and_x_of :: (p: i32, x_size: i32, area: i32 -> y: i32, x: i32) {
+    y = p / x_size
+    x = p - y * x_size
+    if p >= area then y = -1000000
+}
+
+// A convolution, groups x along the outputs, y along the places, z along a
+// batch of each board's, its `params` a `Convolution_Parameter` each: its
+// shape, then where each is in its buffer: a place's inputs' stride, a batch's
+// inputs' offset, a row of weights' stride, a batch's weights' offset (for each
+// WEIGHT_GROUP of the batch: heads that share a key's), a place's outputs'
+// stride, and a batch's outputs' offset; then the batches a board, and a
+// board's offset in the inputs, the weights and the outputs; then, for the
+// normed variant, the norm's activation, and whether the sums themselves are
+// written too (each normed one into `normed`, as `stage_norm` would make it:
+// `scale` and `bias` its channels', 0 where `mask` is). A convolution's weights
+// are [size_y][size_x][inputs][outputs], as the file has them (a 1x1's a
+// Matrix's), its rows the outputs'; a product of matrices (attention's) is a
+// 1x1 convolution over a grid one high. A slice's invocations (a warp) read the
+// same inputs, and the weights of outputs side by side.
+stage_convolution :: (input: Shader.Storage(f32), weights: Shader.Storage(f32), params: Shader.Storage(i32), out: *Shader.Storage(f32), scale: Shader.Storage(f32), bias: Shader.Storage(f32), mask: Shader.Storage(f32), normed: *Shader.Storage(f32), sums: *Shader.Shared([CONVOLUTION_SLICES * CONVOLUTION_SUMS * CONVOLUTION_LANES] f32)) {
+    here := i32'Shader.local_id().x
+    slice := here / CONVOLUTION_LANES
+    lane := here - slice * CONVOLUTION_LANES
+    area := params[i32'Convolution_Parameter.AREA]
+    x_size := params[i32'Convolution_Parameter.X_SIZE]
+    k := params[i32'Convolution_Parameter.INPUTS]
+    n := params[i32'Convolution_Parameter.OUTPUTS]
+    size_y := params[i32'Convolution_Parameter.SIZE_Y]
+    size_x := params[i32'Convolution_Parameter.SIZE_X]
+    y_size := params[i32'Convolution_Parameter.Y_SIZE]
+    in_stride := params[i32'Convolution_Parameter.IN_STRIDE]
+    weight_stride := params[i32'Convolution_Parameter.WEIGHT_STRIDE]
+    out_stride := params[i32'Convolution_Parameter.OUT_STRIDE]
+    z := i32'Shader.group_id().z
+    *in_at := z * params[i32'Convolution_Parameter.IN_BATCH]
+    *weight_at := z / params[i32'Convolution_Parameter.WEIGHT_GROUP] * params[i32'Convolution_Parameter.WEIGHT_BATCH]
+    *out_at := z * params[i32'Convolution_Parameter.OUT_BATCH]
+    #if CONVOLUTION_BOARDS {
+        board := z / params[i32'Convolution_Parameter.BATCHES]
+        batch := z - board * params[i32'Convolution_Parameter.BATCHES]
+        in_at = board * params[i32'Convolution_Parameter.IN_BOARD] + batch * params[i32'Convolution_Parameter.IN_BATCH]
+        weight_at = board * params[i32'Convolution_Parameter.WEIGHT_BOARD] + batch / params[i32'Convolution_Parameter.WEIGHT_GROUP] * params[i32'Convolution_Parameter.WEIGHT_BATCH]
+        out_at = board * params[i32'Convolution_Parameter.OUT_BOARD] + batch * params[i32'Convolution_Parameter.OUT_BATCH]
+    }
+
+    o := i32'Shader.group_id().x * (CONVOLUTION_LANES * CONVOLUTION_OUTPUTS) + lane
+    p := i32'Shader.group_id().y * CONVOLUTION_PLACES
+    y0, x0 := y_and_x_of(p, x_size, area)
+    y1, x1 := y_and_x_of(p + 1, x_size, area)
+    y2, x2 := y_and_x_of(p + 2, x_size, area)
+    y3, x3 := y_and_x_of(p + 3, x_size, area)
+
+    // each output's weights' column, from `column`: one past the last
+    // output loads the last's (and its sum isn't written)
+    column := Math.min(o, n - 1)
+    c1 := Math.min(o + CONVOLUTION_LANES, n - 1) - column
+    c2 := Math.min(o + 2 * CONVOLUTION_LANES, n - 1) - column
+    c3 := Math.min(o + 3 * CONVOLUTION_LANES, n - 1) - column
+
+    per_slice := (k + CONVOLUTION_SLICES - 1) / CONVOLUTION_SLICES
+    from := slice * per_slice
+    to := Math.min(from + per_slice, k)
+    *s00: f32 = 0
+    *s01: f32 = 0
+    *s02: f32 = 0
+    *s03: f32 = 0
+    *s10: f32 = 0
+    *s11: f32 = 0
+    *s12: f32 = 0
+    *s13: f32 = 0
+    *s20: f32 = 0
+    *s21: f32 = 0
+    *s22: f32 = 0
+    *s23: f32 = 0
+    *s30: f32 = 0
+    *s31: f32 = 0
+    *s32: f32 = 0
+    *s33: f32 = 0
+    for ty: 0 < size_y {
+        dy := (ty - size_y / 2) * params[i32'Convolution_Parameter.DILATION_Y]
+        for tx: 0 < size_x {
+            dx := (tx - size_x / 2) * params[i32'Convolution_Parameter.DILATION_X]
+            b0, f0 := tap_input(y0 + dy, x0 + dx, x_size, y_size, in_stride, in_at)
+            b1, f1 := tap_input(y1 + dy, x1 + dx, x_size, y_size, in_stride, in_at)
+            b2, f2 := tap_input(y2 + dy, x2 + dx, x_size, y_size, in_stride, in_at)
+            b3, f3 := tap_input(y3 + dy, x3 + dx, x_size, y_size, in_stride, in_at)
+            *w := weight_at + ((ty * size_x + tx) * k + from) * weight_stride + column
+            *i := from
+
+            // four inputs a time, every load before any sum, so their waits
+            // overlap (a convolution of a small grid is its loads' latency)
+            while i + 4 <= to {
+                r1 := w + weight_stride
+                r2 := r1 + weight_stride
+                r3 := r2 + weight_stride
+                w00 := weights[w]
+                w01 := weights[w + c1]
+                w02 := weights[w + c2]
+                w03 := weights[w + c3]
+                w10 := weights[r1]
+                w11 := weights[r1 + c1]
+                w12 := weights[r1 + c2]
+                w13 := weights[r1 + c3]
+                w20 := weights[r2]
+                w21 := weights[r2 + c1]
+                w22 := weights[r2 + c2]
+                w23 := weights[r2 + c3]
+                w30 := weights[r3]
+                w31 := weights[r3 + c1]
+                w32 := weights[r3 + c2]
+                w33 := weights[r3 + c3]
+                a00 := input[b0 + i] * f0
+                a01 := input[b0 + i + 1] * f0
+                a02 := input[b0 + i + 2] * f0
+                a03 := input[b0 + i + 3] * f0
+                a10 := input[b1 + i] * f1
+                a11 := input[b1 + i + 1] * f1
+                a12 := input[b1 + i + 2] * f1
+                a13 := input[b1 + i + 3] * f1
+                a20 := input[b2 + i] * f2
+                a21 := input[b2 + i + 1] * f2
+                a22 := input[b2 + i + 2] * f2
+                a23 := input[b2 + i + 3] * f2
+                a30 := input[b3 + i] * f3
+                a31 := input[b3 + i + 1] * f3
+                a32 := input[b3 + i + 2] * f3
+                a33 := input[b3 + i + 3] * f3
+                s00 += a00 * w00 + a01 * w10 + a02 * w20 + a03 * w30
+                s01 += a00 * w01 + a01 * w11 + a02 * w21 + a03 * w31
+                s02 += a00 * w02 + a01 * w12 + a02 * w22 + a03 * w32
+                s03 += a00 * w03 + a01 * w13 + a02 * w23 + a03 * w33
+                s10 += a10 * w00 + a11 * w10 + a12 * w20 + a13 * w30
+                s11 += a10 * w01 + a11 * w11 + a12 * w21 + a13 * w31
+                s12 += a10 * w02 + a11 * w12 + a12 * w22 + a13 * w32
+                s13 += a10 * w03 + a11 * w13 + a12 * w23 + a13 * w33
+                s20 += a20 * w00 + a21 * w10 + a22 * w20 + a23 * w30
+                s21 += a20 * w01 + a21 * w11 + a22 * w21 + a23 * w31
+                s22 += a20 * w02 + a21 * w12 + a22 * w22 + a23 * w32
+                s23 += a20 * w03 + a21 * w13 + a22 * w23 + a23 * w33
+                s30 += a30 * w00 + a31 * w10 + a32 * w20 + a33 * w30
+                s31 += a30 * w01 + a31 * w11 + a32 * w21 + a33 * w31
+                s32 += a30 * w02 + a31 * w12 + a32 * w22 + a33 * w32
+                s33 += a30 * w03 + a31 * w13 + a32 * w23 + a33 * w33
+                w += 4 * weight_stride
+                i += 4
+            }
+
+            while i < to {
+                w0 := weights[w]
+                w1 := weights[w + c1]
+                w2 := weights[w + c2]
+                w3 := weights[w + c3]
+                a0 := input[b0 + i] * f0
+                a1 := input[b1 + i] * f1
+                a2 := input[b2 + i] * f2
+                a3 := input[b3 + i] * f3
+                s00 += a0 * w0
+                s01 += a0 * w1
+                s02 += a0 * w2
+                s03 += a0 * w3
+                s10 += a1 * w0
+                s11 += a1 * w1
+                s12 += a1 * w2
+                s13 += a1 * w3
+                s20 += a2 * w0
+                s21 += a2 * w1
+                s22 += a2 * w2
+                s23 += a2 * w3
+                s30 += a3 * w0
+                s31 += a3 * w1
+                s32 += a3 * w2
+                s33 += a3 * w3
+                w += weight_stride
+                i += 1
+            }
+        }
+    }
+
+    // each slice's sums, then the invocations of slice r add up sums r, r +
+    // CONVOLUTION_SLICES, ... (sum q's place q / CONVOLUTION_OUTPUTS, its
+    // output q % CONVOLUTION_OUTPUTS) over the slices
+    at := slice * CONVOLUTION_SUMS * CONVOLUTION_LANES + lane
+    sums[at] = s00
+    sums[at + CONVOLUTION_LANES] = s01
+    sums[at + 2 * CONVOLUTION_LANES] = s02
+    sums[at + 3 * CONVOLUTION_LANES] = s03
+    sums[at + 4 * CONVOLUTION_LANES] = s10
+    sums[at + 5 * CONVOLUTION_LANES] = s11
+    sums[at + 6 * CONVOLUTION_LANES] = s12
+    sums[at + 7 * CONVOLUTION_LANES] = s13
+    sums[at + 8 * CONVOLUTION_LANES] = s20
+    sums[at + 9 * CONVOLUTION_LANES] = s21
+    sums[at + 10 * CONVOLUTION_LANES] = s22
+    sums[at + 11 * CONVOLUTION_LANES] = s23
+    sums[at + 12 * CONVOLUTION_LANES] = s30
+    sums[at + 13 * CONVOLUTION_LANES] = s31
+    sums[at + 14 * CONVOLUTION_LANES] = s32
+    sums[at + 15 * CONVOLUTION_LANES] = s33
+    Shader.barrier()
+    *q := slice
+    while q < CONVOLUTION_SUMS {
+        *total: f32 = 0
+        *s: i32 = 0
+        while s < CONVOLUTION_SLICES {
+            total += sums[(s * CONVOLUTION_SUMS + q) * CONVOLUTION_LANES + lane]
+            s += 1
+        }
+
+        place := p + q / CONVOLUTION_OUTPUTS
+        output := o + (q - q / CONVOLUTION_OUTPUTS * CONVOLUTION_OUTPUTS) * CONVOLUTION_LANES
+        if place < area and output < n {
+            g := out_at + place * out_stride + output
+            v := if params[i32'Convolution_Parameter.ADDING] != 0 then total + out[g] else total
+            #if CONVOLUTION_NORMS {
+                if params[i32'Convolution_Parameter.KEEPS] != 0 then out[g] = v
+                made: f32 = if mask[z * area + place] != 0 then gpu_activate(v * scale[output] + bias[output], params[i32'Convolution_Parameter.ACTIVATION]) else 0
+                normed[g] = made
+            }
+            #else {
+                out[g] = v
+            }
+        }
+
+        q += CONVOLUTION_SLICES
+    }
+}
+
+Gpu_Norm :: shader { compute: stage_norm; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// A batch norm and an activation, 0 off the board: count, channels,
+// activation.
+stage_norm :: (input: Shader.Storage(f32), scale: Shader.Storage(f32), bias: Shader.Storage(f32), mask: Shader.Storage(f32), params: Shader.Storage(i32), out: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    if g < params[0] {
+        channels := params[1]
+        p := g / channels
+        channel := g - p * channels
+        v: f32 = if mask[p] != 0 then gpu_activate(input[g] * scale[channel] + bias[channel], params[2]) else 0
+        out[g] = v
+    }
+}
+
+Gpu_Pool :: shader { compute: stage_pool; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// Each board's channels' means, those scaled by the board's size, and their
+// greatest (or, for the value head, the means scaled twice), an invocation a
+// board's channel: area, channels, value, boards.
+stage_pool :: (input: Shader.Storage(f32), mask: Shader.Storage(f32), params: Shader.Storage(i32), out: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    area := params[0]
+    channels := params[1]
+    if g < params[3] * channels {
+        board := g / channels
+        channel := g - board * channels
+        in_at := board * area * channels + channel
+        mask_at := board * area
+        out_at := board * 3 * channels + channel
+        *sum: f32 = 0
+        *most: f32 = -1
+        *mask_sum: f32 = 0
+        for p: 0 < area {
+            v := input[in_at + p * channels]
+            m := mask[mask_at + p]
+            sum += v
+            most = Math.max(most, v + m - 1)
+            mask_sum += m
+        }
+
+        mean := sum / mask_sum
+        root := Math.sqrt(mask_sum)
+        out[out_at] = mean
+        out[out_at + channels] = mean * (root - 14) * 0.1
+        if params[2] != 0 {
+            out[out_at + 2 * channels] = mean * ((root - 14) * (root - 14) * 0.01 - 0.1)
+        }
+        else {
+            out[out_at + 2 * channels] = most
+        }
+    }
+}
+
+Gpu_Matrix_Vector :: shader { compute: stage_matrix_vector; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// Each board's vector times a matrix, its bias added and activated, an
+// invocation a board's output: inputs, outputs, activation, has_bias,
+// boards.
+stage_matrix_vector :: (x: Shader.Storage(f32), weights: Shader.Storage(f32), bias: Shader.Storage(f32), params: Shader.Storage(i32), y: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    inputs := params[0]
+    outputs := params[1]
+    if g < params[4] * outputs {
+        board := g / outputs
+        o := g - board * outputs
+        at := board * inputs
+        *sum: f32 = 0
+        for i: 0 < inputs { sum += x[at + i] * weights[i * outputs + o] }
+        biased := if params[3] != 0 then sum + bias[o] else sum
+        y[g] = gpu_activate(biased, params[2])
+    }
+}
+
+Gpu_Add_Places :: shader { compute: stage_add_places; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// A board's value a channel added to each of its places: count, channels,
+// a board's words.
+stage_add_places :: (bias: Shader.Storage(f32), params: Shader.Storage(i32), trunk: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    if g < params[0] {
+        channels := params[1]
+        trunk[g] = trunk[g] + bias[g / params[2] * channels + g - g / channels * channels]
+    }
+}
+
+Gpu_Add_Masked :: shader { compute: stage_add_masked; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// What's added, times the mask: count, channels.
+stage_add_masked :: (added: Shader.Storage(f32), mask: Shader.Storage(f32), params: Shader.Storage(i32), trunk: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    if g < params[0] {
+        trunk[g] = trunk[g] + added[g] * mask[g / params[1]]
+    }
+}
+
+// A row's kernels' workgroup: its invocations go along the row together,
+// and add up what each found in workgroup memory, halving it each time.
+ROW_THREADS :: 64
+
+Gpu_Transformer_Norm :: shader { compute: stage_transformer_norm; workgroup: ⟨ROW_THREADS, 1, 1⟩ }
+
+// A transformer block's RMS norm, a workgroup a place: area, channels; the
+// epsilon.
+stage_transformer_norm :: (input: Shader.Storage(f32), weight: Shader.Storage(f32), mask: Shader.Storage(f32), params: Shader.Storage(i32), floats: Shader.Storage(f32), out: *Shader.Storage(f32), partial: *Shader.Shared([ROW_THREADS] f32)) {
+    here := i32'Shader.local_id().x
+    p := i32'Shader.group_id().x
+    channels := params[1]
+    at := p * channels
+    *squares: f32 = 0
+    *channel := here
+    while channel < channels {
+        squares += input[at + channel] * input[at + channel]
+        channel += ROW_THREADS
+    }
+
+    partial[here] = squares
+    Shader.barrier()
+    *step: i32 = ROW_THREADS / 2
+    while step > 0 {
+        if here < step then partial[here] = partial[here] + partial[here + step]
+        Shader.barrier()
+        step = step / 2
+    }
+
+    rms: f32 = if mask[p] != 0 then 1 / Math.sqrt(partial[0] / f32'channels + floats[0]) else 0
+    channel = here
+    while channel < channels {
+        out[at + channel] = input[at + channel] * rms * weight[channel]
+        channel += ROW_THREADS
+    }
+}
+
+Gpu_Tip_Rms :: shader { compute: stage_tip_rms; workgroup: ⟨ROW_THREADS, 1, 1⟩ }
+
+// The trunk's last RMS norm, a workgroup a place (of every board's): area,
+// channels, activation, spatial (the board's root mean square, not the
+// place's); the epsilon.
+stage_tip_rms :: (input: Shader.Storage(f32), gamma: Shader.Storage(f32), beta: Shader.Storage(f32), mask: Shader.Storage(f32), params: Shader.Storage(i32), floats: Shader.Storage(f32), out: *Shader.Storage(f32), partial: *Shader.Shared([ROW_THREADS] f32)) {
+    here := i32'Shader.local_id().x
+    p := i32'Shader.group_id().x
+    area := params[0]
+    channels := params[1]
+    spatial := params[3] != 0
+    at := p * channels
+    board_at := p / area * area
+
+    from := if spatial then board_at * channels else at
+    to := if spatial then (board_at + area) * channels else at + channels
+    *squares: f32 = 0
+    *g := from + here
+    while g < to {
+        v := input[g]
+        squares += v * v * mask[g / channels]
+        g += ROW_THREADS
+    }
+
+    partial[here] = squares
+    Shader.barrier()
+    *step: i32 = ROW_THREADS / 2
+    while step > 0 {
+        if here < step then partial[here] = partial[here] + partial[here + step]
+        Shader.barrier()
+        step = step / 2
+    }
+
+    // (the board's mean is over the places on it)
+    *count: f32 = 1
+    if spatial {
+        count = 0
+        for q: board_at < board_at + area { count += mask[q] }
+    }
+
+    rms := 1 / Math.sqrt(partial[0] / (count * f32'channels) + floats[0])
+    *channel := here
+    while channel < channels {
+        v: f32 = if mask[p] != 0 then gpu_activate(input[at + channel] * rms * gamma[channel] + beta[channel], params[2]) else 0
+        out[at + channel] = v
+        channel += ROW_THREADS
+    }
+}
+
+Gpu_Swiglu :: shader { compute: stage_swiglu; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// SiLU of the hidden, times the gate: count.
+stage_swiglu :: (gate: Shader.Storage(f32), params: Shader.Storage(i32), hidden: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    if g < params[0] {
+        hidden[g] = gpu_activate(hidden[g], 3) * gate[g]
+    }
+}
+
+Gpu_Rotate :: shader { compute: stage_rotate; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// RoPE, an invocation a pair of a head's channels at a place (of every
+// board's): area, heads, head_size, table_heads, count.
+stage_rotate :: (cosines: Shader.Storage(f32), sines: Shader.Storage(f32), params: Shader.Storage(i32), data: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    area := params[0]
+    heads := params[1]
+    head_size := params[2]
+    pairs := head_size / 2
+    if g < params[4] {
+        place := g / (heads * pairs)
+        rest := g - place * heads * pairs
+        h := rest / pairs
+        p := rest - h * pairs
+        table := (h * params[3] / heads * area + place - place / area * area) * pairs + p
+        at := place * heads * head_size + h * head_size + 2 * p
+        x0 := data[at]
+        x1 := data[at + 1]
+        cosine := cosines[table]
+        sine := sines[table]
+        data[at] = x0 * cosine - x1 * sine
+        data[at + 1] = x0 * sine + x1 * cosine
+    }
+}
+
+Gpu_Transpose :: shader { compute: stage_transpose; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// Each board's rows of a width made columns, [row][column] to
+// [column][row] (the keys, [place][head][channel], as
+// [head][channel][place], so a product's warp reads keys side by side):
+// rows, width, count.
+stage_transpose :: (from: Shader.Storage(f32), params: Shader.Storage(i32), to: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    rows := params[0]
+    width := params[1]
+    if g < params[2] {
+        board_at := g / (rows * width) * rows * width
+        r := g - board_at
+        row := r / width
+        to[board_at + (r - row * width) * rows + row] = from[g]
+    }
+}
+
+Gpu_Softmax :: shader { compute: stage_softmax; workgroup: ⟨ROW_THREADS, 1, 1⟩ }
+
+// A query's scores, scaled, made a softmax over the keys on its board (a
+// query off it 0), a workgroup a query of a head of a board: area, heads;
+// the scale. Its total is added up in memory of its own, not the greatest
+// score's (GL's NVIDIA driver can read the greatest after the
+// barrier that follows it, once totals are written there: under load, some
+// rows' softmaxes came out wrong).
+stage_softmax :: (mask: Shader.Storage(f32), params: Shader.Storage(i32), floats: Shader.Storage(f32), scores: *Shader.Storage(f32), partial: *Shader.Shared([ROW_THREADS] f32), totals: *Shader.Shared([ROW_THREADS] f32)) {
+    here := i32'Shader.local_id().x
+    row := i32'Shader.group_id().x
+    area := params[0]
+    scale := floats[0]
+    m := row / (params[1] * area) * area
+    i := m + row - row / area * area
+    at := row * area
+
+    // the greatest score on the board
+    *most: f32 = -1e30
+    *j := here
+    while j < area {
+        if mask[m + j] != 0 then most = Math.max(most, scores[at + j] * scale)
+        j += ROW_THREADS
+    }
+
+    partial[here] = most
+    Shader.barrier()
+    *step: i32 = ROW_THREADS / 2
+    while step > 0 {
+        if here < step then partial[here] = Math.max(partial[here], partial[here + step])
+        Shader.barrier()
+        step = step / 2
+    }
+
+    most = partial[0]
+    Shader.barrier()
+
+    // each one's exponential, and their total
+    *total: f32 = 0
+    j = here
+    while j < area {
+        e := Math.exp(scores[at + j] * scale - most) * mask[m + j]
+        scores[at + j] = e
+        total += e
+        j += ROW_THREADS
+    }
+
+    totals[here] = total
+    Shader.barrier()
+    step = ROW_THREADS / 2
+    while step > 0 {
+        if here < step then totals[here] = totals[here] + totals[here + step]
+        Shader.barrier()
+        step = step / 2
+    }
+
+    share: f32 = if mask[i] != 0 then 1 / totals[0] else 0
+    j = here
+    while j < area {
+        scores[at + j] = scores[at + j] * share
+        j += ROW_THREADS
+    }
+}
+
+Gpu_Copy :: shader { compute: stage_copy; workgroup: ⟨GPU_GROUP, 1, 1⟩ }
+
+// Words copied into another buffer: count, where.
+stage_copy :: (from: Shader.Storage(f32), params: Shader.Storage(i32), to: *Shader.Storage(f32)) {
+    g := i32'Shader.global_id().x
+    if g < params[0] {
+        to[params[1] + g] = from[g]
+    }
+}
+
+GPU_CONVOLUTION :: Gpu_Convolution(Compute.TARGET)
+GPU_CONVOLUTION_NORMED :: Gpu_Convolution.normed(Compute.TARGET)
+GPU_PRODUCT :: Gpu_Convolution.boarded(Compute.TARGET)
+GPU_NORM :: Gpu_Norm(Compute.TARGET)
+GPU_POOL :: Gpu_Pool(Compute.TARGET)
+GPU_MATRIX_VECTOR :: Gpu_Matrix_Vector(Compute.TARGET)
+GPU_ADD_PLACES :: Gpu_Add_Places(Compute.TARGET)
+GPU_ADD_MASKED :: Gpu_Add_Masked(Compute.TARGET)
+GPU_TRANSFORMER_NORM :: Gpu_Transformer_Norm(Compute.TARGET)
+GPU_TIP_RMS :: Gpu_Tip_Rms(Compute.TARGET)
+GPU_SWIGLU :: Gpu_Swiglu(Compute.TARGET)
+GPU_ROTATE :: Gpu_Rotate(Compute.TARGET)
+GPU_TRANSPOSE :: Gpu_Transpose(Compute.TARGET)
+GPU_SOFTMAX :: Gpu_Softmax(Compute.TARGET)
+GPU_COPY :: Gpu_Copy(Compute.TARGET)
+
+Gpu_Kernel :: enum {
+    CONVOLUTION
+    CONVOLUTION_NORMED
+    PRODUCT
+    NORM
+    POOL
+    MATRIX_VECTOR
+    ADD_PLACES
+    ADD_MASKED
+    TRANSFORMER_NORM
+    TIP_RMS
+    SWIGLU
+    ROTATE
+    TRANSPOSE
+    SOFTMAX
+    COPY
+}
+
+code_of :: (kernel: Gpu_Kernel -> Compute.Code) {
+    return if kernel is {
+        case .CONVOLUTION: GPU_CONVOLUTION.code
+        case .CONVOLUTION_NORMED: GPU_CONVOLUTION_NORMED.code
+        case .PRODUCT: GPU_PRODUCT.code
+        case .NORM: GPU_NORM.code
+        case .POOL: GPU_POOL.code
+        case .MATRIX_VECTOR: GPU_MATRIX_VECTOR.code
+        case .ADD_PLACES: GPU_ADD_PLACES.code
+        case .ADD_MASKED: GPU_ADD_MASKED.code
+        case .TRANSFORMER_NORM: GPU_TRANSFORMER_NORM.code
+        case .TIP_RMS: GPU_TIP_RMS.code
+        case .SWIGLU: GPU_SWIGLU.code
+        case .ROTATE: GPU_ROTATE.code
+        case .TRANSPOSE: GPU_TRANSPOSE.code
+        case .SOFTMAX: GPU_SOFTMAX.code
+        case .COPY: GPU_COPY.code
+    }
+}
+
+MOST_BOUND :: 8
+
+// A dispatch of a plan: its kernel, its buffers, and its workgroups.
+Gpu_Step :: struct {
+    kernel: Gpu_Kernel
+    buffers: [MOST_BOUND] Compute.Buffer
+    bound: i64
+    groups: [3] i32
+}
+
+// An evaluation of `boards` boards of a grid's size at once: its
+// dispatches, the buffers its inputs are written into (each a board's, one
+// after another), and where in `results` each output is (each board's
+// together).
+Gpu_Plan :: struct {
+    x_size: i64
+    y_size: i64
+    boards: i64
+    steps: [..] Gpu_Step
+    spatial: Compute.Buffer
+    global: Compute.Buffer
+    metadata: Compute.Buffer
+    mask: Compute.Buffer
+    results: Compute.Buffer
+    policy_at: i64
+    pass_at: i64
+    value_at: i64
+    score_at: i64
+    ownership_at: i64
+    result_count: i64
+}
+
+// The thread's device and kernels, which each network's GPU on the thread
+// shares (made by the first use_gpu there), and the memory its networks'
+// GPU state is kept in (the thread's, never given back: so a network is
+// evaluated on any thread, not the main thread alone).
+gpu_device: Compute.Device #thread_local
+gpu_kernels: [Gpu_Kernel] Compute.Kernel #thread_local
+gpu_started: bool #thread_local
+gpu_memory: Arena = ⟨message_if_rewind_prohibited: "KataGo's GPU state lives as long as its thread"⟩ #thread_local
+
+// The thread's networks' GPUs (each `Network.gpu`), in `gpu_memory`: a
+// network evaluated on another thread is given its handle as stale there,
+// so it's evaluated on the CPU.
+gpus: Pool(Gpu) #thread_local
+
+// Whether `network` has its GPU on this thread.
+on_gpu :: (network: Network -> bool) {
+    if _: in gpus[network.gpu] is not stale
+        return true
+
+    return false
+}
+
+// A network's GPU: its weights (in the order the plans ask for them: each
+// plan asks for the same, in the same order), and plans; and while a plan's
+// made, the activations given back, to be taken again.
+Gpu :: struct {
+    weights: [..] Compute.Buffer
+    plans: [..] Gpu_Plan
+    asked: i64
+    spare: [..] Compute.Buffer
+    // whether it's failed (a buffer it couldn't make, outputs it couldn't
+    // read), and why: for good, its evaluations the CPU's from then on
+    failed: bool
+    failure: string
+    // a word bound where a kernel's buffer goes unused (as no buffer is
+    // bound twice where one's written: WebGPU's rule)
+    unused: Compute.Buffer
+}
+
+use_gpu :: (network: *Network) [unsupported, failed: string] {
+    if on_gpu(network) then return
+
+    if !gpu_started {
+        if device := Compute.create_device() is unsupported {
+            fail: unsupported
+        }
+        else if os_error {
+            fail: failed = String.copy("the GPU's device: «os_error»")
+        }
+
+        gpu_device = device
+        for *kernel, k: gpu_kernels {
+            if made := gpu_device.create_kernel(code_of(k)) is compile_error {
+                gpu_device.destroy()
+                fail: failed = String.copy("the GPU's kernel «k» didn't compile: «compile_error»")
+            }
+            else if os_error {
+                gpu_device.destroy()
+                fail: failed = String.copy("the GPU's kernel «k»: «os_error»")
+            }
+
+            kernel = made
+        }
+
+        gpu_started = true
+    }
+
+    network.gpu = `gpu_memory gpus.add(⟨⟩)
+}
+
+// The GPU failed, for good, `why` kept (the first reason, where there are
+// several).
+fails :: (gpu: *Gpu, why: string) {
+    if gpu.failed then return
+
+    gpu.failed = true
+    gpu.failure = `gpu_memory String.copy(why)
+}
+
+// A buffer, the GPU failed (and the buffer empty) where it can't be made.
+make_buffer :: (gpu: *Gpu, count: i64 -> Compute.Buffer) {
+    if made := `gpu_memory gpu_device.create_buffer(Math.max(count, 1)) is os_error {
+        gpu.fails("a GPU buffer of «count» words couldn't be made: «os_error»")
+        made = ⟨⟩
+    }
+
+    return made
+}
+
+// Whether a buffer's been made (an empty one stands for none).
+is_made :: (buffer: Compute.Buffer -> bool) {
+    return buffer.count > 0
+}
+
+// The weights' buffer, made the first time a plan asks for it.
+weights_buffer :: (gpu: *Gpu, values: [] f32 -> Compute.Buffer) {
+    if gpu.asked >= gpu.weights.count {
+        made := gpu.make_buffer(values.count)
+        gpu_device.write(made, 0, values)
+        `gpu_memory gpu.weights.add(made)
+    }
+
+    gpu.asked += 1
+
+    return gpu.weights[gpu.asked - 1]
+}
+
+// The buffer of a matrix's weights, `depth` rows of `n` (unpacked the first
+// time a plan asks for it).
+matrix_buffer :: (gpu: *Gpu, packed: [] f32, depth: i64, n: i64 -> Compute.Buffer) {
+    with scratch.rewind()
+
+    if gpu.asked < gpu.weights.count
+        return gpu.weights_buffer(⟦⟧)
+
+    *weights: [depth * n] f32 in scratch
+    unpack_weights(packed, depth, n, weights)
+
+    return gpu.weights_buffer(weights)
+}
+
+// A buffer of a plan's own (its parameters'), holding `values`.
+holding :: (gpu: *Gpu, values: [] $T -> buffer: Compute.Buffer) {
+    buffer = gpu.make_buffer(values.count)
+    gpu_device.write(buffer, 0, values)
+}
+
+// An activation of `count` words: one given back if there's one of its
+// size.
+take :: (gpu: *Gpu, count: i64 -> Compute.Buffer) {
+    for b: gpu.spare {
+        if b.count == count {
+            taken := b
+            remove b
+
+            return taken
+        }
+    }
+
+    return gpu.make_buffer(count)
+}
+
+give_back :: (gpu: *Gpu, buffer: Compute.Buffer) {
+    `gpu_memory gpu.spare.add(buffer)
+}
+
+// A dispatch of `count` invocations, a GPU_GROUP a workgroup.
+add_step :: (plan: *Gpu_Plan, kernel: Gpu_Kernel, buffers: [] Compute.Buffer, count: i64) {
+    plan.add_step_groups(kernel, buffers, ⟦i32'groups_of(count), 1, 1⟧)
+}
+
+add_step_groups :: (plan: *Gpu_Plan, kernel: Gpu_Kernel, buffers: [] Compute.Buffer, groups: [3] i32) {
+    *step := Gpu_Step⟨kernel: kernel, bound: buffers.count, groups: groups⟩
+    for b, i: buffers { step.buffers[i] = b }
+    `gpu_memory plan.steps.add(step)
+}
+
+// Where a convolution's (or a product's) inputs, weights and outputs are
+// in their buffers: a place's (or a row's) stride in each, a batch's
+// offset in each (its weights' for each `weight_group` of the batch), and a
+// board's (`batches` to each of the `boards`).
+Gpu_Layout :: struct {
+    in_stride: i64
+    in_batch: i64
+    weight_stride: i64
+    weight_batch: i64
+    weight_group: i64 = 1
+    out_stride: i64
+    out_batch: i64
+    batches: i64 = 1
+    boards: i64 = 1
+    in_board: i64
+    weight_board: i64
+    out_board: i64
+}
+
+// The places of a plan's boards.
+places_of :: (plan: Gpu_Plan -> i64) {
+    return plan.boards * plan.x_size * plan.y_size
+}
+
+// A norm and activation a convolution's sums are put through as they're
+// finished, into a buffer of their own (a norm of the next step's, folded
+// in): none unless it `folds`.
+Gpu_Fold :: struct {
+    folds: bool
+    norm: Norm
+    activation: Activation
+}
+
+// The convolution kernel's step: `c`'s shape over a grid of x_size by
+// y_size, its weights `weights`, laid out as `layout` says, its sums put
+// through `fold` too (into `into`), and written as they are only where it
+// `keep`s them (where it doesn't, `output` is unused).
+convolution_step :: (gpu: *Gpu, plan: *Gpu_Plan, c: Convolution, x_size: i64, y_size: i64, layout: Gpu_Layout, input: Compute.Buffer, weights: Compute.Buffer, output: Compute.Buffer, adding: bool, fold: Gpu_Fold, into: Compute.Buffer, keep: bool) {
+    assert(keep or (fold.folds and !adding), "a convolution keeps its sums unless it folds a norm in, and adds to nothing")
+    area := x_size * y_size
+    l := layout
+    values := [Convolution_Parameter] i32⟦
+        AREA: i32'area,
+        X_SIZE: i32'x_size,
+        INPUTS: i32'c.inputs,
+        OUTPUTS: i32'c.outputs,
+        SIZE_Y: i32'c.size_y,
+        SIZE_X: i32'c.size_x,
+        DILATION_Y: i32'c.dilation_y,
+        DILATION_X: i32'c.dilation_x,
+        ADDING: i32'adding,
+        Y_SIZE: i32'y_size,
+        IN_STRIDE: i32'l.in_stride,
+        IN_BATCH: i32'l.in_batch,
+        WEIGHT_STRIDE: i32'l.weight_stride,
+        WEIGHT_BATCH: i32'l.weight_batch,
+        WEIGHT_GROUP: i32'l.weight_group,
+        OUT_STRIDE: i32'l.out_stride,
+        OUT_BATCH: i32'l.out_batch,
+        BATCHES: i32'l.batches,
+        IN_BOARD: i32'l.in_board,
+        WEIGHT_BOARD: i32'l.weight_board,
+        OUT_BOARD: i32'l.out_board,
+        ACTIVATION: i32'fold.activation,
+        KEEPS: i32'keep,
+    ⟧
+    params := gpu.holding(values[:])
+    groups := [3] i32⟦i32'((c.outputs + CONVOLUTION_LANES * CONVOLUTION_OUTPUTS - 1) / (CONVOLUTION_LANES * CONVOLUTION_OUTPUTS)), i32'((area + CONVOLUTION_PLACES - 1) / CONVOLUTION_PLACES), i32'(l.batches * l.boards)⟧
+    if !fold.folds {
+        kernel: Gpu_Kernel = if l.boards > 1 then .PRODUCT else .CONVOLUTION
+        plan.add_step_groups(kernel, ⟦input, weights, params, output, weights, weights, weights, gpu.unused⟧, groups)
+
+        return
+    }
+
+    assert(l.boards == 1 and fold.norm.channels == c.outputs, "a norm's folded into a convolution of its channels")
+    scale := gpu.weights_buffer(fold.norm.scale)
+    bias := gpu.weights_buffer(fold.norm.bias)
+    kept := if keep then output else gpu.unused
+    plan.add_step_groups(.CONVOLUTION_NORMED, ⟦input, weights, params, kept, scale, bias, plan.mask, into⟧, groups)
+}
+
+// A convolution of each board's (a 1x1's over every board's places as one
+// row, as it has no taps off its place).
+convolve :: (gpu: *Gpu, plan: *Gpu_Plan, c: Convolution, input: Compute.Buffer, output: Compute.Buffer, adding := false, fold: Gpu_Fold = ⟨⟩, into: Compute.Buffer = ⟨⟩, keep := true) {
+    weights := gpu.matrix_buffer(c.packed, c.size_y * c.size_x * c.inputs, c.outputs)
+    if c.size_y == 1 and c.size_x == 1 {
+        layout := Gpu_Layout⟨in_stride: c.inputs, weight_stride: c.outputs, out_stride: c.outputs⟩
+        gpu.convolution_step(plan, c, places_of(plan), 1, layout, input, weights, output, adding: adding, fold: fold, into: into, keep: keep)
+
+        return
+    }
+
+    // (each board a batch, its weights the same)
+    area := plan.x_size * plan.y_size
+    layout := Gpu_Layout⟨
+        in_stride: c.inputs,
+        in_batch: area * c.inputs,
+        weight_stride: c.outputs,
+        out_stride: c.outputs,
+        out_batch: area * c.outputs,
+        batches: plan.boards,
+    ⟩
+    gpu.convolution_step(plan, c, plan.x_size, plan.y_size, layout, input, weights, output, adding: adding, fold: fold, into: into, keep: keep)
+}
+
+// Each batch's rows of `a` (`rows` of them, `inner` long) times its matrix
+// of `b` (`inner` rows, `columns` long), as `layout` lays them out.
+product :: (gpu: *Gpu, plan: *Gpu_Plan, rows: i64, inner: i64, columns: i64, layout: Gpu_Layout, a: Compute.Buffer, b: Compute.Buffer, output: Compute.Buffer) {
+    shape := Convolution⟨size_y: 1, size_x: 1, inputs: inner, outputs: columns, dilation_y: 1, dilation_x: 1⟩
+    gpu.convolution_step(plan, shape, rows, 1, layout, a, b, output, adding: false, fold: ⟨⟩, into: ⟨⟩, keep: true)
+}
+
+// A Matrix applied at each place, as a 1x1 convolution.
+multiply :: (gpu: *Gpu, plan: *Gpu_Plan, m: Matrix, input: Compute.Buffer, output: Compute.Buffer) {
+    gpu.convolve(plan, ⟨size_y: 1, size_x: 1, inputs: m.inputs, outputs: m.outputs, dilation_y: 1, dilation_x: 1, packed: m.packed⟩, input, output)
+}
+
+norm_activate :: (gpu: *Gpu, plan: *Gpu_Plan, n: Norm, activation: Activation, input: Compute.Buffer, output: Compute.Buffer) {
+    count := places_of(plan) * n.channels
+    scale := gpu.weights_buffer(n.scale)
+    bias := gpu.weights_buffer(n.bias)
+    params := gpu.holding([3] i32⟦i32'count, i32'n.channels, i32'activation⟧[:])
+    plan.add_step(.NORM, ⟦input, scale, bias, plan.mask, params, output⟧, count)
+}
+
+pool :: (gpu: *Gpu, plan: *Gpu_Plan, input: Compute.Buffer, channels: i64, output: Compute.Buffer, value_head := false) {
+    params := gpu.holding([4] i32⟦i32'(plan.x_size * plan.y_size), i32'channels, i32'value_head, i32'plan.boards⟧[:])
+    plan.add_step(.POOL, ⟦input, plan.mask, params, output⟧, plan.boards * channels)
+}
+
+// y = x times m, plus `bias` if it has one (its channels), activated, for
+// each board.
+matrix_vector :: (gpu: *Gpu, plan: *Gpu_Plan, m: Matrix, x: Compute.Buffer, bias: Bias, activation: Activation, y: Compute.Buffer) {
+    weights := gpu.matrix_buffer(m.packed, m.inputs, m.outputs)
+    has_bias := bias.channels > 0
+    bias_buffer := if has_bias then gpu.weights_buffer(bias.weights) else x
+    params := gpu.holding([5] i32⟦i32'm.inputs, i32'm.outputs, i32'activation, i32'has_bias, i32'plan.boards⟧[:])
+    plan.add_step(.MATRIX_VECTOR, ⟦x, weights, bias_buffer, params, y⟧, plan.boards * m.outputs)
+}
+
+add_places :: (gpu: *Gpu, plan: *Gpu_Plan, bias: Compute.Buffer, channels: i64, trunk: Compute.Buffer) {
+    count := places_of(plan) * channels
+    params := gpu.holding([3] i32⟦i32'count, i32'channels, i32'(plan.x_size * plan.y_size * channels)⟧[:])
+    plan.add_step(.ADD_PLACES, ⟦bias, params, trunk⟧, count)
+}
+
+add_masked :: (gpu: *Gpu, plan: *Gpu_Plan, added: Compute.Buffer, channels: i64, trunk: Compute.Buffer) {
+    count := places_of(plan) * channels
+    params := gpu.holding([2] i32⟦i32'count, i32'channels⟧[:])
+    plan.add_step(.ADD_MASKED, ⟦added, plan.mask, params, trunk⟧, count)
+}
+
+transformer_norm :: (gpu: *Gpu, plan: *Gpu_Plan, n: Transformer_Norm, input: Compute.Buffer, output: Compute.Buffer) {
+    area := plan.x_size * plan.y_size
+    weight := gpu.weights_buffer(n.weight)
+    params := gpu.holding([2] i32⟦i32'area, i32'n.channels⟧[:])
+    floats := gpu.holding([1] f32⟦n.epsilon⟧[:])
+    plan.add_step_groups(.TRANSFORMER_NORM, ⟦input, weight, plan.mask, params, floats, output⟧, ⟦i32'places_of(plan), 1, 1⟧)
+}
+
+copy_to_results :: (gpu: *Gpu, plan: *Gpu_Plan, from: Compute.Buffer, count: i64, at: i64) {
+    params := gpu.holding([2] i32⟦i32'count, i32'at⟧[:])
+    plan.add_step(.COPY, ⟦from, params, plan.results⟧, count)
+}
+
+// The norm a block's input is put through first, where it's one a
+// convolution before it can fold in (not a transformer's).
+first_norm :: (block: Block -> Gpu_Fold) {
+    return if block is {
+        case ordinary: ⟨folds: true, norm: ordinary.pre_norm, activation: ordinary.pre_activation⟩
+        case pooling: ⟨folds: true, norm: pooling.pre_norm, activation: pooling.pre_activation⟩
+        case nested: ⟨folds: true, norm: nested.pre_norm, activation: nested.pre_activation⟩
+        case attention, feed_forward: ⟨⟩
+    }
+}
+
+// The trunk normed for a block's first convolution: `ready`, where the
+// convolution before it folded the norm in, else normed now.
+normed_input :: (gpu: *Gpu, plan: *Gpu_Plan, ready: Compute.Buffer, n: Norm, activation: Activation, trunk: Compute.Buffer -> Compute.Buffer) {
+    if is_made(ready) then return ready
+
+    normed := gpu.take(places_of(plan) * n.channels)
+    gpu.norm_activate(plan, n, activation, trunk, normed)
+
+    return normed
+}
+
+// The blocks' steps, each adding to `trunk`: `ready` the first's input
+// normed already, where a convolution before folded it in (empty where
+// not), and `after` what the last folds into its last write of the trunk
+// (into `after_into`). Each block's last convolution folds in the next
+// one's first norm, so a norm costs no dispatch of its own; a block gives
+// back the normed input it was given.
+run_blocks :: (gpu: *Gpu, plan: *Gpu_Plan, blocks: [] Block, trunk: Compute.Buffer, ready: Compute.Buffer, after: Gpu_Fold, after_into: Compute.Buffer) {
+    area := places_of(plan)
+    *given := ready
+    for block, i: blocks {
+        last := i + 1 == blocks.count
+        next := if last then after else first_norm(blocks[i + 1])
+        next_into := if last then after_into else if next.folds then gpu.take(area * next.norm.channels) else Compute.Buffer⟨⟩
+
+        if block is {
+            case ordinary:
+                b := ordinary
+                normed := gpu.normed_input(plan, given, b.pre_norm, b.pre_activation, trunk)
+                mid_normed := gpu.take(area * b.convolution.outputs)
+                mid_fold := Gpu_Fold⟨folds: true, norm: b.mid_norm, activation: b.mid_activation⟩
+                gpu.convolve(plan, b.convolution, normed, gpu.unused, fold: mid_fold, into: mid_normed, keep: false)
+                gpu.convolve(plan, b.final_convolution, mid_normed, trunk, adding: true, fold: next, into: next_into)
+                gpu.give_back(normed)
+                gpu.give_back(mid_normed)
+            case pooling:
+                b := pooling
+                normed := gpu.normed_input(plan, given, b.pre_norm, b.pre_activation, trunk)
+                regular := gpu.take(area * b.convolution.outputs)
+                gpu.convolve(plan, b.convolution, normed, regular)
+                pooled_channels := b.pool_convolution.outputs
+                pooling_normed := gpu.take(area * pooled_channels)
+                pool_fold := Gpu_Fold⟨folds: true, norm: b.pool_norm, activation: b.pool_activation⟩
+                gpu.convolve(plan, b.pool_convolution, normed, gpu.unused, fold: pool_fold, into: pooling_normed, keep: false)
+                pooled := gpu.take(plan.boards * 3 * pooled_channels)
+                gpu.pool(plan, pooling_normed, pooled_channels, pooled)
+                bias := gpu.take(plan.boards * b.convolution.outputs)
+                gpu.matrix_vector(plan, b.pool_to_bias, pooled, ⟨⟩, .IDENTITY, bias)
+                gpu.add_places(plan, bias, b.convolution.outputs, regular)
+                mid_normed := gpu.take(area * b.convolution.outputs)
+                gpu.norm_activate(plan, b.mid_norm, b.mid_activation, regular, mid_normed)
+                gpu.convolve(plan, b.final_convolution, mid_normed, trunk, adding: true, fold: next, into: next_into)
+                for spent: [6] Compute.Buffer⟦normed, regular, pooling_normed, pooled, bias, mid_normed⟧ { gpu.give_back(spent) }
+            case nested:
+                b := nested
+                normed := gpu.normed_input(plan, given, b.pre_norm, b.pre_activation, trunk)
+                mid := gpu.take(area * b.pre_convolution.outputs)
+                inner := first_norm(b.blocks[0])
+                inner_into := if inner.folds then gpu.take(area * inner.norm.channels) else Compute.Buffer⟨⟩
+                gpu.convolve(plan, b.pre_convolution, normed, mid, fold: inner, into: inner_into)
+                post_normed := gpu.take(area * b.pre_convolution.outputs)
+                post_fold := Gpu_Fold⟨folds: true, norm: b.post_norm, activation: b.post_activation⟩
+                gpu.run_blocks(plan, b.blocks, mid, inner_into, post_fold, post_normed)
+                gpu.convolve(plan, b.post_convolution, post_normed, trunk, adding: true, fold: next, into: next_into)
+                gpu.give_back(normed)
+                gpu.give_back(mid)
+                gpu.give_back(post_normed)
+            case attention:
+                gpu.attention_block(plan, attention, trunk)
+                if next.folds then gpu.norm_activate(plan, next.norm, next.activation, trunk, next_into)
+            case feed_forward:
+                b := feed_forward
+                normed := gpu.take(area * b.channels)
+                gpu.transformer_norm(plan, b.norm, trunk, normed)
+                hidden := gpu.take(area * b.hidden)
+                gate := gpu.take(area * b.hidden)
+                gpu.multiply(plan, b.linear1, normed, hidden)
+                gpu.multiply(plan, b.gate, normed, gate)
+                params := gpu.holding([1] i32⟦i32'(area * b.hidden)⟧[:])
+                plan.add_step(.SWIGLU, ⟦gate, params, hidden⟧, area * b.hidden)
+                out := gpu.take(area * b.channels)
+                gpu.multiply(plan, b.linear2, hidden, out)
+                gpu.add_masked(plan, out, b.channels, trunk)
+                for spent: [4] Compute.Buffer⟦normed, hidden, gate, out⟧ { gpu.give_back(spent) }
+                if next.folds then gpu.norm_activate(plan, next.norm, next.activation, trunk, next_into)
+        }
+
+        given = if !last and next.folds then next_into else ⟨⟩
+    }
+}
+
+attention_block :: (gpu: *Gpu, plan: *Gpu_Plan, b: Attention_Block, trunk: Compute.Buffer) {
+    with scratch.rewind()
+
+    area := plan.x_size * plan.y_size
+    places := places_of(plan)
+    boards := plan.boards
+    channels := b.norm.channels
+    normed := gpu.take(places * channels)
+    gpu.transformer_norm(plan, b.norm, trunk, normed)
+    queries := gpu.take(places * b.heads * b.query_head_size)
+    keys := gpu.take(places * b.key_value_heads * b.query_head_size)
+    values := gpu.take(places * b.key_value_heads * b.value_head_size)
+    gpu.multiply(plan, b.query, normed, queries)
+    gpu.multiply(plan, b.key, normed, keys)
+    gpu.multiply(plan, b.value, normed, values)
+    if b.rope != .NONE {
+        // the tables as the CPU's attention_block makes them
+        pairs := b.query_head_size / 2
+        table_heads := if b.rope == .LEARNED then b.key_value_heads else 1
+        *cosines: [table_heads * area * pairs] f32 in scratch
+        *sines: [table_heads * area * pairs] f32 in scratch
+        rope_tables(b, plan.x_size, plan.y_size, table_heads, cosines, sines)
+        cosine_buffer := gpu.holding(cosines[:])
+        sine_buffer := gpu.holding(sines[:])
+        query_count := places * b.heads * pairs
+        query_params := gpu.holding([5] i32⟦i32'area, i32'b.heads, i32'b.query_head_size, i32'table_heads, i32'query_count⟧[:])
+        plan.add_step(.ROTATE, ⟦cosine_buffer, sine_buffer, query_params, queries⟧, query_count)
+        key_count := places * b.key_value_heads * pairs
+        key_params := gpu.holding([5] i32⟦i32'area, i32'b.key_value_heads, i32'b.query_head_size, i32'table_heads, i32'key_count⟧[:])
+        plan.add_step(.ROTATE, ⟦cosine_buffer, sine_buffer, key_params, keys⟧, key_count)
+    }
+
+    // each board's heads' queries against their keys,
+    // [board][head][query][key]: the keys made [board][key-value
+    // head][channel][place] first, so a key's channel is a row
+    key_width := b.key_value_heads * b.query_head_size
+    transposed_keys := gpu.take(places * key_width)
+    transpose_params := gpu.holding([3] i32⟦i32'area, i32'key_width, i32'(places * key_width)⟧[:])
+    plan.add_step(.TRANSPOSE, ⟦keys, transpose_params, transposed_keys⟧, places * key_width)
+    sharing := b.heads / b.key_value_heads
+    scores := gpu.take(boards * b.heads * area * area)
+    score_layout := Gpu_Layout⟨
+        in_stride: b.heads * b.query_head_size,
+        in_batch: b.query_head_size,
+        weight_stride: area,
+        weight_batch: b.query_head_size * area,
+        weight_group: sharing,
+        out_stride: area,
+        out_batch: area * area,
+        batches: b.heads,
+        boards: boards,
+        in_board: area * b.heads * b.query_head_size,
+        weight_board: area * key_width,
+        out_board: b.heads * area * area,
+    ⟩
+    gpu.product(plan, area, b.query_head_size, area, score_layout, queries, transposed_keys, scores)
+
+    // each query's softmax, scaled as the CPU's scores are
+    softmax_params := gpu.holding([2] i32⟦i32'area, i32'b.heads⟧[:])
+    scale := gpu.holding([1] f32⟦1 / Math.sqrt(f32'b.query_head_size)⟧[:])
+    plan.add_step_groups(.SOFTMAX, ⟦plan.mask, softmax_params, scale, scores⟧, ⟦i32'(boards * b.heads * area), 1, 1⟧)
+
+    // the values they weigh, [board][place][head][value]
+    out_width := b.heads * b.value_head_size
+    attended := gpu.take(places * out_width)
+    attend_layout := Gpu_Layout⟨
+        in_stride: area,
+        in_batch: area * area,
+        weight_stride: b.key_value_heads * b.value_head_size,
+        weight_batch: b.value_head_size,
+        weight_group: sharing,
+        out_stride: out_width,
+        out_batch: b.value_head_size,
+        batches: b.heads,
+        boards: boards,
+        in_board: b.heads * area * area,
+        weight_board: area * b.key_value_heads * b.value_head_size,
+        out_board: area * out_width,
+    ⟩
+    gpu.product(plan, area, area, b.value_head_size, attend_layout, scores, values, attended)
+    projected := gpu.take(places * channels)
+    gpu.multiply(plan, b.out, attended, projected)
+    gpu.add_masked(plan, projected, channels, trunk)
+    for spent: [8] Compute.Buffer⟦normed, queries, keys, values, transposed_keys, scores, attended, projected⟧ { gpu.give_back(spent) }
+}
+
+// The most boards evaluated at once.
+GPU_MOST_BOARDS :: 32
+
+// The most words of a buffer: what WebGPU binds by default (128 MB), less
+// than Direct3D 11's least.
+GPU_MOST_WORDS :: 32 * 1024 * 1024
+
+// The most words a board's activations take in a buffer of `blocks`' (a
+// plan's buffer holds that many each of its boards).
+board_words :: (blocks: [] Block, area: i64 -> words: i64) {
+    words = 0
+    for block: blocks {
+        more := if block is {
+            case ordinary: area * ordinary.convolution.outputs
+            case pooling: area * Math.max(pooling.convolution.outputs, pooling.pool_convolution.outputs)
+            case nested: Math.max(area * nested.pre_convolution.outputs, board_words(nested.blocks, area))
+            case attention: Math.max(attention.heads * area * area, area * attention.heads * Math.max(attention.query_head_size, attention.value_head_size))
+            case feed_forward: area * feed_forward.hidden
+        }
+
+        words = Math.max(words, more)
+    }
+}
+
+// The most workgroups a dispatch has each way: Direct3D 11's, WebGPU's and
+// Vulkan's least (a dispatch of more does nothing, with no error).
+GPU_MOST_GROUPS :: 65535
+
+// The workgroups of `count` invocations, a GPU_GROUP each.
+groups_of :: (count: i64 -> i64) {
+    return (count + GPU_GROUP - 1) / GPU_GROUP
+}
+
+// The most workgroups a board adds to a dispatch of `blocks`' (its trunk's
+// channels' own aside).
+board_groups :: (blocks: [] Block, area: i64 -> groups: i64) {
+    groups = 0
+    for block: blocks {
+        more := if block is {
+            case ordinary: groups_of(area * ordinary.convolution.outputs)
+            case pooling: groups_of(area * Math.max(pooling.convolution.outputs, pooling.pool_convolution.outputs))
+            case nested: Math.max(groups_of(area * nested.pre_convolution.outputs), board_groups(nested.blocks, area))
+            case attention:
+                // its softmax a workgroup a head's query, its queries and keys
+                // turned
+                Math.max(attention.heads * area, groups_of(area * attention.heads * attention.query_head_size))
+            case feed_forward: groups_of(area * feed_forward.hidden)
+        }
+
+        groups = Math.max(groups, more)
+    }
+}
+
+// The most boards of a grid's `area` a plan takes: a power of 2, its
+// buffers each within GPU_MOST_WORDS, its dispatches within GPU_MOST_GROUPS.
+most_boards :: (network: Network, area: i64 -> boards: i64) {
+    t := network.trunk
+    h := network.policy
+    inputs_wide := Math.max(network.spatial_inputs, t.channels)
+    heads_wide := Math.max(Math.max(h.p1_convolution.outputs, h.g1_convolution.outputs), Math.max(network.value.v1_convolution.outputs, h.outputs + 1))
+    widest := Math.max(inputs_wide, heads_wide)
+    words := Math.max(board_words(t.blocks, area), area * widest)
+    groups := Math.max(Math.max(board_groups(t.blocks, area), groups_of(area * widest)), area)
+    boards = GPU_MOST_BOARDS
+    while boards > 1 and (boards * words > GPU_MOST_WORDS or boards * groups > GPU_MOST_GROUPS) { boards /= 2 }
+}
+
+// The plan for `boards` boards of a grid's size, made the first time it's
+// asked for (the GPU's failed where a buffer couldn't be made).
+plan_for :: (gpu: *Gpu, network: Network, x_size: i64, y_size: i64, boards: i64 -> index: i64) {
+    for p, i: gpu.plans {
+        if p.x_size == x_size and p.y_size == y_size and p.boards == boards
+            return i
+    }
+
+    // (`area` the boards' places, as each buffer holds each board's)
+    area := boards * x_size * y_size
+    gpu.asked = 0
+    if !is_made(gpu.unused) then gpu.unused = gpu.make_buffer(1)
+    *plan := Gpu_Plan⟨x_size: x_size, y_size: y_size, boards: boards⟩
+    plan.spatial = gpu.make_buffer(area * network.spatial_inputs)
+    plan.global = gpu.make_buffer(boards * network.global_inputs)
+    plan.metadata = gpu.make_buffer(boards * Math.max(network.metadata_inputs, 1))
+    plan.mask = gpu.make_buffer(area)
+    outputs := network.policy.outputs
+    plan.policy_at = 0
+    plan.pass_at = area * outputs
+    plan.value_at = plan.pass_at + boards * outputs
+    plan.score_at = plan.value_at + boards * 3
+    plan.ownership_at = plan.score_at + boards * network.value.score.outputs
+    plan.result_count = plan.ownership_at + area
+    plan.results = gpu.make_buffer(plan.result_count)
+
+    // the trunk
+    t := network.trunk
+    trunk := gpu.take(area * t.channels)
+    gpu.convolve(plan, t.initial_convolution, plan.spatial, trunk)
+    bias := gpu.take(boards * t.channels)
+    gpu.matrix_vector(plan, t.initial_global, plan.global, ⟨⟩, .IDENTITY, bias)
+    gpu.add_places(plan, bias, t.channels, trunk)
+    if network.metadata_inputs > 0 {
+        e := t.metadata
+        first := gpu.take(boards * e.first.outputs)
+        gpu.matrix_vector(plan, e.first, plan.metadata, e.first_bias, e.first_activation, first)
+        second := gpu.take(boards * e.second.outputs)
+        gpu.matrix_vector(plan, e.second, first, e.second_bias, e.second_activation, second)
+        gpu.matrix_vector(plan, e.third, second, ⟨⟩, .IDENTITY, bias)
+        gpu.add_places(plan, bias, t.channels, trunk)
+        gpu.give_back(first)
+        gpu.give_back(second)
+    }
+
+    // the tip, its norm folded into the last block's last convolution
+    // (where it isn't an RMS norm)
+    tip := gpu.take(area * t.channels)
+    tip_fold := if t.tip_rms then Gpu_Fold⟨⟩ else Gpu_Fold⟨folds: true, norm: t.tip_norm, activation: t.tip_activation⟩
+    gpu.run_blocks(plan, t.blocks, trunk, ⟨⟩, tip_fold, tip)
+    if t.tip_rms {
+        n := t.tip_rms_norm
+        gamma := gpu.weights_buffer(n.gamma)
+        beta := gpu.weights_buffer(n.beta)
+        params := gpu.holding([4] i32⟦i32'(x_size * y_size), i32'n.channels, i32't.tip_activation, i32'n.spatial⟧[:])
+        floats := gpu.holding([1] f32⟦n.epsilon⟧[:])
+        plan.add_step_groups(.TIP_RMS, ⟦trunk, gamma, beta, plan.mask, params, floats, tip⟧, ⟦i32'area, 1, 1⟧)
+    }
+
+    gpu.give_back(trunk)
+    gpu.give_back(bias)
+
+    // the policy head
+    h := network.policy
+    p1 := gpu.take(area * h.p1_convolution.outputs)
+    gpu.convolve(plan, h.p1_convolution, tip, p1)
+    g1_normed := gpu.take(area * h.g1_convolution.outputs)
+    g1_fold := Gpu_Fold⟨folds: true, norm: h.g1_norm, activation: h.g1_activation⟩
+    gpu.convolve(plan, h.g1_convolution, tip, gpu.unused, fold: g1_fold, into: g1_normed, keep: false)
+    pooled := gpu.take(boards * 3 * h.g1_convolution.outputs)
+    gpu.pool(plan, g1_normed, h.g1_convolution.outputs, pooled)
+    p1_bias := gpu.take(boards * h.p1_convolution.outputs)
+    gpu.matrix_vector(plan, h.pool_to_bias, pooled, ⟨⟩, .IDENTITY, p1_bias)
+    gpu.add_places(plan, p1_bias, h.p1_convolution.outputs, p1)
+    p1_normed := gpu.take(area * h.p1_convolution.outputs)
+    gpu.norm_activate(plan, h.p1_norm, h.p1_activation, p1, p1_normed)
+    policies := gpu.take(area * outputs)
+    gpu.convolve(plan, h.p2_convolution, p1_normed, policies)
+    gpu.copy_to_results(plan, policies, area * outputs, plan.policy_at)
+    passes := gpu.take(boards * outputs)
+    if network.version >= 15 {
+        passing := gpu.take(boards * h.pool_to_pass.outputs)
+        gpu.matrix_vector(plan, h.pool_to_pass, pooled, h.pass_bias, h.pass_activation, passing)
+        gpu.matrix_vector(plan, h.pool_to_pass2, passing, ⟨⟩, .IDENTITY, passes)
+        gpu.give_back(passing)
+    }
+    else {
+        gpu.matrix_vector(plan, h.pool_to_pass, pooled, ⟨⟩, .IDENTITY, passes)
+    }
+
+    gpu.copy_to_results(plan, passes, boards * outputs, plan.pass_at)
+    for spent: [7] Compute.Buffer⟦p1, g1_normed, pooled, p1_bias, p1_normed, policies, passes⟧ { gpu.give_back(spent) }
+
+    // the value head
+    v := network.value
+    channels := v.v1_convolution.outputs
+    v1_normed := gpu.take(area * channels)
+    v1_fold := Gpu_Fold⟨folds: true, norm: v.v1_norm, activation: v.v1_activation⟩
+    gpu.convolve(plan, v.v1_convolution, tip, gpu.unused, fold: v1_fold, into: v1_normed, keep: false)
+    v_pooled := gpu.take(boards * 3 * channels)
+    gpu.pool(plan, v1_normed, channels, v_pooled, value_head: true)
+    hidden := gpu.take(boards * v.v2.outputs)
+    gpu.matrix_vector(plan, v.v2, v_pooled, v.v2_bias, v.v2_activation, hidden)
+    value := gpu.take(boards * 3)
+    gpu.matrix_vector(plan, v.v3, hidden, v.v3_bias, .IDENTITY, value)
+    gpu.copy_to_results(plan, value, boards * 3, plan.value_at)
+    score := gpu.take(boards * v.score.outputs)
+    gpu.matrix_vector(plan, v.score, hidden, v.score_bias, .IDENTITY, score)
+    gpu.copy_to_results(plan, score, boards * v.score.outputs, plan.score_at)
+    owned := gpu.take(area)
+    gpu.convolve(plan, v.ownership, v1_normed, owned)
+    gpu.copy_to_results(plan, owned, area, plan.ownership_at)
+    for spent: [7] Compute.Buffer⟦tip, v1_normed, v_pooled, hidden, value, score, owned⟧ { gpu.give_back(spent) }
+
+    // (more than `most_boards` can keep within: one board's of a network
+    // wider than any)
+    for step: plan.steps { if step.groups[0] > GPU_MOST_GROUPS then gpu.fails("a layer of «step.groups[0]» workgroups, more than a GPU runs at once") }
+    `gpu_memory gpu.plans.add(plan)
+
+    return gpu.plans.count - 1
+}
+
+// `evaluate_batch_into`'s work on the network's GPU: the inputs (each of
+// one grid's size) turned by their symmetries and evaluated together, as
+// many at once as a plan takes, their outputs turned back.
+evaluate_on_gpu :: (network: Network, gpu: *Gpu, inputs: [] Inputs, symmetries: [] i64, optimisms: [] f32, made: [] *Raw_Output, policies: [] *f32, ownerships: [] *f32) [failed: string] {
+    if gpu.failed then fail: failed = gpu.failure
+
+    x_size := inputs[0].x_size
+    y_size := inputs[0].y_size
+    area := x_size * y_size
+    channels := network.spatial_inputs
+    globals := network.global_inputs
+    metadatas := network.metadata_inputs
+    outputs := network.policy.outputs
+    scores := network.value.score.outputs
+    most := most_boards(network, area)
+    *from := 0
+    while from < inputs.count {
+        with scratch.rewind()
+
+        // a plan of a power of 2 boards, those past the inputs given the
+        // last's (and their outputs unread)
+        count := Math.min(inputs.count - from, most)
+        *boards := 1
+        while boards < count { boards *= 2 }
+        p := gpu.plan_for(network, x_size, y_size, boards)
+        if gpu.failed then fail: failed = gpu.failure
+
+        plan := ^gpu.plans[p]
+        *spatial: [boards * area * channels] f32 in scratch
+        *mask: [boards * area] f32 in scratch
+        *global: [boards * globals] f32 in scratch
+        *metadata: [boards * metadatas] f32 in scratch
+        for b: 0 < boards {
+            given := from + Math.min(b, count - 1)
+            one := inputs[given]
+            _ := turn_inputs(network, one, symmetries[given], spatial[b * area * channels: (b + 1) * area * channels], mask[b * area: (b + 1) * area])
+            for g, k: one.global { global[b * globals + k] = g }
+            for m, k: one.metadata { metadata[b * metadatas + k] = m }
+        }
+
+        gpu_device.write(plan.spatial, 0, spatial[:])
+        gpu_device.write(plan.global, 0, global[:])
+        if metadatas > 0 then gpu_device.write(plan.metadata, 0, metadata[:])
+        gpu_device.write(plan.mask, 0, mask[:])
+        for step: plan.steps { gpu_device.dispatch(gpu_kernels[step.kernel], step.buffers[:step.bound], step.groups) }
+
+        *results: [plan.result_count] f32 in scratch
+        if gpu_device.read(plan.results, 0, results[:]) is os_error {
+            gpu.fails("the GPU's outputs couldn't be read: «os_error»")
+            fail: failed = gpu.failure
+        }
+
+        for b: 0 < count {
+            k := from + b
+            policy_at := plan.policy_at + b * area * outputs
+            pass_at := plan.pass_at + b * outputs
+            value_at := plan.value_at + b * 3
+            score_at := plan.score_at + b * scores
+            ownership_at := plan.ownership_at + b * area
+            finish_raw(
+                network,
+                x_size,
+                y_size,
+                symmetries[k],
+                optimisms[k],
+                results[policy_at:policy_at + area * outputs],
+                results[pass_at:pass_at + outputs],
+                results[value_at:value_at + 3],
+                results[score_at:score_at + scores],
+                results[ownership_at:ownership_at + area],
+                made[k],
+                policies[k * (area + 1): (k + 1) * (area + 1)],
+                ownerships[k * area: (k + 1) * area],
+            )
+        }
+
+        from += count
+    }
+}

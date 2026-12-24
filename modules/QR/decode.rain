@@ -1,0 +1,1422 @@
+// QR's reading of codes from an image, as ZXing reads them (its hybrid
+// binarizer, finder and alignment pattern finders and detector, as they're
+// published): each pixel made black or white by the brightness around it;
+// the finder squares found by their 1:1:3:1:1 runs across, down and
+// diagonally; three that make a code's corners put in order, those whose
+// timing lines look most like a code's read first; its size from
+// their distances; the alignment square found near where it should be; the
+// grid's perspective from those four; each square read at its centre; then
+// the format bits, the mask, the codewords, Reed-Solomon's correction of
+// each block, and the segments. A code that doesn't read as it's seen is
+// read again mirrored, and an image with none is looked at again inverted
+// (light squares on dark).
+
+////////////////////////////////
+// The image, black and white
+
+// (Each pixel's darkness, and whether light is what's taken as dark: an
+// image looked at again inverted needs no second binarizing.)
+Binary :: struct {
+    width: i64
+    height: i64
+    dark: [] bool
+    inverted: bool
+}
+
+is_black :: (b: Binary, x: i64, y: i64 -> bool) {
+    if x < 0 or y < 0 or x >= b.width or y >= b.height
+        return false
+
+    return b.dark[y * b.width + x] != b.inverted
+}
+
+BLOCK :: 8 // pixels a side of the blocks brightness is measured in
+MIN_DYNAMIC_RANGE :: 24 // a block whose brightness varies less is all one shade
+
+// Each pixel black or white, in the current arena: its brightness against
+// the mean of the 5 × 5 blocks around its own (a block of one shade taking
+// its neighbours', so a white margin stays white), or, in an image too small
+// for that, against the whole image's mean.
+binarize :: (size: Wide.i32x2, pixels: [] u32 -> Binary) {
+    width := i64'size[0]
+    height := i64'size[1]
+    count := width * height
+    *grey: [count] u8 in scratch
+    for p, i: pixels[:count] {
+        r := (p >> 16) & 0xFF
+        g := (p >> 8) & 0xFF
+        b := p & 0xFF
+        grey[i] = u8'((r * 77 + g * 150 + b * 29) >> 8)
+    }
+
+    *dark: [count] bool in #arena
+    if width < BLOCK * 5 or height < BLOCK * 5 {
+        *total: i64 = 0
+        for v: grey { total += i64'v }
+        mean := if count > 0 then total / count else 0
+        for v, i: grey { dark[i] = i64'v < mean }
+    }
+    else {
+        across := (width + BLOCK - 1) / BLOCK
+        down := (height + BLOCK - 1) / BLOCK
+        *black_points: [across * down] i64 in scratch
+        for by: 0 < down {
+            y0 := if by * BLOCK < height - BLOCK then by * BLOCK else height - BLOCK
+            for bx: 0 < across {
+                x0 := if bx * BLOCK < width - BLOCK then bx * BLOCK else width - BLOCK
+                *sum: i64 = 0
+                *least: u8 = 255
+                *most: u8 = 0
+                for y: y0 < y0 + BLOCK {
+                    start := y * width + x0
+                    for v: grey[start:start + BLOCK] {
+                        sum += i64'v
+                        if v < least then least = v
+                        if v > most then most = v
+                    }
+                }
+
+                *average := sum / (BLOCK * BLOCK)
+                if i64'most - i64'least <= MIN_DYNAMIC_RANGE {
+                    average = i64'least / 2
+                    if by > 0 and bx > 0 {
+                        neighbours := (black_points[(by - 1) * across + bx] + 2 * black_points[by * across + bx - 1] + black_points[(by - 1) * across + bx - 1]) / 4
+                        if i64'least < neighbours then average = neighbours
+                    }
+                }
+
+                black_points[by * across + bx] = average
+            }
+        }
+
+        for by: 0 < down {
+            cy := if by < 2 then 2 else if by > down - 3 then down - 3 else by
+            y0 := if by * BLOCK < height - BLOCK then by * BLOCK else height - BLOCK
+            for bx: 0 < across {
+                cx := if bx < 2 then 2 else if bx > across - 3 then across - 3 else bx
+                *sum: i64 = 0
+                for dy: -2 <= 2 {
+                    start := (cy + dy) * across + cx - 2
+                    for v: black_points[start:start + 5] { sum += v }
+                }
+
+                threshold := u8'(sum / 25)
+                x0 := if bx * BLOCK < width - BLOCK then bx * BLOCK else width - BLOCK
+                for y: y0 < y0 + BLOCK {
+                    start := y * width + x0
+                    for v, k: grey[start:start + BLOCK] { dark[start + k] = v <= threshold }
+                }
+            }
+        }
+    }
+
+    return ⟨width, height, dark, false⟩
+}
+
+////////////////////////////////
+// Finder squares
+
+Point :: struct #swizzles {
+    x: f64
+    y: f64
+}
+
+Finder :: struct {
+    at: Point
+    module: f64 // its squares' size, in pixels
+    count: i64 // how many times it was found (scanning, it's crossed on several rows)
+}
+
+// Runs of 1:1:3:1:1, each within `variance` of a module (the middle three
+// times it).
+pattern_cross :: (counts: [5] i64, variance: f64 -> bool) #pure {
+    *total: i64 = 0
+    for c: counts {
+        if c == 0 then return false
+
+        total += c
+    }
+
+    if total < 7 then return false
+
+    module := f64'total / 7
+    most := module * variance
+
+    return Math.abs(module - f64'counts[0]) < most and Math.abs(module - f64'counts[1]) < most and Math.abs(3 * module - f64'counts[2]) < 3 * most and Math.abs(module - f64'counts[3]) < most and Math.abs(module - f64'counts[4]) < most
+}
+
+// The middle of the runs, which end at `end`.
+centre_from_end :: (counts: [5] i64, end: i64 -> f64) #pure {
+    return f64'(end - counts[4] - counts[3]) - f64'counts[2] / 2
+}
+
+run_total :: (counts: [5] i64 -> i64) #pure {
+    return counts[0] + counts[1] + counts[2] + counts[3] + counts[4]
+}
+
+// A line of the image's pixels: a column's or a row's, `length` of them,
+// `stride` apart from `first`.
+Line :: struct {
+    first: i64
+    stride: i64
+    length: i64
+}
+
+column_of :: (b: Binary, x: i64 -> Line) #pure { return ⟨x, b.width, b.height⟩ }
+row_of :: (b: Binary, y: i64 -> Line) #pure { return ⟨y * b.width, 1, b.width⟩ }
+
+// The runs each way along a line from its pixel `start`, checked as a
+// finder's, with their widths in all less than `fifths` fifths off
+// `original_total`: its middle.
+cross_check :: (b: Binary, line: Line, start: i64, max_count: i64, original_total: i64, fifths: i64 -> f64) [absent] {
+    black :: (i: i64 -> bool) { return b.dark[line.first + i * line.stride] != b.inverted }
+    *counts: [5] i64
+    *i := start
+    while i >= 0 and black(i) {
+        counts[2] += 1
+        i -= 1
+    }
+
+    if i < 0 then fail: absent
+
+    while i >= 0 and !black(i) and counts[1] <= max_count {
+        counts[1] += 1
+        i -= 1
+    }
+
+    if i < 0 or counts[1] > max_count
+        fail: absent
+
+    while i >= 0 and black(i) and counts[0] <= max_count {
+        counts[0] += 1
+        i -= 1
+    }
+
+    if counts[0] > max_count then fail: absent
+
+    i = start + 1
+    while i < line.length and black(i) {
+        counts[2] += 1
+        i += 1
+    }
+
+    if i == line.length then fail: absent
+
+    while i < line.length and !black(i) and counts[3] < max_count {
+        counts[3] += 1
+        i += 1
+    }
+
+    if i == line.length or counts[3] >= max_count
+        fail: absent
+
+    while i < line.length and black(i) and counts[4] < max_count {
+        counts[4] += 1
+        i += 1
+    }
+
+    if counts[4] >= max_count then fail: absent
+
+    if 5 * Math.abs(run_total(counts) - original_total) >= fifths * original_total
+        fail: absent
+
+    if !pattern_cross(counts, 0.5) then fail: absent
+
+    return centre_from_end(counts, i)
+}
+
+// ...and along the diagonal through (x, y), more loosely.
+cross_check_diagonal :: (b: Binary, x: i64, y: i64 -> bool) {
+    *counts: [5] i64
+    *i: i64 = 0
+    while b.is_black(x - i, y - i) and x >= i and y >= i {
+        counts[2] += 1
+        i += 1
+    }
+
+    if counts[2] == 0 then return false
+
+    while x >= i and y >= i and !b.is_black(x - i, y - i) {
+        counts[1] += 1
+        i += 1
+    }
+
+    if counts[1] == 0 then return false
+
+    while x >= i and y >= i and b.is_black(x - i, y - i) {
+        counts[0] += 1
+        i += 1
+    }
+
+    if counts[0] == 0 then return false
+
+    i = 1
+    while x + i < b.width and y + i < b.height and b.is_black(x + i, y + i) {
+        counts[2] += 1
+        i += 1
+    }
+
+    while x + i < b.width and y + i < b.height and !b.is_black(x + i, y + i) {
+        counts[3] += 1
+        i += 1
+    }
+
+    if counts[3] == 0 then return false
+
+    while x + i < b.width and y + i < b.height and b.is_black(x + i, y + i) {
+        counts[4] += 1
+        i += 1
+    }
+
+    if counts[4] == 0 then return false
+
+    return pattern_cross(counts, 0.75)
+}
+
+// Runs across a row that look like a finder's, checked down, across and
+// diagonally through their middle: one more sighting of a finder already
+// found there, or a new one.
+handle_centre :: (b: Binary, counts: [5] i64, row: i64, end: i64, found: *Finders -> bool) {
+    total := run_total(counts)
+    guess_x := centre_from_end(counts, end)
+    if y := cross_check(b, column_of(b, i64'guess_x), row, counts[2], total, fifths: 2) {
+        if x := cross_check(b, row_of(b, i64'y), i64'guess_x, counts[2], total, fifths: 1) {
+            if !cross_check_diagonal(b, i64'x, i64'y)
+                return false
+
+            module := f64'total / 7
+            for *f: found.list[:found.count] {
+                if Math.abs(y - f.at.y) <= module and Math.abs(x - f.at.x) <= module {
+                    off := Math.abs(module - f.module)
+                    if off <= 1 or off <= f.module {
+                        n := f64'f.count
+                        f.at = ⟨(f.at.x * n + x) / (n + 1), (f.at.y * n + y) / (n + 1)⟩
+                        f.module = (f.module * n + module) / (n + 1)
+                        f.count += 1
+
+                        return true
+                    }
+                }
+            }
+
+            if found.count < MAX_FINDERS {
+                found.list[found.count] = ⟨⟨x, y⟩, module, 1⟩
+                found.count += 1
+            }
+
+            return true
+        }
+        else if absent {
+            return false
+        }
+    }
+    else if absent {
+        return false
+    }
+}
+
+// The finder squares found so far (the first MAX_FINDERS), each with how
+// many rows crossed it.
+MAX_FINDERS :: 64
+
+Finders :: struct {
+    list: [MAX_FINDERS] Finder
+    count: i64
+}
+
+// The finder squares in the image, added to `found`.
+find_finders :: (b: Binary, found: *Finders) {
+    skip := Math.max(1, Math.min(2, (3 * b.height) / (4 * 97)))
+    *y := skip - 1
+    while y < b.height {
+        *counts: [5] i64
+        *state: i64 = 0
+        row := b.dark[y * b.width: (y + 1) * b.width]
+        for dark, x: row {
+            if dark != b.inverted {
+                if state & 1 == 1 then state += 1
+                counts[state] += 1
+            }
+            else if state & 1 == 0 {
+                if state == 4 {
+                    if pattern_cross(counts, 0.5) and handle_centre(b, counts, y, x, found) {
+                        state = 0
+                        counts = ⟨⟩
+                    }
+                    else {
+                        counts = ⟦counts[2], counts[3], counts[4], 1, 0⟧
+                        state = 3
+                    }
+                }
+                else {
+                    state += 1
+                    counts[state] += 1
+                }
+            }
+            else {
+                counts[state] += 1
+            }
+        }
+
+        if state == 4 and pattern_cross(counts, 0.5) {
+            _ := handle_centre(b, counts, y, b.width, found)
+        }
+
+        y += skip
+    }
+}
+
+separation :: (a: Point, b: Point -> f64) #pure {
+    return Math.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y))
+}
+
+// Three finders (by their places in the list) as a code's corners: the one
+// at the right angle its top left, the others by which way round they go (top
+// right, then bottom left, clockwise as the code is read, unless it's
+// mirrored).
+order_corners :: (finders: [] Finder, a: i64, b: i64, c: i64 -> top_left: i64, top_right: i64, bottom_left: i64) #pure {
+    d_ab := separation(finders[a].at, finders[b].at)
+    d_bc := separation(finders[b].at, finders[c].at)
+    d_ac := separation(finders[a].at, finders[c].at)
+    *corner := a
+    *one := b
+    *other := c
+    if d_bc >= d_ab and d_bc >= d_ac {
+        corner = a
+        one = b
+        other = c
+    }
+    else if d_ac >= d_bc and d_ac >= d_ab {
+        corner = b
+        one = a
+        other = c
+    }
+    else {
+        corner = c
+        one = a
+        other = b
+    }
+
+    // (one is the bottom left when this is positive: y runs down)
+    o := finders[corner].at
+    p := finders[one].at
+    q := finders[other].at
+    cross := (q.x - o.x) * (p.y - o.y) - (q.y - o.y) * (p.x - o.x)
+    top_left = corner
+    if cross < 0 {
+        top_right = one
+        bottom_left = other
+    }
+    else {
+        top_right = other
+        bottom_left = one
+    }
+}
+
+// Whether three finders could be one code's: alike in size, the two sides
+// from the corner alike in length (allowing for perspective), the third
+// about √2 of them, and long enough for version 1's: 14 of its modules, or
+// 10 of those a row across a finder gives where the code's turned 45 degrees
+// (√2 as big).
+plausible :: (top_left: Finder, top_right: Finder, bottom_left: Finder -> bool) #pure {
+    small := Math.min(top_left.module, Math.min(top_right.module, bottom_left.module))
+    big := Math.max(top_left.module, Math.max(top_right.module, bottom_left.module))
+    if big > small * 1.6
+        return false
+
+    across := separation(top_left.at, top_right.at)
+    down := separation(top_left.at, bottom_left.at)
+    long := separation(top_right.at, bottom_left.at)
+    if Math.abs(across - down) > 0.35 * Math.max(across, down)
+        return false
+
+    if Math.abs(long - 1.4142 * (across + down) / 2) > 0.3 * long
+        return false
+
+    module := (top_left.module + top_right.module + bottom_left.module) / 3
+
+    return across / module >= 9 and down / module >= 9
+}
+
+////////////////////////////////
+// Alignment
+
+// How like an alignment square (dark middle, light ring, dark ring) the
+// image is around (x, y), of 17: sampled along the code's own axes, a
+// module each (`across` and `down`, so a turned code's is seen as one).
+alignment_score :: (b: Binary, x: f64, y: f64, across: Point, down: Point -> i64) {
+    *score: i64 = 0
+    if b.is_black(i64'x, i64'y) then score += 1
+    for dy: -1 <= 1 {
+        for dx: -1 <= 1 {
+            if dx == 0 and dy == 0
+                continue dx
+
+            ox := f64'dx * across.x + f64'dy * down.x
+            oy := f64'dx * across.y + f64'dy * down.y
+            if !b.is_black(i64'Math.floor(x + ox), i64'Math.floor(y + oy)) then score += 1
+            if b.is_black(i64'Math.floor(x + 2 * ox), i64'Math.floor(y + 2 * oy)) then score += 1
+        }
+    }
+
+    return score
+}
+
+// The alignment square nearest where it's expected, within `allowance`
+// modules (`across` and `down` a module along the code's sides): the
+// middle of the places that look most like one.
+find_alignment :: (b: Binary, expected: Point, across: Point, down: Point, allowance: f64, work: *i64 -> Point) [absent] {
+    module := (Math.sqrt(across.x * across.x + across.y * across.y) + Math.sqrt(down.x * down.x + down.y * down.y)) / 2
+    radius := allowance * module
+    x0 := i64'Math.max(0.0, expected.x - radius)
+    x1 := i64'Math.min(f64'(b.width - 1), expected.x + radius)
+    y0 := i64'Math.max(0.0, expected.y - radius)
+    y1 := i64'Math.min(f64'(b.height - 1), expected.y + radius)
+
+    work -= Math.max(0, x1 - x0 + 1) * Math.max(0, y1 - y0 + 1) * PLACE_WORK
+
+    // The best score, and of the places with it, the nearest the expected.
+    *best: i64 = 0
+    *nearest: Point
+    *nearest_off: f64 = 0
+    for y: y0 <= y1 {
+        for x: x0 <= x1 {
+            p := Point⟨f64'x + 0.5, f64'y + 0.5⟩
+            score := alignment_score(b, p.x, p.y, across, down)
+            off := separation(p, expected)
+            if score > best or (score == best and off < nearest_off) {
+                best = score
+                nearest = p
+                nearest_off = off
+            }
+        }
+    }
+
+    if best < 16 then fail: absent
+
+    // Its middle: the middle of the places as good within a module of it.
+    *sum_x: f64 = 0
+    *sum_y: f64 = 0
+    *n: f64 = 0
+    reach := i64'Math.ceil(module)
+    for y: i64'nearest.y - reach <= i64'nearest.y + reach {
+        for x: i64'nearest.x - reach <= i64'nearest.x + reach {
+            p := Point⟨f64'x + 0.5, f64'y + 0.5⟩
+            if alignment_score(b, p.x, p.y, across, down) == best {
+                sum_x += p.x
+                sum_y += p.y
+                n += 1
+            }
+        }
+    }
+
+    return ⟨sum_x / n, sum_y / n⟩
+}
+
+// How far from `from` toward `to` the dark, light and dark runs reach (a
+// finder's middle, its ring and its edge), along the line: to where the
+// last dark ends, or to `to` if it's still in it. -1 if they don't.
+run_toward :: (b: Binary, from: Point, to: Point -> f64) {
+    dx := to.x - from.x
+    dy := to.y - from.y
+    steps := Math.max(Math.abs(dx), Math.abs(dy))
+    if steps < 1 then return -1
+
+    *state: i64 = 0
+    for k: 0 <= i64'steps {
+        x := from.x + dx * f64'k / steps
+        y := from.y + dy * f64'k / steps
+        black := b.is_black(i64'x, i64'y)
+        changed := if state == 1 then black else !black
+        if changed {
+            if state == 2
+                return separation(from, Point⟨x, y⟩)
+
+            state += 1
+        }
+    }
+
+    if state == 2
+        return separation(from, to)
+
+    return -1
+}
+
+// The runs both ways through a finder's middle, toward another and away:
+// its width along that line (7 modules), or -1.
+runs_both_ways :: (b: Binary, from: Point, to: Point -> f64) {
+    one := run_toward(b, from, to)
+    if one < 0 then return -1
+
+    // (the other way, cut short at the image's edge)
+    *ax := from.x - (to.x - from.x)
+    *ay := from.y - (to.y - from.y)
+    *scale := 1.0
+    if ax < 0 then scale = Math.min(scale, from.x / (from.x - ax))
+    if ax >= f64'b.width then scale = Math.min(scale, (f64'b.width - 1 - from.x) / (ax - from.x))
+    if ay < 0 then scale = Math.min(scale, from.y / (from.y - ay))
+    if ay >= f64'b.height then scale = Math.min(scale, (f64'b.height - 1 - from.y) / (ay - from.y))
+    away := from + (Point⟨ax, ay⟩ - from) * scale
+    other := run_toward(b, from, away)
+    if other < 0 then return -1
+
+    return one + other - 1
+}
+
+// The module size along the line between two finders, from both their
+// widths along it; -1 if neither can be measured.
+module_between :: (b: Binary, p: Finder, q: Finder -> f64) {
+    one := runs_both_ways(b, p.at, q.at)
+    other := runs_both_ways(b, q.at, p.at)
+    if one < 0 and other < 0
+        return -1
+
+    if one < 0
+        return other / 7
+
+    if other < 0
+        return one / 7
+
+    return (one + other) / 14
+}
+
+// The squares across a code whose corners are three finders, by their
+// distances in the modules measured between them (a finder's own, from a
+// row, is too big for a code that's turned): a code's number, 1 past a
+// multiple of 4.
+estimated_dimension :: (b: Binary, top_left: Finder, top_right: Finder, bottom_left: Finder -> i64) {
+    across_module := module_between(b, top_left, top_right)
+    down_module := module_between(b, top_left, bottom_left)
+    *module := (top_left.module + top_right.module + bottom_left.module) / 3
+    if across_module > 0 and down_module > 0 {
+        module = (across_module + down_module) / 2
+    }
+    else if across_module > 0 {
+        module = across_module
+    }
+    else if down_module > 0 {
+        module = down_module
+    }
+
+    across := i64'Math.round(separation(top_left.at, top_right.at) / module)
+    down := i64'Math.round(separation(top_left.at, bottom_left.at) / module)
+    estimate := (across + down) / 2 + 7
+
+    return if estimate & 3 is {
+        case 0: estimate + 1
+        case 2: estimate - 1
+        case 3: estimate - 2
+        case: estimate
+    }
+}
+
+// How many times the line from one place to another goes from dark to light
+// or back.
+changes_between :: (b: Binary, from: Point, to: Point -> count: i64) {
+    count = 0
+    dx := to.x - from.x
+    dy := to.y - from.y
+    steps := i64'Math.ceil(Math.max(1.0, Math.max(Math.abs(dx), Math.abs(dy))))
+    *dark := b.is_black(i64'Math.floor(from.x), i64'Math.floor(from.y))
+    for k: 1 <= steps {
+        along := f64'k / f64'steps
+        next := b.is_black(i64'Math.floor(from.x + dx * along), i64'Math.floor(from.y + dy * along))
+        if next != dark then count += 1
+        dark = next
+    }
+}
+
+// How unlike a code's timing lines the two between three finders are, from
+// 0 to 2 (1 for each that isn't like one at all): along each, the squares
+// between the finders' corners are dark and light by turns.
+timing_off :: (b: Binary, top_left: Finder, top_right: Finder, bottom_left: Finder, dimension: i64 -> f64) {
+    side := f64'(dimension - 7)
+    along := (top_right.at - top_left.at) / side
+    downward := (bottom_left.at - top_left.at) / side
+
+    // From a finder's middle, the corner 3 of its squares across and 3 down
+    // (x and y 1, or -1 for back and up), its squares as big beside the top
+    // left's as a row found them.
+    corner :: (f: Finder, x: f64, y: f64 -> Point) {
+        return f.at + (along * x + downward * y) * (3 * f.module / top_left.module)
+    }
+
+    changes := f64'(dimension - 13)
+    start := corner(top_left, 1, 1)
+    across := Math.abs(f64'changes_between(b, start, corner(top_right, -1, 1)) - changes) / changes
+    down := Math.abs(f64'changes_between(b, start, corner(bottom_left, 1, -1)) - changes) / changes
+
+    return Math.min(across, 1) + Math.min(down, 1)
+}
+
+////////////////////////////////
+// Perspective
+
+// A plane's perspective: (x, y) to (a11 x + a21 y + a31, a12 x + a22 y +
+// a32), each over a13 x + a23 y + a33.
+Transform :: struct {
+    a11: f64
+    a21: f64
+    a31: f64
+    a12: f64
+    a22: f64
+    a32: f64
+    a13: f64
+    a23: f64
+    a33: f64
+}
+
+apply :: (t: Transform, x: f64, y: f64 -> Point) #pure {
+    d := t.a13 * x + t.a23 * y + t.a33
+    return ⟨(t.a11 * x + t.a21 * y + t.a31) / d, (t.a12 * x + t.a22 * y + t.a32) / d⟩
+}
+
+// The unit square's corners, (0, 0), (1, 0), (1, 1) and (0, 1), to these.
+square_to_quadrilateral :: (p0: Point, p1: Point, p2: Point, p3: Point -> Transform) #pure {
+    dx3 := p0.x - p1.x + p2.x - p3.x
+    dy3 := p0.y - p1.y + p2.y - p3.y
+    if dx3 == 0 and dy3 == 0 {
+        return ⟨a11: p1.x - p0.x, a21: p2.x - p1.x, a31: p0.x, a12: p1.y - p0.y, a22: p2.y - p1.y, a32: p0.y, a13: 0, a23: 0, a33: 1⟩
+    }
+
+    dx1 := p1.x - p2.x
+    dx2 := p3.x - p2.x
+    dy1 := p1.y - p2.y
+    dy2 := p3.y - p2.y
+    denominator := dx1 * dy2 - dx2 * dy1
+    a13 := (dx3 * dy2 - dx2 * dy3) / denominator
+    a23 := (dx1 * dy3 - dx3 * dy1) / denominator
+
+    return ⟨a11: p1.x - p0.x + a13 * p1.x, a21: p3.x - p0.x + a23 * p3.x, a31: p0.x, a12: p1.y - p0.y + a13 * p1.y, a22: p3.y - p0.y + a23 * p3.y, a32: p0.y, a13: a13, a23: a23, a33: 1⟩
+}
+
+// Its inverse, up to scale (its adjoint).
+adjoint :: (t: Transform -> Transform) #pure {
+    return ⟨a11: t.a22 * t.a33 - t.a23 * t.a32, a21: t.a23 * t.a31 - t.a21 * t.a33, a31: t.a21 * t.a32 - t.a22 * t.a31, a12: t.a13 * t.a32 - t.a12 * t.a33, a22: t.a11 * t.a33 - t.a13 * t.a31, a32: t.a12 * t.a31 - t.a11 * t.a32, a13: t.a12 * t.a23 - t.a13 * t.a22, a23: t.a13 * t.a21 - t.a11 * t.a23, a33: t.a11 * t.a22 - t.a12 * t.a21⟩
+}
+
+// `a` after `b`.
+times :: (a: Transform, b: Transform -> Transform) #pure {
+    return ⟨a11: a.a11 * b.a11 + a.a21 * b.a12 + a.a31 * b.a13, a21: a.a11 * b.a21 + a.a21 * b.a22 + a.a31 * b.a23, a31: a.a11 * b.a31 + a.a21 * b.a32 + a.a31 * b.a33, a12: a.a12 * b.a11 + a.a22 * b.a12 + a.a32 * b.a13, a22: a.a12 * b.a21 + a.a22 * b.a22 + a.a32 * b.a23, a32: a.a12 * b.a31 + a.a22 * b.a32 + a.a32 * b.a33, a13: a.a13 * b.a11 + a.a23 * b.a12 + a.a33 * b.a13, a23: a.a13 * b.a21 + a.a23 * b.a22 + a.a33 * b.a23, a33: a.a13 * b.a31 + a.a23 * b.a32 + a.a33 * b.a33⟩
+}
+
+// The four points `from` to the four `to`, in the same order.
+quadrilateral_to_quadrilateral :: (from: [4] Point, to: [4] Point -> Transform) #pure {
+    to_square := adjoint(square_to_quadrilateral(from[0], from[1], from[2], from[3]))
+    return times(square_to_quadrilateral(to[0], to[1], to[2], to[3]), to_square)
+}
+
+// The code's squares, each read at its middle through the transform from
+// the code's squares to the image's pixels: dimension × dimension of them,
+// a row at a time, in the current arena. It fails with `absent` if the
+// code reaches out of the image, or the transform is none (its points in a
+// line, so a place is no number).
+sample :: (b: Binary, t: Transform, dimension: i64 -> [] bool) [absent] {
+    *squares: [dimension * dimension] bool in #arena
+    for y: 0 < dimension {
+        for x: 0 < dimension {
+            p := t.apply(f64'x + 0.5, f64'y + 0.5)
+            inside := p.x >= -1 and p.y >= -1 and p.x <= f64'b.width and p.y <= f64'b.height
+            if !inside then fail: absent
+
+            squares[y * dimension + x] = b.is_black(i64'Math.floor(p.x), i64'Math.floor(p.y))
+        }
+    }
+
+    return squares
+}
+
+////////////////////////////////
+// Reed-Solomon
+
+// GF(256)'s powers of 2 (twice round, so a sum of two logarithms indexes
+// it), and their logarithms.
+gf_exp_table :: (-> exp: [512] u8) #pure {
+    exp = ⟨⟩
+    *x: u32 = 1
+    for i: 0 < 255 {
+        exp[i] = u8'x
+        x <<= 1
+        if x & 0x100 != 0 then x ~= 0x11D
+    }
+
+    for i: 255 < 512 { exp[i] = exp[i - 255] }
+}
+
+gf_log_table :: (-> log: [256] u8) #pure {
+    log = ⟨⟩
+    *x: u32 = 1
+    for i: 0 < 255 {
+        log[x] = u8'i
+        x <<= 1
+        if x & 0x100 != 0 then x ~= 0x11D
+    }
+}
+
+GF_EXP :: gf_exp_table()
+GF_LOG :: gf_log_table()
+
+gf_times :: (a: u8, b: u8 -> u8) #pure {
+    if a == 0 or b == 0
+        return 0
+
+    return GF_EXP[i64'GF_LOG[a] + i64'GF_LOG[b]]
+}
+
+gf_over :: (a: u8, b: u8 -> u8) #pure {
+    if a == 0 then return 0
+
+    return GF_EXP[i64'GF_LOG[a] + 255 - i64'GF_LOG[b]]
+}
+
+// A block's errors put right in place (its data then `ecc` correction
+// codewords): how many. It fails with `unreadable` if there are more than
+// half `ecc` of them.
+correct_block :: (block: [] *u8, ecc: i64 -> i64) [unreadable] #pure {
+    n := block.count
+    *syndromes: [30] u8
+    *any := false
+    for j: 0 < ecc {
+        root := GF_EXP[j]
+        *s: u8 = 0
+        for c: block { s = gf_times(s, root) ~ c }
+        syndromes[j] = s
+        if s != 0 then any = true
+    }
+
+    if !any then return 0
+
+    // Berlekamp-Massey: the error locator, lowest power first.
+    *locator: [31] u8
+    locator[0] = 1
+    *previous: [31] u8
+    previous[0] = 1
+    *errors: i64 = 0
+    *shift: i64 = 1
+    *last: u8 = 1
+    for k: 0 < ecc {
+        *d := syndromes[k]
+        for i: 1 <= errors { d ~= gf_times(locator[i], syndromes[k - i]) }
+        if d == 0 {
+            shift += 1
+            continue
+        }
+
+        coefficient := gf_over(d, last)
+        kept := locator
+        for i: 0 < 31 - shift { locator[i + shift] ~= gf_times(coefficient, previous[i]) }
+        if 2 * errors <= k {
+            errors = k + 1 - errors
+            previous = kept
+            last = d
+            shift = 1
+        }
+        else {
+            shift += 1
+        }
+    }
+
+    if 2 * errors > ecc
+        fail: unreadable
+
+    // Chien's search: where each error is (block[j] is x to the n-1-j).
+    *positions: [30] i64
+    *found: i64 = 0
+    for j: 0 < n {
+        power := (n - 1 - j) % 255
+        inverse := GF_EXP[(255 - power) % 255]
+        *v: u8 = 0
+        *x: u8 = 1
+        for i: 0 <= errors {
+            v ~= gf_times(locator[i], x)
+            x = gf_times(x, inverse)
+        }
+
+        if v == 0 {
+            if found == 30 then fail: unreadable
+
+            positions[found] = j
+            found += 1
+        }
+    }
+
+    if found != errors then fail: unreadable
+
+    // Forney: each error's value, from the evaluator (the syndromes times
+    // the locator, to x^ecc) and the locator's derivative.
+    *evaluator: [30] u8
+    for i: 0 < ecc {
+        *v: u8 = 0
+        for k: 0 <= Math.min(i, errors) { v ~= gf_times(locator[k], syndromes[i - k]) }
+        evaluator[i] = v
+    }
+
+    for j: positions[:found] {
+        power := (n - 1 - j) % 255
+        x := GF_EXP[power]
+        inverse := GF_EXP[(255 - power) % 255]
+        *top: u8 = 0
+        *p: u8 = 1
+        for i: 0 < ecc {
+            top ~= gf_times(evaluator[i], p)
+            p = gf_times(p, inverse)
+        }
+
+        *bottom: u8 = 0
+        *q: u8 = 1
+        for i: 1 <= errors {
+            if i % 2 == 1 then bottom ~= gf_times(locator[i], q)
+            q = gf_times(q, inverse)
+        }
+
+        if bottom == 0 then fail: unreadable
+
+        block[j] ~= gf_times(x, gf_over(top, bottom))
+    }
+
+    return found
+}
+
+////////////////////////////////
+// Codewords and segments
+
+popcount :: (v: u32 -> i64) #pure {
+    *n: i64 = 0
+    *rest := v
+    while rest != 0 {
+        rest &= rest - 1
+        n += 1
+    }
+
+    return n
+}
+
+// The level and mask the format bits say: the nearest of the 32 to either
+// copy read, within 3 bits.
+read_format :: (squares: [] bool, width: i64 -> level: Level, mask: i64) [unreadable] #pure {
+    level = .M
+    mask = 0
+    at :: (x: i64, y: i64 -> u32) #pure { return if squares[y * width + x] then 1 else 0 }
+    *a: u32 = 0
+    for i: 0 <= 5 { a |= at(8, i) << u32'i }
+    a |= at(8, 7) << 6
+    a |= at(8, 8) << 7
+    a |= at(7, 8) << 8
+    for i: 9 < 15 { a |= at(14 - i, 8) << u32'i }
+    *b: u32 = 0
+    for i: 0 < 8 { b |= at(width - 1 - i, 8) << u32'i }
+    for i: 8 < 15 { b |= at(8, width - 15 + i) << u32'i }
+    *best: i64 = 99
+    for k: 0 < 4 {
+        for m: 0 < 8 {
+            bits := format_bits(Level'k, m)
+            off := Math.min(popcount(bits ~ a), popcount(bits ~ b))
+            if off < best {
+                best = off
+                level = Level'k
+                mask = m
+            }
+        }
+    }
+
+    if best > 3 then fail: unreadable
+}
+
+// The codewords in the squares (the mask taken off), two columns at a time
+// from the right, as draw_codewords placed them.
+read_codewords :: (squares: [] bool, g: Grid, mask: i64, codewords: [] *u8) #pure {
+    w := g.width
+    *i: i64 = 0
+    *right := w - 1
+    while right >= 1 {
+        if right == 6 then right = 5
+        for vertical: 0 < w {
+            for j: 0 < 2 {
+                x := right - j
+                upward := (right + 1) & 2 == 0
+                y := if upward then w - 1 - vertical else vertical
+                if !g.function[y * w + x] and i < codewords.count * 8 {
+                    if squares[y * w + x] != masked(mask, x, y) then codewords[i / 8] |= u8'(0x80 >> (i % 8))
+                    i += 1
+                }
+            }
+        }
+
+        right -= 2
+    }
+}
+
+// The data codewords: the blocks taken apart from how they're interleaved,
+// each put right, then joined. Gives how many codewords were put right.
+deinterleave :: (codewords: [] u8, version: i64, level: Level, data: [] *u8 -> corrected: i64) [unreadable] #pure {
+    corrected = 0
+    blocks := BLOCKS[level][version]
+    ecc := ECC_PER_BLOCK[level][version]
+    raw := raw_modules(version) / 8
+    short_blocks := blocks - raw % blocks
+    short_length := raw / blocks
+    *lengths: [81] i64
+    for i: 0 < blocks { lengths[i] = if i < short_blocks then short_length - ecc else short_length - ecc + 1 }
+    *held: [81 * 154] u8 // each block's codewords, at i × (short_length + 1)
+    stride := short_length + 1
+    *n: i64 = 0
+    for k: 0 < short_length - ecc + 1 {
+        for i: 0 < blocks {
+            if k < lengths[i] {
+                held[i * stride + k] = codewords[n]
+                n += 1
+            }
+        }
+    }
+
+    for k: 0 < ecc {
+        for i: 0 < blocks {
+            held[i * stride + lengths[i] + k] = codewords[n]
+            n += 1
+        }
+    }
+
+    *out: i64 = 0
+    for i: 0 < blocks {
+        block := held[i * stride:i * stride + lengths[i] + ecc]
+        if fixed := correct_block(block, ecc) is unreadable
+            fail: unreadable
+
+        corrected += fixed
+        for k: 0 < lengths[i] {
+            data[out] = block[k]
+            out += 1
+        }
+    }
+}
+
+// The segments' bytes, in the current arena: numeric, alphanumeric, bytes
+// and ECI's (whose bytes are taken as they are: UTF-8's, as 26 says, or
+// what the code meant by its own).
+read_segments :: (data: [] u8, version: i64 -> [] u8) [unreadable] {
+    group := group_of(version)
+    *r := Bytes.bit_reader_of(data, .MOST_FIRST)
+
+    // (in scratch, room for the most a segment's bits make: numeric's 3
+    // digits a 10 bits; then copied, so a code that doesn't read leaves
+    // nothing in the caller's arena)
+    *out: Bytes_Out
+    out.held = `scratch made_bytes(data.count * 3 + 8)
+    loop {
+        if r.bits_left() < 4
+            break
+
+        mode := r.take_bits(4)
+        if mode == 0 then break
+
+        if mode is {
+            case 1:
+                *count := i64'r.take_bits(COUNT_BITS[.NUMERIC][group])
+                while count >= 3 {
+                    if r.bits_left() < 10
+                        fail: unreadable
+
+                    v := r.take_bits(10)
+                    if v >= 1000 then fail: unreadable
+
+                    out.add(u8'(48 + v / 100))
+                    out.add(u8'(48 + v / 10 % 10))
+                    out.add(u8'(48 + v % 10))
+                    count -= 3
+                }
+
+                if count == 2 {
+                    if r.bits_left() < 7
+                        fail: unreadable
+
+                    v := r.take_bits(7)
+                    if v >= 100 then fail: unreadable
+
+                    out.add(u8'(48 + v / 10))
+                    out.add(u8'(48 + v % 10))
+                }
+                else if count == 1 {
+                    if r.bits_left() < 4
+                        fail: unreadable
+
+                    v := r.take_bits(4)
+                    if v >= 10 then fail: unreadable
+
+                    out.add(u8'(48 + v))
+                }
+            case 2:
+                *count := i64'r.take_bits(COUNT_BITS[.ALPHANUMERIC][group])
+                while count >= 2 {
+                    if r.bits_left() < 11
+                        fail: unreadable
+
+                    v := i64'r.take_bits(11)
+                    if v >= 45 * 45
+                        fail: unreadable
+
+                    out.add(ALPHANUMERIC_CHARACTERS[v / 45])
+                    out.add(ALPHANUMERIC_CHARACTERS[v % 45])
+                    count -= 2
+                }
+
+                if count == 1 {
+                    if r.bits_left() < 6
+                        fail: unreadable
+
+                    v := i64'r.take_bits(6)
+                    if v >= 45 then fail: unreadable
+
+                    out.add(ALPHANUMERIC_CHARACTERS[v])
+                }
+            case 4:
+                count := i64'r.take_bits(COUNT_BITS[.BYTE][group])
+                if r.bits_left() < count * 8
+                    fail: unreadable
+
+                for 1 <= count { out.add(u8'r.take_bits(8)) }
+            case 7:
+                // ECI: its designator, one to three bytes, taken and set aside.
+                first := r.take_bits(8)
+                if first & 0xC0 == 0x80 {
+                    _ := r.take_bits(8)
+                }
+                else if first & 0xE0 == 0xC0 {
+                    _ := r.take_bits(16)
+                }
+                else if first & 0x80 != 0 {
+                    fail: unreadable
+                }
+            case 3:
+                _ := r.take_bits(16) // structured append: which of how many, and their parity
+            case 5: _ // FNC1 in the first place: GS1's data, read as it is
+            case 9:
+                _ := r.take_bits(8) // FNC1 in the second place: its application's indicator
+            case:
+                fail: unreadable // Kanji (8) and the rest
+        }
+
+        if r.overran then fail: unreadable
+    }
+
+    *kept: [out.count] u8 in #arena
+    for c, k: out.held[:out.count] { kept[k] = c }
+
+    return kept
+}
+
+Bytes_Out :: struct {
+    held: [] *u8
+    count: i64
+}
+
+made_bytes :: (n: i64 -> [] *u8) {
+    *bytes: [n] u8 in #arena
+    return bytes
+}
+
+add :: (out: *Bytes_Out, byte: u8) {
+    out.held[out.count] = byte
+    out.count += 1
+}
+
+// A code's squares read: its version from its size, its format, its
+// codewords put right, and its bytes (in the current arena).
+read_squares :: (squares: [] bool, dimension: i64 -> bytes: [] u8, version: i64, level: Level, corrected: i64) [unreadable] {
+    bytes = ⟨⟩
+    version = (dimension - 17) / 4
+    level = .M
+    corrected = 0
+    if version < 1 or version > MAX_VERSION or 17 + 4 * version != dimension
+        fail: unreadable
+
+    *mask: i64 = 0
+    if read_level, read_mask := read_format(squares, dimension) is unreadable
+        fail: unreadable
+
+    level = read_level
+    mask = read_mask
+
+    *g: Grid
+    g.width = dimension
+    g.draw_function_patterns(version, level)
+    raw := raw_modules(version) / 8
+    *codewords: [MAX_CODEWORDS] u8
+    read_codewords(squares, g, mask, codewords[:raw])
+    *data: [MAX_CODEWORDS] u8
+    if fixed := deinterleave(codewords[:raw], version, level, data) is unreadable
+        fail: unreadable
+
+    corrected = fixed
+    if made := read_segments(data[:data_codewords(version, level)], version) is unreadable
+        fail: unreadable
+
+    bytes = made
+}
+
+// The squares mirrored (across the diagonal from the top left).
+transposed :: (squares: [] bool, dimension: i64 -> [] bool) {
+    *out: [squares.count] bool in #arena
+    for y: 0 < dimension {
+        for x: 0 < dimension { out[x * dimension + y] = squares[y * dimension + x] }
+    }
+
+    return out
+}
+
+////////////////////////////////
+// Finding and reading codes
+
+// The code three finders are the corners of: its size from their
+// distances (each way it could round, nearest first), its alignment square,
+// its squares sampled, and read (mirrored, if it doesn't read as seen). What
+// it looks at is taken off `work`, and it goes on no further than that.
+read_code :: (b: Binary, top_left: Finder, top_right: Finder, bottom_left: Finder, work: *i64 -> found: Found) [unreadable] {
+    found = ⟨⟩
+    estimate := estimated_dimension(b, top_left, top_right, bottom_left)
+    candidates := [3] i64⟦estimate, estimate + 4, estimate - 4⟧
+    for dimension: candidates {
+        if dimension < 21 or dimension > MAX_WIDTH
+            continue
+
+        version := (dimension - 17) / 4
+        corner := f64'dimension - 3.5
+
+        // (a module along each of the code's sides, as the finders lie)
+        side := f64'(dimension - 7)
+        along := (top_right.at - top_left.at) / side
+        downward := (bottom_left.at - top_left.at) / side
+        *bottom_right := top_right.at - top_left.at + bottom_left.at
+        *source_bottom_right := corner
+        *aligned := false
+        if version >= 2 {
+            correction := 1 - 3 / f64'(dimension - 7)
+            expected := top_left.at + (bottom_right - top_left.at) * correction
+            for allowance: [3] f64⟦4, 8, 16⟧ {
+                if work <= 0 then break allowance
+
+                if at := find_alignment(b, expected, along, downward, allowance, work) {
+                    bottom_right = at
+                    source_bottom_right = f64'dimension - 6.5
+                    aligned = true
+                    break allowance
+                }
+                else if absent {
+                    continue allowance
+                }
+            }
+        }
+
+        // Without an alignment square the fourth corner is a guess (a
+        // parallelogram's), so in perspective it's tried a module or a few
+        // off it too, nearest first, until one reads.
+        reach := if aligned then 0 else 3
+        for ring: 0 <= reach {
+            for k: -ring <= ring {
+                for l: -ring <= ring {
+                    if Math.max(Math.abs(k), Math.abs(l)) != ring
+                        continue l
+
+                    if work <= 0 then fail: unreadable
+
+                    work -= READ_WORK + dimension * dimension * SQUARE_WORK
+                    guess := bottom_right + along * f64'k + downward * f64'l
+                    from := [4] Point⟦⟨3.5, 3.5⟩, ⟨corner, 3.5⟩, ⟨source_bottom_right, source_bottom_right⟩, ⟨3.5, corner⟩⟧
+                    to := [4] Point⟦top_left.at, top_right.at, guess, bottom_left.at⟧
+                    t := quadrilateral_to_quadrilateral(from, to)
+                    if made := read_through(b, t, dimension) {
+                        found = made
+                        return
+                    }
+                    else if unreadable {
+                        continue l
+                    }
+                }
+            }
+        }
+    }
+
+    fail: unreadable
+}
+
+// The code's squares sampled through the transform and read (mirrored, if
+// it doesn't read as seen).
+read_through :: (b: Binary, t: Transform, dimension: i64 -> found: Found) [unreadable] {
+    found = ⟨⟩
+    *squares: [] bool
+    *sampled := false
+    if got := `scratch sample(b, t, dimension) {
+        squares = got
+        sampled = true
+    }
+    else if absent {
+        sampled = false
+    }
+
+    if !sampled then fail: unreadable
+
+    for mirrored: [2] bool⟦false, true⟧ {
+        seen := if mirrored then `scratch transposed(squares, dimension) else squares
+        if bytes, read_version, level, corrected := read_squares(seen, dimension) {
+            d := f64'dimension
+            corners := if mirrored then [4] Point⟦t.apply(0, 0), t.apply(0, d), t.apply(d, d), t.apply(d, 0)⟧
+            else [4] Point⟦t.apply(0, 0), t.apply(d, 0), t.apply(d, d), t.apply(0, d)⟧
+            *out: [4] Wide.f32x2
+            for c, k: corners {
+                // (its squares are in the image, so its corners are near it)
+                if !(Math.abs(c.x) < 1e6 and Math.abs(c.y) < 1e6)
+                    fail: unreadable
+
+                out[k] = ⟨f32'c.x, f32'c.y⟩
+            }
+
+            found = ⟨bytes: bytes, corners: out, version: read_version, level: level, corrected: corrected⟩
+
+            return
+        }
+        else if unreadable {
+            continue
+        }
+    }
+
+    fail: unreadable
+}
+
+MOST_CODES :: MAX_FINDERS / 3 // the codes an image's read for
+
+// What looking for codes may cost, dark on light and then light on dark, in a
+// nanosecond or two's work each: far more than an image full of codes takes,
+// and little enough for one of finder squares that are no code's. Reading a
+// code's squares costs `READ_WORK`, and `SQUARE_WORK` a square; looking for an
+// alignment square, `PLACE_WORK` a place.
+WORK :: 8_000_000
+WORK_A_PIXEL :: 4
+READ_WORK :: 20_000
+SQUARE_WORK :: 40
+PLACE_WORK :: 40
+
+// Three finders that could be a code's corners, by their places in the list,
+// and how unlike a code's the timing lines between them are.
+Corners :: struct {
+    top_left: i64
+    top_right: i64
+    bottom_left: i64
+    off: f64
+}
+
+// Every three finders that could be a code's corners, the likest first.
+possible_corners :: (b: Binary, finders: [] Finder -> [] Corners) {
+    *list: [..] Corners = ⟨max_count: MAX_FINDERS * MAX_FINDERS * MAX_FINDERS / 6⟩
+    for i: 0 < finders.count {
+        for j: i + 1 < finders.count {
+            for k: j + 1 < finders.count {
+                top_left, top_right, bottom_left := order_corners(finders, i, j, k)
+                if !plausible(finders[top_left], finders[top_right], finders[bottom_left]) then continue k
+
+                dimension := estimated_dimension(b, finders[top_left], finders[top_right], finders[bottom_left])
+                if dimension > MAX_WIDTH + 4
+                    continue k
+
+                off := timing_off(b, finders[top_left], finders[top_right], finders[bottom_left], Math.max(dimension, 21))
+                list.add(⟨top_left, top_right, bottom_left, off⟩)
+            }
+        }
+    }
+
+    list.merge_sort(key: off_of)
+
+    return list
+}
+
+off_of :: (c: Corners -> f64) { return c.off }
+
+// The codes in an image (looked at again inverted, if it has none), and
+// how many more were seen but not read.
+read_image :: (size: Wide.i32x2, pixels: [] u32 -> found: [] Found, unreadable: i64) {
+    found = ⟨⟩
+    unreadable = 0
+    if size[0] <= 0 or size[1] <= 0 or pixels.count < i64'size[0] * i64'size[1]
+        return
+
+    *results: [MOST_CODES] Found in #arena
+    *result_count: i64 = 0
+    *b := `scratch binarize(size, pixels)
+    for inverted: [2] bool⟦false, true⟧ {
+        b.inverted = inverted
+        *work: i64 = WORK + i64'size[0] * i64'size[1] * WORK_A_PIXEL
+        *finders: Finders
+        find_finders(b, finders)
+
+        // (each finder is one code's, and those of none that's read are of
+        // codes that were only seen)
+        *used: [MAX_FINDERS] bool
+        *seen: [MAX_FINDERS] bool
+        for c: `scratch possible_corners(b, finders.list[:finders.count]) {
+            if used[c.top_left] or used[c.top_right] or used[c.bottom_left]
+                continue c
+
+            seen[c.top_left] = true
+            seen[c.top_right] = true
+            seen[c.bottom_left] = true
+            if work <= 0 then continue c
+
+            if code := read_code(b, finders.list[c.top_left], finders.list[c.top_right], finders.list[c.bottom_left], work) is not unreadable {
+                results[result_count] = code
+                result_count += 1
+                used[c.top_left] = true
+                used[c.top_right] = true
+                used[c.bottom_left] = true
+            }
+        }
+
+        *left_over: i64 = 0
+        for s, i: seen[:finders.count] { if s and !used[i] then left_over += 1 }
+        unreadable = Math.max(unreadable, (left_over + 2) / 3)
+        if result_count > 0 then break
+    }
+
+    found = results[:result_count]
+}
+
+decode_all :: (size: Wide.i32x2, pixels: [] u32 -> found: [] Found, unreadable: i64) {
+    found, unreadable = read_image(size, pixels)
+}
+
+decode :: (size: Wide.i32x2, pixels: [] u32 -> found: Found) [absent, unreadable] {
+    found = ⟨⟩
+    *chosen: Found
+    *count: i64 = 0
+    *missed: i64 = 0
+    `scratch {
+        all, unread := read_image(size, pixels)
+        count = all.count
+        missed = unread
+
+        // The clearest: the fewest put right, then the biggest.
+        *best := 0
+        for f, i: all {
+            b := all[best]
+            if f.corrected < b.corrected or (f.corrected == b.corrected and area(f) > area(b)) then best = i
+        }
+
+        if count > 0 then chosen = all[best]
+    }
+
+    if count == 0 {
+        if missed > 0 then fail: unreadable
+
+        fail: absent
+    }
+
+    *bytes: [chosen.bytes.count] u8 in #arena
+    for c, k: chosen.bytes { bytes[k] = c }
+    found = chosen
+    found.bytes = bytes
+}
+
+// How much of the image a code covers: half its diagonals' cross product.
+area :: (f: Found -> f32) #pure {
+    one := f.corners[2] - f.corners[0]
+    other := f.corners[3] - f.corners[1]
+
+    return Math.abs(one.x * other.y - one.y * other.x) / 2
+}

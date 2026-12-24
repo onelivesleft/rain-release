@@ -1,0 +1,205 @@
+// Give each archetype a struct of component arrays, one array per
+// component. Entities are a world's handles, unique across its archetypes,
+// and stay valid while rows move. Schedule processors in dependency order.
+// Each call joins its workers before the next pass.
+
+
+Entities :: module {
+    // Rows in a chunk. Every field of the caller's column struct is a
+    // fixed array of this length with the component's ordinary defaults.
+    CAPACITY :: 128
+
+    // The chunks an archetype reserves room for unless its literal says
+    // otherwise, `⟨chunks: ⟨max_count: n⟩⟩`: about a million rows.
+    MAX_CHUNKS :: 8192
+
+    // A cheap simulation, an instanced model or an individual actor.
+    Representation :: enum { SIMULATION; INSTANCE; ACTOR }
+
+    // Where an entity's row is: the archetype holding it (its number in the
+    // world) and its index among that archetype's rows.
+    Location :: struct { archetype: i32; index: i64 }
+
+    // An entity: unique among every archetype of its world, plain data,
+    // kept anywhere. Once despawned it's stale, and a later entity never
+    // takes its handle (its slot gets a new generation).
+    Entity :: #alias Handle(Location)
+
+    // Every entity's location. Give each archetype's `spawn`, `find` and
+    // `despawn` the same world.
+    World :: struct #sealed {
+        entities: Pool(Location)
+        archetypes: i32 // how many archetypes it has numbered
+    }
+
+    // A dense prefix of live rows. Entities are read-only to processors.
+    Chunk :: struct (Columns: Type) {
+        ids: [CAPACITY] Entity
+        detail: [CAPACITY] Representation
+        columns: Columns
+        count: i64
+    }
+
+    // One collection per distinct set of components, its chunks reserving
+    // `MAX_CHUNKS` unless given. Only the module changes its structure.
+    Archetype :: struct (Columns: Type) {
+        chunks: [..] Chunk(Columns) = ⟨max_count: MAX_CHUNKS⟩
+        id: i32 // its number in its world: 0 until its first spawn
+        count: i64
+    }
+
+    // A row's place. It remains valid until a structural change in this
+    // archetype.
+    Row :: struct { chunk: i64; slot: i64 }
+
+    // Insert a default row for a new entity of `world`, giving the entity
+    // and its row; full where it needs a chunk past its chunks' max_count
+    // (`MAX_CHUNKS` unless its literal gave one), changing nothing.
+    spawn :: (group: *Archetype($T), world: *World -> entity: Entity, row: Row) [full]
+
+    // Where an entity is in its world, failing with stale once it's
+    // despawned. It changes nothing: the world is `*` only as a pool's
+    // slot is found through its address.
+    locate :: (world: *World, entity: Entity -> Location) [stale]
+
+    // An entity's row in this archetype, failing with stale once it's
+    // despawned and absent where another archetype holds it.
+    find :: (group: Archetype($T), world: *World, entity: Entity -> Row) [stale, absent]
+
+    // Fill the hole with the last live row, moving all components and
+    // its current representation, and make the entity stale. Fails as
+    // `find` does.
+    despawn :: (group: *Archetype($T), world: *World, entity: Entity) [stale, absent]
+
+    // Each live chunk runs once. A processor may write only its columns
+    // and representations and only for rows covered by ids. Zero workers
+    // chooses the processor count, one runs on the caller.
+    process :: (group: *Archetype($T), processor: #signature (columns: *T, ids: [] Entity, detail: [] *Representation, dt: f64) #any_thread #kept, dt: f64, workers: i64 = 0)
+
+    // Choose a representation by distance, keeping the more detailed
+    // option for an extra margin on the way out. Distances are nonnegative
+    // and actor range cannot exceed instance range, otherwise bad_range.
+    choose :: (current: Representation, distance: f64, actor: f64, instance: f64, margin: f64 = 0 -> Representation) [bad_range] #pure
+}
+
+
+#import Math
+#import System
+
+row_at :: (index: i64 -> Row) #pure {
+    return ⟨index / CAPACITY, index % CAPACITY⟩
+}
+
+spawn :: (group: *Archetype($T), world: *World -> entity: Entity, row: Row) [full] {
+    #unroll for field: #fields_of(T) {
+        #assert(#type_kind(field.type) == .ARRAY, "a component column must be a fixed array")
+        #assert(#size_of(field.type) / #size_of(#element_of(field.type)) == CAPACITY, "a component column must hold CAPACITY rows")
+    }
+
+    row = row_at(group.count)
+    if row.slot == 0 {
+        if group.chunks.try_add(⟨⟩) is full
+            fail: full
+    }
+
+    if group.id == 0 {
+        world.archetypes += 1
+        group.id = world.archetypes
+    }
+
+    entity = world.entities.add(⟨group.id, group.count⟩)
+    group.chunks[row.chunk].ids[row.slot] = entity
+    group.chunks[row.chunk].count += 1
+    group.count += 1
+}
+
+locate :: (world: *World, entity: Entity -> Location) [stale] {
+    if location: in world.entities[entity] is not stale {
+        return location
+    }
+
+    fail: stale
+}
+
+find :: (group: Archetype($T), world: *World, entity: Entity -> Row) [stale, absent] {
+    if location := world.locate(entity) is stale
+        fail: stale
+
+    if location.archetype != group.id then fail: absent
+
+    return row_at(location.index)
+}
+
+despawn :: (group: *Archetype($T), world: *World, entity: Entity) [stale, absent] {
+    if location := world.locate(entity) is stale
+        fail: stale
+
+    if location.archetype != group.id then fail: absent
+
+    world.entities.remove(entity)
+    index := location.index
+    group.count -= 1
+    last := row_at(group.count)
+    if index != group.count {
+        hole := row_at(index)
+        moved := group.chunks[last.chunk].ids[last.slot]
+        group.chunks[hole.chunk].ids[hole.slot] = moved
+        group.chunks[hole.chunk].detail[hole.slot] = group.chunks[last.chunk].detail[last.slot]
+        #unroll for field: #fields_of(T) {
+            group.chunks[hole.chunk].columns.$field[hole.slot] = group.chunks[last.chunk].columns.$field[last.slot]
+        }
+
+        if *place: in world.entities[moved] is not stale then place.index = index
+    }
+
+    group.chunks[last.chunk].count -= 1
+    if group.chunks[last.chunk].count == 0 {
+        group.chunks.pop()
+    }
+    else {
+        group.chunks[last.chunk].ids[last.slot] = ⟨⟩
+        group.chunks[last.chunk].detail[last.slot] = .SIMULATION
+        #unroll for field: #fields_of(T) {
+            empty: #type_of(group.chunks[last.chunk].columns.$field[last.slot]) = ⟨⟩
+            group.chunks[last.chunk].columns.$field[last.slot] = empty
+        }
+    }
+}
+
+run_chunks :: ($C: Type, chunks: [] *Chunk(C), processor: $P, dt: f64) {
+    for *chunk: chunks {
+        processor(chunk.columns, chunk.ids[:chunk.count], chunk.detail[:chunk.count], dt)
+    }
+}
+
+process :: (group: *Archetype($T), processor: #signature (columns: *T, ids: [] Entity, detail: [] *Representation, dt: f64) #any_thread #kept, dt: f64, workers: i64 = 0) {
+    chunks: [] *Chunk(T) = group.chunks
+    total := chunks.count
+    if total == 0 then return
+
+    count := Math.clamp(if workers == 0 then System.processor_count() else workers, 1, Math.min(total, 256))
+    if count == 1 {
+        run_chunks(T, chunks, processor, dt)
+        return
+    }
+
+    *pool: Thread_Group
+    with thread_group(pool) {
+        for i: 0 < count {
+            pool.start(run_chunks(T, chunks[total * i / count:total * (i + 1) / count], processor, dt))
+        }
+    }
+}
+
+choose :: (current: Representation, distance: f64, actor: f64, instance: f64, margin: f64 = 0 -> Representation) [bad_range] #pure {
+    if !(distance >= 0 and actor >= 0 and instance >= actor and margin >= 0) or Math.is_infinite(instance + margin)
+        fail: bad_range
+
+    if distance <= actor or current == .ACTOR and distance <= actor + margin
+        return .ACTOR
+
+    if distance <= instance or current != .SIMULATION and distance <= instance + margin
+        return .INSTANCE
+
+    return .SIMULATION
+}

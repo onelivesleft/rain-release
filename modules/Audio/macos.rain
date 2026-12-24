@@ -1,0 +1,155 @@
+// Audio on macOS: an AudioQueue (AudioToolbox's) on the default output, 32-bit
+// float stereo at 48 kHz (Core Audio converting to the device's rate and
+// channels, and following the default device as it changes), fed by the
+// mixer's thread. Its buffers come back to that thread's run loop as each is
+// played: the queue's callback runs there, between the thread's own waits,
+// and only notes which came back; the thread mixes into each and queues it
+// again once it's taken the program's calls. Three buffers of 512 frames:
+// about 32 ms ahead.
+
+audio_toolbox :: #system_library "AudioToolbox.framework"
+core_foundation :: #system_library "CoreFoundation.framework"
+
+Stream_Format :: struct #c { // AudioStreamBasicDescription
+    sample_rate: f64
+    format_id: u32
+    format_flags: u32
+    bytes_per_packet: u32
+    frames_per_packet: u32
+    bytes_per_frame: u32
+    channels_per_frame: u32
+    bits_per_channel: u32
+    reserved: u32
+}
+
+Queue_Buffer :: struct #c { // AudioQueueBuffer
+    capacity: u32
+    data: ^void
+    size: u32
+    packet_descriptions: ^void
+    description_capacity: u32
+    description_count: u32
+}
+
+Output_Callback :: #signature (state: ^void, queue: ^void, buffer: ^Queue_Buffer) #c
+
+AudioQueueNewOutput :: (format: ^Stream_Format, callback: Output_Callback, state: ^void, run_loop: ^void, mode: ^void, flags: u32, queue: ^^void -> i32) #foreign audio_toolbox
+AudioQueueAllocateBuffer :: (queue: ^void, bytes: u32, buffer: ^^Queue_Buffer -> i32) #foreign audio_toolbox
+AudioQueueEnqueueBuffer :: (queue: ^void, buffer: ^Queue_Buffer, descriptions: u32, packet_descriptions: ^void -> i32) #foreign audio_toolbox
+AudioQueueStart :: (queue: ^void, at: ^void -> i32) #foreign audio_toolbox
+AudioQueueStop :: (queue: ^void, immediately: bool -> i32) #foreign audio_toolbox
+AudioQueueDispose :: (queue: ^void, immediately: bool -> i32) #foreign audio_toolbox
+
+CFRunLoopGetCurrent :: (-> ^void) #foreign core_foundation
+CFRunLoopRunInMode :: (mode: ^void, seconds: f64, return_after_source: bool -> i32) #foreign core_foundation
+CFStringCreateWithCString :: (allocator: ^void, text: ^u8, encoding: u32 -> ^void) #foreign core_foundation
+CFRelease :: (object: ^void) #foreign core_foundation
+
+DEVICE_RATE :: 48000
+BUFFERS :: 3
+BUFFER_FRAMES :: 512
+FRAME_BYTES :: 8 // two f32s
+LINEAR_PCM : u32 : 0x6C70_636D // 'lpcm'
+FLOAT_PACKED : u32 : 1 | 8 // kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+// (paramErr: a format Core Audio won't play)
+FORMAT_REFUSED : i32 : -50
+
+start_mixer :: () { mixer_thread = thread(device_thread()) }
+
+// The queue and its buffers, and those played and come back, to be mixed
+// into and queued again (the callback's note of them).
+Output :: struct {
+    queue: ^void
+    mode: ^void // the run loop's mode the callback runs in (a CFString)
+    buffers: [BUFFERS] ^Queue_Buffer
+    returned: [BUFFERS] ^Queue_Buffer
+    returned_count: i64
+}
+
+// A buffer played, back on the mixer's thread: noted, for the thread to
+// fill once it's taken the program's calls.
+buffer_returned :: (state: ^void, queue: ^void, buffer: ^Queue_Buffer) #c {
+    out := ^Output'state
+    if out.returned_count < BUFFERS {
+        out.returned[out.returned_count] = buffer
+        out.returned_count += 1
+    }
+}
+
+// The mixer's thread: the queue made and started (or why not, to `start`),
+// then each buffer that comes back mixed into and queued again, the
+// program's calls taken first, till quit.
+device_thread :: () {
+    *memory := arena()
+    *mixer: Mixer in memory
+    *out: Output in memory
+    mixer.rate = DEVICE_RATE
+    if open_output(out) is os_error {
+        close_output(out)
+        started.send_waiting(⟨unsupported: os_error == FORMAT_REFUSED, error: os_error⟩)
+
+        return
+    }
+
+    // (each buffer filled and queued, then the queue started: what can't be
+    // is start's to say, as where there's no output device)
+    for b: out.buffers { _ := fill(out, mixer, b) }
+    begun := AudioQueueStart(out.queue, null)
+    if begun != 0 {
+        close_output(out)
+        started.send_waiting(⟨error: begun⟩)
+
+        return
+    }
+
+    started.send_waiting(⟨ok: true, rate: DEVICE_RATE⟩)
+    loop {
+        // (what it read of the places last time let go of, so the versions
+        // since can be freed)
+        scratch.reset()
+        if out.returned_count == 0 then _ := CFRunLoopRunInMode(out.mode, 0.2, true)
+        if take_calls(mixer) then break
+
+        for i: 0 < out.returned_count { _ := fill(out, mixer, out.returned[i]) }
+        out.returned_count = 0
+    }
+
+    close_output(out)
+}
+
+// The queue made, its callback on this thread's run loop, and its buffers.
+open_output :: (out: *Output) [os_error: Audio_Error] {
+    out.mode = CFStringCreateWithCString(null, String.to_c("rain audio"), 0x0800_0100) // (kCFStringEncodingUTF8: a mode of its own, which only this thread's waits run)
+    *format := Stream_Format⟨sample_rate: DEVICE_RATE, format_id: LINEAR_PCM, format_flags: FLOAT_PACKED, bytes_per_packet: FRAME_BYTES, frames_per_packet: 1, bytes_per_frame: FRAME_BYTES, channels_per_frame: 2, bits_per_channel: 32⟩
+    *queue: ^void
+    status := AudioQueueNewOutput(^format, buffer_returned, ^void'^out, CFRunLoopGetCurrent(), out.mode, 0, ^queue)
+    if status != 0 then fail: os_error = status
+
+    out.queue = queue
+    for *b: out.buffers {
+        *made: ^Queue_Buffer
+        allocated := AudioQueueAllocateBuffer(queue, BUFFER_FRAMES * FRAME_BYTES, ^made)
+        if allocated != 0 then fail: os_error = allocated
+
+        b = made
+    }
+}
+
+// What of the output was made, stopped and let go.
+close_output :: (out: *Output) {
+    if out.queue != null {
+        _ := AudioQueueStop(out.queue, true)
+        _ := AudioQueueDispose(out.queue, true) // (its buffers with it)
+    }
+
+    if out.mode != null then CFRelease(out.mode)
+    out = ⟨⟩
+}
+
+// A buffer mixed into and queued.
+fill :: (out: *Output, mixer: *Mixer, buffer: ^Queue_Buffer -> i32) {
+    mix(mixer, view_from(^f32'buffer.data, BUFFER_FRAMES * 2))
+    buffer.size = BUFFER_FRAMES * FRAME_BYTES
+
+    return AudioQueueEnqueueBuffer(out.queue, buffer, 0, null)
+}

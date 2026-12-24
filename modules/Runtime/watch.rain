@@ -1,0 +1,240 @@
+// rain -watch (TODO 113, 1461, 1466): every program publishes its memory's
+// counters, as it runs, in a small block another process reads without
+// stopping it: on Windows a named mapping, Local\rain-memory-<pid>, gone as
+// the process is; on Linux a file, /dev/shm/rain-memory-<pid>, removed as it
+// ends (and by rain -watch, for one that ended some other way). A test's is
+// removed from the names as it starts (Linux's file; Windows' costs nothing).
+// With `MEMORY_SITES`, the call sites' table (sites.rain) is in it too, after
+// the counters. Each count is an atomic add beside a system call the Runtime
+// makes anyway, so every build keeps them. Runtime.rain includes it.
+
+// The block's start: rain_watch.c's WatchCounters matches it.
+Memory_Counters :: struct #c {
+    magic: [8] u8 // RAINWATC
+    version: u32 // WATCH_VERSION
+    pid: u32
+    size: u64 // the block's bytes
+    sites: u64 // where its sites are, from its start (0: none): a Site_Table_Header, then `SITE_CAPACITY` Memory_Sites
+    image_base: u64 // where the program is loaded (its sites' callers are addresses in it)
+    started_ms: i64 // the clock (clock_milliseconds) as it started
+    reserved_now: i64 // the address space arenas and [..] arrays hold, what the reuse cache keeps included
+    reserved_peak: i64 // the most they held at once
+    arrays_live: i64 // [..] arrays grown and not yet given back
+    arrays_made: i64
+    arenas_live: i64 // arenas holding address space (the global one, each thread's scratch and own, the program's)
+    arenas_made: i64
+    arena_committed: i64 // what those arenas have committed ([..] arrays' pieces aside)
+    kept_count: i64 // reservations the reuse cache keeps
+    kept_committed: i64 // and their committed bytes
+    beats: i64 // the main loop's turns (Window's update_windows, or `heartbeat`)
+    beat_ms: i64 // the clock at the last
+}
+
+WATCH_VERSION :: 1
+WATCH_BLOCK : u64 : 4096 // the counters' room, before the sites
+
+counters: ^Memory_Counters // null while compiling (code run then keeps none)
+local_counters: Memory_Counters // where they are when no block could be made
+
+// The block, made as the program starts (`start_runtime`), before anything is
+// allocated: room for the sites' table too when it's kept.
+start_watch :: () {
+    *size := WATCH_BLOCK
+    if MEMORY_SITES then size += #size_of(Site_Table_Header) + u64'SITE_CAPACITY * #size_of(Memory_Site)
+    *block := ^Memory_Counters'make_watch_block(size) // windows.rain's, or linux.rain's
+    if block == null {
+        block = ^local_counters
+        size = #size_of(Memory_Counters)
+    }
+    else if MEMORY_SITES {
+        block.sites = WATCH_BLOCK
+    }
+
+    magic := "RAINWATC"
+    for c, i: magic { block.magic[i] = c }
+    block.version = WATCH_VERSION
+    block.pid = watch_pid()
+    block.size = size
+    block.image_base = watch_image_base()
+    block.started_ms = clock_milliseconds()
+    counters = block
+}
+
+// Adds to a counter (`counters` isn't null).
+count_up :: (counter: ^i64, amount: i64) {
+    _ := atomic_add(counter, amount)
+}
+
+memory_held :: (-> now: i64, peak: i64) {
+    c := counters
+    if c == null {
+        now = 0
+        peak = 0
+
+        return
+    }
+
+    now = load(^c.reserved_now)
+    peak = load(^c.reserved_peak)
+}
+
+heartbeat :: (location: ^Source_Location = #caller_location) {
+    if PROFILE {
+        // (a frame for -profile's report: timing.rain's)
+        t := profile_timing()
+        if t != null then timing_frame(t)
+    }
+
+    watch_scratch(location)
+    c := counters
+    if c == null then return
+
+    store(^c.beat_ms, clock_milliseconds())
+    if atomic_add(^c.beats, 1) == 0 then arm_watchdog() // (each system's: the first turn starts the hang watchdog)
+}
+
+// How many waits for the user are going on (heartbeat_paused's), which the
+// hang watchdog (each system's) takes for turns.
+beats_paused: i64
+
+heartbeat_paused :: #with () {
+    _ := atomic_add(^beats_paused, 1)
+    defer _ := atomic_add(^beats_paused, -1)
+}
+
+// A main loop that never empties its scratch arena: what each turn puts there
+// is never given back, so the program grows by it every turn until the
+// machine runs out (a frame's lists, 2 MB of them, unrewound: 100 MB a
+// second). Each turn (`heartbeat`) looks at the thread's scratch: its bytes
+// and its [..] arrays. A turn where either is less than at the turn before,
+// or that reset it (a loop that resets it as a turn begins holds that turn's
+// at the next, more each turn as its work grows), has emptied it, and starts
+// the count again; once it's grown in `scratch_turns` turns with none
+// emptying it, a warning says so, once.
+SCRATCH_TURNS : i64 : -1 // a preset's Runtime.SCRATCH_TURNS: 120 (0: never; -1: 60 in a debug build, never in a release one)
+
+scratch_turns :: (-> i64) {
+    if SCRATCH_TURNS >= 0 then return SCRATCH_TURNS
+    if #program.mode == .DEBUG then return 60
+
+    return 0
+}
+
+// What a thread's turns have seen of its scratch.
+Scratch_Watch :: struct {
+    started: bool
+    warned: bool
+    bytes: u64 // at the last turn
+    arrays: u64
+    resets: u64
+    from_bytes: u64 // as the turns since it was last emptied began
+    from_arrays: u64
+    turns: i64 // turns since it was last emptied
+    grown: i64 // and how many of them it grew in
+}
+
+scratch_watch: Scratch_Watch #thread_local
+
+// How many [..] arrays the thread's scratch holds, and its bytes: what it's
+// handed out (its chunks' too, on the web), and those arrays' memory, which
+// is counted as the least each commits, as only the system knows the rest.
+scratch_held :: (-> bytes: u64, arrays: u64) {
+    bytes = scratch.used
+    arrays = 0
+    *r := scratch.ranges
+    while r != null {
+        if r.chunk then bytes += r.used else arrays += 1
+        r = r.next
+    }
+
+    bytes += arrays * DYNAMIC_COMMIT
+}
+
+watch_scratch :: (location: ^Source_Location) {
+    limit := scratch_turns()
+    w := ^scratch_watch
+    if limit <= 0 or w.warned
+        return
+
+    bytes, arrays := scratch_held()
+    if !w.started or bytes < w.bytes or arrays < w.arrays or scratch.resets != w.resets {
+        w.started = true
+        w.from_bytes = bytes
+        w.from_arrays = arrays
+        w.turns = 0
+        w.grown = 0
+    }
+    else {
+        w.turns += 1
+        if bytes > w.bytes or arrays > w.arrays then w.grown += 1
+    }
+
+    w.bytes = bytes
+    w.arrays = arrays
+    w.resets = scratch.resets
+    if w.grown < limit then return
+
+    w.warned = true
+    grew := bytes - w.from_bytes
+    *digits: [64] u8
+    write_error("warning: the main loop")
+    if location {
+        write_error(" (")
+        write_error(location.file)
+        write_error(":")
+        write_number(location.line)
+        write_error(" in ")
+        write_error(location.procedure)
+        write_error(")")
+    }
+
+    write_error(" hasn't emptied its scratch arena in ")
+    write_error(digits_of(u64'w.turns, 10, digits))
+    write_error(" turns, and it grew in ")
+    write_error(digits_of(u64'w.grown, 10, digits))
+    write_error(" of them: by ")
+    write_amount(grew)
+    if arrays > w.from_arrays {
+        write_error(" or more (")
+        write_error(digits_of(arrays - w.from_arrays, 10, digits))
+        write_error(" [..] arrays among it)")
+    }
+
+    write_error(", ")
+    write_amount(grew / u64'w.turns)
+    write_error(" a turn. What a turn puts there is never given back: begin each with `with scratch.rewind()` (rain -profile:memory names the calls that put it there)\n")
+}
+
+// Bytes as bytes, KB, or MB to two places.
+write_amount :: (bytes: u64) {
+    *digits: [64] u8
+    if bytes < 1024 {
+        write_error(digits_of(bytes, 10, digits))
+        write_error(if bytes == 1 then " byte" else " bytes")
+
+        return
+    }
+
+    if bytes < 1024 * 1024 {
+        write_error(digits_of((bytes + 512) / 1024, 10, digits))
+        write_error(" KB")
+
+        return
+    }
+
+    hundredths := bytes * 100 / (1024 * 1024)
+    write_error(digits_of(hundredths / 100, 10, digits))
+    write_error(".")
+    if hundredths % 100 < 10 then write_error("0")
+    write_error(digits_of(hundredths % 100, 10, digits))
+    write_error(" MB")
+}
+
+// The reuse cache's counts, as they are (under its lock).
+count_kept :: () {
+    c := counters
+    if c == null then return
+
+    store(^c.kept_count, kept_count)
+    store(^c.kept_committed, i64'kept_committed)
+}

@@ -1,0 +1,340 @@
+// A sample-clocked synthesizer. Nodes read earlier nodes, so every
+// input is ready when needed. Compile once, then render as many blocks
+// as needed without allocating or losing phase and delay tails. Use
+// `add_clip` for finite stereo sounds. Audio.generate handles continuous
+// mono sources with plain state, such as a vehicle synthesizer.
+
+
+Audio_Graph :: module {
+    #import Audio
+    #import Audio_Files
+
+    // Envelope times in frames. Zero skips the stage.
+    Envelope :: struct {
+        gate: bool = true
+        attack: i64
+        decay: i64
+        sustain: f32 = 1
+        release: i64
+    }
+
+    // A wave of Audio_Files' (`Audio_Files.wave`) at a frequency, or noise,
+    // white, from its seed.
+    Oscillator :: struct {
+        shape: Audio_Files.Shape = .SINE
+        frequency: f32 = 440
+        seed: u64
+    }
+
+    // Two earlier nodes, by their zero-based indices.
+    Inputs :: struct { a: i64; b: i64 }
+
+    // A state-variable filter of an earlier node: its frequency (below half
+    // the rate) and resonance (its Q, 0.01 to 100).
+    Filter :: struct {
+        input: i64
+        frequency: f32 = 440
+        resonance: f32 = 0.70710678
+    }
+
+    // A feedback delay of an earlier node, its line `frames` long (up to ten
+    // seconds), what comes back of it `feedback` (below 1 either way). It
+    // gives the wet signal: ADD it to the input for a dry path.
+    Echo :: struct {
+        input: i64
+        frames: i64 = 1
+        feedback: f32 = 0.5
+    }
+
+    // What a node does: 1 (its gain the value), an oscillator, the sum or
+    // product of two nodes, a gated ADSR envelope, a state-variable filter's
+    // low-pass or band-pass, a feedback delay, or a reverberator of four
+    // such lines.
+    Kind :: union {
+        constant
+        oscillator: Oscillator
+        sum: Inputs
+        product: Inputs
+        envelope: Envelope
+        low_pass: Filter
+        band_pass: Filter
+        delay: Echo
+        reverb: Echo
+    }
+
+    // A node, `gain` scaling what it gives.
+    Node :: struct {
+        kind: Kind
+        gain: f32 = 1
+    }
+
+    // An edit applies before the indicated frame in the next block.
+    // Changing kind resets this node. Retuning preserves oscillator phase.
+    Edit :: struct { frame: i64; index: i64; node: Node }
+
+    // Independent active state in the current arena. Mutate only via render.
+    Graph :: struct #sealed {
+        nodes: [] *State
+        rate: i32
+        left: i64
+        right: i64
+    }
+
+    // Prepare stereo output taps at a positive sample rate. Equal taps
+    // give mono in both channels. Invalid nodes or taps give bad_graph.
+    // Each delay or reverb reserves its initial frames per line (up to
+    // ten seconds). Edits may shorten it within that reservation.
+    compile :: (nodes: [] Node, left: i64, right: i64, rate: i32 = 48000 -> Graph) [bad_graph]
+
+    // Write interleaved stereo. Reject odd sample counts, unsorted edits,
+    // out-of-range frames and invalid replacements before advancing any
+    // node or touching the destination.
+    render :: (graph: *Graph, samples: [] *f32, edits: [] Edit = ⟨⟩) [bad_block]
+
+    // Render a reusable clip into an active Audio mixer. Add once per sound,
+    // then Audio.play it as often as needed. Fails with stopped outside a
+    // mixer block, or bad_block for invalid frame counts or edits.
+    add_clip :: (graph: *Graph, frames: i64, edits: [] Edit = ⟨⟩ -> Audio.Clip) [stopped, bad_block]
+}
+
+
+#import Math
+#import Random
+
+State :: struct {
+    node: Node
+    value: f32
+    phase: f64
+    random: Random.Generator
+    seeded: bool // whether `random` is its noise's seed's
+    gate: bool = true
+    age: i64
+    level: f32
+    start: f32
+    coefficient: f32
+    damping: f32
+    z1: f32
+    z2: f32
+    memory: [] *f32
+    cursor: [4] i64
+}
+
+storage :: (n: Node -> i64) #pure {
+    return if n.kind is {
+        case delay: delay.frames
+        case reverb: reverb.frames * 4
+        case constant, oscillator, sum, product, envelope, low_pass, band_pass: 0
+    }
+}
+
+// Whether two kinds are the same variant, whatever they carry.
+same_kind :: (a: Kind, b: Kind -> bool) #pure {
+    return if a is {
+        case constant: b is constant
+        case oscillator: b is oscillator
+        case sum: b is sum
+        case product: b is product
+        case envelope: b is envelope
+        case low_pass: b is low_pass
+        case band_pass: b is band_pass
+        case delay: b is delay
+        case reverb: b is reverb
+    }
+}
+
+valid :: (n: Node, index: i64, rate: i32 -> bool) #pure {
+    if !Math.is_finite(n.gain) then return false
+
+    earlier :: (i: i64 -> bool) {
+        return i >= 0 and i < index
+    }
+
+    tuned :: (frequency: f32 -> bool) {
+        return frequency > 0 and frequency < f32'rate * 0.5
+    }
+
+    return if n.kind is {
+        case constant: true
+        case oscillator: oscillator.shape == .NOISE or tuned(oscillator.frequency)
+        case sum: earlier(sum.a) and earlier(sum.b)
+        case product: earlier(product.a) and earlier(product.b)
+        case envelope: envelope.attack >= 0 and envelope.decay >= 0 and envelope.release >= 0 and envelope.sustain >= 0 and envelope.sustain <= 1
+        case low_pass: earlier(low_pass.input) and tuned(low_pass.frequency) and low_pass.resonance >= 0.01 and low_pass.resonance <= 100
+        case band_pass: earlier(band_pass.input) and tuned(band_pass.frequency) and band_pass.resonance >= 0.01 and band_pass.resonance <= 100
+        case delay: earlier(delay.input) and delay.frames > 0 and delay.frames <= i64'rate * 10 and Math.abs(delay.feedback) < 1
+        case reverb: earlier(reverb.input) and reverb.frames > 0 and reverb.frames <= i64'rate * 10 and Math.abs(reverb.feedback) < 1
+    }
+}
+
+configure :: (s: *State, n: Node, rate: i32) {
+    if !same_kind(n.kind, s.node.kind) or storage(n) > 0 and storage(n) != storage(s.node) {
+        for *x: s.memory { x = 0 }
+        s = ⟨memory: s.memory⟩
+    }
+
+    if n.kind is {
+        case oscillator:
+            // (A state is seeded only while it's a noise oscillator's.)
+            if oscillator.shape != .NOISE {
+                s.seeded = false
+            }
+            else if !s.seeded or seed_of(s.node.kind) != oscillator.seed {
+                s.random = Random.generator(oscillator.seed)
+                s.seeded = true
+            }
+        case envelope:
+            if envelope.gate != s.gate {
+                s.age = 0
+                s.start = s.level
+                s.gate = envelope.gate
+            }
+        case low_pass: s.tune(low_pass, rate)
+        case band_pass: s.tune(band_pass, rate)
+        case constant, sum, product, delay, reverb: _
+    }
+
+    s.node = n
+}
+
+// An oscillator's seed (0 for any other kind).
+seed_of :: (kind: Kind -> u64) #pure {
+    return if kind is oscillator then oscillator.seed else 0
+}
+
+tune :: (s: *State, f: Filter, rate: i32) {
+    s.coefficient = Math.tan(f32'Math.PI * f.frequency / f32'rate)
+    s.damping = 1 / f.resonance
+}
+
+compile :: (nodes: [] Node, left: i64, right: i64, rate: i32 = 48000 -> Graph) [bad_graph] {
+    if rate <= 0 or left < 0 or right < 0 or left >= nodes.count or right >= nodes.count
+        fail: bad_graph
+
+    for n, i: nodes { if !valid(n, i, rate) then fail: bad_graph }
+    *states: [nodes.count] State in #arena
+    for n, i: nodes {
+        *memory: [storage(n)] f32 in #arena
+        states[i].memory = memory
+        configure(states[i], n, rate)
+    }
+
+    return ⟨states, rate, left, right⟩
+}
+
+advance_envelope :: (s: *State, e: Envelope -> f32) {
+    if !e.gate {
+        if s.age >= e.release then s.level = 0
+        else { s.level = s.start * (1 - f32'(s.age + 1) / f32'e.release) }
+    }
+    else if s.age < e.attack {
+        s.level = Math.mix(s.start, 1, f32'(s.age + 1) / f32'e.attack)
+    }
+    else if s.age - e.attack < e.decay {
+        s.level = Math.mix(f32'1, e.sustain, f32'(s.age - e.attack + 1) / f32'e.decay)
+    }
+    else {
+        s.level = e.sustain
+    }
+
+    s.age += 1
+
+    return s.level
+}
+
+// A state-variable filter: two integrators, trapezoidal (Simper's), the
+// first giving the band-pass and the second the low-pass.
+run_filter :: (s: *State, x: f32, low_pass: bool -> f32) {
+    g := s.coefficient
+    band := (s.z1 + g * (x - s.z2)) / (1 + g * (g + s.damping))
+    low := s.z2 + g * band
+    s.z1 = 2 * band - s.z1
+    s.z2 = 2 * low - s.z2
+
+    return if low_pass then low else band
+}
+
+run_delay :: (s: *State, echo: Echo, lines: i64, x: f32 -> f32) {
+    *sum := f32'0
+    for i: 0 < lines {
+        length := Math.max(1, echo.frames * (100 - i * 13) / 100)
+        at := i * echo.frames + s.cursor[i]
+        tap := s.memory[at]
+        s.memory[at] = x + tap * echo.feedback
+        s.cursor[i] = (s.cursor[i] + 1) % length
+        sum += tap
+    }
+
+    return sum / f32'lines
+}
+
+oscillate :: (s: *State, o: Oscillator, rate: i32 -> f32) {
+    if shape := Audio_Files.Wave'o.shape {
+        phase := s.phase
+        s.phase += f64'o.frequency / f64'rate
+        if s.phase >= 1 then s.phase -= 1
+
+        return f32'Audio_Files.wave(shape, phase)
+    }
+    else if excluded {
+        return f32's.random.below(-1.0, 1.0)
+    }
+}
+
+sample :: (s: *State, nodes: [] State, rate: i32 -> f32) {
+    return if s.node.kind is {
+        case constant: 1
+        case oscillator: s.oscillate(oscillator, rate)
+        case sum: nodes[sum.a].value + nodes[sum.b].value
+        case product: nodes[product.a].value * nodes[product.b].value
+        case envelope: s.advance_envelope(envelope)
+        case low_pass: s.run_filter(nodes[low_pass.input].value, low_pass: true)
+        case band_pass: s.run_filter(nodes[band_pass.input].value, low_pass: false)
+        case delay: s.run_delay(delay, 1, nodes[delay.input].value)
+        case reverb: s.run_delay(reverb, 4, nodes[reverb.input].value)
+    }
+}
+
+render :: (graph: *Graph, samples: [] *f32, edits: [] Edit = ⟨⟩) [bad_block] {
+    if samples.count % 2 != 0 or graph.nodes.count == 0
+        fail: bad_block
+
+    *previous := 0
+    for edit: edits {
+        if edit.frame < previous or edit.frame >= samples.count / 2 or edit.index < 0 or edit.index >= graph.nodes.count
+            fail: bad_block
+
+        if !valid(edit.node, edit.index, graph.rate) or storage(edit.node) > graph.nodes[edit.index].memory.count
+            fail: bad_block
+
+        previous = edit.frame
+    }
+
+    *next := 0
+    for frame: 0 < samples.count / 2 {
+        while next < edits.count and edits[next].frame == frame {
+            edit := edits[next]
+            configure(graph.nodes[edit.index], edit.node, graph.rate)
+            next += 1
+        }
+
+        for *s: graph.nodes { s.value = sample(s, graph.nodes, graph.rate) * s.node.gain }
+        samples[frame * 2] = graph.nodes[graph.left].value
+        samples[frame * 2 + 1] = graph.nodes[graph.right].value
+    }
+}
+
+add_clip :: (graph: *Graph, frames: i64, edits: [] Edit = ⟨⟩ -> Audio.Clip) [stopped, bad_block] {
+    with scratch.rewind()
+
+    if Audio.mix_rate() == 0
+        fail: stopped
+
+    if frames <= 0 or frames > 100000000
+        fail: bad_block
+
+    *samples: [frames * 2] f32 in scratch
+    if graph.render(samples, edits) is bad_block
+        fail: bad_block
+
+    return Audio.add(⟨graph.rate, 2, samples⟩)
+}

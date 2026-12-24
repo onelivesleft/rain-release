@@ -1,0 +1,1408 @@
+// The frame's stages but the shadows': its surfaces, the virtual geometry,
+// the GI, the stochastic lighting, the sky, the lighting, the resolve in time
+// and the post-processing, each its shaders and the passes it adds.
+
+////////////////////////////////
+// What the stages give each other
+
+// The G-buffer's surfaces as the stages read them: its buffer and the
+// lights', its world positions, what the surface pass makes of them, each
+// pixel's normal and roughness, its albedo and metalness, and its depth as
+// the projection gives it (1 for the sky), and the motion vectors (none,
+// ⟨⟩, where the frame isn't given them).
+Surfaces :: struct {
+    gbuffer: Render_Graph.Buffer_Handle
+    lights: Render_Graph.Buffer_Handle
+    world_pos: Render_Graph.Texture_Handle
+    normal_rough: Render_Graph.Texture_Handle
+    albedo_metal: Render_Graph.Texture_Handle
+    depth: Render_Graph.Texture_Handle
+    motion: Render_Graph.Buffer_Handle
+}
+
+// What a stage gives the lighting: its image (a stand-in, never read, where
+// it didn't run), and whether it ran. Where the soft light's pixels are bigger
+// than the picture's, the GI's is its diffuse light alone, with what's mirrored
+// beside it, for the lighting to fit to the picture's.
+#if SHADOWS == .DRAWN {
+    Stage_Output :: struct {
+        image: Render_Graph.Texture_Handle
+        mirrored: Render_Graph.Texture_Handle
+        ran: bool
+        cascade_maps: [MAX_CASCADES] Render_Graph.Texture_Handle
+        cascades: Cascade_Uniforms
+    }
+}
+#else {
+    Stage_Output :: struct {
+        image: Render_Graph.Texture_Handle
+        mirrored: Render_Graph.Texture_Handle
+        ran: bool
+    }
+}
+
+// What Virtual_Geometry gives the frame: its surfaces as the G-buffer has
+// its own, each pixel's place (xyz frame-relative, w its linear depth, 0
+// where it drew nothing), normal and motion (xy Temporal's motion vector);
+// its instances, clusters, vertices and indexes, as the frame's graph has
+// them (for the shadow maps' casters); and whether it drew (the world
+// positions stand in, never read, where it didn't, and its buffers are ⟨⟩).
+Geometry_Output :: struct {
+    place: Render_Graph.Texture_Handle
+    normal: Render_Graph.Texture_Handle
+    motion: Render_Graph.Texture_Handle
+    instances: Render_Graph.Buffer_Handle
+    clusters: Render_Graph.Buffer_Handle
+    vertices: Render_Graph.Buffer_Handle
+    indices: Render_Graph.Buffer_Handle
+    ran: bool
+}
+
+// The stages' images the lighting reads.
+Stage_Images :: struct {
+    shadow: Stage_Output
+    indirect: Stage_Output
+    direct: Stage_Output
+    spot: Spot_Output
+    contacts: Contact_Output
+}
+
+// The sky's LUTs, and the camera's place they were made for (planet-centred,
+// in km).
+Sky_Frame :: struct {
+    luts: Atmosphere.Lut_Handles
+    camera_km: V3
+}
+
+// A stage that didn't run: its image the world positions, never read.
+stand_in :: (surfaces: Surfaces -> Stage_Output) #pure {
+    return ⟨image: surfaces.world_pos⟩
+}
+
+// Virtual geometry that didn't run: its images the world positions, never
+// read.
+geometry_stand_in :: (surfaces: Surfaces -> Geometry_Output) #pure {
+    return ⟨place: surfaces.world_pos, normal: surfaces.world_pos, motion: surfaces.world_pos⟩
+}
+
+// A texture the pass loads texels of (never samples): bound at its slot,
+// with no sampler.
+read_texels :: (frame: *Frame_Graph, pass: Render_Graph.Pass_Handle, texture: Render_Graph.Texture_Handle, slot: Shader.Slot($T)) {
+    frame.g.read_texture(pass, texture, slot)
+}
+
+// The image copied into the device's texture that holds it for the next
+// frame.
+keep_history :: (frame: *Frame_Graph, name: string, image: Render_Graph.Texture_Handle, history: Render_Graph.Texture_Handle) {
+    copy := frame.g.add_pass(name, .TRANSFER)
+    frame.g.set_copy_texture(copy, image, history)
+}
+
+////////////////////////////////
+// Small passes over buffers
+
+// A pass's count of items, and (bloom's mix's) how much of the bloom is
+// added.
+Count_Params :: struct {
+    count: u32
+    strength: f32
+    pad_a: u32
+    pad_b: u32
+}
+
+// The groups of 64 that go over a list of so many, in rows of `LIST_ROW` (a GPU
+// takes 65535 a side, which a 4K picture's pixels are past), and in a stage,
+// the item an invocation's for, which may be past the end.
+LIST_ROW :: 65536
+
+list_groups :: (count: i64 -> [3] i32) #pure {
+    if count <= LIST_ROW
+        return ⟦i32'((count + 63) / 64), 1, 1⟧
+
+    return ⟦LIST_ROW / 64, i32'((count + LIST_ROW - 1) / LIST_ROW), 1⟧
+}
+
+list_item :: (-> i32) {
+    id := Shader.global_id()
+
+    return i32'(id.y * LIST_ROW + id.x)
+}
+
+bloom_mix_kernel :: (pc: Shader.Push_Constants(Count_Params), scene: Shader.Storage(V4), glow: Shader.Storage(V4), out_pixels: *Shader.Storage(V4)) {
+    i := list_item()
+    if i >= i32'pc.count
+        return
+
+    seen := scene[i]
+    out_pixels[i] = ⟨seen.xyz + glow[i].xyz * pc.strength, seen.w⟩
+}
+
+
+Bloom_Mix_Shader :: shader {
+    compute: bloom_mix_kernel
+    workgroup: ⟨64, 1, 1⟩
+}
+
+
+BLOOM_MIX_CODE :: Bloom_Mix_Shader(Render_Graph.TARGET)
+
+////////////////////////////////
+// The surfaces
+
+// The surface pass's uniforms: the view's projection, and the image's size.
+Surface_Uniforms :: struct {
+    clip_from_world: M4
+    width: u32
+    height: u32
+    pad_a: u32
+    pad_b: u32
+}
+
+// A G-buffer pixel's surface as the stages read it: its normal and
+// roughness, and its albedo and metalness (a metal's colour is its f0; a
+// dielectric's, its diffuse albedo, its f0 about 0.04).
+pixel_surface :: (px: Materials.Substrate_Pixel_Gbuffer -> normal_rough: V4, albedo_metal: V4) #pure {
+    slab := Materials.unpack_fast_pixel(px)
+    metal := Math.clamp((Math.max(slab.f0.x, Math.max(slab.f0.y, slab.f0.z)) - 0.04) / 0.96, 0, 1)
+    normal_rough = ⟨slab.normal, slab.roughness⟩
+    albedo_metal = ⟨Math.mix(slab.diffuse_albedo, slab.f0, metal), metal⟩
+}
+
+// A frame-relative place's depth as the projection `clip_from_world` gives
+// it, 0 to 1.
+projected_depth :: (clip_from_world: M4, place: V3 -> f32) #pure {
+    clip := clip_from_world * V4⟨place, 1⟩
+
+    return Math.clamp(clip.z / clip.w, 0, 1)
+}
+
+surfaces_kernel :: (
+    u: Shader.Uniforms(Surface_Uniforms),
+    gbuffer: Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+    world_pos_tex: Shader.Texture_2D(f32),
+    out_normal_rough: *Shader.Image_2D(.RGBA16F),
+    out_albedo_metal: *Shader.Image_2D(.RGBA16F),
+    out_depth: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= u.width or gid.y >= u.height
+        return
+
+    coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    at := Shader.load(world_pos_tex, coord, 0)
+    if at.w <= 0 {
+        Shader.store(out_normal_rough, coord, ⟨0, 1, 0, 1⟩)
+        Shader.store(out_albedo_metal, coord, ⟨0, 0, 0, 0⟩)
+        Shader.store(out_depth, coord, ⟨1, 1, 0, 1⟩)
+
+        return
+    }
+
+    normal_rough, albedo_metal := pixel_surface(gbuffer[i32'(gid.y * u.width + gid.x)])
+    depth := projected_depth(u.clip_from_world, at.xyz)
+    Shader.store(out_normal_rough, coord, normal_rough)
+    Shader.store(out_albedo_metal, coord, albedo_metal)
+    Shader.store(out_depth, coord, ⟨depth, depth, 0, 1⟩)
+}
+
+
+Surfaces_Shader :: shader {
+    compute: surfaces_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+SURFACES_CODE :: Surfaces_Shader(Render_Graph.TARGET)
+
+// The G-buffer's surfaces, and `motion`, the frame's motion vectors (⟨⟩
+// where it hasn't them).
+add_surface_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, motion: Render_Graph.Buffer_Handle -> Surfaces) {
+    width := inputs.config.render_width
+    height := inputs.config.render_height
+    surfaces := Surfaces⟨
+        gbuffer: frame.bind_buffer("gbuffer", inputs.gbuffer),
+        lights: frame.bind_buffer("lights", inputs.lights),
+        world_pos: frame.bind_texture("world_pos", inputs.world_pos),
+        normal_rough: frame.g.create_texture(⟨name: "normal_rough", format: .RGBA16F, width: width, height: height⟩),
+        albedo_metal: frame.g.create_texture(⟨name: "albedo_metal", format: .RGBA16F, width: width, height: height⟩),
+        depth: frame.g.create_texture(⟨name: "depth", format: .RGBA32F, width: width, height: height⟩),
+        motion: motion,
+    ⟩
+    pass := frame.g.add_pass("surfaces", .COMPUTE)
+    frame.g.set_uniforms(pass, SURFACES_CODE.bindings.u, Surface_Uniforms⟨clip_from_world: view.uniforms.clip_from_world, width: u32'width, height: u32'height⟩)
+    frame.g.read_buffer(pass, surfaces.gbuffer, SURFACES_CODE.bindings.gbuffer)
+    frame.read_texels(pass, surfaces.world_pos, SURFACES_CODE.bindings.world_pos_tex)
+    frame.g.write_texture(pass, surfaces.normal_rough, SURFACES_CODE.bindings.out_normal_rough)
+    frame.g.write_texture(pass, surfaces.albedo_metal, SURFACES_CODE.bindings.out_albedo_metal)
+    frame.g.write_texture(pass, surfaces.depth, SURFACES_CODE.bindings.out_depth)
+    frame.g.set_compute(pass, renderer.surface_pipeline, ⟦Scene_GPU.div_up_i32(width, 8), Scene_GPU.div_up_i32(height, 8), 1⟧)
+
+    return surfaces
+}
+
+////////////////////////////////
+// Virtual geometry
+
+#if GEOMETRY == .VIRTUAL {
+    clear_kernel :: (pc: Shader.Push_Constants(Count_Params), out_words: *Shader.Storage(u32)) {
+        i := list_item()
+        if i < i32'pc.count then out_words[i] = 0
+    }
+
+
+    Clear_Shader :: shader {
+        compute: clear_kernel
+        workgroup: ⟨64, 1, 1⟩
+    }
+
+
+    CLEAR_CODE :: Clear_Shader(Render_Graph.TARGET)
+
+    // A pass that sets `words` u32s of the buffer to 0.
+    clear_words :: (frame: *Frame_Graph, renderer: *Renderer, name: string, buffer: Render_Graph.Buffer_Handle, words: i64) {
+        pass := frame.g.add_pass(name, .COMPUTE)
+        frame.g.set_push_constants(pass, CLEAR_CODE.bindings.pc, Count_Params⟨count: u32'words⟩)
+        frame.g.write_buffer(pass, buffer, CLEAR_CODE.bindings.out_words)
+        frame.g.set_compute(pass, renderer.geometry.clear, list_groups(words))
+    }
+
+    // Virtual_Geometry's clusters culled (by the frustum, and by `hzb` where
+    // it has levels: the G-buffer's depth), drawn by its software rasterizer,
+    // and found again at each pixel: its surfaces' places, normals and
+    // motion, as a G-buffer has them. The cull's stats are the program's
+    // buffer's where it gave one and `keep_stats`.
+    add_geometry_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        hzb: Scene_GPU.Hzb_Pyramid,
+        keep_stats: bool,
+        -> output: Geometry_Output) [bad_frame: string] {
+        output = geometry_stand_in(surfaces)
+        geometry := inputs.virtual_geometry
+        if !geometry.enabled or geometry.cluster_count == 0 or geometry.instance_count == 0
+            return
+
+        // Every instance's every cluster could be listed: counted in 64 bits,
+        // as the raster takes the count in 32.
+        max_visible := i64'geometry.instance_count * i64'geometry.cluster_count
+        if max_visible > 0xFFFF_FFFF then fail: bad_frame = "virtual geometry's instances × clusters is more than a u32 holds"
+
+        cfg := inputs.config
+        width := cfg.render_width
+        height := cfg.render_height
+        pixels := i64'width * i64'height
+        pipelines := renderer.geometry.pipelines
+        instances := frame.bind_buffer("geometry_instances", geometry.instances)
+        clusters := frame.bind_buffer("geometry_clusters", geometry.clusters)
+        vertices := frame.bind_buffer("geometry_vertices", geometry.vertices)
+        indices := frame.bind_buffer("geometry_indices", geometry.indices)
+        visible := frame.g.create_buffer(⟨name: "geometry_visible", bytes: max_visible * #size_of(Virtual_Geometry.Visible_Cluster)⟩)
+        stats_bytes := #size_of(Virtual_Geometry.Cull_Stats)
+        stats := if keep_stats and is_given(geometry.stats.resource) then frame.bind_buffer("geometry_stats", geometry.stats) else frame.g.create_buffer(⟨name: "geometry_stats", bytes: stats_bytes⟩)
+        vis64 := frame.g.create_buffer(⟨name: "geometry_vis64", bytes: pixels * 8⟩)
+        frame.clear_words(renderer, "geometry_clear_stats", stats, stats_bytes / 4)
+        frame.clear_words(renderer, "geometry_clear_vis64", vis64, pixels * 2)
+
+        cull := Virtual_Geometry.Cull_Params⟨
+            cluster_count: geometry.cluster_count,
+            instance_count: geometry.instance_count,
+            error_threshold_px: geometry.error_threshold_px,
+            screen_width: f32'width,
+            screen_height: f32'height,
+            cot_half_fov: 1 / Math.tan(inputs.camera.fov_y_radians * 0.5),
+            enable_hzb: if hzb.level_count > 0 then 1 else 0,
+        ⟩
+        raster := Virtual_Geometry.Raster_Params⟨screen_width: u32'width, screen_height: u32'height, max_clusters: u32'max_visible⟩
+        output.place = frame.g.create_texture(⟨name: "geometry_place", format: .RGBA32F, width: width, height: height⟩)
+        output.normal = frame.g.create_texture(⟨name: "geometry_normal", format: .RGBA32F, width: width, height: height⟩)
+        output.motion = frame.g.create_texture(⟨name: "geometry_motion", format: .RGBA32F, width: width, height: height⟩)
+        _ := Virtual_Geometry.add_cull_pass(frame.g, pipelines, view.uniforms, cull, instances, clusters, hzb, visible, stats)
+        _ := Virtual_Geometry.add_raster_pass(frame.g, pipelines, view.uniforms, raster, instances, clusters, vertices, indices, visible, stats, vis64)
+        _ := Virtual_Geometry.add_surface_pass(frame.g, pipelines, view.uniforms, raster, instances, clusters, vertices, indices, visible, vis64, output.place, output.normal, output.motion)
+        output.instances = instances
+        output.clusters = clusters
+        output.vertices = vertices
+        output.indices = indices
+        output.ran = true
+    }
+
+    // The merge's uniforms: the view's projection, the image's size, the
+    // material Virtual_Geometry's surfaces are of (as Virtual_Geometry_Inputs
+    // gives it), and whether there are motion vectors (not 0) to merge.
+    Merge_Uniforms :: struct {
+        clip_from_world: M4
+        albedo_roughness: V4
+        width: u32
+        height: u32
+        metallic: f32
+        has_motion: u32
+    }
+
+    merge_surfaces_kernel :: (
+        u: Shader.Uniforms(Merge_Uniforms),
+        gbuffer: Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+        world_pos_tex: Shader.Texture_2D(f32),
+        normal_rough_tex: Shader.Texture_2D(f32),
+        albedo_metal_tex: Shader.Texture_2D(f32),
+        depth_tex: Shader.Texture_2D(f32),
+        geometry_place_tex: Shader.Texture_2D(f32),
+        geometry_normal_tex: Shader.Texture_2D(f32),
+        geometry_motion_tex: Shader.Texture_2D(f32),
+        motion: Shader.Storage(V4),
+        out_gbuffer: *Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+        out_motion: *Shader.Storage(V4),
+        out_world_pos: *Shader.Image_2D(.RGBA32F),
+        out_normal_rough: *Shader.Image_2D(.RGBA16F),
+        out_albedo_metal: *Shader.Image_2D(.RGBA16F),
+        out_depth: *Shader.Image_2D(.RGBA32F),
+    ) {
+        gid := Shader.global_id()
+        if gid.x >= u.width or gid.y >= u.height
+            return
+
+        // Both depths are the projection's (the G-buffer's 1 for the sky),
+        // so the nearer is the less: the surface every stage reads there. A
+        // cluster's is its material packed as the G-buffer's are, then read
+        // as the surface pass reads theirs.
+        coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+        index := i32'(gid.y * u.width + gid.x)
+        surface_depth := Shader.load(depth_tex, coord, 0).x
+        place := Shader.load(geometry_place_tex, coord, 0)
+        geometry_depth := projected_depth(u.clip_from_world, place.xyz)
+        if place.w > 0 and geometry_depth < surface_depth {
+            material := Materials.Surface⟨base_color: u.albedo_roughness.xyz, metallic: u.metallic, roughness: Math.clamp(u.albedo_roughness.w, 0.05, 1)⟩
+            px := Materials.pack_fast_pixel(Materials.slab_from_surface(material, normal: Shader.load(geometry_normal_tex, coord, 0).xyz))
+            normal_rough, albedo_metal := pixel_surface(px)
+            out_gbuffer[index] = px
+            if u.has_motion != 0 then out_motion[index] = Shader.load(geometry_motion_tex, coord, 0)
+            Shader.store(out_world_pos, coord, place)
+            Shader.store(out_normal_rough, coord, normal_rough)
+            Shader.store(out_albedo_metal, coord, albedo_metal)
+            Shader.store(out_depth, coord, ⟨geometry_depth, geometry_depth, 0, 1⟩)
+
+            return
+        }
+
+        out_gbuffer[index] = gbuffer[index]
+        if u.has_motion != 0 then out_motion[index] = motion[index]
+        Shader.store(out_world_pos, coord, Shader.load(world_pos_tex, coord, 0))
+        Shader.store(out_normal_rough, coord, Shader.load(normal_rough_tex, coord, 0))
+        Shader.store(out_albedo_metal, coord, Shader.load(albedo_metal_tex, coord, 0))
+        Shader.store(out_depth, coord, ⟨surface_depth, surface_depth, 0, 1⟩)
+    }
+
+
+    Merge_Surfaces_Shader :: shader {
+        compute: merge_surfaces_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    MERGE_SURFACES_CODE :: Merge_Surfaces_Shader(Render_Graph.TARGET)
+
+    // The G-buffer's surfaces with Virtual_Geometry's among them, each pixel
+    // the nearer's (its G-buffer pixel, its place and linear depth, its
+    // normal and material, its depth as the projection gives it, and its
+    // motion where the frame has motion vectors): the frame's surfaces, as
+    // every stage after reads them (Unreal's Nanite writes the G-buffer so).
+    // The G-buffer's own, where virtual geometry didn't draw.
+    surfaces_with_geometry :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, geometry: Geometry_Output -> Surfaces) {
+        if !geometry.ran then return surfaces
+
+        width := inputs.config.render_width
+        height := inputs.config.render_height
+        given := inputs.virtual_geometry
+        pixel_bytes := #size_of(Materials.Substrate_Pixel_Gbuffer)
+        pixels := i64'width * i64'height
+        has_motion := is_given(inputs.motion.resource)
+        merged := Surfaces⟨
+            gbuffer: frame.g.create_buffer(⟨name: "merged_gbuffer", bytes: pixels * pixel_bytes⟩),
+            lights: surfaces.lights,
+            world_pos: frame.g.create_texture(⟨name: "merged_world_pos", format: .RGBA32F, width: width, height: height⟩),
+            normal_rough: frame.g.create_texture(⟨name: "merged_normal_rough", format: .RGBA16F, width: width, height: height⟩),
+            albedo_metal: frame.g.create_texture(⟨name: "merged_albedo_metal", format: .RGBA16F, width: width, height: height⟩),
+            depth: frame.g.create_texture(⟨name: "merged_depth", format: .RGBA32F, width: width, height: height⟩),
+            motion: frame.g.create_buffer(⟨name: "merged_motion", bytes: pixels * 16⟩),
+        ⟩
+        uniforms := Merge_Uniforms⟨
+            clip_from_world: view.uniforms.clip_from_world,
+            albedo_roughness: ⟨given.albedo, given.roughness⟩,
+            width: u32'width,
+            height: u32'height,
+            metallic: given.metallic,
+            has_motion: if has_motion then 1 else 0,
+        ⟩
+
+        // With no motion vectors, the G-buffer (a pixel's 16 bytes as a
+        // motion vector's) stands in for theirs, never read.
+        motion := if has_motion then surfaces.motion else surfaces.gbuffer
+        b := MERGE_SURFACES_CODE.bindings
+        pass := frame.g.add_pass("geometry_surfaces", .COMPUTE)
+        frame.g.set_uniforms(pass, b.u, uniforms)
+        frame.g.read_buffer(pass, surfaces.gbuffer, b.gbuffer)
+        frame.read_texels(pass, surfaces.world_pos, b.world_pos_tex)
+        frame.read_texels(pass, surfaces.normal_rough, b.normal_rough_tex)
+        frame.read_texels(pass, surfaces.albedo_metal, b.albedo_metal_tex)
+        frame.read_texels(pass, surfaces.depth, b.depth_tex)
+        frame.read_texels(pass, geometry.place, b.geometry_place_tex)
+        frame.read_texels(pass, geometry.normal, b.geometry_normal_tex)
+        frame.read_texels(pass, geometry.motion, b.geometry_motion_tex)
+        frame.g.read_buffer(pass, motion, b.motion)
+        frame.g.write_buffer(pass, merged.gbuffer, b.out_gbuffer)
+        frame.g.write_buffer(pass, merged.motion, b.out_motion)
+        frame.g.write_texture(pass, merged.world_pos, b.out_world_pos)
+        frame.g.write_texture(pass, merged.normal_rough, b.out_normal_rough)
+        frame.g.write_texture(pass, merged.albedo_metal, b.out_albedo_metal)
+        frame.g.write_texture(pass, merged.depth, b.out_depth)
+        frame.g.set_compute(pass, renderer.geometry.merge, ⟦Scene_GPU.div_up_i32(width, 8), Scene_GPU.div_up_i32(height, 8), 1⟧)
+
+        return merged
+    }
+}
+#else {
+    // No virtual geometry in this profile.
+    add_geometry_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        hzb: Scene_GPU.Hzb_Pyramid,
+        keep_stats: bool,
+        -> Geometry_Output) [bad_frame: string] {
+        return geometry_stand_in(surfaces)
+
+        unreachable bad_frame
+    }
+
+    // No virtual geometry in this profile: the G-buffer's surfaces are the
+    // frame's.
+    surfaces_with_geometry :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, surfaces: Surfaces, geometry: Geometry_Output -> Surfaces) {
+        return surfaces
+    }
+}
+
+////////////////////////////////
+// Global illumination
+
+#if TRACED_GI or DIRECT_LIGHTING == .STOCHASTIC {
+    // What a pass's rays are traced through, as RAY_TRACE says: the scene's
+    // acceleration structure, or the instances' tree and the cards their
+    // boxes are made of (Global_Illumination's, so a software-traced profile
+    // needs no acceleration structure).
+    Ray_Scene :: struct {
+        tlas: Render_Graph.Acceleration_Structure_Handle
+        bvh_nodes: Render_Graph.Buffer_Handle
+        bvh_indices: Render_Graph.Buffer_Handle
+        cards: Render_Graph.Buffer_Handle
+        instance_cards: Render_Graph.Buffer_Handle
+        card_count: u32
+    }
+
+    // The frame's ray scene imported into its graph (each call its own
+    // imports); bad_frame where what RAY_TRACE traces through isn't given.
+    bind_ray_scene :: (frame: *Frame_Graph, inputs: Frame_Inputs -> scene: Ray_Scene) [bad_frame: string] {
+        scene = ⟨⟩
+        #if GI == .SOFTWARE_TRACED {
+            gi := inputs.global_illumination
+            if !is_given(gi.bvh_nodes.resource) or !is_given(gi.bvh_indices.resource) or !is_given(gi.cards.resource) or !is_given(gi.instance_cards.resource)
+                fail: bad_frame = "software-traced rays go through the instances' tree and their cards (global_illumination's bvh_nodes, bvh_indices, cards and instance_cards), which aren't all given"
+
+            scene.bvh_nodes = frame.bind_buffer("bvh_nodes", gi.bvh_nodes)
+            scene.bvh_indices = frame.bind_buffer("bvh_indices", gi.bvh_indices)
+            scene.cards = frame.bind_buffer("ray_cards", gi.cards)
+            scene.instance_cards = frame.bind_buffer("ray_instance_cards", gi.instance_cards)
+            scene.card_count = gi.card_count
+        }
+        #else {
+            if !is_given(inputs.tlas.resource) then fail: bad_frame = "hardware-traced rays go through the scene's acceleration structure (tlas), which isn't given"
+
+            scene.tlas = frame.bind_structure(inputs.tlas)
+        }
+    }
+}
+
+#if TRACED_GI {
+    // Global_Illumination's passes, their rays as the profile traces them
+    // (on the screen first, across `hzb`, where there's last frame's image),
+    // this frame's diffuse GI kept for the next: the indirect light each
+    // pixel reflects. `surfaces` are the frame's, virtual geometry's among
+    // them where it drew, and then the screen trace marches an HZB of their
+    // depth.
+    add_gi_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        hzb: Scene_GPU.Hzb_Pyramid,
+        geometry: Geometry_Output,
+        motion: Render_Graph.Buffer_Handle,
+        grid: Scene_GPU.Light_Grid,
+        sky: Sky_Frame,
+        -> Stage_Output) [bad_frame: string] {
+        gi := inputs.global_illumination
+        if !gi.enabled
+            return stand_in(surfaces)
+
+        if !is_given(inputs.motion.resource) then fail: bad_frame = "global illumination reprojects its history by the frame's motion vectors, which aren't given"
+
+        width := inputs.config.render_width
+        height := inputs.config.render_height
+        *uniforms := gi.uniforms
+        uniforms.camera_trace = ⟨view.uniforms.camera_pos_near.xyz, gi.uniforms.camera_trace.w⟩
+
+        // The screen trace: across this frame's HZB, lit by last frame's
+        // image, the upscaler's history (its exposure taken out), where
+        // there's one and it isn't let go. Last frame's projection is of its
+        // own origin's places: this frame's are moved there first.
+        cfg := inputs.config
+        screen := gi.screen_trace_steps > 0 and UPSCALER != .NONE and view.history > 0 and is_given(inputs.history_prev.resource)
+        uniforms.clip_from_world = view.uniforms.clip_from_world
+        uniforms.prev_clip_from_world = renderer.prev_view_proj * Math.translation(-view.uniforms.origin_delta_far.xyz)
+        uniforms.screen_trace = ⟨if screen then f32'gi.screen_trace_steps else 0, gi.screen_trace_thickness, 1 / Math.max(cfg.exposure_scale, 0.0001), 0⟩
+        uniforms.screen_sizes = ⟨0, 0, u32'cfg.display_width, u32'cfg.display_height⟩
+        prev_lit := if screen then frame.bind_buffer("gi_prev_lit", inputs.history_prev) else Render_Graph.Buffer_Handle⟨⟩
+
+        // The screen trace's HZB: of the surfaces' depth, virtual
+        // geometry's among them where it drew.
+        traced_hzb := if screen and geometry.ran then Scene_GPU.add_hzb_passes(frame.g, renderer.scene_pipelines, surfaces.depth, width, height) else hzb
+        params := Global_Illumination.Lumen_Pass_Params⟨
+            width: u32'width,
+            height: u32'height,
+            card_count: gi.card_count,
+            light_count: inputs.light_count,
+            ray_count: gi.ray_count,
+            frame_index: renderer.frame_index,
+            temporal_alpha: if view.history == 0 then f32'1 else gi.temporal_alpha,
+            glossy_roughness_cutoff: gi.glossy_roughness_cutoff,
+        ⟩
+        if scene := bind_ray_scene(frame, inputs) is bad_frame
+            fail: bad_frame
+
+        if gi.atlas == null then fail: bad_frame = "global illumination's cards are the Surface Cache atlas's tiles (global_illumination's atlas), which isn't given"
+
+        history := frame.bind_texture("gi_history", gi.history)
+        next_history := frame.bind_texture("gi_next_history", gi.next_history)
+        outputs := Global_Illumination.add_lumen_passes(frame.g, renderer.gi.pipelines, gi.atlas^, uniforms, params, ⟨
+            gbuf_pos_depth: surfaces.world_pos,
+            gbuf_normal_rough: surfaces.normal_rough,
+            gbuf_albedo_metal: surfaces.albedo_metal,
+            history_gi: history,
+            motion: motion,
+            cards: frame.bind_buffer("gi_cards", gi.cards),
+            instance_cards: frame.bind_buffer("gi_instance_cards", gi.instance_cards),
+            surface_cache_prev: frame.bind_buffer("gi_cache_prev", gi.surface_cache_prev),
+            surface_cache_cur: frame.bind_buffer("gi_cache_cur", gi.surface_cache_cur),
+            lights: surfaces.lights,
+            radiance_probes: frame.bind_buffer("gi_radiance_probes", gi.radiance_probes),
+            tlas: scene.tlas,
+            bvh_nodes: scene.bvh_nodes,
+            bvh_indices: scene.bvh_indices,
+            hzb: if screen then traced_hzb else ⟨⟩,
+            prev_lit: prev_lit,
+        ⟩)
+        frame.keep_history("gi_keep_history", outputs.diffuse_gi, next_history)
+
+        return ⟨image: outputs.combined_indirect, ran: true⟩
+    }
+}
+#elseif GI == .SKY_IBL {
+    // No traced GI in this profile: the sky's light is the shading's own.
+    add_gi_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        hzb: Scene_GPU.Hzb_Pyramid,
+        geometry: Geometry_Output,
+        motion: Render_Graph.Buffer_Handle,
+        grid: Scene_GPU.Light_Grid,
+        sky: Sky_Frame,
+        -> Stage_Output) [bad_frame: string] {
+        return stand_in(surfaces)
+
+        unreachable bad_frame
+    }
+}
+
+////////////////////////////////
+// Stochastic lighting
+
+#if DIRECT_LIGHTING == .STOCHASTIC {
+    local_lights_kernel :: (pc: Shader.Push_Constants(Count_Params), lights: Shader.Storage(Scene_GPU.Gpu_Light), out_lights: *Shader.Storage(Scene_GPU.Gpu_Light)) {
+        i := i32'Shader.global_id().x
+        if i >= i32'pc.count
+            return
+
+        // The sun is the shadow map's: given to stochastic lighting with no
+        // light, so it's never drawn.
+        *light := lights[i]
+        if light.kind == .DIRECTIONAL then light.color_intensity.w = 0
+        out_lights[i] = light
+    }
+
+
+    Local_Lights_Shader :: shader {
+        compute: local_lights_kernel
+        workgroup: ⟨64, 1, 1⟩
+    }
+
+
+    LOCAL_LIGHTS_CODE :: Local_Lights_Shader(Render_Graph.TARGET)
+
+    // The lights that are everywhere, the sun and the like, as one cluster's
+    // list: all the lighting has left to go over, where a cluster's own list
+    // holds every lamp near it too.
+    sun_list_kernel :: (pc: Shader.Push_Constants(Count_Params), lights: Shader.Storage(Scene_GPU.Gpu_Light), headers: *Shader.Storage(Scene_GPU.Light_Cluster_Header), indices: *Shader.Storage(u32)) {
+        if Shader.global_id().x != 0
+            return
+
+        *found: u32 = 0
+        for i: u32'0 < pc.count {
+            if lights[i].kind == .DIRECTIONAL {
+                indices[found] = i
+                found += 1
+            }
+        }
+
+        headers[0] = ⟨offset: 0, count: found⟩
+    }
+
+
+    Sun_List_Shader :: shader {
+        compute: sun_list_kernel
+        workgroup: ⟨1, 1, 1⟩
+    }
+
+
+    SUN_LIST_CODE :: Sun_List_Shader(Render_Graph.TARGET)
+
+    // The lists the lighting reads the lights by: the light grid's, or where
+    // the local ones are stochastic lighting's, one of the others alone.
+    lighting_lists :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, surfaces: Surfaces, grid: Scene_GPU.Light_Grid, stages: Stage_Images -> headers: Render_Graph.Buffer_Handle, indices: Render_Graph.Buffer_Handle) {
+        headers = grid.headers
+        indices = grid.indices
+        if !stages.direct.ran then return
+
+        headers = frame.g.create_buffer(⟨name: "sun_header", bytes: #size_of(Scene_GPU.Light_Cluster_Header)⟩)
+        indices = frame.g.create_buffer(⟨name: "sun_indices", bytes: i64'inputs.light_count * 4⟩)
+        b := SUN_LIST_CODE.bindings
+        pass := frame.g.add_pass("sun_list", .COMPUTE)
+        frame.g.set_push_constants(pass, b.pc, Count_Params⟨count: inputs.light_count⟩)
+        frame.g.read_buffer(pass, surfaces.lights, b.lights)
+        frame.g.write_buffer(pass, headers, b.headers)
+        frame.g.write_buffer(pass, indices, b.indices)
+        frame.g.set_compute(pass, renderer.stochastic.sun_list, ⟦1, 1, 1⟧)
+    }
+
+    // Stochastic_Lighting's passes over the local lights (each pixel's
+    // light grid cluster's), this frame's light kept for the next: the
+    // direct light of the local lights.
+    add_stochastic_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        grid: Scene_GPU.Light_Grid,
+        motion: Render_Graph.Buffer_Handle,
+        -> Stage_Output) [bad_frame: string] {
+        stochastic := inputs.stochastic_lighting
+        if !stochastic.enabled
+            return stand_in(surfaces)
+
+        if !is_given(inputs.motion.resource) then fail: bad_frame = "stochastic lighting reprojects its history by the frame's motion vectors, which aren't given"
+
+        if scene := bind_ray_scene(frame, inputs) is bad_frame
+            fail: bad_frame
+
+        width := inputs.config.render_width
+        height := inputs.config.render_height
+        light_bytes := #size_of(Scene_GPU.Gpu_Light)
+        local := frame.g.create_buffer(⟨name: "local_lights", bytes: i64'inputs.light_count * light_bytes⟩)
+        pass := frame.g.add_pass("local_lights", .COMPUTE)
+        frame.g.set_push_constants(pass, LOCAL_LIGHTS_CODE.bindings.pc, Count_Params⟨count: inputs.light_count⟩)
+        frame.g.read_buffer(pass, surfaces.lights, LOCAL_LIGHTS_CODE.bindings.lights)
+        frame.g.write_buffer(pass, local, LOCAL_LIGHTS_CODE.bindings.out_lights)
+        frame.g.set_compute(pass, renderer.stochastic.local_lights, ⟦i32'((inputs.light_count + 63) / 64), 1, 1⟧)
+
+        params := Stochastic_Lighting.MegaLights_Pass_Params⟨
+            width: u32'width,
+            height: u32'height,
+            light_count: inputs.light_count,
+            samples_per_pixel: stochastic.samples_per_pixel,
+            frame_index: renderer.frame_index,
+            use_light_grid: 1,
+            temporal_alpha: if view.history == 0 then f32'1 else stochastic.temporal_alpha,
+            guide_blend: stochastic.guide_blend,
+            spatial_radius: stochastic.spatial_radius,
+            card_count: scene.card_count,
+        ⟩
+        uniforms := Stochastic_Lighting.MegaLights_Uniforms⟨grid: grid.config, camera_pos_pad: ⟨view.uniforms.camera_pos_near.xyz, 0⟩⟩
+        history := frame.bind_texture("stochastic_history", stochastic.history)
+        next_history := frame.bind_texture("stochastic_next_history", stochastic.next_history)
+        outputs := Stochastic_Lighting.add_megalights_passes(frame.g, renderer.stochastic.pipelines, uniforms, params, ⟨
+            gbuf_pos_depth: surfaces.world_pos,
+            gbuf_normal_rough: surfaces.normal_rough,
+            gbuf_albedo_metal: surfaces.albedo_metal,
+            history_lighting: history,
+            next_history: next_history,
+            motion: motion,
+            lights: local,
+            cluster_headers: grid.headers,
+            cluster_indices: grid.indices,
+            guide_cells: frame.bind_buffer("stochastic_guide", stochastic.guide_cells),
+            tlas: scene.tlas,
+            bvh_nodes: scene.bvh_nodes,
+            bvh_indices: scene.bvh_indices,
+            cards: scene.cards,
+            instance_cards: scene.instance_cards,
+        ⟩)
+
+        return ⟨image: outputs.denoised_lighting, ran: true⟩
+    }
+}
+#else {
+    lighting_lists :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, surfaces: Surfaces, grid: Scene_GPU.Light_Grid, stages: Stage_Images -> headers: Render_Graph.Buffer_Handle, indices: Render_Graph.Buffer_Handle) {
+        return grid.headers, grid.indices
+    }
+
+    // No stochastic lighting in this profile: every light is the light
+    // grid's.
+    add_stochastic_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        grid: Scene_GPU.Light_Grid,
+        motion: Render_Graph.Buffer_Handle,
+        -> Stage_Output) [bad_frame: string] {
+        return stand_in(surfaces)
+
+        unreachable bad_frame
+    }
+}
+
+////////////////////////////////
+// The sky
+
+// Atmosphere's four LUTs for the frame's sun and view, the camera as high
+// above the planet's surface as its y and the sky's altitude say.
+add_sky_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View -> Sky_Frame) {
+    sky := renderer.settings.sky
+    altitude := Math.max(sky.altitude_km + f32'(inputs.camera.position.y * 0.001), 0.001)
+    camera_km := V3⟨0, sky.atmosphere.bottom_radius_km + altitude, 0⟩
+    *uniforms := Atmosphere.make_lut_uniforms(sky.atmosphere, -Math.normalize(inputs.config.sun_direction), view.uniforms, camera_km, aerial_max_dist_km: sky.aerial_reach_km)
+    uniforms.transmittance_steps = sky.transmittance_steps
+    uniforms.scatter_steps = sky.scatter_steps
+    luts := Atmosphere.add_lut_passes(
+        frame.g,
+        renderer.sky_pipelines,
+        uniforms,
+        transmittance_width: sky.transmittance_size.x,
+        transmittance_height: sky.transmittance_size.y,
+        multi_scatter_size: sky.multi_scatter_size,
+        sky_width: sky.sky_view_size.x,
+        sky_height: sky.sky_view_size.y,
+        aerial_size: sky.aerial_size,
+    )
+
+    return ⟨luts: luts, camera_km: camera_km⟩
+}
+
+sky_light :: (sky: Sky_Settings, sun_direction: V3, camera_y: f32 = 0 -> zenith: V4, horizon: V3) #pure {
+    altitude := Math.max(sky.altitude_km + camera_y * 0.001, 0.001)
+    camera_km := V3⟨0, sky.atmosphere.bottom_radius_km + altitude, 0⟩
+    sun := -Math.normalize(sun_direction)
+    above, _ := Atmosphere.evaluate_sky(sky.atmosphere, camera_km, ⟨0, 1, 0⟩, sun, include_sun_disk: false, steps: 12, multi_scattering: true)
+    zenith = ⟨above * sky.brightness, 1⟩
+    horizon = ⟨0, 0, 0⟩
+    AZIMUTHS :: 6
+    for k: 0 < AZIMUTHS {
+        azimuth := (f32'k + 0.5) / AZIMUTHS * f32'Math.TAU
+        direction := Math.normalize(V3⟨Math.cos(azimuth), 0.15, Math.sin(azimuth)⟩)
+        seen, _ := Atmosphere.evaluate_sky(sky.atmosphere, camera_km, direction, sun, include_sun_disk: false, steps: 12, multi_scattering: true)
+        horizon += seen * (sky.brightness / AZIMUTHS)
+    }
+}
+
+////////////////////////////////
+// The lighting
+
+// Which of the stages' images the lighting reads.
+Shade_Features :: enum flags u32 {
+    SHADOWS :: 1 << 0
+    GI :: 1 << 1
+    STOCHASTIC :: 1 << 2
+    CONTACTS :: 1 << 3
+}
+
+// The lighting's uniforms: the atmosphere (the sky-view LUT's mapping), the
+// view, the light grid, the camera's place above the planet (km), the
+// ground's albedo, the sky's brightness (x), its aerial perspective's reach
+// in km (y) and slices (z), the image's size, the stages' images read, the
+// exposure, how many pixels a side one of the light grid's is, and (GI:
+// .SKY_DRAWN) the map from above: how many metres its depth is and its texel is
+// across, and the world (frame-relative) to its space.
+Shade_Uniforms :: struct {
+    atmosphere: Atmosphere.Atmosphere_Desc
+    view: Scene_GPU.View_Uniforms
+    grid: Scene_GPU.Light_Grid_Params
+    camera_km: V4
+    ground_albedo: V4
+    sky: V4
+    width: u32
+    height: u32
+    features: u32 // Shade_Features's bits
+    exposure: f32
+    share: u32
+    sky_map_depth: f32
+    sky_map_texel: f32
+    inspection: u32
+    sky_map_from_world: M4
+}
+
+// A `Covered_Span` as the lighting reads it: its top's middle at its start
+// (frame-relative) and half its width; its way along the ground (x and z), its
+// length along that and what it climbs a metre; and how thick it is, its id's
+// place among the frame's (from 1), and whether each end is closed.
+Gpu_Span :: struct {
+    from: V4
+    way: V4
+    size: V4
+}
+
+// How the sky's light is split (Frame_Inputs' shelter): the spans, what comes
+// to what's wholly hidden, by colour, and half as far as the map from above
+// reaches across, in metres.
+Shelter_Uniforms :: struct {
+    spans: [MAX_COVERED_SPANS] Gpu_Span
+    bounce: V4
+    split: u32
+    count: u32
+    map_reach: f32
+    pad: u32
+}
+
+// The lighting's own uniforms: what each of the shading passes has, and the
+// sky's shelter (a pass has one block of uniforms).
+Lit_Uniforms :: struct {
+    frame: Shade_Uniforms
+    shelter: Shelter_Uniforms
+    spot: Spot_Shadow_Uniforms
+    reflections: Reflection_Uniforms
+}
+
+shelter_uniforms :: (renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View -> uniforms: Shelter_Uniforms) {
+    given := inputs.shelter
+    uniforms = ⟨split: if given.split then 1 else 0, bounce: ⟨given.bounce, 0⟩⟩
+    if !given.split then return
+
+    #if GI == .SKY_DRAWN {
+        above := sky_map_view(renderer, inputs, view)
+        uniforms.map_reach = above.cascades[0].texel_size * f32'above.size * 0.5
+    }
+
+    for span, i: given.spans {
+        if i == MAX_COVERED_SPANS then break
+
+        from := LWC.to_relative(span.from, view.origin)
+        run := LWC.to_relative(span.to, view.origin) - from
+        length := Math.max(Math.length(run.xz), LEAST_SPAN * 0.5)
+        uniforms.spans[i] = ⟨
+            from: ⟨from, span.half_width⟩,
+            way: ⟨run.x / length, run.z / length, length, run.y / length⟩,
+            size: ⟨span.thickness, f32'(span.id + 1), if span.from_closed then 1 else 0, if span.to_closed then 1 else 0⟩,
+        ⟩
+        uniforms.count = u32'(i + 1)
+    }
+}
+
+// The sky's light from `direction`: the sky-view LUT's, about the camera's
+// zenith and horizon, as the LUT maps them.
+sky_radiance :: (u: Shade_Uniforms, sky_view: Shader.Texture_2D(f32), sky_sampler: Shader.Sampler, direction: V3 -> V3) {
+    uv := Atmosphere.sky_view_uv_from_dir(u.atmosphere, direction, u.camera_km.xyz)
+
+    return Shader.sample_level(sky_view, sky_sampler, uv, 0).xyz * u.sky.x
+}
+
+// The sky's light a surface reflects, its two parts apart: the sky's above it,
+// the ground's (its albedo × the zenith's) below, mixed by how far it faces
+// up. A uniform sky's irradiance is π × its radiance, so a Lambertian
+// surface reflects its albedo × that radiance. And what it mirrors toward
+// `eye`: `seen`, the same sky and ground about its reflection (nearer its
+// normal as it's rougher), times `share`, by its f0: a metal has no other light
+// but the lamps'. Edge on, one whose f0 is less than any smooth surface's
+// (0.02) mirrors the less too, and one whose f0 is 0 nothing: that's how one
+// that's in a hollow, or leaves among others, says so. `way` is where it
+// mirrors from.
+sky_ambient :: (u: Shade_Uniforms, sky_view: Shader.Texture_2D(f32), sky_sampler: Shader.Sampler, slab: Materials.Slab, eye: V3 -> diffuse: V3, seen: V3, share: V3, way: V3) {
+    normal := slab.normal
+
+    // (the middle of the sky it faces: a wall's is well above the horizon,
+    // whose glow alone would light it far too brightly)
+    above := sky_radiance(u, sky_view, sky_sampler, Math.normalize(V3⟨normal.x, Math.max(normal.y, 0) + 0.7, normal.z⟩))
+    ground := u.ground_albedo.xyz * sky_radiance(u, sky_view, sky_sampler, Math.normalize(u.camera_km.xyz))
+    diffuse = slab.diffuse_albedo * Math.mix(ground, above, Math.clamp(normal.y * 0.5 + 0.5, 0, 1))
+
+    // (across the horizon, the rougher the surface the wider the two mix; a
+    // leaf whose normal's turned from the eye is seen from behind, not on
+    // edge)
+    turned := Math.dot(normal, eye)
+    facing := Math.clamp(Math.abs(turned), 0.001, 1)
+    alpha := slab.roughness * slab.roughness
+    way = Math.normalize(Math.mix(normal * (2 * turned) - eye, normal, alpha))
+    sky := sky_radiance(u, sky_view, sky_sampler, Math.normalize(V3⟨way.x, Math.max(way.y, 0.05), way.z⟩))
+    seen = Math.mix(ground, sky, Math.smoothstep(-0.02 - alpha, 0.02 + alpha, way.y))
+    scale := Materials.environment_scale(facing, slab.roughness)
+
+    edge := Math.min(Math.max(Math.max(slab.f0.x, slab.f0.y), slab.f0.z) * 50, 1)
+    share = slab.f0 * scale.x + scale.y * edge
+    if u.inspection == u32'Inspection.DIFFUSE or u.inspection == u32'Inspection.OMIT_SPECULAR then share = ⟨0, 0, 0⟩
+    if u.inspection == u32'Inspection.SPECULAR or u.inspection == u32'Inspection.OMIT_DIFFUSE then diffuse = ⟨0, 0, 0⟩
+}
+
+// The aerial perspective between the camera and a point `distance` metres
+// along the ray through `pixel` (its centre, in pixels): the light scattered
+// in (xyz) and the transmittance (w), none at the camera and the LUT's
+// first slice's at its middle.
+aerial_at :: (u: Shade_Uniforms, aerial: Shader.Texture_3D(f32), aerial_sampler: Shader.Sampler, pixel: V2, distance: f32 -> V4) {
+    slice := Math.sqrt(Math.clamp(distance * 0.001 / u.sky.y, 0, 1))
+    first := 0.5 / u.sky.z
+    sampled := Shader.sample_level(aerial, aerial_sampler, V3⟨pixel.x / f32'u.width, pixel.y / f32'u.height, Math.max(slice, first)⟩, 0)
+    near := Math.min(slice / first, 1)
+
+    return ⟨sampled.xyz * (u.sky.x * near), 1 + (sampled.w - 1) * near⟩
+}
+
+// The sky a pixel sees, exposed, at the far plane's depth.
+sky_pixel :: (u: Shade_Uniforms, sky_view: Shader.Texture_2D(f32), sky_sampler: Shader.Sampler, coord: Math.Vector2(i32) -> V4) {
+    _, direction := Scene_GPU.pixel_ray(u.view, coord, Math.Vector2(i32)⟨i32'u.width, i32'u.height⟩)
+
+    return ⟨sky_radiance(u, sky_view, sky_sampler, direction) * u.exposure, u.view.origin_delta_far.w⟩
+}
+
+// A surface's pixel lit and exposed, `soft` the light it's been given already:
+// that, its emission and the lights its cluster lists (where the local ones are
+// stochastic lighting's, the one list of the others), the sun's as far as
+// `shadow` lets it and the lamps' overhead as far as the sky's `open` there,
+// through the air before it.
+lit_pixel :: (
+    u: Shade_Uniforms,
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+    indices: Shader.Storage(u32),
+    aerial: Shader.Texture_3D(f32),
+    aerial_sampler: Shader.Sampler,
+    gid: Math.Vector2(u32),
+    at: V4,
+    slab: Materials.Slab,
+    eye: V3,
+    soft: V3,
+    shadow: f32,
+    open: f32 = 1,
+    spot_light: i32 = -1,
+    spot_visibility: f32 = 1,
+    -> V4) {
+    local_lights := (u.features & u32'Shade_Features.STOCHASTIC) == 0
+    cluster := if local_lights then Scene_GPU.light_grid_cluster_index(gid.x / u.share, gid.y / u.share, at.w, u.grid) else 0
+    *surface := slab
+    mode := u.inspection
+    if mode == u32'Inspection.OMIT_EMISSION or mode == u32'Inspection.LAMP or mode == u32'Inspection.DIRECT then surface.emissive = ⟨0, 0, 0⟩
+
+    sun := if mode == u32'Inspection.OMIT_SUN then f32'0 else if mode == u32'Inspection.NO_SHADOW then f32'1 else shadow
+    only := if mode == u32'Inspection.LAMP then i32'u.sky.w else i32'-1
+    spot_vis := if mode == u32'Inspection.NO_SHADOW then f32'1 else spot_visibility
+    *direct := Materials.shade_slab(surface, at.xyz, eye, lights, headers, indices, cluster, sun_visibility: sun, local_lights: local_lights, overhead_visibility: open, only_light: only, spot_light: spot_light, spot_visibility: spot_vis)
+    if mode == u32'Inspection.DIRECT or mode == u32'Inspection.LAMP
+        return ⟨direct, at.w⟩
+
+    if mode == u32'Inspection.OMIT_LAMP {
+        surface.emissive = ⟨0, 0, 0⟩
+        direct -= Materials.shade_slab(surface, at.xyz, eye, lights, headers, indices, cluster, sun_visibility: sun, local_lights: local_lights, overhead_visibility: open, only_light: i32'u.sky.w, spot_light: spot_light, spot_visibility: spot_vis)
+    }
+
+    light := soft + direct
+    pixel := V2⟨f32'gid.x + 0.5, f32'gid.y + 0.5⟩
+    air := aerial_at(u, aerial, aerial_sampler, pixel, Math.length(at.xyz - u.view.camera_pos_near.xyz))
+
+    return ⟨(light * air.w + air.xyz) * u.exposure, at.w⟩
+}
+
+shade_kernel :: (
+    u: Shader.Uniforms(Lit_Uniforms),
+    gbuffer: Shader.Storage(Materials.Substrate_Pixel_Gbuffer),
+    lights: Shader.Storage(Scene_GPU.Gpu_Light),
+    headers: Shader.Storage(Scene_GPU.Light_Cluster_Header),
+    indices: Shader.Storage(u32),
+    world_pos_tex: Shader.Texture_2D(f32),
+    shadow_tex: Shader.Texture_2D(f32),
+    indirect_tex: Shader.Texture_2D(f32),
+    indirect_filter: Shader.Sampler,
+    direct_tex: Shader.Texture_2D(f32),
+    spot_depth_tex: Shader.Texture_2D(f32),
+    spot_id_tex: Shader.Texture_2D(f32),
+    sky_view: Shader.Texture_2D(f32),
+    sky_sampler: Shader.Sampler,
+    aerial: Shader.Texture_3D(f32),
+    aerial_sampler: Shader.Sampler,
+    probe_atlas: Shader.Texture_2D(f32),
+    probe_filter: Shader.Sampler,
+    contact_tex: Shader.Texture_2D(f32),
+    out_hdr: *Shader.Storage(V4),
+) {
+    gid := Shader.global_id()
+    if gid.x >= u.frame.width or gid.y >= u.frame.height
+        return
+
+    index := i32'(gid.y * u.frame.width + gid.x)
+    coord := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    at := Shader.load(world_pos_tex, coord, 0)
+    if at.w <= 0 {
+        if u.frame.inspection == u32'Inspection.CONTACT {
+            out_hdr[index] = ⟨1, 0, 0, 0⟩
+            return
+        }
+
+        sky := sky_pixel(u.frame, sky_view, sky_sampler, coord)
+        out_hdr[index] = if u.frame.inspection == 0 then sky else V4⟨sky.xyz, 0⟩
+
+        return
+    }
+
+    *slab := Materials.unpack_fast_pixel(gbuffer[index])
+    inspection := u.frame.inspection
+    eye := Math.normalize(u.frame.view.camera_pos_near.xyz - at.xyz)
+    stochastic := (u.frame.features & u32'Shade_Features.STOCHASTIC) != 0
+    shadow := if (u.frame.features & u32'Shade_Features.SHADOWS) != 0 then Shader.load(shadow_tex, coord, 0).x else f32'1
+    *contact_occ: f32 = 0
+    *wheel_occ: f32 = 0
+    if (u.frame.features & u32'Shade_Features.CONTACTS) != 0 {
+        cm := Shader.load(contact_tex, coord, 0)
+        contact_occ = cm.x
+        wheel_occ = cm.y
+    }
+
+    if inspection == u32'Inspection.CONTACT {
+        out_hdr[index] = ⟨1 - contact_occ, contact_occ, wheel_occ, at.w⟩
+        return
+    }
+
+    contact_vis := 1 - contact_occ
+
+    // The indirect light: the traced GI's, or the sky's (as far as a map of
+    // what's overhead leaves it open, where that's drawn). Contact footprints
+    // attenuate indirect diffuse only (never direct sun, local lights, or
+    // specular).
+    indirect := (u.frame.features & u32'Shade_Features.GI) != 0
+    *light := V3⟨0, 0, 0⟩
+    *open: f32 = 1
+    if indirect and GI != .SKY_DRAWN {
+        light = Shader.load(indirect_tex, coord, 0).xyz * contact_vis
+    }
+    else {
+        diffuse, seen, share, way := sky_ambient(u.frame, sky_view, sky_sampler, slab, eye)
+        *probed := V3⟨0, 0, 0⟩
+        *said := V3⟨0, 0, -1⟩
+        #if GI == .SKY_DRAWN {
+            // (the lamps overhead go by `open`, whether or not the sky's light
+            // is split)
+            if !indirect or u.shelter.split == 0 or inspection == u32'Inspection.NO_COVER {
+                if indirect and inspection != u32'Inspection.NO_COVER then open = sky_open_at(u.frame, indirect_tex, indirect_filter, at.xyz, slab.normal)
+                mirrored, from_probes, by_probes := mirrored_way(u, probe_atlas, probe_filter, slab, at.xyz, way, seen, open)
+                light = diffuse * (open * contact_vis) + mirrored * share
+                probed = from_probes
+                said = by_probes
+            }
+            else {
+                sky_open, access, reflected, ceiling := sky_access_at(u, indirect_tex, indirect_filter, at.xyz, slab.normal, way, slab.roughness)
+                open = sky_open
+                bounced := diffuse * u.shelter.bounce.xyz * (1 - access)
+                mirrored, from_probes, by_probes := mirrored_way(u, probe_atlas, probe_filter, slab, at.xyz, way, seen, reflected)
+                light = (diffuse * access + bounced) * contact_vis + mirrored * share
+                probed = from_probes
+                said = by_probes
+
+                // (what it mirrors that it was given as emission goes with the
+                // rest it mirrors)
+                given := slab.emissive * mirrored_share(u, slab.mirrored_emission)
+                slab.emissive -= given
+                if inspection != u32'Inspection.DIFFUSE and inspection != u32'Inspection.OMIT_SPECULAR then light += given * reflected
+                if inspection == u32'Inspection.BOUNCE or inspection == u32'Inspection.ACCESS {
+                    out_hdr[index] = if inspection == u32'Inspection.BOUNCE then V4⟨bounced, at.w⟩ else V4⟨access, reflected, f32'ceiling, at.w⟩
+                    return
+                }
+            }
+        }
+        #else {
+            mirrored, from_probes, by_probes := mirrored_way(u, probe_atlas, probe_filter, slab, at.xyz, way, seen, 1)
+            light = diffuse * contact_vis + mirrored * share
+            probed = from_probes
+            said = by_probes
+        }
+
+        if inspection == u32'Inspection.MIRRORED or inspection == u32'Inspection.PROBES {
+            out_hdr[index] = if inspection == u32'Inspection.MIRRORED then V4⟨probed, at.w⟩ else V4⟨said, at.w⟩
+            return
+        }
+    }
+
+    if stochastic then light += Shader.load(direct_tex, coord, 0).xyz
+
+    if inspection == u32'Inspection.SUN or inspection == u32'Inspection.OPEN or inspection == u32'Inspection.CASCADE {
+        *factor := if inspection == u32'Inspection.SUN then shadow else open
+        *blend: f32 = 0
+        if inspection == u32'Inspection.CASCADE {
+            factor = -1
+            if (u.frame.features & u32'Shade_Features.SHADOWS) != 0 {
+                sample := Shader.load(shadow_tex, coord, 0)
+                factor = Math.floor(sample.y * 255 + 0.5) - 1
+                blend = sample.z
+            }
+        }
+
+        out_hdr[index] = ⟨factor, blend, 0, at.w⟩
+
+        return
+    }
+
+    if inspection == u32'Inspection.DIFFUSE or inspection == u32'Inspection.SPECULAR {
+        out_hdr[index] = ⟨light, at.w⟩
+        return
+    }
+
+    *spot_light := i32'-1
+    *spot_vis: f32 = 1
+    if u.spot.valid != 0 {
+        spot_light = i32'u.spot.light_index
+        sample := evaluate_spot_shadow(u.spot, spot_depth_tex, spot_id_tex, at.xyz, slab.normal)
+        in_cone_f := if sample.in_cone then f32'1 else f32'0
+        pat_v := if sample.in_cone then sample.pattern else f32'0
+        spot_vis = if sample.in_cone then sample.visibility * sample.pattern else f32'0
+        if inspection == u32'Inspection.SPOT_VIS {
+            out_hdr[index] = ⟨sample.visibility, sample.edge, in_cone_f, at.w⟩
+            return
+        }
+
+        if inspection == u32'Inspection.SPOT_DEPTH {
+            out_hdr[index] = ⟨sample.map_depth, sample.residual, sample.edge, at.w⟩
+            return
+        }
+
+        if inspection == u32'Inspection.SPOT_PATTERN {
+            out_hdr[index] = ⟨pat_v, sample.lamp_uv.x, sample.lamp_uv.y, at.w⟩
+            return
+        }
+
+        if inspection == u32'Inspection.SPOT_CASTER {
+            out_hdr[index] = ⟨sample.caster_id, sample.visibility, sample.edge, at.w⟩
+            return
+        }
+    }
+    else if inspection == u32'Inspection.SPOT_VIS or inspection == u32'Inspection.SPOT_DEPTH or inspection == u32'Inspection.SPOT_PATTERN or inspection == u32'Inspection.SPOT_CASTER {
+        out_hdr[index] = ⟨-1, 0, 0, at.w⟩
+        return
+    }
+
+    out_hdr[index] = lit_pixel(u.frame, lights, headers, indices, aerial, aerial_sampler, gid.xy, at, slab, eye, light, shadow, open: open, spot_light: spot_light, spot_visibility: spot_vis)
+}
+
+
+Shade_Shader :: shader {
+    compute: shade_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+SHADE_CODE :: Shade_Shader(Render_Graph.TARGET)
+
+// The lighting's uniforms for the frame, reading the stages' images that
+// `features` says.
+shade_uniforms :: (renderer: *Renderer, inputs: Frame_Inputs, view: Frame_View, grid: Scene_GPU.Light_Grid, sky: Sky_Frame, features: Shade_Features -> Shade_Uniforms) {
+    settings := renderer.settings.sky
+    *uniforms := Shade_Uniforms⟨
+        atmosphere: settings.atmosphere,
+        view: view.uniforms,
+        grid: grid.config,
+        camera_km: ⟨sky.camera_km, 0⟩,
+        ground_albedo: ⟨settings.atmosphere.ground_albedo, 0⟩,
+        sky: ⟨settings.brightness * inputs.config.sky_brightness, settings.aerial_reach_km, f32'settings.aerial_size, 0⟩,
+        width: u32'inputs.config.render_width,
+        height: u32'inputs.config.render_height,
+        features: u32'features,
+        exposure: if inputs.inspection == .NONE then inputs.config.exposure_scale else 1,
+        inspection: u32'inputs.inspection,
+        share: u32'Math.max(inputs.config.soft_light_share, 1),
+    ⟩
+    uniforms.sky.w = f32'inputs.lamp_index
+    #if GI == .SKY_DRAWN {
+        above := sky_map_view(renderer, inputs, view).cascades[0]
+        uniforms.sky_map_from_world = above.shadow_from_world
+        uniforms.sky_map_depth = above.texel_size / above.depth_bias
+        uniforms.sky_map_texel = above.texel_size * SKY_MAP_SOFTENED
+    }
+
+    return uniforms
+}
+
+// The lighting: each pixel's light, exposed, into a buffer of the render's
+// size (a Vector4(f32) a pixel, w its linear depth, as Temporal takes it).
+add_shade_pass :: (
+    frame: *Frame_Graph,
+    renderer: *Renderer,
+    inputs: Frame_Inputs,
+    view: Frame_View,
+    surfaces: Surfaces,
+    grid: Scene_GPU.Light_Grid,
+    sky: Sky_Frame,
+    stages: Stage_Images,
+    -> Render_Graph.Buffer_Handle) {
+    width := inputs.config.render_width
+    height := inputs.config.render_height
+    *features: Shade_Features
+    features.SHADOWS = stages.shadow.ran
+    features.GI = stages.indirect.ran
+    features.STOCHASTIC = stages.direct.ran
+    features.CONTACTS = stages.contacts.ran
+
+    uniforms := shade_uniforms(renderer, inputs, view, grid, sky, features)
+    headers, indices := lighting_lists(frame, renderer, inputs, surfaces, grid, stages)
+    lit := if inputs.inspection == .NONE then frame.g.create_buffer(⟨name: "lit", bytes: i64'width * i64'height * 16⟩) else frame.bind_buffer("inspection", inputs.out_display)
+    pass := frame.g.add_pass("lighting", .COMPUTE)
+    frame.g.set_uniforms(pass, SHADE_CODE.bindings.u, Lit_Uniforms⟨uniforms, shelter_uniforms(renderer, inputs, view), spot_shadow_uniforms(inputs, view, stages.spot), reflection_uniforms(inputs, view)⟩)
+    frame.g.read_buffer(pass, surfaces.gbuffer, SHADE_CODE.bindings.gbuffer)
+    frame.g.read_buffer(pass, surfaces.lights, SHADE_CODE.bindings.lights)
+    frame.g.read_buffer(pass, headers, SHADE_CODE.bindings.headers)
+    frame.g.read_buffer(pass, indices, SHADE_CODE.bindings.indices)
+    frame.read_texels(pass, surfaces.world_pos, SHADE_CODE.bindings.world_pos_tex)
+    frame.read_texels(pass, stages.shadow.image, SHADE_CODE.bindings.shadow_tex)
+    frame.g.read_texture(pass, stages.indirect.image, SHADE_CODE.bindings.indirect_tex, SHADE_CODE.bindings.indirect_filter)
+    frame.read_texels(pass, stages.direct.image, SHADE_CODE.bindings.direct_tex)
+    frame.read_texels(pass, stages.spot.depth, SHADE_CODE.bindings.spot_depth_tex)
+    frame.read_texels(pass, stages.spot.caster_id, SHADE_CODE.bindings.spot_id_tex)
+    frame.g.read_texture(pass, sky.luts.sky_view, SHADE_CODE.bindings.sky_view, SHADE_CODE.bindings.sky_sampler)
+    frame.g.read_texture(pass, sky.luts.aerial, SHADE_CODE.bindings.aerial, SHADE_CODE.bindings.aerial_sampler)
+    frame.g.read_texture(pass, reflection_atlas(frame, inputs, stages.indirect.image), SHADE_CODE.bindings.probe_atlas, SHADE_CODE.bindings.probe_filter)
+    frame.read_texels(pass, stages.contacts.image, SHADE_CODE.bindings.contact_tex)
+    frame.g.write_buffer(pass, lit, SHADE_CODE.bindings.out_hdr)
+    frame.g.set_compute(pass, renderer.shade_pipeline, ⟦Scene_GPU.div_up_i32(width, 8), Scene_GPU.div_up_i32(height, 8), 1⟧)
+
+    return lit
+}
+
+////////////////////////////////
+// The resolve in time
+
+#if UPSCALER != .NONE {
+    // Temporal's resolve of the lit frame into the display's history (TAA
+    // at the render's size, TSR's upscaling from a smaller one): the
+    // display's image.
+    add_temporal_pass :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        lit: Render_Graph.Buffer_Handle,
+        motion: Render_Graph.Buffer_Handle,
+        -> Render_Graph.Buffer_Handle) [bad_frame: string] {
+        if !is_given(inputs.motion.resource) then fail: bad_frame = "the upscaler reprojects its history by the frame's motion vectors, which aren't given"
+
+        previous := frame.bind_buffer("history_prev", inputs.history_prev)
+        next := frame.bind_buffer("history_next", inputs.history_next)
+        if Temporal.add_pass(frame.g, renderer.temporal_pipeline, temporal_frame(inputs.config, view), lit, motion, previous, next) is bad_frame {
+            fail: bad_frame = "Temporal can't resolve frames of these sizes"
+        }
+        else if aliased {
+            fail: bad_frame = "the upscaler's history must be two buffers"
+        }
+
+        return next
+    }
+}
+#else {
+    // No resolve in time in this profile: the lit frame is the display's.
+    add_temporal_pass :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        lit: Render_Graph.Buffer_Handle,
+        motion: Render_Graph.Buffer_Handle,
+        -> Render_Graph.Buffer_Handle) [bad_frame: string] {
+        return lit
+
+        unreachable bad_frame
+    }
+}
+
+////////////////////////////////
+// Post-processing
+
+// The display's image blurred as it moved (where the settings' shutter is open,
+// by `motion`, the frame's motion vectors), metered (where the exposure's
+// automatic), Post's bloom added to it, then its grade, exposed by the
+// renderer's exposure, into the display's outputs (linear, and as a window
+// shows it).
+add_post_passes :: (frame: *Frame_Graph, renderer: *Renderer, inputs: Frame_Inputs, resolved: Render_Graph.Buffer_Handle, motion: Render_Graph.Buffer_Handle) [bad_frame: string] {
+    width := inputs.config.display_width
+    height := inputs.config.display_height
+    pixels := i64'width * i64'height
+    bloom := renderer.settings.bloom
+    linear := is_given(inputs.out_display.resource)
+    packed := is_given(inputs.out_display_srgb.resource)
+    if !linear and !packed
+        fail: bad_frame = "the display's output is out_display, out_display_srgb or both, and neither is given"
+
+    *scene := resolved
+    if renderer.settings.motion_blur.shutter > 0 and is_given(inputs.motion.resource) and !inputs.config.reset_history {
+        scene = frame.g.create_buffer(⟨name: "motion_blurred", bytes: pixels * 16⟩)
+        if Post.add_motion_blur(frame.g, renderer.motion_blur, resolved, motion, scene, width, height, inputs.config.render_width, inputs.config.render_height, renderer.settings.motion_blur) is bad_size or aliased then unreachable "the sizes were checked (check_sizes), and the blurred image is one of its own"
+    }
+
+    exposure := frame.bind_buffer("exposure", renderer.exposure)
+    settings := renderer.settings.exposure
+    if settings.automatic {
+        *meter := settings.meter
+        meter.compensation += inputs.config.exposure_compensation
+        if Post.add_metering(frame.g, renderer.metering, scene, i32'pixels, exposure, inputs.config.frame_seconds, meter) is bad_size {
+            unreachable "the display has pixels (check_sizes)"
+        }
+        else if bad_range {
+            fail: bad_frame = "the exposure's meter takes 0 <= low < high <= 1, and least <= most"
+        }
+    }
+
+    *graded := scene
+    if bloom.strength > 0 {
+        glow := frame.g.create_buffer(⟨name: "bloom", bytes: pixels * 16⟩)
+        if Post.add_bloom(frame.g, renderer.bloom, scene, glow, width, height, bloom.levels) is bad_size or aliased
+            fail: bad_frame = "bloom's levels are 1 to 32"
+
+        graded = frame.g.create_buffer(⟨name: "bloomed", bytes: pixels * 16⟩)
+        mix := frame.g.add_pass("bloom_mix", .COMPUTE)
+        frame.g.set_push_constants(mix, BLOOM_MIX_CODE.bindings.pc, Count_Params⟨count: u32'pixels, strength: bloom.strength⟩)
+        frame.g.read_buffer(mix, scene, BLOOM_MIX_CODE.bindings.scene)
+        frame.g.read_buffer(mix, glow, BLOOM_MIX_CODE.bindings.glow)
+        frame.g.write_buffer(mix, graded, BLOOM_MIX_CODE.bindings.out_pixels)
+        frame.g.set_compute(mix, renderer.bloom_mix_pipeline, list_groups(i64'pixels))
+    }
+
+    lut := frame.bind_texture("grade_lut", renderer.lut_texture, shape: .D3)
+    if linear {
+        out := frame.bind_buffer("out_display", inputs.out_display)
+        if Post.add_pass(frame.g, renderer.post_pipeline, graded, lut, exposure, out, i32'pixels) is bad_size or aliased
+            fail: bad_frame = "the display's output must be a buffer of its own"
+    }
+
+    if packed {
+        shown := frame.bind_buffer("out_display_srgb", inputs.out_display_srgb)
+        if Post.add_srgb_pass(frame.g, renderer.srgb_pipeline, graded, lut, exposure, shown, i32'pixels) is bad_size or aliased
+            fail: bad_frame = "the display's sRGB output must be a buffer of its own"
+    }
+}

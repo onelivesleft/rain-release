@@ -1,0 +1,790 @@
+// LWC: Large World Coordinates, for planet-sized 3D worlds without
+// floating-point jitter, and the home of bounding boxes and of the world's
+// grid of cells.
+//
+// Simulation, physics and streaming keep world positions and transforms in
+// 64-bit floats (`World_Point`, `World_Transform`, `World_Bounds`). Before
+// they go to the GPU, positions and transforms are rebased into single
+// precision relative to a `Frame_Origin` (the camera, or the grid corner
+// nearest it, for temporal stability):
+//
+//     origin := LWC.make_origin(camera_position, tile_size: 1024)
+//     model := actor.transform.relative_matrix(origin)
+//     view := LWC.relative_view(camera_position, target, ⟨0, 1, 0⟩, origin)
+//
+// Bounding boxes are one type over either precision, `Bounds(T)`:
+// `World_Bounds` (f64) and `Local_Bounds` (f32, rebased), with the same
+// procedures for both (`contains`, `overlaps`, `ray_hit`, `transform_bounds`
+// and the rest), all pure, and an f32 box's usable in a shader.
+//
+// The world's grid is cells of a size the caller gives, with edges at its
+// multiples (a point on an edge is in the cell above it), indexed by i64s:
+// `cell_at` for a 3D `Cell`, `cell_xz_at` for the ground's `Cell_XZ`, each
+// failing with out_of_range where the cell wouldn't be exact.
+//
+// For shaders that need more than f32 precision themselves (world-space
+// noise, distant ray origins), `Double_Float`, `Double_Vector3` and
+// `Double_Matrix` hold a value as two f32s (high and low, about 48 bits of
+// significand), with their arithmetic in f32 alone (`+`, `-`, `*`,
+// `to_relative`, `transform_to_relative`), which compiles to every
+// `Shader.Target`. That arithmetic is exact (error-free sums and products)
+// only where nothing reorders or fuses its steps, so its procedures are
+// #exact. On the CPU it always is: rain's own backend fuses only an explicit
+// Intrinsics.fma, and its LLVM path gives clang -ffp-contract=off and marks
+// no operation contract or fast, so LLVM fuses nothing, even with -mfma; and
+// so is the shader target .CPU (Software_Pipeline). In a shader's stage
+// #exact keeps it so on every other target but one: SPIR-V's adds and
+// multiplies are NoContraction, GLSL 4's (.GLSL_430) and HLSL's precise, and
+// Metal's library is compiled with safe maths (`Shader.Code.exact`). GLSL 3.3
+// has no precise, so a stage that calls them is .GLSL_430's, and WGSL has no
+// way to forbid fusing, so calling them in a .WGSL stage is an error.
+//
+// The declarations in its module block are the interface.
+
+
+LWC :: module {
+    #import Math
+
+    ////////////////////////////////
+    // Points, matrices and transforms
+
+    // A 64-bit position or offset in world space (metres, or world units).
+    World_Point :: #alias Math.Vector3(f64)
+
+    // A 32-bit position or offset relative to a `Frame_Origin` or a cell,
+    // ready for the GPU.
+    Local_Point :: #alias Math.Vector3(f32)
+
+    // A 64-bit 4x4 transform in world space.
+    World_Matrix :: #alias Math.Matrix4(f64)
+
+    // A 32-bit 4x4 transform rebased to a `Frame_Origin`.
+    Local_Matrix :: #alias Math.Matrix4(f32)
+
+    // A 64-bit affine transform in world space: a 3x3 linear basis (rotation
+    // and scale) and a 64-bit world translation. Keeping the translation
+    // apart keeps its full f64 precision through rebasing and composition.
+    World_Transform :: struct {
+        linear: Math.Matrix3(f64)
+        position: World_Point
+    }
+
+    // The origin a frame's GPU coordinates are rebased against. When
+    // `tile_size` is positive, `origin` is the corner of the world's grid of
+    // that size nearest the camera (see `make_origin`), so distant static
+    // geometry doesn't shift by part of a pixel every frame.
+    Frame_Origin :: struct {
+        origin: World_Point
+        tile_size: f64
+    }
+
+    ////////////////////////////////
+    // Frame origins and camera-relative rebasing
+
+    // A frame origin at `camera`, or, when `tile_size > 0`, at the corner of
+    // the world's grid of that size nearest `camera` (each lane rounded to
+    // the nearest multiple of `tile_size`), so the camera is within half a
+    // tile of it and its relative values stay as small as they can. That
+    // corner is a cell's `lower_corner` in a grid of the same size, but it's
+    // the nearest one, not the camera's own cell's: the grid's cells floor,
+    // rebasing rounds.
+    make_origin :: (camera: World_Point, tile_size: f64 = 0 -> Frame_Origin) #pure
+
+    // `world` rebased into f32 coordinates relative to `frame`.
+    to_relative :: (world: World_Point, frame: Frame_Origin -> Local_Point) #pure
+
+    // A point relative to `frame` back in 64-bit world space.
+    to_world :: (local: Local_Point, frame: Frame_Origin -> World_Point) #pure
+
+    // How far the frame origin moved from `previous` to `current`
+    // (`previous.origin - current.origin`), in f32: added to a position
+    // relative to `previous`, it gives the position relative to `current`
+    // (for temporal reprojection and motion vectors).
+    origin_delta :: (current: Frame_Origin, previous: Frame_Origin -> Local_Point) #pure
+
+    // A camera-relative right-handed view matrix (rain's clip space: depth 0
+    // to 1, y up, looking down -z), with `eye` and `target` made relative to
+    // `frame.origin` in f64 before they're narrowed to f32.
+    relative_view :: (eye: World_Point, target: World_Point, up: Math.Vector3(f64), frame: Frame_Origin -> Local_Matrix) #pure
+
+    // An f64 vector narrowed to f32, lane by lane (each to the nearest).
+    narrow :: (v: Math.Vector3(f64) -> Local_Point) #pure
+
+    // An f32 vector widened to f64, lane by lane (exactly).
+    to_double :: (v: Local_Point -> World_Point) #pure
+
+    ////////////////////////////////
+    // 64-bit world transforms
+
+    // The identity world transform (at the origin, the identity basis).
+    identity_transform :: (-> World_Transform) #pure
+
+    // A world transform from a position, a rotation about `rotation_axis` by
+    // `angle` (radians, anticlockwise looking down the axis) and a scale.
+    make_transform :: (position: World_Point, rotation_axis: Math.Vector3(f64) = ⟨0, 1, 0⟩, angle: f64 = 0, scale: Math.Vector3(f64) = ⟨1, 1, 1⟩ -> World_Transform) #pure
+
+    // `child` followed by `parent` (as the matrices' `parent * child`).
+    compose :: (parent: World_Transform, child: World_Transform -> World_Transform) #pure
+
+    // A local point transformed into 64-bit world space by `t`.
+    transform_point :: (t: World_Transform, local: Math.Vector3(f64) -> World_Point) #pure
+
+    // A direction transformed by `t`'s linear basis (its position ignored).
+    transform_direction :: (t: World_Transform, direction: Math.Vector3(f64) -> Math.Vector3(f64)) #pure
+
+    // The inverse of `t` (`compose(inverse_transform(t), t)` is the
+    // identity). Fails with `invalid` where `t.linear` is singular (its
+    // determinant near 0, or NaN).
+    inverse_transform :: (t: World_Transform -> World_Transform) [invalid] #pure
+
+    // `t` as a 64-bit 4x4 matrix.
+    to_world_matrix :: (t: World_Transform -> World_Matrix) #pure
+
+    // `t` rebased to `frame`, as a 32-bit 4x4 matrix ready for the GPU.
+    relative_matrix :: (t: World_Transform, frame: Frame_Origin -> Local_Matrix) #pure
+
+    ////////////////////////////////
+    // Bounds
+
+    // An axis-aligned box from `min` to `max`, corners included, in either
+    // precision. Every procedure below takes both, and an f32 box's are
+    // usable in a shader. A valid box is finite with `min <= max` in each
+    // lane (`is_valid`); what they give for another is the same arithmetic,
+    // not a failure.
+    Bounds :: struct (T: Type) {
+        min: Math.Vector3(T)
+        max: Math.Vector3(T)
+    }
+
+    // A 64-bit box in world space.
+    World_Bounds :: #alias Bounds(f64)
+
+    // A 32-bit box relative to a `Frame_Origin` or in an object's own space,
+    // for culling and acceleration structures on the GPU.
+    Local_Bounds :: #alias Bounds(f32)
+
+    // A box holding one point.
+    bounds_from_point :: (point: Math.Vector3($T) -> Bounds(T)) #pure
+
+    // A box from its middle and its half extents (each >= 0).
+    bounds_from_centre :: (midpoint: Math.Vector3($T), half_extents: Math.Vector3(T) -> Bounds(T)) #pure
+
+    // The middle of `bounds` (worked out so it doesn't overflow where `min +
+    // max` would).
+    centre :: (bounds: Bounds($T) -> Math.Vector3(T)) #pure
+
+    // The half extents of `bounds`, `(max - min) * 0.5`.
+    extents :: (bounds: Bounds($T) -> Math.Vector3(T)) #pure
+
+    // Whether `bounds` is finite and not inside out (`min <= max` in each
+    // lane): what a box read from a file or made by hand is checked by.
+    is_valid :: (bounds: Bounds($T) -> bool) #pure
+
+    // Whether `point` is inside `bounds` or on its surface.
+    contains :: (bounds: Bounds($T), point: Math.Vector3(T) -> bool) #pure
+
+    // Whether two boxes overlap (touching counts).
+    overlaps :: (a: Bounds($T), b: Bounds(T) -> bool) #pure
+
+    // Whether the sphere at `sphere_centre` of `radius` and `bounds` overlap
+    // (touching counts).
+    overlaps :: (bounds: Bounds($T), sphere_centre: Math.Vector3(T), radius: T -> bool) #pure
+
+    // The square of the distance from `point` to the nearest point of
+    // `bounds`: 0 inside it.
+    distance_squared :: (bounds: Bounds($T), point: Math.Vector3(T) -> T) #pure
+
+    // The smallest box holding `bounds` and `point`.
+    expand :: (bounds: Bounds($T), point: Math.Vector3(T) -> Bounds(T)) #pure
+
+    // The smallest box holding both `a` and `b`.
+    union_with :: (a: Bounds($T), b: Bounds(T) -> Bounds(T)) #pure
+
+    // The box that holds `bounds` transformed by `t` (Arvo's: the
+    // transformed middle, and each axis's reach by the basis's absolute
+    // values), tight for a rotation's corners.
+    transform_bounds :: (bounds: World_Bounds, t: World_Transform -> World_Bounds) #pure
+
+    // The box that holds `bounds` transformed by the affine matrix `m` (its
+    // last row 0, 0, 0, 1): an object's box placed by its relative matrix,
+    // say.
+    transform_bounds :: (bounds: Bounds($T), m: Math.Matrix4(T) -> Bounds(T)) #pure
+
+    // `bounds` rebased into f32 coordinates relative to `frame`, rounded
+    // outward (its min down, its max up, to the next f32), so the f32 box
+    // holds all the f64 one did.
+    relative_bounds :: (bounds: World_Bounds, frame: Frame_Origin -> Local_Bounds) #pure
+
+    // Where the ray `origin + t direction` enters and leaves `bounds`, for t
+    // from `from` to `to` (`near` no less than `from`, so `from` where it
+    // starts inside). `inverse_direction` is `Math.reciprocal(direction)`,
+    // worked out once a ray, as a traversal tests many boxes with it. Fails
+    // with `absent` where it misses in that range. On `Math.ray_box`. A shader
+    // can't test a fail state: it uses `ray_span`.
+    ray_hit :: (bounds: Bounds($T), origin: Math.Vector3(T), inverse_direction: Math.Vector3(T), from: T = 0, to: T = 1e30 -> near: T, far: T) [absent] #pure
+
+    // `ray_hit`'s span without its test, for a shader: the ray hits `bounds`
+    // between `from` and `to` where `near <= far`.
+    ray_span :: (bounds: Bounds($T), origin: Math.Vector3(T), inverse_direction: Math.Vector3(T), from: T = 0, to: T = 1e30 -> near: T, far: T) #pure
+
+    ////////////////////////////////
+    // The world's grid
+
+    // Cells of the world's grid: cell (x, y, z) of size s holds the points
+    // from `lower_corner` (x s, y s, z s) up to but not including the next
+    // cell's, so a point on an edge is in the cell above it, and every
+    // procedure here agrees on where the edges are. Its coordinates are
+    // below 2^52 in size, where cells and their edges are exact in f64.
+    Cell :: struct { x: i64; y: i64; z: i64 }
+
+    // A column of the grid: the cells of every height at (x, z), for a grid
+    // over the ground (y is up).
+    Cell_XZ :: struct { x: i64; z: i64 }
+
+    // The cell of size `size` that holds `point`. Fails with `out_of_range`
+    // for a size that isn't positive and finite, a point that isn't finite,
+    // or a cell 2^52 or more from the origin in a lane.
+    cell_at :: (point: World_Point, size: f64 -> Cell) [out_of_range] #pure
+
+    // The column of size `size` that holds `point` (its x and z; y
+    // ignored). Fails with `out_of_range` as `cell_at` does, for x and z.
+    cell_xz_at :: (point: World_Point, size: f64 -> Cell_XZ) [out_of_range] #pure
+
+    // The corner of `cell` with the least coordinates, in a grid of `size`.
+    lower_corner :: (cell: Cell, size: f64 -> World_Point) #pure
+
+    // The corner of `cell` with the least x and z, at height 0.
+    lower_corner :: (cell: Cell_XZ, size: f64 -> World_Point) #pure
+
+    ////////////////////////////////
+    // Two-f32 values for shaders
+
+    // A double-precision scalar as two f32s, `high + low` (`low` what f32
+    // can't hold of it), about 48 bits of significand from f32 arithmetic
+    // alone. Its layout suits std140 and std430.
+    Double_Float :: struct {
+        high: f32
+        low: f32
+    }
+
+    // A double-precision 3D vector as two f32 vectors, `high + low`, padded
+    // to 32 bytes (two 16-byte slots) for std140 and std430 inside
+    // `Shader.Uniforms` and `Shader.Storage`.
+    Double_Vector3 :: struct {
+        high: Math.Vector3(f32)
+        pad_high: f32
+        low: Math.Vector3(f32)
+        pad_low: f32
+    }
+
+    // A transform for a shader: an f32 linear part (with no translation)
+    // and a double-precision world origin, 96 bytes, std140 and std430.
+    Double_Matrix :: struct {
+        linear: Math.Matrix4(f32)
+        origin: Double_Vector3
+    }
+
+    // An f64 as a high f32 and its f32 residual (`f64'high + f64'low`).
+    split :: (x: f64 -> Double_Float) #pure
+
+    // A 64-bit world point as a shader's `Double_Vector3`.
+    split :: (v: World_Point -> Double_Vector3) #pure
+
+    // A `Double_Float` as an f64.
+    to_f64 :: (d: Double_Float -> f64) #pure
+
+    // A `Double_Vector3` as a 64-bit `World_Point`.
+    to_world :: (v: Double_Vector3 -> World_Point) #pure
+
+    // A `World_Transform` as a shader's `Double_Matrix`.
+    make_gpu_matrix :: (t: World_Transform -> Double_Matrix) #pure
+
+    // An f32 as a `Double_Float` (its residual 0).
+    widen :: (x: f32 -> Double_Float) #pure
+
+    // A `Local_Point` as a `Double_Vector3` (its residual 0).
+    widen :: (v: Local_Point -> Double_Vector3) #pure
+
+    // The sum, by Knuth's TwoSum (error-free, in a shader's stage too but
+    // WGSL's: see the module's comment).
+    operator+ :: (a: Double_Float, b: Double_Float -> Double_Float) #pure
+
+    // The sum of a `Double_Float` and an f32.
+    operator+ :: (a: Double_Float, b: f32 -> Double_Float) #pure
+
+    // The difference.
+    operator- :: (a: Double_Float, b: Double_Float -> Double_Float) #pure
+
+    // The negation.
+    operator- :: (a: Double_Float -> Double_Float) #pure
+
+    // The product, by Dekker's TwoProduct with Veltkamp's splitting (exact
+    // without a fused multiply-add, and only where none is made of its
+    // steps: see the module's comment).
+    operator* :: (a: Double_Float, b: Double_Float -> Double_Float) #pure
+
+    // The sum, lane by lane.
+    operator+ :: (a: Double_Vector3, b: Double_Vector3 -> Double_Vector3) #pure
+
+    // A small f32 offset added, lane by lane.
+    operator+ :: (a: Double_Vector3, offset: Local_Point -> Double_Vector3) #pure
+
+    // The difference, lane by lane.
+    operator- :: (a: Double_Vector3, b: Double_Vector3 -> Double_Vector3) #pure
+
+    // Each lane multiplied by `s`, in double-float precision.
+    operator* :: (v: Double_Vector3, s: f32 -> Double_Vector3) #pure
+
+    // `value - origin` narrowed to f32, `(value.high - origin.high) +
+    // (value.low - origin.low)`: for two values near each other.
+    to_relative :: (value: Double_Float, origin: Double_Float -> f32) #pure
+
+    // `world - origin` narrowed to a `Local_Point` (a camera-relative
+    // position), lane by lane as the f32 one: in a shader.
+    to_relative :: (world: Double_Vector3, origin: Double_Vector3 -> Local_Point) #pure
+
+    // A mesh's own f32 point transformed by `m` and made relative to
+    // `camera`, with the translation in double-float precision: in a
+    // shader.
+    transform_to_relative :: (m: Double_Matrix, local: Local_Point, camera: Double_Vector3 -> Local_Point) #pure
+}
+
+
+////////////////////////////////
+// Frame origins and camera-relative rebasing
+
+make_origin :: (camera: World_Point, tile_size: f64 = 0 -> Frame_Origin) {
+    if tile_size > 0
+        return ⟨origin: Math.floor(camera / tile_size + 0.5) * tile_size, tile_size: tile_size⟩
+
+    return ⟨origin: camera, tile_size: 0⟩
+}
+
+to_relative :: (world: World_Point, frame: Frame_Origin -> Local_Point) {
+    return narrow(world - frame.origin)
+}
+
+to_world :: (local: Local_Point, frame: Frame_Origin -> World_Point) {
+    return frame.origin + to_double(local)
+}
+
+origin_delta :: (current: Frame_Origin, previous: Frame_Origin -> Local_Point) {
+    return narrow(previous.origin - current.origin)
+}
+
+relative_view :: (eye: World_Point, target: World_Point, up: Math.Vector3(f64), frame: Frame_Origin -> Local_Matrix) {
+    return Math.look_at(to_relative(eye, frame), to_relative(target, frame), narrow(up))
+}
+
+narrow :: (v: Math.Vector3(f64) -> Local_Point) {
+    return ⟨f32'v.x, f32'v.y, f32'v.z⟩
+}
+
+to_double :: (v: Local_Point -> World_Point) {
+    return ⟨f64'v.x, f64'v.y, f64'v.z⟩
+}
+
+////////////////////////////////
+// 64-bit world transforms
+
+identity_transform :: (-> World_Transform) {
+    return ⟨linear: Math.identity(Math.Matrix3(f64)), position: ⟨0, 0, 0⟩⟩
+}
+
+make_transform :: (position: World_Point, rotation_axis: Math.Vector3(f64) = ⟨0, 1, 0⟩, angle: f64 = 0, scale: Math.Vector3(f64) = ⟨1, 1, 1⟩ -> World_Transform) {
+    turn := if angle == 0 then Math.identity(Math.Matrix3(f64)) else Math.top_left(Math.rotation(rotation_axis, angle))
+    basis := Math.Matrix3(f64)⟨
+        columns: ⟦
+            turn.columns[0] * scale.x,
+            turn.columns[1] * scale.y,
+            turn.columns[2] * scale.z,
+        ⟧,
+    ⟩
+
+    return ⟨linear: basis, position: position⟩
+}
+
+compose :: (parent: World_Transform, child: World_Transform -> World_Transform) {
+    return ⟨
+        linear: parent.linear * child.linear,
+        position: parent.position + parent.linear * child.position,
+    ⟩
+}
+
+transform_point :: (t: World_Transform, local: Math.Vector3(f64) -> World_Point) {
+    return t.position + t.linear * local
+}
+
+transform_direction :: (t: World_Transform, direction: Math.Vector3(f64) -> Math.Vector3(f64)) {
+    return t.linear * direction
+}
+
+inverse_transform :: (t: World_Transform -> World_Transform) [invalid] {
+    det := Math.determinant(t.linear)
+    if Math.abs(det) < 1e-18 or Math.is_nan(det)
+        fail: invalid
+
+    inverse_linear := Math.inverse(t.linear)
+
+    return ⟨linear: inverse_linear, position: -(inverse_linear * t.position)⟩
+}
+
+to_world_matrix :: (t: World_Transform -> World_Matrix) {
+    c := t.linear.columns
+    p := t.position
+
+    return ⟨
+        columns: ⟦
+            ⟨c[0].x, c[0].y, c[0].z, 0⟩,
+            ⟨c[1].x, c[1].y, c[1].z, 0⟩,
+            ⟨c[2].x, c[2].y, c[2].z, 0⟩,
+            ⟨p.x, p.y, p.z, 1⟩,
+        ⟧,
+    ⟩
+}
+
+relative_matrix :: (t: World_Transform, frame: Frame_Origin -> Local_Matrix) {
+    return local_matrix(t.linear, to_relative(t.position, frame))
+}
+
+// A 64-bit basis narrowed to f32, with an f32 translation, as a 4x4 matrix.
+local_matrix :: (linear: Math.Matrix3(f64), translation: Local_Point -> Local_Matrix) #pure {
+    c0 := narrow(linear.columns[0])
+    c1 := narrow(linear.columns[1])
+    c2 := narrow(linear.columns[2])
+
+    return ⟨
+        columns: ⟦
+            ⟨c0, 0⟩,
+            ⟨c1, 0⟩,
+            ⟨c2, 0⟩,
+            ⟨translation, 1⟩,
+        ⟧,
+    ⟩
+}
+
+////////////////////////////////
+// Bounds
+
+bounds_from_point :: (point: Math.Vector3($T) -> Bounds(T)) {
+    return ⟨min: point, max: point⟩
+}
+
+bounds_from_centre :: (midpoint: Math.Vector3($T), half_extents: Math.Vector3(T) -> Bounds(T)) {
+    return ⟨min: midpoint - half_extents, max: midpoint + half_extents⟩
+}
+
+centre :: (bounds: Bounds($T) -> Math.Vector3(T)) {
+    return bounds.min * 0.5 + bounds.max * 0.5
+}
+
+extents :: (bounds: Bounds($T) -> Math.Vector3(T)) {
+    return (bounds.max - bounds.min) * 0.5
+}
+
+is_valid :: (bounds: Bounds($T) -> bool) {
+    return Math.is_finite(bounds.min) and Math.is_finite(bounds.max) and Math.all(Math.less_or_equal(bounds.min, bounds.max))
+}
+
+contains :: (bounds: Bounds($T), point: Math.Vector3(T) -> bool) {
+    return Math.all(Math.less_or_equal(bounds.min, point)) and Math.all(Math.less_or_equal(point, bounds.max))
+}
+
+overlaps :: (a: Bounds($T), b: Bounds(T) -> bool) {
+    return Math.all(Math.less_or_equal(a.min, b.max)) and Math.all(Math.less_or_equal(b.min, a.max))
+}
+
+overlaps :: (bounds: Bounds($T), sphere_centre: Math.Vector3(T), radius: T -> bool) {
+    return distance_squared(bounds, sphere_centre) <= radius * radius
+}
+
+distance_squared :: (bounds: Bounds($T), point: Math.Vector3(T) -> T) {
+    outside := point - Math.clamp(point, bounds.min, bounds.max)
+
+    return Math.dot(outside, outside)
+}
+
+expand :: (bounds: Bounds($T), point: Math.Vector3(T) -> Bounds(T)) {
+    return ⟨min: Math.min(bounds.min, point), max: Math.max(bounds.max, point)⟩
+}
+
+union_with :: (a: Bounds($T), b: Bounds(T) -> Bounds(T)) {
+    return ⟨min: Math.min(a.min, b.min), max: Math.max(a.max, b.max)⟩
+}
+
+transform_bounds :: (bounds: World_Bounds, t: World_Transform -> World_Bounds) {
+    return arvo(transform_point(t, centre(bounds)), extents(bounds), t.linear)
+}
+
+transform_bounds :: (bounds: Bounds($T), m: Math.Matrix4(T) -> Bounds(T)) {
+    middle := m * Math.Vector4(T)⟨centre(bounds), 1⟩
+
+    return arvo(middle.xyz, extents(bounds), Math.top_left(m))
+}
+
+// The box about `middle` that holds a box of `half` extents turned and
+// scaled by `basis`: each axis reaches the sum of the basis's absolute
+// values times the half extents.
+arvo :: (middle: Math.Vector3($T), half: Math.Vector3(T), basis: Math.Matrix3(T) -> Bounds(T)) #pure {
+    c := basis.columns
+    reach := Math.abs(c[0]) * half.x + Math.abs(c[1]) * half.y + Math.abs(c[2]) * half.z
+
+    return bounds_from_centre(middle, reach)
+}
+
+relative_bounds :: (bounds: World_Bounds, frame: Frame_Origin -> Local_Bounds) {
+    low := bounds.min - frame.origin
+    high := bounds.max - frame.origin
+
+    return ⟨
+        min: ⟨narrow_toward(low.x, -1), narrow_toward(low.y, -1), narrow_toward(low.z, -1)⟩,
+        max: ⟨narrow_toward(high.x, 1), narrow_toward(high.y, 1), narrow_toward(high.z, 1)⟩,
+    ⟩
+}
+
+// `x` narrowed to the f32 nearest it on the side `toward` says: at or below
+// it for -1, at or above it for 1 (a NaN or an infinity as it narrows).
+narrow_toward :: (x: f64, toward: f64 -> f32) #pure {
+    near := f32'x
+    if !Math.is_finite(near) or (f64'near - x) * toward >= 0
+        return near
+
+    // The next f32 that way: a step of its bits away from 0 where that's the
+    // way it goes, toward 0 otherwise, or 0's neighbour, the least f32.
+    if near == 0
+        return if toward > 0 then LEAST_F32 else -LEAST_F32
+
+    *own := near
+    bits := (^u32'^own)^
+    *next := if (near > 0) == (toward > 0) then bits + 1 else bits - 1
+
+    return (^f32'^next)^
+}
+
+// The least f32 above 0, a subnormal's one bit.
+LEAST_F32 : f32 : 1.40129846432481707e-45
+
+ray_hit :: (bounds: Bounds($T), origin: Math.Vector3(T), inverse_direction: Math.Vector3(T), from: T = 0, to: T = 1e30 -> near: T, far: T) [absent] {
+    near, far = ray_span(bounds, origin, inverse_direction, from: from, to: to)
+    if near > far then fail: absent
+}
+
+ray_span :: (bounds: Bounds($T), origin: Math.Vector3(T), inverse_direction: Math.Vector3(T), from: T = 0, to: T = 1e30 -> near: T, far: T) {
+    enters, leaves := Math.ray_box(origin, inverse_direction, bounds.min, bounds.max)
+    near = Math.max(enters, from)
+    far = Math.min(leaves, to)
+}
+
+////////////////////////////////
+// The world's grid
+
+// Cells' coordinates stay below 2^52 in size: there each cell's edge,
+// `index * size`, is a different f64 from its neighbours', and the index
+// itself is exact.
+GRID_LIMIT :: 4_503_599_627_370_496.0
+
+cell_at :: (point: World_Point, size: f64 -> Cell) [out_of_range] {
+    if x := grid_index(point.x, size) is out_of_range
+        fail: out_of_range
+
+    if y := grid_index(point.y, size) is out_of_range
+        fail: out_of_range
+
+    if z := grid_index(point.z, size) is out_of_range
+        fail: out_of_range
+
+    return ⟨x, y, z⟩
+}
+
+cell_xz_at :: (point: World_Point, size: f64 -> Cell_XZ) [out_of_range] {
+    if x := grid_index(point.x, size) is out_of_range
+        fail: out_of_range
+
+    if z := grid_index(point.z, size) is out_of_range
+        fail: out_of_range
+
+    return ⟨x, z⟩
+}
+
+// The index of the cell of `size` that holds `value` in one lane: the
+// floor of `value / size`, moved by one where that division's rounding put
+// it across the edge `lower_corner` works out (`index * size`, rounded too).
+grid_index :: (value: f64, size: f64 -> i64) [out_of_range] #pure {
+    if !(size > 0) or !Math.is_finite(size) or !Math.is_finite(value)
+        fail: out_of_range
+
+    guess := Math.floor(value / size)
+    if !(Math.abs(guess) < GRID_LIMIT)
+        fail: out_of_range
+
+    index := if guess * size > value then guess - 1 else if (guess + 1) * size <= value then guess + 1 else guess
+    if !(Math.abs(index) < GRID_LIMIT)
+        fail: out_of_range
+
+    return i64'index
+}
+
+lower_corner :: (cell: Cell, size: f64 -> World_Point) {
+    return ⟨f64'cell.x * size, f64'cell.y * size, f64'cell.z * size⟩
+}
+
+lower_corner :: (cell: Cell_XZ, size: f64 -> World_Point) {
+    return ⟨f64'cell.x * size, 0, f64'cell.z * size⟩
+}
+
+////////////////////////////////
+// Two-f32 values for shaders
+
+split :: (x: f64 -> Double_Float) {
+    high := f32'x
+
+    return ⟨high: high, low: f32'(x - f64'high)⟩
+}
+
+split :: (v: World_Point -> Double_Vector3) {
+    high := narrow(v)
+
+    return ⟨high: high, low: narrow(v - to_double(high))⟩
+}
+
+to_f64 :: (d: Double_Float -> f64) {
+    return f64'd.high + f64'd.low
+}
+
+to_world :: (v: Double_Vector3 -> World_Point) {
+    return to_double(v.high) + to_double(v.low)
+}
+
+make_gpu_matrix :: (t: World_Transform -> Double_Matrix) {
+    return ⟨linear: local_matrix(t.linear, ⟨0, 0, 0⟩), origin: split(t.position)⟩
+}
+
+widen :: (x: f32 -> Double_Float) {
+    return ⟨high: x, low: 0⟩
+}
+
+widen :: (v: Local_Point -> Double_Vector3) {
+    return ⟨high: v, low: ⟨0, 0, 0⟩⟩
+}
+
+// The steps below are exact only as written: a compiler that reorders
+// them, or fuses a multiply and an add, loses the error terms, so each is
+// #exact (see the module's comment).
+
+// Dekker's QuickTwoSum: `a + b` and its rounding error, where |a| >= |b|.
+quick_two_sum :: (a: f32, b: f32 -> Double_Float) #pure #exact {
+    s := a + b
+
+    return ⟨high: s, low: b - (s - a)⟩
+}
+
+// Knuth's TwoSum: `a + b` and its rounding error, for any a and b.
+two_sum :: (a: f32, b: f32 -> Double_Float) #pure #exact {
+    s := a + b
+    v := s - a
+
+    return ⟨high: s, low: (a - (s - v)) + (b - v)⟩
+}
+
+// Veltkamp's split of an f32's 24-bit significand into two of 12 bits
+// (2^12 + 1 = 4097), so products of the halves are exact with no fused
+// multiply-add.
+VELTKAMP_SPLIT :: f32'4097.0
+
+veltkamp_split :: (a: f32 -> high: f32, low: f32) #pure #exact {
+    c := VELTKAMP_SPLIT * a
+    high = c - (c - a)
+    low = a - high
+}
+
+// Dekker's TwoProduct, by Veltkamp's split: `a * b` and its rounding error.
+two_product :: (a: f32, b: f32 -> Double_Float) #pure #exact {
+    p := a * b
+    a_high, a_low := veltkamp_split(a)
+    b_high, b_low := veltkamp_split(b)
+    e := ((a_high * b_high - p) + a_high * b_low + a_low * b_high) + a_low * b_low
+
+    return ⟨high: p, low: e⟩
+}
+
+operator+ :: (a: Double_Float, b: Double_Float -> Double_Float) #exact {
+    s := two_sum(a.high, b.high)
+    t := two_sum(a.low, b.low)
+    s1 := quick_two_sum(s.high, s.low + t.high)
+
+    return quick_two_sum(s1.high, s1.low + t.low)
+}
+
+operator+ :: (a: Double_Float, b: f32 -> Double_Float) #exact {
+    s := two_sum(a.high, b)
+
+    return quick_two_sum(s.high, s.low + a.low)
+}
+
+operator- :: (a: Double_Float, b: Double_Float -> Double_Float) {
+    return a + -b
+}
+
+operator- :: (a: Double_Float -> Double_Float) {
+    return ⟨high: -a.high, low: -a.low⟩
+}
+
+operator* :: (a: Double_Float, b: Double_Float -> Double_Float) #exact {
+    p := two_product(a.high, b.high)
+    cross := p.low + (a.high * b.low + a.low * b.high)
+
+    return quick_two_sum(p.high, cross)
+}
+
+// The lanes of `v`, each a `Double_Float`.
+lanes :: (v: Double_Vector3 -> x: Double_Float, y: Double_Float, z: Double_Float) #pure {
+    x = ⟨v.high.x, v.low.x⟩
+    y = ⟨v.high.y, v.low.y⟩
+    z = ⟨v.high.z, v.low.z⟩
+}
+
+// A `Double_Vector3` of three lanes.
+vector :: (x: Double_Float, y: Double_Float, z: Double_Float -> Double_Vector3) #pure {
+    return ⟨high: ⟨x.high, y.high, z.high⟩, low: ⟨x.low, y.low, z.low⟩⟩
+}
+
+operator+ :: (a: Double_Vector3, b: Double_Vector3 -> Double_Vector3) {
+    ax, ay, az := lanes(a)
+    bx, by, bz := lanes(b)
+
+    return vector(ax + bx, ay + by, az + bz)
+}
+
+operator+ :: (a: Double_Vector3, offset: Local_Point -> Double_Vector3) {
+    x, y, z := lanes(a)
+
+    return vector(x + offset.x, y + offset.y, z + offset.z)
+}
+
+operator- :: (a: Double_Vector3, b: Double_Vector3 -> Double_Vector3) {
+    ax, ay, az := lanes(a)
+    bx, by, bz := lanes(b)
+
+    return vector(ax - bx, ay - by, az - bz)
+}
+
+operator* :: (v: Double_Vector3, s: f32 -> Double_Vector3) {
+    x, y, z := lanes(v)
+    factor := widen(s)
+
+    return vector(x * factor, y * factor, z * factor)
+}
+
+to_relative :: (value: Double_Float, origin: Double_Float -> f32) #exact {
+    return (value.high - origin.high) + (value.low - origin.low)
+}
+
+to_relative :: (world: Double_Vector3, origin: Double_Vector3 -> Local_Point) #exact {
+    return (world.high - origin.high) + (world.low - origin.low)
+}
+
+transform_to_relative :: (m: Double_Matrix, local: Local_Point, camera: Double_Vector3 -> Local_Point) {
+    turned := m.linear * Math.Vector4(f32)⟨local, 0⟩
+
+    return turned.xyz + to_relative(m.origin, camera)
+}

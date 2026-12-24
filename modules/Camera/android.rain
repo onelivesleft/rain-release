@@ -1,0 +1,172 @@
+// Camera on Android: camera2's, through OS_Android's Java side
+// (com.onelivesleft.rain.RainCamera), as Android opens a camera for an app by
+// that alone (its /dev/video* nodes are the system's). A capture's thread asks
+// the user for the permission where they haven't given it (the program's
+// manifest has it, as it imports Camera), opens its camera, then takes each
+// frame, converts it and turns it the way up the screen is, and sends it to the
+// main thread (capture.rain's side) until it's told to stop or the camera's
+// lost: Android takes it from an app that's no longer in front.
+//
+// While the user's being asked, `open` has answered already (the capture's
+// thread says OPENED as it asks): they may take as long as they like, and
+// Android says an app that leaves its input waiting five seconds isn't
+// responding. Their no is then what frame() says (denied).
+
+#import OS_Android
+#import OS_Linux
+
+// What a capture opened with ⟨⟩ is nearest: camera2 gives no mode of its own.
+USUAL_MODE :: Mode⟨⟨1280, 720⟩, 30⟩
+
+devices :: (-> [] Device) [os_error: Camera_Error] {
+    if cameras := OS_Android.start_cameras() is unsupported
+        fail: os_error = Camera_Error'i64'OS_Linux.Linux_Error.ENOSYS
+
+    defer OS_Android.end_cameras(cameras)
+    if lines := OS_Android.camera_list(cameras) is os_error
+        fail: os_error = Camera_Error'i64'os_error
+
+    return devices_of(lines)
+}
+
+// The cameras of camera_list's lines (views of them): each an id, 0 front, 1
+// back or 2 plugged in, and a name, apart by tabs.
+devices_of :: (lines: string -> [] Device) {
+    *list: [..] Device
+    for line: lines.split("\n", skip_empty: true) {
+        fields := line.split("\t")
+        if fields.count != 3 or fields[0] == ""
+            continue
+
+        facing: Facing = if fields[1] is { case "0": .FRONT; case "1": .BACK; case: .EXTERNAL }
+        list.add(⟨fields[2], fields[0], facing⟩)
+    }
+
+    return list[:]
+}
+
+modes :: (device: Device -> [] Mode) [absent, os_error: Camera_Error] {
+    if cameras := OS_Android.start_cameras() is unsupported
+        fail: os_error = Camera_Error'i64'OS_Linux.Linux_Error.ENOSYS
+
+    defer OS_Android.end_cameras(cameras)
+    if given := `scratch OS_Android.camera_modes(cameras, device.id) is absent
+        fail: absent
+
+    return modes_of(given)
+}
+
+// camera2's modes as Camera's, in the current arena.
+modes_of :: (given: [] OS_Android.Camera_Mode -> [] Mode) {
+    *out: [given.count] Mode in #arena
+    for m, k: given { out[k] = ⟨m.size, f32'm.rate⟩ }
+
+    return out[:]
+}
+
+////////////////////////////////
+// A capture's thread
+
+// Why a capture isn't running, as its report says it.
+kind_of :: (state: OS_Android.Camera_State -> Report_Kind) {
+    return if state is {
+        case .ABSENT: .ABSENT
+        case .IN_USE: .IN_USE
+        case .DENIED: .DENIED
+        case .LOST: .LOST
+        case .FAILED, .OPENING: .FAILED
+        case .RUNNING: .OPENED
+    }
+}
+
+// Opens the camera, once it's allowed, says how that went, then reads it
+// until stopped (or it's lost), sending each frame.
+capture_loop :: (request: Request) {
+    with scratch.rewind()
+
+    slot := request.slot
+    id := request.id.as_string()
+    if cameras := OS_Android.start_cameras() is unsupported {
+        say(slot, .FAILED, code: i64'OS_Linux.Linux_Error.ENOSYS)
+        return
+    }
+
+    defer OS_Android.end_cameras(cameras)
+    if given := `scratch OS_Android.camera_modes(cameras, id) is absent {
+        say(slot, .ABSENT)
+        return
+    }
+
+    offered := `scratch modes_of(given)
+    want := if request.want.size[0] > 0 and request.want.size[1] > 0 then request.want else USUAL_MODE
+    chosen := nearest_mode(offered, want)
+    if chosen < 0 {
+        say(slot, .ABSENT)
+        return
+    }
+
+    // (asked, the first time round; a tenth of a second at a time, so a stop
+    // is heard)
+    *asked := false
+    loop {
+        answer := OS_Android.camera_permission(cameras, ask: !asked, milliseconds: if asked then 100 else 0)
+        if answer == .RUNNING then break
+
+        if answer != .OPENING {
+            say(slot, .DENIED)
+            return
+        }
+
+        if !asked then say(slot, .OPENED, mode: offered[chosen])
+        asked = true
+        if _, _ := stops[slot].receive() is not empty
+            return
+    }
+
+    state, code := OS_Android.open_camera(cameras, slot, id, given[chosen])
+    if state != .RUNNING {
+        say(slot, kind_of(state), code: i64'code)
+        return
+    }
+
+    defer OS_Android.close_camera(cameras, slot)
+    if !asked then say(slot, .OPENED, mode: offered[chosen])
+    read_frames(cameras, slot)
+}
+
+// Frames taken and sent until the main thread says stop, or the camera's
+// gone.
+read_frames :: (cameras: OS_Android.Java_Cameras, slot: i64) {
+    loop {
+        with scratch.rewind()
+
+        if _, _ := stops[slot].receive() is not empty
+            return
+
+        // (a tenth of a second at a time, so a stop or a camera lost is heard
+        // of)
+        if taken := `scratch OS_Android.camera_frame(cameras, slot, 100) is not absent then send_frame(slot, taken)
+        state, code := OS_Android.camera_state(cameras, slot)
+        if state != .RUNNING {
+            // (whatever took it, it's gone; a failure of its own says so)
+            kind: Report_Kind = if state == .FAILED then .FAILED else .LOST
+            say(slot, kind, code: i64'code)
+
+            return
+        }
+    }
+}
+
+send_frame :: (slot: i64, taken: OS_Android.Camera_Frame) {
+    size := turned_size(taken.size, taken.turn)
+    count := i64'size[0] * i64'size[1]
+    if count <= 0 then return
+
+    *job := arena(reserve_size: u64'(count * 4 + 65536))
+    *pixels: [count] u32 in job
+    if !convert_turned_yuv(taken.bytes, taken.size, taken.turn, pixels) then return
+
+    message := Frame_Message⟨size, pixels, Time.instant(), taken.number⟩
+    make_room(slot)
+    frames[slot].send_waiting(job, message)
+}

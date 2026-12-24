@@ -1,0 +1,299 @@
+// The CPU's Shader.Ray_Query (SPV_KHR_ray_query's meaning, for triangles): a
+// walk of the tree of the instances' boxes, and for each instance the ray
+// reaches, of its mesh's tree in the mesh's own space, the ray taken there by
+// the instance's inverse; Möller and Trumbore's test of each triangle that
+// walk reaches. Each walk commits the opaque triangles' nearest and finds the
+// next candidate (a triangle that isn't opaque) past the one given last, by
+// distance, then instance, then triangle, so a search gives each candidate
+// once, the nearest first, as many walks as candidates and one more.
+
+cpu_ray_mesh :: (triangles: [] Ray_Triangle -> Cpu_Ray_Mesh) {
+    *boxes: [triangles.count] LWC.Bounds(f32) in scratch
+    for t, k: triangles {
+        low := Math.min(Math.min(t.v0, t.v1), t.v2)
+        high := Math.max(Math.max(t.v0, t.v1), t.v2)
+        boxes[k] = padded(⟨min: low, max: high⟩)
+    }
+
+    return ⟨triangles: triangles, tree: Bvh.build(boxes)⟩
+}
+
+cpu_acceleration_structure :: (meshes: [] Cpu_Ray_Mesh, instances: [] Cpu_Ray_Instance -> Cpu_Acceleration_Structure) {
+    *boxes: [meshes.count] LWC.Bounds(f32) in scratch
+    for mesh, k: meshes {
+        boxes[k] = if mesh.tree.nodes.count > 0 then mesh.tree.nodes[0].box else ⟨min: ⟨1, 1, 1⟩, max: ⟨-1, -1, -1⟩⟩
+    }
+
+    placed, tree := cpu_ray_instances(boxes, instances)
+
+    return ⟨meshes: meshes, instances: placed, tree: tree⟩
+}
+
+cpu_ray_instances :: (mesh_boxes: [] LWC.Bounds(f32), instances: [] Cpu_Ray_Instance -> placed: [] Cpu_Ray_Instance, tree: Bvh.Tree(f32)) {
+    // (an instance of a mesh with no triangles, or with no mask, is never
+    // hit: left out)
+    has :: (i: Cpu_Ray_Instance -> bool) {
+        box := mesh_boxes[i.mesh]
+        return i.mask != 0 and box.min.x <= box.max.x
+    }
+
+    *count: i64 = 0
+    for i: instances {
+        if has(i) then count += 1
+    }
+
+    *kept: [count] Cpu_Ray_Instance in #arena
+    *boxes: [count] LWC.Bounds(f32) in scratch
+    *at: i64 = 0
+    for i: instances {
+        if !has(i) then continue
+
+        *one := i
+        one.world_from_mesh = affine(i.world_from_mesh)
+        one.mesh_from_world = Math.inverse(one.world_from_mesh)
+        kept[at] = one
+        boxes[at] = padded(LWC.transform_bounds(mesh_boxes[i.mesh], one.world_from_mesh))
+        at += 1
+    }
+
+    placed = kept
+    tree = Bvh.build(boxes)
+}
+
+// The transform with its bottom row 0 0 0 1, as an affine one's is.
+affine :: (m: Math.Matrix4(f32) -> Math.Matrix4(f32)) #pure {
+    *a := m
+    a.columns[0].w = 0
+    a.columns[1].w = 0
+    a.columns[2].w = 0
+    a.columns[3].w = 1
+
+    return a
+}
+
+// The box grown a little each way, so a ray along its edge (a triangle's,
+// where the box is flat) isn't lost to rounding.
+padded :: (box: LWC.Bounds(f32) -> LWC.Bounds(f32)) #pure {
+    reach := Math.max(Math.max(Math.abs(box.min), Math.abs(box.max)), box.max - box.min)
+    pad := Math.max(Math.max(reach.x, reach.y), reach.z) * 1e-5 + 1e-6
+
+    return ⟨min: box.min - pad, max: box.max + pad⟩
+}
+
+initialize :: (
+    query: *Ray_Query,
+    accel: Acceleration_Structure,
+    ray_flags: Ray_Flags,
+    cull_mask: u32,
+    origin: Math.Vector3(f32),
+    t_min: f32,
+    direction: Math.Vector3(f32),
+    t_max: f32,
+) {
+    query = ⟨
+        scene: accel.cpu,
+        flags: ray_flags,
+        cull_mask: cull_mask,
+        origin: origin,
+        direction: direction,
+        t_min: t_min,
+        t_max: t_max,
+    ⟩
+    walk_structure(query)
+}
+
+// Whether a triangle of the instance is opaque to a ray of `ray_flags`, as
+// Vulkan decides it: the ray's OPAQUE or NO_OPAQUE first, then the
+// instance's FORCE_NO_OPAQUE (a mesh's triangles being opaque, as
+// FORCE_OPAQUE makes them too).
+opaque_to :: (ray_flags: Ray_Flags, instance_flags: Ray_Instance_Flags -> bool) #pure {
+    if ray_flags.OPAQUE then return true
+    if ray_flags.NO_OPAQUE then return false
+
+    return !instance_flags.FORCE_NO_OPAQUE
+}
+
+// Whether hit `a` comes before `b` in a search's order of candidates: by
+// distance, then instance, then triangle.
+candidate_before :: (a: Cpu_Ray_Hit, b: Cpu_Ray_Hit -> bool) #pure {
+    if a.t != b.t
+        return a.t < b.t
+
+    if a.instance != b.instance
+        return a.instance < b.instance
+
+    return a.primitive < b.primitive
+}
+
+// A walk of the structure for the ray: each opaque triangle it hits nearer
+// than what's committed committed (the search over at the first, with
+// TERMINATE_ON_FIRST_HIT), and the first candidate in the search's order
+// past the one given last (if one's been given), no farther than what's
+// committed, made the query's candidate (`Ray_Query.found` whether there's
+// one).
+walk_structure :: (query: *Ray_Query) {
+    after := query.search == .GIVEN
+    last := query.candidate
+    query.found = false
+    query.search = .READY
+    *best_t := if query.hit then query.committed.t else query.t_max
+    structure := query.scene
+    for k: structure.tree.ray(query.origin, query.direction, best_t) {
+        instance := structure.instances[k]
+        if (instance.mask & query.cull_mask) == 0
+            continue
+
+        opaque := opaque_to(query.flags, instance.flags)
+        if opaque and query.flags.CULL_OPAQUE
+            continue
+
+        if !opaque and query.flags.CULL_NO_OPAQUE
+            continue
+
+        // (the ray in the mesh's space: its distances are the same there, a
+        // transform taking its direction's length along with it)
+        from := (instance.mesh_from_world * Math.Vector4(f32)⟨query.origin, 1⟩).xyz
+        toward := (instance.mesh_from_world * Math.Vector4(f32)⟨query.direction, 0⟩).xyz
+        facing_culled := !instance.flags.TRIANGLE_FACING_CULL_DISABLE
+        cull_back := facing_culled and query.flags.CULL_BACK_FACING
+        cull_front := facing_culled and query.flags.CULL_FRONT_FACING
+        mesh := structure.meshes[instance.mesh]
+        for p: mesh.tree.ray(from, toward, best_t) {
+            tri := mesh.triangles[p]
+            e1 := tri.v1 - tri.v0
+            e2 := tri.v2 - tri.v0
+            h := Math.cross(toward, e2)
+            det := Math.dot(e1, h)
+
+            // (only a ray in the triangle's plane, or a triangle with no
+            // area, is passed by for its determinant: no threshold, which
+            // would depend on the mesh's scale; each test below is written
+            // so a NaN, from a determinant too small to divide by, fails it)
+            if det == 0.0 then continue p
+
+            front := (det > 0.0) != instance.flags.TRIANGLE_FLIP_FACING
+            if front and cull_front
+                continue p
+
+            if !front and cull_back
+                continue p
+
+            inv_det := 1.0 / det
+            s := from - tri.v0
+            u := inv_det * Math.dot(s, h)
+            if !(u >= 0.0 and u <= 1.0)
+                continue p
+
+            q := Math.cross(s, e1)
+            v := inv_det * Math.dot(toward, q)
+            if !(v >= 0.0 and u + v <= 1.0)
+                continue p
+
+            t := inv_det * Math.dot(e2, q)
+            if !(t >= query.t_min and t <= best_t)
+                continue p
+
+            one := Cpu_Ray_Hit⟨
+                t: t,
+                instance_id: instance.id,
+                instance: i64'k,
+                primitive: u32'p,
+                barycentrics: ⟨u, v⟩,
+                front_facing: front,
+            ⟩
+            if opaque {
+                if query.hit and t >= query.committed.t
+                    continue p
+
+                query.hit = true
+                query.committed = one
+                best_t = t
+                if query.flags.TERMINATE_ON_FIRST_HIT {
+                    query.found = false
+                    query.search = .DONE
+
+                    return
+                }
+            }
+            else if (!after or candidate_before(last, one)) and (!query.found or candidate_before(one, query.candidate)) {
+                query.found = true
+                query.candidate = one
+            }
+        }
+    }
+
+    // (a candidate found before a nearer opaque triangle was committed is
+    // passed by, as the GPU's search, shortened, would pass it)
+    if query.found and query.hit and query.candidate.t > query.committed.t then query.found = false
+}
+
+proceed :: (query: *Ray_Query -> bool) {
+    if query.search == .GIVEN then walk_structure(query)
+    if query.search == .DONE then return false
+
+    if !query.found {
+        query.search = .DONE
+        return false
+    }
+
+    query.search = .GIVEN
+
+    return true
+}
+
+confirm :: (query: *Ray_Query) {
+    if query.search != .GIVEN then return
+
+    query.hit = true
+    query.committed = query.candidate
+    if query.flags.TERMINATE_ON_FIRST_HIT then query.search = .DONE
+}
+
+committed_hit :: (query: Ray_Query -> bool) {
+    return query.hit
+}
+
+committed_t :: (query: Ray_Query -> f32) {
+    return query.committed.t
+}
+
+committed_instance :: (query: Ray_Query -> u32) {
+    return query.committed.instance_id
+}
+
+committed_primitive :: (query: Ray_Query -> u32) {
+    return query.committed.primitive
+}
+
+committed_barycentrics :: (query: Ray_Query -> Math.Vector2(f32)) {
+    return query.committed.barycentrics
+}
+
+committed_front_face :: (query: Ray_Query -> bool) {
+    return query.committed.front_facing
+}
+
+candidate_type :: (query: Ray_Query -> Ray_Candidate_Type) {
+    _ := query
+    return .TRIANGLE
+}
+
+candidate_t :: (query: Ray_Query -> f32) {
+    return query.candidate.t
+}
+
+candidate_instance :: (query: Ray_Query -> u32) {
+    return query.candidate.instance_id
+}
+
+candidate_primitive :: (query: Ray_Query -> u32) {
+    return query.candidate.primitive
+}
+
+candidate_barycentrics :: (query: Ray_Query -> Math.Vector2(f32)) {
+    return query.candidate.barycentrics
+}
+
+candidate_front_face :: (query: Ray_Query -> bool) {
+    return query.candidate.front_facing
+}

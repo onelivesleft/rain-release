@@ -1,0 +1,348 @@
+// Video on Windows: Media Foundation's sink writer, an MP4 (by the path's
+// extension) of an H.264 stream fed RGB32 frames, and an AAC one fed 16-bit
+// PCM, each converted by the encoders Media Foundation finds (the
+// hardware's where it has one). Each write is a sample of its own memory,
+// timed in 100 ns; the writer interleaves the streams. Its own throttling,
+// which holds a write until the other stream catches up (for ever, where the
+// program writes one whole and then the other), is off: a write waits here
+// instead, while the encoder is behind and getting on with it, so memory
+// stays flat, and goes on where it has stopped to wait for the other stream.
+
+#import Audio_Files
+#import File
+#import Media_Foundation
+
+H264_HIGH_PROFILE :: 100 // eAVEncH264VProfile_High (codecapi.h)
+
+// What the #with keeps for the with's block (a Writer's `Writer.state`
+// points at it, a local of its own, which lasts until the block's end).
+Writer_State :: struct {
+    writer: Media_Foundation.Sink_Writer
+    video_stream: u32
+    audio_stream: u32
+    failed: bool
+    error: Video_Error
+    stopped_at: [2] u64 // by stream: how many it had encoded when it stopped to wait for the other, and 1 (0: it hasn't)
+}
+
+create :: #with (path: string, settings: Settings -> video: Writer) [os_error: Video_Error, unsupported] {
+    video = ⟨⟩
+    *state: Writer_State = ⟨⟩
+    if !writable(settings) then fail: unsupported
+
+    if OS_Windows.begin_com() is com_error
+        fail: os_error = com_error
+
+    if Media_Foundation.startup() is com_error
+        fail: os_error = com_error
+
+    defer Media_Foundation.shutdown()
+    if writer, video_stream, audio_stream := open_writer(path, settings) is com_error {
+        if com_error == Media_Foundation.E_TOPO_CODEC_NOT_FOUND or com_error == Media_Foundation.E_INVALIDMEDIATYPE
+            fail: unsupported
+
+        fail: os_error = com_error
+    }
+
+    state = ⟨writer: writer, video_stream: video_stream, audio_stream: audio_stream⟩
+    video.settings = settings
+    video.state = ^void'^state
+
+    // (as the block ends: finished, or, if a write failed, deleted; then
+    // the failure, the with's else if's)
+    defer {
+        if !state.failed {
+            if state.writer.finalize() is com_error {
+                state.failed = true
+                state.error = com_error
+            }
+        }
+
+        _ := state.writer.release()
+        if state.failed {
+            if File.delete_file(path) is { case absent, os_error: _ } // (one never made, or in use: nothing more to do)
+            fail: os_error = state.error
+        }
+    }
+}
+
+// The sink writer for `path`, with its video stream (and its audio
+// stream, if the settings have sound), begun.
+open_writer :: (path: string, settings: Settings -> writer: Media_Foundation.Sink_Writer, video_stream: u32, audio_stream: u32) [com_error: Video_Error] {
+    writer = null
+    video_stream = 0
+    audio_stream = 0
+    if attributes := Media_Foundation.create_attributes(2) {
+        defer { _ := attributes.release() }
+        if attributes.set_uint32(Media_Foundation.READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1) is com_error
+            fail: com_error
+
+        if attributes.set_uint32(Media_Foundation.SINK_WRITER_DISABLE_THROTTLING, 1) is com_error
+            fail: com_error
+
+        if made := Media_Foundation.create_sink_writer(path, attributes) is com_error
+            fail: com_error
+
+        writer = made
+    }
+    else if com_error {
+        fail: com_error
+    }
+
+    if streams, audio := add_streams(writer, settings) is com_error {
+        // (and the file it made, with nothing in it)
+        _ := writer.release()
+        if File.delete_file(path) is { case absent, os_error: _ }
+        fail: com_error
+    }
+
+    video_stream = streams
+    audio_stream = audio
+}
+
+// The writer's streams: the video's, H.264 written from RGB32, and the
+// sound's, AAC from 16-bit PCM; then it's begun.
+add_streams :: (writer: Media_Foundation.Sink_Writer, settings: Settings -> video_stream: u32, audio_stream: u32) [com_error: Video_Error] {
+    video_stream = 0
+    audio_stream = 0
+    if output := typed(settings, Media_Foundation.VideoFormat_H264, true) {
+        defer { _ := output.release() }
+        if index := writer.add_stream(output) is com_error
+            fail: com_error
+
+        video_stream = index
+    }
+    else if com_error {
+        fail: com_error
+    }
+
+    if input := typed(settings, Media_Foundation.VideoFormat_RGB32, false) {
+        defer { _ := input.release() }
+        if writer.set_input_media_type(video_stream, input, null) is com_error
+            fail: com_error
+    }
+    else if com_error {
+        fail: com_error
+    }
+
+    if settings.audio.channels > 0 {
+        if sound_output := sound_typed(settings.audio, Media_Foundation.AudioFormat_AAC) {
+            defer { _ := sound_output.release() }
+            if index := writer.add_stream(sound_output) is com_error
+                fail: com_error
+
+            audio_stream = index
+        }
+        else if com_error {
+            fail: com_error
+        }
+
+        if sound_input := sound_typed(settings.audio, Media_Foundation.AudioFormat_PCM) {
+            defer { _ := sound_input.release() }
+            if writer.set_input_media_type(audio_stream, sound_input, null) is com_error
+                fail: com_error
+        }
+        else if com_error {
+            fail: com_error
+        }
+    }
+
+    if writer.begin_writing() is com_error
+        fail: com_error
+}
+
+// A video media type of `subtype`: the output's (with its bitrate) or the
+// input's (its rows from the top: a stride of the width's bytes).
+typed :: (settings: Settings, subtype: Media_Foundation.Guid, output: bool -> media_type: Media_Foundation.Media_Type) [com_error: Video_Error] {
+    media_type = null
+    if made := Media_Foundation.create_media_type() is com_error
+        fail: com_error
+
+    media_type = made
+
+    if set_video(media_type, settings, subtype, output) is com_error {
+        _ := media_type.release()
+        fail: com_error
+    }
+}
+
+set_video :: (t: Media_Foundation.Media_Type, settings: Settings, subtype: Media_Foundation.Guid, output: bool) [com_error: Video_Error] {
+    width := u64'settings.size[0]
+    height := u64'settings.size[1]
+    if t.set_guid(Media_Foundation.MT_MAJOR_TYPE, Media_Foundation.MediaType_Video) is com_error
+        fail: com_error
+
+    if t.set_guid(Media_Foundation.MT_SUBTYPE, subtype) is com_error
+        fail: com_error
+
+    if t.set_uint32(Media_Foundation.MT_INTERLACE_MODE, 2) is com_error
+        fail: com_error // (MFVideoInterlace_Progressive)
+
+    if t.set_uint64(Media_Foundation.MT_FRAME_SIZE, width << 32 | height) is com_error
+        fail: com_error
+
+    if t.set_uint64(Media_Foundation.MT_FRAME_RATE, u64'settings.frame_rate << 32 | 1) is com_error
+        fail: com_error
+
+    if t.set_uint64(Media_Foundation.MT_PIXEL_ASPECT_RATIO, u64'1 << 32 | 1) is com_error
+        fail: com_error
+
+    if output {
+        if t.set_uint32(Media_Foundation.MT_AVG_BITRATE, u32'Math.min(video_bitrate(settings), 0xFFFF_FFFF)) is com_error
+            fail: com_error
+
+        // (H.264's High profile, eAVEncH264VProfile_High: the encoder's own
+        // choice is Constrained Baseline, a bigger file for the same picture)
+        if t.set_uint32(Media_Foundation.MT_MPEG2_PROFILE, H264_HIGH_PROFILE) is com_error
+            fail: com_error
+    }
+    else {
+        if t.set_uint32(Media_Foundation.MT_DEFAULT_STRIDE, u32'(width * 4)) is com_error
+            fail: com_error
+    }
+}
+
+// An audio media type of `subtype`: AAC's or 16-bit PCM's.
+sound_typed :: (audio: Audio_Settings, subtype: Media_Foundation.Guid -> media_type: Media_Foundation.Media_Type) [com_error: Video_Error] {
+    media_type = null
+    if made := Media_Foundation.create_media_type() is com_error
+        fail: com_error
+
+    media_type = made
+
+    if set_sound(media_type, audio, subtype) is com_error {
+        _ := media_type.release()
+        fail: com_error
+    }
+}
+
+set_sound :: (t: Media_Foundation.Media_Type, audio: Audio_Settings, subtype: Media_Foundation.Guid) [com_error: Video_Error] {
+    block := u32'audio.channels * 2
+    bytes_a_second: u32 = if subtype == Media_Foundation.AudioFormat_AAC then u32'(audio.bitrate / 8) else u32'audio.sample_rate * block
+    if t.set_guid(Media_Foundation.MT_MAJOR_TYPE, Media_Foundation.MediaType_Audio) is com_error
+        fail: com_error
+
+    if t.set_guid(Media_Foundation.MT_SUBTYPE, subtype) is com_error
+        fail: com_error
+
+    if t.set_uint32(Media_Foundation.MT_AUDIO_BITS_PER_SAMPLE, 16) is com_error
+        fail: com_error
+
+    if t.set_uint32(Media_Foundation.MT_AUDIO_SAMPLES_PER_SECOND, u32'audio.sample_rate) is com_error
+        fail: com_error
+
+    if t.set_uint32(Media_Foundation.MT_AUDIO_NUM_CHANNELS, u32'audio.channels) is com_error
+        fail: com_error
+
+    if t.set_uint32(Media_Foundation.MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_a_second) is com_error
+        fail: com_error
+
+    if subtype == Media_Foundation.AudioFormat_PCM {
+        if t.set_uint32(Media_Foundation.MT_AUDIO_BLOCK_ALIGNMENT, block) is com_error
+            fail: com_error
+    }
+}
+
+write_frame :: (video: *Writer, pixels: [] u32) {
+    if !takes_frame(video, pixels) then return
+
+    state := ^Writer_State'video.state
+    keep_pace(state, state.video_stream)
+    rate := i64'video.settings.frame_rate
+    start := tick_of(video.frames, rate)
+    if write_sample(state.writer, state.video_stream, ^u8'pixels.data, pixels.count * 4, start, tick_of(video.frames + 1, rate) - start) is com_error {
+        record(video, state, com_error)
+        return
+    }
+
+    video.frames += 1
+}
+
+write_audio :: (video: *Writer, samples: [] f32) {
+    if !takes_sound(video, samples) then return
+
+    state := ^Writer_State'video.state
+    keep_pace(state, state.audio_stream)
+    rate := i64'video.settings.audio.sample_rate
+    frames := samples.count / i64'video.settings.audio.channels
+    start := tick_of(video.audio_frames, rate)
+    with scratch.rewind() {
+        *pcm: [samples.count] i16 in scratch
+        for s, i: samples { pcm[i] = Audio_Files.sixteen_bits(s) }
+        if write_sample(state.writer, state.audio_stream, ^u8'pcm.data, samples.count * 2, start, tick_of(video.audio_frames + frames, rate) - start) is com_error {
+            record(video, state, com_error)
+            return
+        }
+    }
+
+    video.audio_frames += frames
+}
+
+// How many bytes of a stream may wait to be encoded (16 frames of 1920 by
+// 1080), and how many times a write looks for any of them to be, a
+// millisecond or more apart, before taking the encoder to have stopped.
+MOST_QUEUED :: 128 * 1024 * 1024
+LOOKS :: 100
+
+// A write's wait while its stream's encoder is behind. One that's stopped is
+// waiting for the other stream to catch up, so from then on this stream's
+// writes don't wait, until it goes on.
+keep_pace :: (state: ^Writer_State, stream: u32) {
+    *encoded: u64 = 0
+    *waited: i64 = 0
+    loop {
+        if statistics := state.writer.get_statistics(stream) is com_error
+            return
+
+        if statistics.byte_count_queued < MOST_QUEUED or state.stopped_at[stream] == statistics.num_samples_encoded + 1
+            return
+
+        state.stopped_at[stream] = 0
+        waited = if statistics.num_samples_encoded == encoded then waited + 1 else 0
+        encoded = statistics.num_samples_encoded
+        if waited > LOOKS {
+            state.stopped_at[stream] = encoded + 1
+            return
+        }
+
+        OS_Windows.sleep(1)
+    }
+}
+
+// `size` bytes at `bytes` written as a sample of `stream`, at `time` for
+// `duration` (100 ns).
+write_sample :: (writer: Media_Foundation.Sink_Writer, stream: u32, bytes: ^u8, size: i64, time: i64, duration: i64) [com_error: Video_Error] {
+    if buffer := Media_Foundation.create_memory_buffer(u32'size) {
+        defer { _ := buffer.release() }
+        if data, _, _ := buffer.lock() is com_error
+            fail: com_error
+
+        copy_bytes(data, bytes, u64'size)
+        if buffer.unlock() is com_error
+            fail: com_error
+
+        if buffer.set_current_length(u32'size) is com_error
+            fail: com_error
+
+        if sample := Media_Foundation.create_sample() {
+            defer { _ := sample.release() }
+            if sample.add_buffer(buffer) is com_error
+                fail: com_error
+
+            if sample.set_sample_time(time) is com_error
+                fail: com_error
+
+            if sample.set_sample_duration(duration) is com_error
+                fail: com_error
+
+            if writer.write_sample(stream, sample) is com_error
+                fail: com_error
+        }
+        else if com_error {
+            fail: com_error
+        }
+    }
+    else if com_error {
+        fail: com_error
+    }
+}

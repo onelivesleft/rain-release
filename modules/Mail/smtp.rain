@@ -1,0 +1,406 @@
+// The conversation with a mail server (SMTP, RFC 5321; signing in, RFC 4954).
+
+// The most a line of the server's may be (RFC 5321's is 512), and what's kept
+// of a reply.
+LINE_SIZE :: 4096
+REPLY_SIZE :: 4096
+
+// What the server answered: its number, and its lines' texts, an LF between.
+Reply :: struct {
+    code: i32
+    text: String.Array_String(REPLY_SIZE)
+}
+
+// A line said to the server, and its reply to that ("" says nothing, and waits
+// for one); `lost` where the connection failed.
+Talk :: #signature (line: string -> reply: Reply) [lost]
+
+// A line of a reply taken (without its CR LF): whether it's the last, which
+// has a space after its number where the others have a -.
+take_reply_line :: (reply: *Reply, line: string -> last: bool) [unreadable] {
+    if line.count < 3 then fail: unreadable
+
+    *code: i32 = 0
+    for c: [] u8'line[:3] {
+        if c < "0" or c > "9"
+            fail: unreadable
+
+        code = code * 10 + i32'(c - "0")
+    }
+
+    if line.count > 3 and line[3] != " " and line[3] != "-"
+        fail: unreadable
+
+    rest := if line.count > 4 then line[4:] else ""
+    if reply.code == 0 {
+        reply.text.set(rest)
+    }
+    else {
+        if reply.code != code then fail: unreadable
+
+        reply.text.set(`scratch "«reply.text»\n«rest»")
+    }
+
+    reply.code = code
+
+    return line.count == 3 or line[3] == " "
+}
+
+// A reply as a reason: its number, and its lines as one.
+reply_reason :: (before: string, reply: Reply -> Reason) {
+    with scratch.rewind()
+
+    words := `scratch reply.text.as_string().replace("\n", " ")
+
+    return reason("«before»«reply.code» «words»")
+}
+
+// What a server said it can do, its answer to EHLO.
+Abilities :: struct {
+    plain: bool // signing in by AUTH PLAIN
+    login: bool // and by AUTH LOGIN
+    sized: bool // it takes a message's SIZE
+    size_limit: i64 // the biggest it takes (0: it doesn't say)
+}
+
+read_abilities :: (text: string -> can: Abilities) #pure {
+    can = ⟨⟩
+    for line: text.split("\n") {
+        *name := ""
+        for word, k: line.trim().split(" ") {
+            if k == 0 {
+                name = word
+                if word.equals("SIZE", .IGNORING_CASE) then can.sized = true
+            }
+            else if name.equals("AUTH", .IGNORING_CASE) {
+                if word.equals("PLAIN", .IGNORING_CASE) then can.plain = true
+                if word.equals("LOGIN", .IGNORING_CASE) then can.login = true
+            }
+            else if name.equals("SIZE", .IGNORING_CASE) and k == 1 {
+                if n := word.to_i64() is not invalid or too_big then can.size_limit = n
+            }
+        }
+    }
+}
+
+// The text as DATA sends it: a line that starts with a . with another before
+// it, as one alone ends the text.
+dots_doubled :: (text: string -> string) #pure {
+    *b: String.Builder
+    if text.starts_with(".") then b.add(".")
+    *at := 0
+    loop {
+        if dot := text.first_index("\r\n.", from: at) is absent
+            break
+
+        b.add(text[at:dot + 3], ".")
+        at = dot + 3
+    }
+
+    b.add(text[at:])
+
+    return b.build_and_reset()
+}
+
+sign_in :: (account: Account, can: Abilities, talk: Talk) [unsupported: Reason, wrong_password: Reason, refused: Reason, lost] {
+    with scratch.rewind()
+
+    *reply: Reply
+    if can.plain {
+        both := `scratch "\0«account.user»\0«account.password»"
+        if answer := talk(`scratch "AUTH PLAIN «Base64.base64_encode([] u8'both)»") is lost
+            fail: lost
+
+        reply = answer
+    }
+    else if can.login {
+        // (334 asks for each: the name, then the password)
+        for line: [3] string⟦"AUTH LOGIN", `scratch Base64.base64_encode([] u8'account.user), `scratch Base64.base64_encode([] u8'account.password)⟧ {
+            if answer := talk(line) is lost
+                fail: lost
+
+            reply = answer
+            if reply.code != 334 then break
+        }
+    }
+    else {
+        fail: unsupported = reason("«account.host» doesn't take a password this way (it offers neither AUTH PLAIN nor LOGIN)")
+    }
+
+    if reply.code == 235 then return
+
+    // (4xx: not now, whoever it is)
+    if reply.code >= 500 then fail: wrong_password = reply_reason("", reply)
+
+    fail: refused = reply_reason("it won't sign in now: ", reply)
+}
+
+// The conversation's start, from the server's greeting to its letting the
+// account in: what it can do.
+say_hello :: (account: Account, talk: Talk -> can: Abilities) [unsupported: Reason, wrong_password: Reason, refused: Reason, lost] {
+    if greeting := talk("") is lost
+        fail: lost
+
+    if greeting.code != 220 then fail: refused = reply_reason("it isn't taking mail: ", greeting)
+
+    // (a computer with no name of its own gives its address, which none here
+    // knows as the server sees it: this is what mail programs say)
+    if hello := talk("EHLO [127.0.0.1]") is lost
+        fail: lost
+
+    if hello.code != 250 then fail: refused = reply_reason("it won't say hello: ", hello)
+
+    can = read_abilities(hello.text.as_string())
+    if account.user != "" {
+        if sign_in(account, can, talk) is {
+            case unsupported: fail: unsupported
+            case wrong_password: fail: wrong_password
+            case refused: fail: refused
+            case lost: fail: lost
+        }
+    }
+}
+
+// The whole conversation, from the server's greeting to its taking the text
+// for every one of the `recipients`.
+converse :: (account: Account, sender: string, recipients: [] string, text: string, talk: Talk) [unsupported: Reason, wrong_password: Reason, refused: Reason, lost] {
+    with scratch.rewind()
+
+    // A line said, whose reply must be the number wanted (or 251 for 250: a
+    // recipient whose mail is passed on).
+    say :: (line: string, code: i32, doing: string) [refused: Reason, lost] {
+        if reply := talk(line) is lost
+            fail: lost
+
+        if reply.code != code and !(code == 250 and reply.code == 251)
+            fail: refused = reply_reason(doing, reply)
+    }
+
+    if can := say_hello(account, talk) is unsupported { fail: unsupported }
+    else if wrong_password { fail: wrong_password }
+    else if refused { fail: refused }
+    else if lost { fail: lost }
+
+    if can.size_limit > 0 and text.count > can.size_limit {
+        biggest := f64'can.size_limit / 1_000_000
+        size := f64'text.count / 1_000_000
+        fail: refused = reason("the message is «size, ⟨precision: 1⟩» MB as it's sent, and «account.host» takes «biggest, ⟨precision: 1⟩» MB at most")
+    }
+
+    sized := if can.sized then " SIZE=«text.count»" else ""
+    if say(`scratch "MAIL FROM:<«sender»>«sized»", 250, "it won't take mail from «sender»: ") is {
+        case refused: fail: refused
+        case lost: fail: lost
+    }
+
+    for to: recipients {
+        if say(`scratch "RCPT TO:<«to»>", 250, "it won't take mail for «to»: ") is {
+            case refused: fail: refused
+            case lost: fail: lost
+        }
+    }
+
+    if say("DATA", 354, "it won't take the message: ") is {
+        case refused: fail: refused
+        case lost: fail: lost
+    }
+
+    // (the text ends with a CR LF; the . on a line of its own is its end)
+    if say(`scratch "«dots_doubled(text)».", 250, "it won't take the message: ") is {
+        case refused: fail: refused
+        case lost: fail: lost
+    }
+
+    // (it's taken the message, whatever becomes of the goodbye)
+    if _ := talk("QUIT") is { case lost: _ }
+}
+
+// Everyone the message goes to, each address once, in the current arena.
+recipients_of :: (message: Message -> found: [] string) [bad_message: Reason] {
+    *all: [..] string
+    for list: [3] [] string⟦message.to, message.cc, message.bcc⟧ {
+        for text: list {
+            if _, address := parse_address(text) is bad_address
+                fail: bad_message = reason("\"«text»\" isn't an address, as bob@example.com is, or Bob Jones <bob@example.com>")
+
+            if !all.contains(address) then all.add(address)
+        }
+    }
+
+    if all.count == 0 then fail: bad_message = reason("it's to no one: give it a `to`, a `cc` or a `bcc`")
+
+    return all
+}
+
+send :: (account: Account, message: Message) [bad_message: Reason, absent, untrusted: Reason, unsupported: Reason, wrong_password: Reason, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    from := if account.from == "" then account.user else account.from
+    if _, sender := `scratch parse_address(from) is bad_address
+        fail: bad_message = reason("it's from \"«from»\", which isn't an address, as ann@example.com is, or Ann Smith <ann@example.com>")
+
+    if recipients := `scratch recipients_of(message) is bad_message
+        fail: bad_message
+
+    if text := `scratch message_text(from, message) is bad_message
+        fail: bad_message
+
+    deliver :: (talk: Talk) [unsupported: Reason, wrong_password: Reason, refused: Reason, lost] {
+        if converse(account, sender, recipients, text, talk) is {
+            case unsupported: fail: unsupported
+            case wrong_password: fail: wrong_password
+            case refused: fail: refused
+            case lost: fail: lost
+        }
+    }
+
+    if talk_to_server(account, deliver) is {
+        case absent: fail: absent
+        case untrusted: fail: untrusted
+        case unsupported: fail: unsupported
+        case wrong_password: fail: wrong_password
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+// The account signed in to, and nothing sent: whether its server lets it in.
+try_account :: (account: Account) [absent, untrusted: Reason, unsupported: Reason, wrong_password: Reason, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    enter :: (talk: Talk) [unsupported: Reason, wrong_password: Reason, refused: Reason, lost] {
+        if _ := say_hello(account, talk) is {
+            case unsupported: fail: unsupported
+            case wrong_password: fail: wrong_password
+            case refused: fail: refused
+            case lost: fail: lost
+        }
+
+        if _ := talk("QUIT") is { case lost: _ }
+    }
+
+    if talk_to_server(account, enter) is {
+        case absent: fail: absent
+        case untrusted: fail: untrusted
+        case unsupported: fail: unsupported
+        case wrong_password: fail: wrong_password
+        case refused: fail: refused
+        case protocol_error: fail: protocol_error
+        case os_error: fail: os_error
+    }
+}
+
+// What's said to the server once it's connected to.
+Conversation :: #signature (talk: Talk) [unsupported: Reason, wrong_password: Reason, refused: Reason, lost]
+
+// The account's server connected to, and the conversation had with it.
+// Each reply's waited for for two minutes (more than any server here takes),
+// but the last, that the message is taken, for the ten the standard asks: given
+// up too soon, it may be sent twice.
+TIMEOUT :: 2 * 60_000
+TAKEN_TIMEOUT :: 10 * 60_000
+
+talk_to_server :: (account: Account, conversation: Conversation) [absent, untrusted: Reason, unsupported: Reason, wrong_password: Reason, refused: Reason, protocol_error: Reason, os_error: System_Error] {
+    with scratch.rewind()
+
+    with *session := Tls.connect(account.host, account.port, roots: account.roots, timeout: TIMEOUT) {
+        // What's been received and not read yet, and why the connection was
+        // lost, if it was.
+        *input: [LINE_SIZE] u8
+        *start := 0
+        *end := 0
+        *broken: Reason
+        *failure: System_Error
+
+        // The next line, without its CR LF.
+        read_line :: (line: *String.Array_String(LINE_SIZE)) [lost] {
+            *looked := start
+            loop {
+                while looked < end {
+                    if input[looked] == "\n" {
+                        line.set(String.trim_end(string'input[start:looked], "\r"))
+                        start = looked + 1
+
+                        return
+                    }
+
+                    looked += 1
+                }
+
+                // (what's left moved to the start, for more after it)
+                for i: start < end { input[i - start] = input[i] }
+                end -= start
+                looked -= start
+                start = 0
+                if end == input.count {
+                    broken = reason("the server sent a line longer than any reply's")
+                    fail: lost
+                }
+
+                if n := session.receive(input[end:]) is ended {
+                    broken = reason("the server closed the connection")
+                    fail: lost
+                }
+                else if protocol_error {
+                    broken = reason(protocol_error.as_string())
+                    fail: lost
+                }
+                else if os_error {
+                    failure = os_error
+                    if Network.is_timeout(os_error) then broken = reason("the server has stopped answering")
+
+                    fail: lost
+                }
+
+                end += n
+            }
+        }
+
+        talk :: (said: string -> reply: Reply) [lost] {
+            reply = ⟨⟩
+            if said != "" {
+                if session.send([] u8'said) is os_error { failure = os_error; fail: lost }
+                if session.send([] u8'"\r\n") is os_error { failure = os_error; fail: lost }
+            }
+
+            session.connection.set_timeout(if said.ends_with("\r\n.") then TAKEN_TIMEOUT else TIMEOUT)
+
+            loop {
+                *line: String.Array_String(LINE_SIZE)
+                if read_line(line) is lost
+                    fail: lost
+
+                if last := take_reply_line(reply, line.as_string()) is unreadable {
+                    broken = reason("the server's reply isn't SMTP's: «line»")
+                    fail: lost
+                }
+
+                if last then return
+            }
+        }
+
+        if conversation(talk) is {
+            case unsupported: fail: unsupported
+            case wrong_password: fail: wrong_password
+            case refused: fail: refused
+            case lost:
+                if broken.count > 0 then fail: protocol_error = broken
+
+                fail: os_error = failure
+        }
+    }
+    else if absent {
+        fail: absent
+    }
+    else if untrusted {
+        fail: untrusted = reason(untrusted.as_string())
+    }
+    else if unsupported {
+        fail: unsupported = reason("«account.host» doesn't speak TLS 1.3 (or this is the web, where a page can't connect to it)")
+    }
+    else if protocol_error {
+        fail: protocol_error = reason(protocol_error.as_string())
+    }
+    else if os_error {
+        fail: os_error
+    }
+}

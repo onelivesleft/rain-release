@@ -1,0 +1,516 @@
+// Record: the last minutes of a game kept as it's played, to replay while
+// playing (TODO 128): at any speed, forwards or back, a frame at a time,
+// from any moment, and to play on from there. It keeps the game itself, not
+// its pictures: the game gives Record its state, one struct of plain data
+// (and [..] arrays of it), and its update; Record keeps a whole copy of the
+// state each second (a keyframe) and each frame's input and time, so a
+// frame is the keyframe before it with the update run on to it, and minutes
+// of play cost megabytes.
+//
+//     #import Record(State: Game)
+//     Record.start(game, update, draw_game)
+//     while Window.update_windows() {
+//         if !Record.frame(w, game, seconds) then break   // (calls update, or replays)
+//         draw_game(game, canvas)
+//         Record.draw_overlay(canvas, w)
+//         canvas.present(w.handle)
+//     }
+//
+// The contract: the state is all the update changes, plain data; the update
+// reads its input from the window it's given (Record's, as it replays) and its
+// time from the seconds it's given, never the clock; and its random numbers
+// come from a `Random.Generator` kept in the state. `check` (D in the overlay)
+// replays the recording and says the first frame and field where it went
+// otherwise, so an update that breaks it is found.
+//
+// No key opens the overlay: the game does, when it chooses (a key, a button, a
+// round's end), by `open_overlay`, and may close it by `close_overlay`:
+//
+//     if w.keys[.F9].PRESSED {
+//         if Record.reviewing() then Record.close_overlay() else Record.open_overlay()
+//     }
+//
+// It opens with play paused, and has the keyboard and the mouse until it's
+// closed: Space plays or pauses; , and . step a
+// frame; [ and ] choose the speed (1/8× to 4×, and backwards); ← and → jump a
+// second (with Shift, ten); Home and End go to the ends; M jumps to the next
+// marker; I and O set a range played round and round, its first frame and its
+// last (again, clears that one); R plays on live from here, what came after
+// dropped; W the watch panel (↑ ↓ pick a field, + − change it, Enter graphs
+// it); D checks it replays alike; S saves it (NAME-date.rrec); E exports the
+// range (or the last ten seconds) to MP4 (in a page, each to the user's
+// downloads); Escape goes back to the game as it was, as `close_overlay` does.
+// A click or a drag on the timeline goes there. The wheel zooms the game's
+// picture about the pointer (1× to 16×, each pixel a square, the one under the
+// pointer given with its colour), a drag pans it, Z puts it back.
+//
+// A fault is a marker at its frame (the Runtime's `on_fault`): a fault
+// reported, an assert, an unreachable, drawn apart from the game's own.
+// A debug build always records, and a fault's dump keeps the last
+// DUMP_SECONDS beside it (NAME-date.rrec beside the .dmp, saying which
+// frame faulted, so rain -replay: stops before it); a release build
+// only with Record.ENABLED: true in its preset. A saved recording is
+// replayed by `rain -replay:file.rrec [-frame:N] [-snapshot:file.png]`,
+// which prints the state at that frame as JSON, or by `replay` in a test.
+
+
+Record :: module(State: Type = u8) {
+    #import Draw
+    #import File
+    #import Window
+
+    // How much is kept: the last KEEP_SECONDS, within BUDGET bytes, a
+    // keyframe each KEYFRAME_SECONDS; and how much a fault's dump keeps.
+    // (Less on the web, where the program has 4 GB in all.)
+    KEEP_SECONDS :: #if #program.os == .WEB { 60 } #else { 300 }
+    BUDGET :: #if #program.os == .WEB { 256 * 1024 * 1024 } #else { 512 * 1024 * 1024 }
+    KEYFRAME_SECONDS :: 1.0
+    DUMP_SECONDS :: 30
+    // A release build records only with this (a preset's Record.ENABLED: true).
+    ENABLED :: false
+
+    // The game's update, which Record calls: live with the window's input,
+    // replaying with what it kept (in a window of its own).
+    Update :: #signature (state: *State, w: ^Window, seconds: f32)
+    // The game drawn (for -snapshot: and an exported video), or null.
+    Draw_State :: #signature (state: *State, canvas: *Draw.Canvas)
+
+    // Recording begins, of `state` as it is, which `update` steps.
+    start :: (state: *State, update: Update #kept, draw: Draw_State #kept = null, location: ^Source_Location = #caller_location)
+
+    // A frame: live, the update called with the window's input (and
+    // recorded); in the overlay, the state as the playhead has it (the
+    // update replaying what was kept). False when a replay `rain -replay:`
+    // asked for is done, and the program should end.
+    frame :: (w: ^Window, state: *State, seconds: f32 -> bool)
+
+    // The overlay opened at the next `frame`, play paused at the newest kept,
+    // and closed at the next, back to the game as it was. Either can be called
+    // anywhere, the update too: as it's replaying they do nothing, nor does
+    // opening it where nothing's recorded (a release build without ENABLED).
+    open_overlay :: ()
+    close_overlay :: ()
+
+    // The overlay drawn over the game's frame, while it's open.
+    draw_overlay :: (canvas: *Draw.Canvas, w: ^Window)
+
+    // Whether the overlay is open (the game's not live: its own input's the
+    // overlay's).
+    reviewing :: (-> bool)
+
+    // Whether the update's being run on kept frames (a seek in the overlay,
+    // its check, rain -replay:, a test's replay), not live: what it does
+    // outside the state (storing settings, writing files, playing sounds)
+    // it leaves undone then, as it was done when the frame was live.
+    replaying :: (-> bool)
+
+    // A marker on the timeline at this frame, to jump to (M).
+    mark :: (name: string, detail: string = "")
+
+    // What's kept saved as a .rrec (as S in the overlay does), for
+    // `rain -replay:` or a test's `replay`.
+    save :: (path: string) [absent, os_error: File.System_Error]
+
+    // Each frame of a saved recording replayed, by `update`, from its first
+    // keyframe: the state as it ends (a test's replay of a reported bug).
+    replay :: (path: string, update: Update -> state: State) [bad_recording: string]
+}
+
+
+#import Array
+#import Console
+#import Hash
+#import Image_Files
+#import Json
+#import Math
+#import String
+#import System
+#import Time
+#import Video
+#import Wide
+
+#if #program.os == .WEB {
+    #import OS_Web
+}
+
+#include "files.rain"
+#include "keep.rain"
+#include "overlay.rain"
+
+V2 :: #alias Math.Vector2(f32)
+
+on :: (-> bool) { return #program.mode == .DEBUG or ENABLED }
+
+////////////////////////////////
+// What's kept: a segment a keyframe, each the state as its first frame
+// began and the frames from there (their input in its pools).
+
+// A frame's input and time.
+Frame_Record :: struct {
+    seconds: f32
+    at: f64 // seconds from the recording's start, as it began
+    work: f32 // the frame's real time (the game's seconds, live), for the timeline's strip
+    keys: Window.Keys
+    modifiers: Window.Modifiers
+    mouse: Window.Mouse
+    size: Wide.i32x2
+    scale: f32
+    has_focus: bool
+    touches: i32 // where its touches, typed text and events start in its segment's pools
+    touch_count: i32
+    typed: i32
+    typed_count: i32
+    events: i32
+    event_count: i32
+}
+
+// An event kept: a text event's text where it is in its frame's typed text.
+Kept_Event :: struct {
+    event: Window.Event // (a text one's text left out)
+    text_at: i32 // ...and where it was in the frame's typed bytes
+    text_count: i32
+}
+
+Marker :: struct {
+    frame: i64
+    name: String.Array_String(32)
+    detail: String.Array_String(96)
+}
+
+Segment :: struct {
+    first: i64 // its first frame's number
+    start: f64 // ...its time, from the recording's start
+    seconds: f64 // how long its frames take
+    played_on: bool // it was played on from a frame in the overlay (R), so its keyframe isn't what the frames before it made
+    keyframe: [..] u8 // the state as its first frame began
+    frames: [..] Frame_Record
+    touches: [..] Window.Touch
+    typed: [..] u8
+    events: [..] Kept_Event
+    markers: [..] Marker
+}
+
+// (Each the thread's own: the thread that records has the recording, and a
+// fault's dump on another finds none, so a dump's hook can be any thread's.)
+SEGMENTS :: 512
+segments: [SEGMENTS] Segment #thread_local
+places: [SEGMENTS] Arena #thread_local // the segments' memory, an arena each, emptied as it's reused
+places_count: i64 #thread_local // ...how many are made
+place_of: [SEGMENTS] i64 #thread_local // each segment's place
+free_places: [SEGMENTS] i64 #thread_local // those no segment has
+free_count: i64 #thread_local
+oldest: i64 #thread_local // the ring's oldest segment, and how many there are
+segment_count: i64 #thread_local
+next_frame: i64 #thread_local // the next frame's number
+replaying_now: bool #thread_local // the update's being run on kept frames (its marks were kept already)
+
+recording: struct {
+    started: bool
+    update: Update
+    draw: Draw_State
+    program: String.Array_String(64)
+    main: String.Array_String(400) // the main file, for rain -replay:
+    elapsed: f64 // seconds recorded, from the start
+    faulted: i64 = -1 // the frame a fatal fault ended (its last), or -1
+} #thread_local
+
+// The window an update's given as it replays: the real one's, with the
+// frame's input kept.
+replay_window: Window #thread_local
+replay_events: [..] Window.Event #thread_local
+
+segment_at :: (k: i64 -> ^Segment) { return ^segments[(oldest + k) % SEGMENTS] }
+newest :: (-> ^Segment) { return segment_at(segment_count - 1) }
+first_frame :: (-> i64) { return if segment_count == 0 then 0 else segment_at(0).first }
+last_frame :: (-> i64) { return next_frame - 1 }
+
+start :: (state: *State, update: Update #kept, draw: Draw_State #kept = null, location: ^Source_Location = #caller_location) {
+    recording.update = update
+    recording.draw = draw
+    recording.program.set(#program.name)
+    recording.main.set(location.file)
+    recording.started = true
+    on_dump_written(keep_beside_dump) // (called where the Runtime writes dumps: Windows and macOS)
+    on_fault(mark_fault)
+    replay_from_command_line()
+}
+
+// A segment's arena, empty: one a dropped segment gave back, or a new one
+// (so there are only as many as segments kept at once, each holding its
+// address space; each of its arrays reserves PLACE_RESERVE: on the web,
+// where what's reserved is spent, 1 MB, and a segment's begun early when
+// one's half full, `segment_filling`).
+PLACE_RESERVE : u64 : #if #program.os == .WEB { 1024 * 1024 } #else { 64 * 1024 * 1024 }
+
+take_place :: (index: i64) {
+    *p: i64 = 0
+    if free_count > 0 {
+        free_count -= 1
+        p = free_places[free_count]
+    }
+    else {
+        p = places_count
+        places[p] = arena(reserve_size: PLACE_RESERVE)
+        places_count += 1
+    }
+
+    places[p].reset()
+    place_of[index] = p
+}
+
+// A segment's arena given back, emptied as it's next taken.
+give_place :: (index: i64) {
+    free_places[free_count] = place_of[index]
+    free_count += 1
+}
+
+// Every arena given back (as a recording's read in place of what's kept).
+give_every_place :: () {
+    for p: 0 < places_count { free_places[p] = p }
+    free_count = places_count
+}
+
+// Whether an array of the newest segment is half full (the next frame's
+// input may not fit).
+segment_filling :: (-> bool) {
+    s := newest()
+    return s.frames.count * 2 > s.frames.capacity() or s.touches.count * 2 > s.touches.capacity() or s.typed.count * 2 > s.typed.capacity() or s.events.count * 2 > s.events.capacity()
+}
+
+// A segment begun, its keyframe the state as it is.
+begin_segment :: (state: *State, played_on: bool) {
+    // (the oldest dropped while there's too much, keeping two)
+    while segment_count >= SEGMENTS or (segment_count > 2 and (recording.elapsed - segment_at(1).start > KEEP_SECONDS or kept_bytes() > BUDGET)) {
+        drop_oldest()
+    }
+
+    index := (oldest + segment_count) % SEGMENTS
+    take_place(index)
+    segments[index] = ⟨first: next_frame, start: recording.elapsed, played_on: played_on⟩
+    segment_count += 1
+    keep_keyframe(places[place_of[index]], ^segments[index], state)
+}
+
+// (Its array reserves what it holds, measured first.)
+keep_keyframe :: (place: *Arena, s: ^Segment, state: *State) {
+    s.keyframe = ⟨max_count: state_size(state)⟩
+    `place write_state(s.keyframe, state)
+}
+
+drop_oldest :: () {
+    give_place(oldest)
+    segments[oldest] = ⟨⟩
+    oldest = (oldest + 1) % SEGMENTS
+    segment_count -= 1
+}
+
+kept_bytes :: (-> i64) {
+    *total: i64 = 0
+    for k: 0 < segment_count { total += segment_bytes(segment_at(k)) }
+
+    return total
+}
+
+// What a segment's arrays hold.
+segment_bytes :: (s: ^Segment -> i64) {
+    return s.keyframe.count + s.frames.count * #size_of(Frame_Record) + s.touches.count * #size_of(Window.Touch) + s.typed.count + s.events.count * #size_of(Kept_Event) + s.markers.count * #size_of(Marker)
+}
+
+// The live frame's input kept.
+record_frame :: (w: ^Window, seconds: f32) {
+    s := newest()
+    keep_input(places[place_of[(oldest + segment_count - 1) % SEGMENTS]], s, w, seconds)
+    s.seconds += f64'seconds
+    recording.elapsed += f64'seconds
+    next_frame += 1
+}
+
+keep_input :: (place: *Arena, s: ^Segment, w: ^Window, seconds: f32) {
+    `place {
+        *f := Frame_Record⟨seconds: seconds, at: recording.elapsed, work: seconds, keys: w.keys, modifiers: w.modifiers, mouse: w.mouse, size: w.size, scale: w.scale, has_focus: w.has_focus⟩
+        f.touches = i32's.touches.count
+        f.touch_count = i32'w.touches.count
+        for t: w.touches { s.touches.add(t) }
+        f.typed = i32's.typed.count
+        f.typed_count = i32'w.typed.count
+        for b: w.typed { s.typed.add(b) }
+        f.events = i32's.events.count
+        f.event_count = i32'w.events.count
+        for e: w.events {
+            *kept := Kept_Event⟨event: e⟩
+            if e is text {
+                // (a view of the frame's typed text: where in it)
+                kept.event = Window.Event.text("")
+                kept.text_at = i32'(u64'text.data - u64'w.typed.data)
+                kept.text_count = i32'text.count
+            }
+
+            s.events.add(kept)
+        }
+
+        s.frames.add(f)
+    }
+}
+
+// A kept frame's input given to the replaying window (its handle the real
+// one's).
+replay_input :: (s: ^Segment, f: ^Frame_Record, real: ^Window) {
+    replay_window.handle = real.handle
+    replay_window.is_open = true
+    replay_window.has_focus = f.has_focus
+    replay_window.scale = f.scale
+    replay_window.size = f.size
+    replay_window.keys = f.keys
+    replay_window.modifiers = f.modifiers
+    replay_window.mouse = f.mouse
+    replay_window.touches = s.touches[f.touches:f.touches + f.touch_count]
+    typed := string's.typed[f.typed:f.typed + f.typed_count]
+    replay_window.typed = typed
+    replay_events.clear()
+    for kept: s.events[f.events:f.events + f.event_count] {
+        if kept.event is text {
+            `global replay_events.add(Window.Event.text(typed[kept.text_at:kept.text_at + kept.text_count]))
+        }
+        else {
+            `global replay_events.add(kept.event)
+        }
+    }
+
+    replay_window.events = replay_events
+}
+
+// Where a frame is: its segment (from the oldest) and its place in it.
+locate :: (number: i64 -> k: i64, i: i64) {
+    k = 0
+    i = 0
+    for j: 0 < segment_count {
+        s := segment_at(j)
+        if number >= s.first and number < s.first + s.frames.count {
+            k = j
+            i = number - s.first
+
+            return
+        }
+    }
+
+    k = segment_count - 1
+    i = newest().frames.count - 1
+}
+
+// The state as frame `wanted` left it: its segment's keyframe, then its
+// frames to it replayed (from `from`, the frame the state's at now, when
+// that's in the same segment and before it).
+seek :: (state: *State, wanted: i64, from: i64, real: ^Window) {
+    if segment_count == 0 then return
+
+    replaying_now = true
+    defer replaying_now = false
+    k, i := locate(wanted)
+    s := segment_at(k)
+    *first: i64 = 0
+    if from >= s.first and from <= wanted and from >= 0 {
+        first = from - s.first + 1
+    }
+    else {
+        read_state(s.keyframe, state)
+    }
+
+    replay_frames(s, first, i, recording.update, state, real)
+}
+
+// A segment's frames from its `first` to its `last` (from 0), run by the
+// update in the replaying window: what each made in scratch let go after, as
+// a frame's is, since a seek or a check runs many in one of the program's
+// frames.
+replay_frames :: (s: ^Segment, first: i64, last: i64, update: Update, state: *State, real: ^Window) {
+    for j: first <= last {
+        with scratch.rewind()
+
+        f := ^s.frames[j]
+        replay_input(s, f, real)
+        update(state, ^replay_window, f.seconds)
+    }
+}
+
+replaying :: (-> bool) { return replaying_now }
+
+// The marker kept at the newest frame.
+mark :: (name: string, detail: string = "") {
+    if !on() or replaying_now or segment_count == 0
+        return
+
+    keep_mark(name, detail, false)
+}
+
+// A marker kept at the newest frame, unless it's to be `once` and the newest
+// segment has one that says the same (its name and detail as a marker holds
+// them, cut to fit).
+keep_mark :: (name: string, detail: string, once: bool) {
+    index := (oldest + segment_count - 1) % SEGMENTS
+    *m := Marker⟨frame: last_frame()⟩
+    m.name.set(name)
+    m.detail.set(detail)
+    if once {
+        for kept: segments[index].markers {
+            if kept.name == m.name and kept.detail == m.detail
+                return
+        }
+    }
+
+    keep_marker(places[place_of[index]], ^segments[index], m)
+}
+
+keep_marker :: (place: *Arena, s: ^Segment, m: Marker) {
+    `place s.markers.add(m)
+}
+
+// The markers a fault makes, by name: drawn apart from the game's own.
+FAULT_MARKS :: [] string⟦"fault", "assert", "unreachable", "crash"⟧
+
+is_fault_mark :: (m: Marker -> bool) {
+    for name: FAULT_MARKS {
+        if m.name.as_string() == name
+            return true
+    }
+
+    return false
+}
+
+// A fault the Runtime reports (Record's `on_fault` hook), marked at the frame
+// it
+// happened in: the kind, the assert's condition, and where. A place that
+// faults frame after frame is marked once a keyframe's segment.
+mark_fault :: (fault: Fault) {
+    with scratch.rewind()
+
+    if !on() or replaying_now or segment_count == 0
+        return
+
+    at := fault.location
+    file := at.file.file_name()
+    *name := "fault"
+    *detail := ""
+    if fault.kind is {
+        case .ASSERT:
+            name = "assert"
+            what := if fault.expression.count > 0 then fault.expression else fault.message
+            detail = `scratch "«what» at «file»:«at.line»"
+        case .UNREACHABLE:
+            name = "unreachable"
+            detail = `scratch "at «file»:«at.line»"
+        case .OVERFLOW, .INTEGER_DIVIDE_BY_ZERO, .FLOAT_DIVIDE_BY_ZERO, .SHIFT, .FLOAT_TO_INT, .NARROWING, .ENUM_VALUE, .BOUNDS:
+            detail = `scratch "«fault.kind» at «file»:«at.line» in «at.procedure»"
+
+            // (out of memory: nothing more's made; a stack overflow isn't
+            // given)
+        case .OUT_OF_MEMORY, .STACK_OVERFLOW: return
+    }
+
+    keep_mark(name, detail, true)
+}
+
+// A crash (an access violation: no fault the Runtime checks), marked as its
+// dump's written.
+mark_crash :: () {
+    keep_mark("crash", "the program crashed in this frame (its dump says where)", false)
+}

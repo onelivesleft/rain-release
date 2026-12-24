@@ -1,0 +1,1087 @@
+// Soft sprites over the lit frame (SPRITES): smoke, dust and spray, lit by the
+// frame's sun, sky, top two local lights and active searchlight through baked
+// six-way directional volumetric lightmaps (or the neutral-density fallback
+// when `Frame_Inputs.legacy_sprites` is true), depth-faded at solid
+// intersections and attenuated by the scene's aerial perspective; and glows, a
+// lamp's flare or a spark, which add their light.
+
+////////////////////////////////
+// Six-way volumetric smoke lightmap bake & directional evaluation
+
+// Transform a world/engine light direction (pointing toward the light) into a
+// rotated billboard's orthonormal local frame (right, up, front = right × up).
+smoke_local_direction :: (world_dir: V3, right: V3, up: V3 -> V3) #pure {
+    front := Math.normalize(Math.cross(right, up))
+    local := V3⟨Math.dot(world_dir, right), Math.dot(world_dir, up), Math.dot(world_dir, front)⟩
+    len := Math.length(local)
+
+    return if len > 1e-6 then local / len else V3⟨0, 0, 1⟩
+}
+
+// Select the signed response from positive (+X, +Y, +Z) and negative (-X, -Y,
+// -Z) lightmap channels and weight by squared components so weights sum to 1.
+smoke_directional_response :: (pos_rgb: V3, neg_rgb: V3, local_dir: V3 -> f32) #pure {
+    w := local_dir * local_dir
+    denom := Math.max(w.x + w.y + w.z, 1e-6)
+    rx := if local_dir.x >= 0 then pos_rgb.x else neg_rgb.x
+    ry := if local_dir.y >= 0 then pos_rgb.y else neg_rgb.y
+    rz := if local_dir.z >= 0 then pos_rgb.z else neg_rgb.z
+
+    return (rx * w.x + ry * w.y + rz * w.z) / denom
+}
+
+// Apply scene aerial perspective (xyz = in-scatter S, w = transmittance T) to a
+// premultiplied sprite pixel (`T * premul + alpha * S`, avoiding double fog).
+smoke_aerial_premul :: (premul_rgb: V3, alpha: f32, air: V4 -> V3) #pure {
+    return premul_rgb * air.w + air.xyz * alpha
+}
+
+smoke_hash3 :: (ix: i32, iy: i32, iz: i32 -> f32) #pure {
+    return Math.fract(Math.sin(f32'ix * 127.1 + f32'iy * 311.7 + f32'iz * 74.7) * 43758.5453)
+}
+
+smoke_noise3 :: (p: V3 -> f32) #pure {
+    fx := Math.floor(p.x)
+    fy := Math.floor(p.y)
+    fz := Math.floor(p.z)
+    ix := i32'fx
+    iy := i32'fy
+    iz := i32'fz
+    tx := p.x - fx
+    ty := p.y - fy
+    tz := p.z - fz
+    ux := tx * tx * (3 - 2 * tx)
+    uy := ty * ty * (3 - 2 * ty)
+    uz := tz * tz * (3 - 2 * tz)
+
+    c000 := smoke_hash3(ix, iy, iz)
+    c100 := smoke_hash3(ix + 1, iy, iz)
+    c010 := smoke_hash3(ix, iy + 1, iz)
+    c110 := smoke_hash3(ix + 1, iy + 1, iz)
+    c001 := smoke_hash3(ix, iy, iz + 1)
+    c101 := smoke_hash3(ix + 1, iy, iz + 1)
+    c011 := smoke_hash3(ix, iy + 1, iz + 1)
+    c111 := smoke_hash3(ix + 1, iy + 1, iz + 1)
+
+    x00 := c000 + (c100 - c000) * ux
+    x10 := c010 + (c110 - c010) * ux
+    x01 := c001 + (c101 - c001) * ux
+    x11 := c011 + (c111 - c011) * ux
+    y0 := x00 + (x10 - x00) * uy
+    y1 := x01 + (x11 - x01) * uy
+
+    return y0 + (y1 - y0) * uz
+}
+
+// Deterministic billowy volumetric puff density in [-1, 1]^3. Reaches exact 0
+// at radius 0.90 so quad borders and filtered mip edges never show outlines.
+smoke_voxel_density :: (p: V3 -> f32) #pure {
+    r2 := Math.dot(p, p)
+    if r2 >= 0.81 then return 0
+
+    r := Math.sqrt(r2)
+    env := 1 - Math.smoothstep(0.16, 0.90, r)
+    n := 0.58 * smoke_noise3(p * 2.2 + V3⟨3.1, 1.7, 4.3⟩) + 0.28 * smoke_noise3(p * 4.4 + V3⟨7.3, 5.1, 2.9⟩) + 0.14 * smoke_noise3(p * 8.8 + V3⟨1.9, 8.7, 6.1⟩)
+    billow := 0.55 + 0.85 * n
+
+    return env * env * billow * 3.1
+}
+
+// Multiple-scattering transmittance curve for optical depth `tau`: retains
+// crisp directional contrast while keeping deep self-shadowing soft and
+// readable.
+smoke_scatter_transmittance :: (tau: f32 -> f32) #pure {
+    return 0.78 * Math.exp(-tau) + 0.22 * Math.exp(-tau * 0.28)
+}
+
+// Bake the six linear directional responses (+X, +Y, +Z and -X, -Y, -Z) from
+// an offline 64^3 density grid into two RGBA8 textures with full mip chains
+// (64 -> 1), normalised against a uniformly lit reference with separate alpha.
+bake_smoke_lightmaps :: (-> out: Smoke_Lightmap_Data) {
+    N :: i64'SMOKE_LIGHTMAP_SIZE
+    LEVELS :: i64'SMOKE_LIGHTMAP_MIPS
+    ds := f32'2 / f32'N
+
+    *total_bytes := i64'0
+    for level: 0 < LEVELS {
+        s := Math.max(N >> level, 1)
+        total_bytes += s * s * 4
+    }
+
+    *pos_bytes: [total_bytes] u8 in #arena
+    *neg_bytes: [total_bytes] u8 in #arena
+
+    with scratch.rewind() {
+        *rho: [N * N * N] f32 in scratch
+        *tau_px: [N * N * N] f32 in scratch
+        *tau_nx: [N * N * N] f32 in scratch
+        *tau_py: [N * N * N] f32 in scratch
+        *tau_ny: [N * N * N] f32 in scratch
+
+        v_idx :: (ix: i64, iy: i64, iz: i64 -> i64) { return (iz * N + iy) * N + ix }
+
+        for iz: 0 < N {
+            z := (f32'iz + 0.5) * ds - 1
+            for iy: 0 < N {
+                y := (f32'iy + 0.5) * ds - 1
+                for ix: 0 < N {
+                    x := (f32'ix + 0.5) * ds - 1
+                    rho[v_idx(ix, iy, iz)] = smoke_voxel_density(⟨x, y, z⟩)
+                }
+            }
+        }
+
+        // Accumulate optical depth from +X, -X, +Y and -Y boundaries.
+        for iz: 0 < N {
+            for iy: 0 < N {
+                *acc_n := f32'0
+                for ix: 0 < N {
+                    k := v_idx(ix, iy, iz)
+                    step := rho[k] * ds
+                    tau_nx[k] = acc_n + step * 0.5
+                    acc_n += step
+                }
+
+                *acc_p := f32'0
+                for step_i: 0 < N {
+                    ix := N - 1 - step_i
+                    k := v_idx(ix, iy, iz)
+                    step := rho[k] * ds
+                    tau_px[k] = acc_p + step * 0.5
+                    acc_p += step
+                }
+            }
+
+            for ix: 0 < N {
+                *acc_n := f32'0
+                for iy: 0 < N {
+                    k := v_idx(ix, iy, iz)
+                    step := rho[k] * ds
+                    tau_ny[k] = acc_n + step * 0.5
+                    acc_n += step
+                }
+
+                *acc_p := f32'0
+                for step_i: 0 < N {
+                    iy := N - 1 - step_i
+                    k := v_idx(ix, iy, iz)
+                    step := rho[k] * ds
+                    tau_py[k] = acc_p + step * 0.5
+                    acc_p += step
+                }
+            }
+        }
+
+        // Integrate visible contributions toward the sprite camera (+Z, iz =
+        // N-1 down to 0), accumulating +Z/-Z optical depths along the column
+        // and normalising against the uniformly lit reference.
+        *pos_f: [N * N] V4 in scratch
+        *neg_f: [N * N] V4 in scratch
+        *tau_nz_col: [N] f32 in scratch
+        for iy: 0 < N {
+            for ix: 0 < N {
+                *acc_nz := f32'0
+                for iz: 0 < N {
+                    step := rho[v_idx(ix, iy, iz)] * ds
+                    tau_nz_col[iz] = acc_nz + step * 0.5
+                    acc_nz += step
+                }
+
+                *t_cam := f32'1
+                *acc_pz := f32'0
+                *sum_pos := V3⟨0, 0, 0⟩
+                *sum_neg := V3⟨0, 0, 0⟩
+                *sum_ref := f32'0
+                for step_i: 0 < N {
+                    iz := N - 1 - step_i
+                    k := v_idx(ix, iy, iz)
+                    d := rho[k] * ds
+                    t_pz := acc_pz + d * 0.5
+                    acc_pz += d
+                    if d <= 1e-6 then continue step_i
+
+                    a_v := 1 - Math.exp(-d)
+                    w := t_cam * a_v
+                    sum_pos += V3⟨
+                        smoke_scatter_transmittance(tau_px[k]),
+                        smoke_scatter_transmittance(tau_py[k]),
+                        smoke_scatter_transmittance(t_pz),
+                    ⟩ * w
+                    sum_neg += V3⟨
+                        smoke_scatter_transmittance(tau_nx[k]),
+                        smoke_scatter_transmittance(tau_ny[k]),
+                        smoke_scatter_transmittance(tau_nz_col[iz]),
+                    ⟩ * w
+                    sum_ref += w
+                    t_cam *= 1 - a_v
+                }
+
+                alpha := Math.clamp(sum_ref, 0, 1)
+                idx2 := iy * N + ix
+                if sum_ref > 1e-5 {
+                    inv_ref := 1 / sum_ref
+                    pos_f[idx2] = ⟨Math.clamp(sum_pos * inv_ref, V3⟨0, 0, 0⟩, V3⟨1, 1, 1⟩), alpha⟩
+                    neg_f[idx2] = ⟨Math.clamp(sum_neg * inv_ref, V3⟨0, 0, 0⟩, V3⟨1, 1, 1⟩), alpha⟩
+                }
+                else {
+                    pos_f[idx2] = ⟨0, 0, 0, 0⟩
+                    neg_f[idx2] = ⟨0, 0, 0, 0⟩
+                }
+            }
+        }
+
+        // Quantise level 0 and downsample alpha-weighted mip chain 1..LEVELS-1.
+        quant :: (v: f32 -> u8) { return u8'(Math.clamp(v, 0, 1) * 255 + 0.5) }
+
+        write_level :: (dst: [] *u8, offset: i64, src: [] V4, count: i64) {
+            for i: 0 < count {
+                c := src[i]
+                dst[offset + i * 4] = quant(c.x)
+                dst[offset + i * 4 + 1] = quant(c.y)
+                dst[offset + i * 4 + 2] = quant(c.z)
+                dst[offset + i * 4 + 3] = quant(c.w)
+            }
+        }
+
+        *cur_pos: [] V4 = pos_f[:]
+        *cur_neg: [] V4 = neg_f[:]
+        *side := N
+        *offset := i64'0
+        for level: 0 < LEVELS {
+            write_level(pos_bytes, offset, cur_pos, side * side)
+            write_level(neg_bytes, offset, cur_neg, side * side)
+            offset += side * side * 4
+            if level + 1 >= LEVELS
+                break level
+
+            next_side := Math.max(side / 2, 1)
+            *next_pos: [next_side * next_side] V4 in scratch
+            *next_neg: [next_side * next_side] V4 in scratch
+            for ny: 0 < next_side {
+                for nx: 0 < next_side {
+                    *sp := V3⟨0, 0, 0⟩
+                    *sn := V3⟨0, 0, 0⟩
+                    *sa := f32'0
+                    for dy: 0 < 2 {
+                        sy := Math.min(ny * 2 + dy, side - 1)
+                        for dx: 0 < 2 {
+                            sx := Math.min(nx * 2 + dx, side - 1)
+                            p4 := cur_pos[sy * side + sx]
+                            n4 := cur_neg[sy * side + sx]
+                            a := p4.w
+                            sp += p4.xyz * a
+                            sn += n4.xyz * a
+                            sa += a
+                        }
+                    }
+
+                    avg_a := sa * 0.25
+                    dst_i := ny * next_side + nx
+                    if sa > 1e-6 {
+                        next_pos[dst_i] = ⟨sp / sa, avg_a⟩
+                        next_neg[dst_i] = ⟨sn / sa, avg_a⟩
+                    }
+                    else {
+                        next_pos[dst_i] = ⟨0, 0, 0, 0⟩
+                        next_neg[dst_i] = ⟨0, 0, 0, 0⟩
+                    }
+                }
+            }
+
+            cur_pos = next_pos[:]
+            cur_neg = next_neg[:]
+            side = next_side
+        }
+    }
+
+    out = ⟨pos_bytes: pos_bytes[:], neg_bytes: neg_bytes[:], width: SMOKE_LIGHTMAP_SIZE, height: SMOKE_LIGHTMAP_SIZE, levels: SMOKE_LIGHTMAP_MIPS⟩
+}
+
+#if SPRITES {
+    #import Array
+    #import Patterns
+
+    // A sprite as the passes read it: its place (frame-relative) and linear
+    // depth; its middle on the picture, in pixels, and how far it reaches from
+    // there; from a pixel's offset to its own two axes (each -1 to 1 across
+    // it); its colour and opacity; how it looks (`Sprite`'s glow, core, ragged
+    // and seed); its two axes in the world, with its radius and its softness.
+    Gpu_Sprite :: struct {
+        place: V4
+        picture: V4
+        across: V4
+        colour: V4
+        look: V4
+        right_radius: V4
+        up_softness: V4
+    }
+
+    // Per-sprite lighting evaluated once per visible puff: low-frequency sky
+    // and ground ambient (plus weak residual local lights), shadowed sun, top
+    // two strongest local lights (direction + attenuated linear radiance), and
+    // active shadowed searchlight.
+    Lit_Sprite :: struct {
+        ambient: V4 // xyz = albedo * linear ambient, w = sky_open
+        sun: V4 // xyz = albedo * sun_irradiance * sun_vis / PI, w = sun_vis
+        local0_dir: V4 // xyz = unit world dir toward strongest local light, w = active
+        local0_rad: V4 // xyz = albedo * linear incident radiance / PI, w = 0
+        local1_dir: V4 // xyz = unit world dir toward 2nd local light, w = active
+        local1_rad: V4 // xyz = albedo * linear incident radiance / PI, w = 0
+        spot_dir: V4 // xyz = unit world dir toward shadowed searchlight, w = active
+        spot_rad: V4 // xyz = albedo * spot radiance * spot_vis * pattern / PI, w = 0
+    }
+
+    // The picture is in tiles of so many pixels, each listing as many sprites
+    // as this at most, the nearest.
+    SPRITE_TILE : i32 : 16
+    SPRITES_A_TILE : i32 : 127
+
+    ////////////////////////////////
+    // Placed on the picture
+
+    // The sprite as it's seen (hidden: it's behind the camera, off the
+    // picture, or clear).
+    placed_sprite :: (sprite: Sprite, inputs: Frame_Inputs, view: Frame_View -> placed: Gpu_Sprite) [hidden] #pure {
+        cfg := inputs.config
+        at := LWC.to_relative(sprite.at, view.origin)
+        from_eye := at - view.camera
+        side := Math.normalize(Math.cross(view.forward, LWC.narrow(inputs.camera.up)))
+        upward := Math.cross(side, view.forward)
+        depth := Math.dot(from_eye, view.forward)
+        if depth <= inputs.camera.near_plane or sprite.opacity <= 0 or sprite.size.x <= 0 or sprite.size.y <= 0
+            fail: hidden
+
+        // Its axes on the picture's plane: turned, or along its own way in the
+        // world as it's seen from here (no shorter than it's wide).
+        *height := sprite.size.y
+        *way := V2⟨Math.sin(sprite.turn), Math.cos(sprite.turn)⟩
+        if Math.length(sprite.along) > 0.0001 {
+            seen := V2⟨Math.dot(sprite.along, side), Math.dot(sprite.along, upward)⟩ / Math.length(sprite.along)
+            long := Math.length(seen)
+            if long > 0.0001 then way = seen / long
+            height = Math.max(height * long, Math.min(sprite.size.x, height))
+        }
+
+        pixels := f32'cfg.render_height / (2 * depth * Math.tan(inputs.camera.fov_y_radians * 0.5)) // a metre's
+        tall := way * (height * pixels)
+        wide := V2⟨way.y, -way.x⟩ * (sprite.size.x * pixels)
+        middle := V2⟨
+            f32'cfg.render_width * 0.5 + Math.dot(from_eye, side) * pixels + view.jitter.x,
+            f32'cfg.render_height * 0.5 - Math.dot(from_eye, upward) * pixels - view.jitter.y,
+        ⟩
+        reach := Math.abs(tall) + Math.abs(wide)
+        if middle.x + reach.x < 0 or middle.y + reach.y < 0 or middle.x - reach.x > f32'cfg.render_width or middle.y - reach.y > f32'cfg.render_height
+            fail: hidden
+
+        // (the picture's y is down)
+        inverse_wide := wide / Math.dot(wide, wide)
+        inverse_tall := tall / Math.dot(tall, tall)
+
+        return ⟨
+            place: ⟨at, depth⟩,
+            picture: ⟨middle, reach⟩,
+            across: ⟨inverse_wide.x, -inverse_wide.y, inverse_tall.x, -inverse_tall.y⟩,
+            colour: ⟨sprite.colour, Math.clamp(sprite.opacity, 0, 1)⟩,
+            look: ⟨if sprite.glows then 1 else 0, sprite.core, sprite.ragged, sprite.seed⟩,
+            right_radius: ⟨side * way.y - upward * way.x, Math.max(sprite.size.x, height)⟩,
+            up_softness: ⟨side * way.x + upward * way.y, Math.max(sprite.softness, 0.001)⟩,
+        ⟩
+    }
+
+    ////////////////////////////////
+    // Lit
+
+    Sprite_Params :: struct {
+        sun: V4 // xyz = toward it, w = how far a ray to it goes
+        sun_irradiance: V4
+        count: u32
+        lights: u32
+        tiles_across: u32
+        tiles_down: u32
+        ray_mask: u32
+        has_motion: u32
+        legacy: u32
+        has_sky_map: u32
+    }
+
+    #if SHADOWS == .DRAWN {
+        Sprite_Light_Uniforms :: struct {
+            frame: Shade_Uniforms
+            spot: Spot_Shadow_Uniforms
+            cascades: Cascade_Uniforms
+        }
+    }
+    #else {
+        Sprite_Light_Uniforms :: struct {
+            frame: Shade_Uniforms
+            spot: Spot_Shadow_Uniforms
+        }
+    }
+
+    // Overhead streetlamp height thresholds matching Materials.shade_slab.
+    SPRITE_OVERHEAD_FROM : f32 : 2.5
+    SPRITE_OVERHEAD_WHOLLY : f32 : 4.5
+
+    // Evaluate per-sprite lighting: sky/ground ambient, shadowed sun, active
+    // shadowed searchlight, and top two strongest relevant local lights.
+    lit_sprite :: (
+        u: Sprite_Light_Uniforms,
+        p: Sprite_Params,
+        sprite: Gpu_Sprite,
+        lights: Shader.Storage(Scene_GPU.Gpu_Light),
+        sky_view: Shader.Texture_2D(f32),
+        sky_sampler: Shader.Sampler,
+        spot_depth_tex: Shader.Texture_2D(f32),
+        spot_id_tex: Shader.Texture_2D(f32),
+        sun_seen: f32,
+        sky_open: f32,
+        -> out: Lit_Sprite) {
+        out = ⟨⟩
+        if sprite.look.x > 0 then return
+
+        inverse_pi := f32'(1 / Math.PI)
+        *sky := sky_radiance(u.frame, sky_view, sky_sampler, V3⟨0, 1, 0⟩)
+        for i: i32'0 < 4 {
+            angle := f32'i * f32'(Math.PI / 2) + 0.4
+            sky += sky_radiance(u.frame, sky_view, sky_sampler, V3⟨Math.cos(angle) * 0.8, 0.6, Math.sin(angle) * 0.8⟩)
+        }
+
+        if p.legacy != 0 {
+            *light := sky * 0.16 + p.sun_irradiance.xyz * (Math.max(p.sun.y, 0) * 0.1 * inverse_pi)
+            for i: i32'0 < i32'p.lights {
+                lamp := lights[i]
+                if lamp.kind != .DIRECTIONAL {
+                    _, _, radiance := Scene_GPU.light_at(lamp, sprite.place.xyz, V3⟨0, 1, 0⟩)
+                    light += radiance * (0.5 * inverse_pi)
+                }
+            }
+
+            out.ambient = ⟨sprite.colour.xyz * light, 1⟩
+            out.sun = ⟨sprite.colour.xyz * p.sun_irradiance.xyz * (inverse_pi * sun_seen), sun_seen⟩
+
+            return
+        }
+
+        // Low-frequency sky + ground bounce ambient, modulated by overhead sky
+        // openness so smoke beneath bridges or roofs dims naturally.
+        sky_avg := sky * 0.16
+        ground_bounce := sky_avg * u.frame.ground_albedo.xyz * 0.45 + sky_avg * 0.12
+        *amb_light := Math.mix(ground_bounce, sky_avg, sky_open) + p.sun_irradiance.xyz * (Math.max(p.sun.y, 0) * 0.08 * inverse_pi * sky_open)
+
+        // Retain active shadowed searchlight with exact perspective visibility.
+        *spot_idx := i32'-1
+        if u.spot.valid != 0 {
+            spot_idx = i32'u.spot.light_index
+            spot_lamp := lights[spot_idx]
+            to_spot, _, spot_rad := Scene_GPU.light_at(spot_lamp, sprite.place.xyz, V3⟨0, 1, 0⟩)
+            if Math.dot(spot_rad, spot_rad) > 1e-10 {
+                sample := evaluate_spot_shadow(u.spot, spot_depth_tex, spot_id_tex, sprite.place.xyz, to_spot)
+                vis := if sample.in_cone then sample.visibility * sample.pattern else f32'0
+                if vis > 0.0005 {
+                    out.spot_dir = ⟨to_spot, 1⟩
+                    out.spot_rad = ⟨sprite.colour.xyz * spot_rad * (vis * inverse_pi), 0⟩
+                }
+            }
+        }
+
+        // Select the two strongest relevant local lights (excluding the sun
+        // and the dedicated shadowed searchlight). Any weaker 3rd+ lights fold
+        // gently into low-frequency ambient to prevent popping.
+        *best0_lum := f32'0
+        *best0_dir := V3⟨0, 1, 0⟩
+        *best0_rad := V3⟨0, 0, 0⟩
+        *best1_lum := f32'0
+        *best1_dir := V3⟨0, 1, 0⟩
+        *best1_rad := V3⟨0, 0, 0⟩
+        for i: i32'0 < i32'p.lights {
+            if i == spot_idx then continue i
+
+            lamp := lights[i]
+            if lamp.kind == .DIRECTIONAL then continue i
+
+            to_l, _, raw_rad := Scene_GPU.light_at(lamp, sprite.place.xyz, V3⟨0, 1, 0⟩)
+            above := Math.smoothstep(SPRITE_OVERHEAD_FROM, SPRITE_OVERHEAD_WHOLLY, lamp.position_radius.y - sprite.place.y)
+            rad := raw_rad * Math.mix(1, sky_open, above)
+            lum := Math.dot(rad, V3⟨0.2126, 0.7152, 0.0722⟩)
+            if lum <= 1e-6 then continue i
+
+            if lum > best0_lum {
+                if best1_lum > 0 then amb_light += best1_rad * (0.35 * inverse_pi)
+                best1_lum = best0_lum
+                best1_dir = best0_dir
+                best1_rad = best0_rad
+                best0_lum = lum
+                best0_dir = to_l
+                best0_rad = rad
+            }
+            else if lum > best1_lum {
+                if best1_lum > 0 then amb_light += best1_rad * (0.35 * inverse_pi)
+                best1_lum = lum
+                best1_dir = to_l
+                best1_rad = rad
+            }
+            else {
+                amb_light += rad * (0.35 * inverse_pi)
+            }
+        }
+
+        out.ambient = ⟨sprite.colour.xyz * amb_light, sky_open⟩
+        out.sun = ⟨sprite.colour.xyz * p.sun_irradiance.xyz * (inverse_pi * sun_seen), sun_seen⟩
+        if best0_lum > 0 {
+            out.local0_dir = ⟨best0_dir, 1⟩
+            out.local0_rad = ⟨sprite.colour.xyz * best0_rad * inverse_pi, 0⟩
+        }
+
+        if best1_lum > 0 {
+            out.local1_dir = ⟨best1_dir, 1⟩
+            out.local1_rad = ⟨sprite.colour.xyz * best1_rad * inverse_pi, 0⟩
+        }
+    }
+
+    #if SHADOWS == .DRAWN {
+        // Evaluate sun shadow visibility at a smoke puff from the drawn sun
+        // cascades, sampling across the puff's cross-section for soft edges.
+        sprite_cascade_sun_vis :: (
+            cascades: Cascade_Uniforms,
+            at: V3,
+            depth: f32,
+            sun_dir: V3,
+            radius: f32,
+            map_0: Shader.Texture_2D(f32),
+            map_1: Shader.Texture_2D(f32),
+            map_2: Shader.Texture_2D(f32),
+            map_3: Shader.Texture_2D(f32),
+            -> f32) {
+            if sun_dir.y <= 0 or cascades.count == 0
+                return 0
+
+            sample_pt := at + V3⟨0, radius * 0.35, 0⟩
+            place := cascade_place(cascades, ⟨sample_pt, depth⟩, sun_dir)
+            if !place.inside then return 1
+
+            size := i32'cascades.size
+            *lit: f32 = 0
+            for dy: i32'0 <= 1 {
+                y := Math.clamp(place.y + dy, 0, size - 1)
+                wy := if dy == 0 then 1 - place.part.y else place.part.y
+                for dx: i32'0 <= 1 {
+                    x := Math.clamp(place.x + dx, 0, size - 1)
+                    wx := if dx == 0 then 1 - place.part.x else place.part.x
+                    if place.depth <= map_depth(map_0, map_1, map_2, map_3, place.cascade, x, size - 1 - y) then lit += wx * wy
+                }
+            }
+
+            return Math.clamp(lit, 0, 1)
+        }
+    }
+
+    #if SHADOWS == .TRACED {
+        light_sprites_kernel :: (
+            u: Shader.Uniforms(Sprite_Light_Uniforms),
+            p: Shader.Push_Constants(Sprite_Params),
+            sprites: Shader.Storage(Gpu_Sprite),
+            lights: Shader.Storage(Scene_GPU.Gpu_Light),
+            sky_view: Shader.Texture_2D(f32),
+            sky_sampler: Shader.Sampler,
+            spot_depth_tex: Shader.Texture_2D(f32),
+            spot_id_tex: Shader.Texture_2D(f32),
+            scene: Shader.Acceleration_Structure,
+            out_lit: *Shader.Storage(Lit_Sprite),
+        ) {
+            i := i32'Shader.global_id().x
+            if i >= i32'p.count
+                return
+
+            // A ray to the sun from its middle, or from over it, where that's
+            // in the ground.
+            sprite := sprites[i]
+            from := sprite.place.xyz + V3⟨0, sprite.right_radius.w * 0.5, 0⟩
+            *seen := f32'1
+            if p.sun.y <= 0 or ray_blocked(scene, from, p.sun.xyz, p.sun.w, p.ray_mask) then seen = 0
+            out_lit[i] = lit_sprite(u.value, p.value, sprite, lights, sky_view, sky_sampler, spot_depth_tex, spot_id_tex, seen, 1)
+        }
+    }
+    #elseif SHADOWS == .DRAWN {
+        light_sprites_kernel :: (
+            u: Shader.Uniforms(Sprite_Light_Uniforms),
+            p: Shader.Push_Constants(Sprite_Params),
+            sprites: Shader.Storage(Gpu_Sprite),
+            lights: Shader.Storage(Scene_GPU.Gpu_Light),
+            sky_view: Shader.Texture_2D(f32),
+            sky_sampler: Shader.Sampler,
+            sky_map_tex: Shader.Texture_2D(f32),
+            sky_map_filter: Shader.Sampler,
+            map_0: Shader.Texture_2D(f32),
+            map_1: Shader.Texture_2D(f32),
+            map_2: Shader.Texture_2D(f32),
+            map_3: Shader.Texture_2D(f32),
+            spot_depth_tex: Shader.Texture_2D(f32),
+            spot_id_tex: Shader.Texture_2D(f32),
+            out_lit: *Shader.Storage(Lit_Sprite),
+        ) {
+            i := i32'Shader.global_id().x
+            if i >= i32'p.count
+                return
+
+            sprite := sprites[i]
+            *seen := f32'1
+            if p.sun.y <= 0 {
+                seen = 0
+            }
+            else if p.legacy == 0 {
+                seen = sprite_cascade_sun_vis(u.cascades, sprite.place.xyz, sprite.place.w, p.sun.xyz, sprite.right_radius.w, map_0, map_1, map_2, map_3)
+            }
+
+            *open := f32'1
+            #if GI == .SKY_DRAWN {
+                if p.legacy == 0 and p.has_sky_map != 0 {
+                    open = sky_open_at(u.frame, sky_map_tex, sky_map_filter, sprite.place.xyz, V3⟨0, 1, 0⟩)
+                }
+            }
+
+            out_lit[i] = lit_sprite(u.value, p.value, sprite, lights, sky_view, sky_sampler, spot_depth_tex, spot_id_tex, seen, open)
+        }
+    }
+    #else {
+        light_sprites_kernel :: (
+            u: Shader.Uniforms(Sprite_Light_Uniforms),
+            p: Shader.Push_Constants(Sprite_Params),
+            sprites: Shader.Storage(Gpu_Sprite),
+            lights: Shader.Storage(Scene_GPU.Gpu_Light),
+            sky_view: Shader.Texture_2D(f32),
+            sky_sampler: Shader.Sampler,
+            sky_map_tex: Shader.Texture_2D(f32),
+            sky_map_filter: Shader.Sampler,
+            spot_depth_tex: Shader.Texture_2D(f32),
+            spot_id_tex: Shader.Texture_2D(f32),
+            out_lit: *Shader.Storage(Lit_Sprite),
+        ) {
+            i := i32'Shader.global_id().x
+            if i >= i32'p.count
+                return
+
+            sprite := sprites[i]
+            *seen := f32'1
+            if p.sun.y <= 0 then seen = 0
+
+            *open := f32'1
+            #if GI == .SKY_DRAWN {
+                if p.legacy == 0 and p.has_sky_map != 0 {
+                    open = sky_open_at(u.frame, sky_map_tex, sky_map_filter, sprite.place.xyz, V3⟨0, 1, 0⟩)
+                }
+            }
+
+            out_lit[i] = lit_sprite(u.value, p.value, sprite, lights, sky_view, sky_sampler, spot_depth_tex, spot_id_tex, seen, open)
+        }
+    }
+
+
+    Light_Sprites_Shader :: shader {
+        compute: light_sprites_kernel
+        workgroup: ⟨16, 1, 1⟩
+    }
+
+
+    LIGHT_SPRITES_CODE :: Light_Sprites_Shader(Render_Graph.TARGET)
+
+    ////////////////////////////////
+    // Listed by tile
+
+    // Each tile's list: how many, then each one's place among the sprites, the
+    // nearest first, as they're given.
+    list_sprites_kernel :: (p: Shader.Push_Constants(Sprite_Params), sprites: Shader.Storage(Gpu_Sprite), out_lists: *Shader.Storage(u32)) {
+        gid := Shader.global_id()
+        if gid.x >= p.tiles_across or gid.y >= p.tiles_down
+            return
+
+        first := i32'(gid.y * p.tiles_across + gid.x) * (SPRITES_A_TILE + 1)
+        low := V2⟨f32'gid.x, f32'gid.y⟩ * f32'SPRITE_TILE
+        high := low + f32'SPRITE_TILE
+        *listed := i32'0
+        for i: i32'0 < i32'p.count {
+            on := sprites[i].picture
+            if listed < SPRITES_A_TILE and on.x + on.z >= low.x and on.y + on.w >= low.y and on.x - on.z <= high.x and on.y - on.w <= high.y {
+                listed += 1
+                out_lists[first + listed] = u32'i
+            }
+        }
+
+        out_lists[first] = u32'listed
+    }
+
+
+    List_Sprites_Shader :: shader {
+        compute: list_sprites_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    LIST_SPRITES_CODE :: List_Sprites_Shader(Render_Graph.TARGET)
+
+    ////////////////////////////////
+    // Laid over the frame
+
+    draw_sprites_kernel :: (
+        u: Shader.Uniforms(Shade_Uniforms),
+        p: Shader.Push_Constants(Sprite_Params),
+        sprites: Shader.Storage(Gpu_Sprite),
+        lit: Shader.Storage(Lit_Sprite),
+        lists: Shader.Storage(u32),
+        world_pos_tex: Shader.Texture_2D(f32),
+        smoke_pos: Shader.Texture_2D(f32),
+        smoke_pos_sampler: Shader.Sampler,
+        smoke_neg: Shader.Texture_2D(f32),
+        smoke_neg_sampler: Shader.Sampler,
+        aerial: Shader.Texture_3D(f32),
+        aerial_sampler: Shader.Sampler,
+        motion: Shader.Storage(V4),
+        frame: *Shader.Storage(V4),
+        out_motion: *Shader.Storage(V4),
+    ) {
+        gid := Shader.global_id()
+        if gid.x >= u.width or gid.y >= u.height
+            return
+
+        index := i32'(gid.y * u.width + gid.x)
+        tile := i32'(gid.y / u32'SPRITE_TILE * p.tiles_across + gid.x / u32'SPRITE_TILE) * (SPRITES_A_TILE + 1)
+        count := i32'lists[tile]
+        if count == 0 {
+            if p.has_motion != 0 then out_motion[index] = motion[index]
+            return
+        }
+
+        place := Shader.load(world_pos_tex, Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩, 0)
+        *solid := place.w
+        if solid <= 0 then solid = 1000000
+        pixel_pos := V2⟨f32'gid.x + 0.5, f32'gid.y + 0.5⟩
+
+        // (the nearest over the next, until nothing's seen through them)
+        *seen := V3⟨0, 0, 0⟩
+        *through := f32'1
+        for n: i32'1 <= count {
+            which := i32'lists[tile + n]
+            sprite := sprites[which]
+            off := V2⟨f32'gid.x + 0.5 - sprite.picture.x, f32'gid.y + 0.5 - sprite.picture.y⟩
+            uv := V2⟨Math.dot(sprite.across.xy, off), Math.dot(sprite.across.zw, off)⟩
+            r2 := Math.dot(uv, uv)
+            if r2 < 1 and through > 0.01 {
+                falloff := 1 - r2
+                radius := sprite.right_radius.w
+                if sprite.look.x > 0 {
+                    // A glow, a little in front of the lamp it's of.
+                    fade := Math.clamp((solid - sprite.place.w) / sprite.up_softness.w + 1, 0, 1)
+                    bright := falloff * falloff * falloff * falloff / (1 + sprite.look.y * r2)
+                    seen += sprite.colour.xyz * (sprite.colour.w * bright * fade * through * u.exposure)
+                }
+                else if p.legacy != 0 {
+                    // Neutral-density fallback matching the legacy puff.
+                    half := radius * Math.sqrt(falloff)
+                    fill := Math.clamp((solid - sprite.place.w + half) / (2 * half + sprite.up_softness.w * 0.1), 0, 1)
+                    grain := Patterns.layered(uv * 1.9 + V2⟨sprite.look.w * 17.3, sprite.look.w * 5.7⟩, 4)
+                    torn := Math.smoothstep(0.3, 0.75, grain + falloff * 0.45 - 0.12)
+                    dense := falloff * (2 - falloff) * Math.mix(1, torn, sprite.look.z)
+                    alpha := Math.clamp(sprite.colour.w * fill * dense, 0, 1)
+
+                    toward_eye := Math.normalize(u.view.camera_pos_near.xyz - sprite.place.xyz)
+                    normal := sprite.right_radius.xyz * uv.x + sprite.up_softness.xyz * uv.y + toward_eye * Math.sqrt(falloff)
+                    facing := Math.clamp(Math.dot(normal, p.sun.xyz) * 0.6 + 0.4, 0, 1)
+                    light := lit[which].ambient.xyz * (0.8 + 0.2 * normal.y) + lit[which].sun.xyz * facing
+                    seen += light * (alpha * through * u.exposure)
+                    through *= 1 - alpha
+                }
+                else {
+                    // Six-way baked directional smoke lightmap, evaluated in
+                    // the rotated billboard's orthonormal basis, premultiplied
+                    // once, depth-faded at solid intersections, with exact
+                    // scene aerial perspective.
+                    tex_uv := uv * 0.5 + 0.5
+                    px_diam := Math.max(Math.min(sprite.picture.z, sprite.picture.w) * 2, 1)
+                    mip := Math.clamp(Math.log2(f32'SMOKE_LIGHTMAP_SIZE / px_diam), 0, f32'(SMOKE_LIGHTMAP_MIPS - 1))
+                    pos_s := Shader.sample_level(smoke_pos, smoke_pos_sampler, tex_uv, mip)
+                    neg_s := Shader.sample_level(smoke_neg, smoke_neg_sampler, tex_uv, mip)
+
+                    half := radius * Math.sqrt(falloff)
+                    fill := Math.clamp((solid - sprite.place.w + half) / (2 * half + sprite.up_softness.w * 0.1), 0, 1)
+                    grain := Patterns.layered(uv * 1.9 + V2⟨sprite.look.w * 17.3, sprite.look.w * 5.7⟩, 4)
+                    torn := Math.smoothstep(0.3, 0.75, grain + falloff * 0.45 - 0.12)
+                    base_dense := Math.min(pos_s.w, falloff * (2 - falloff))
+                    dense := base_dense * Math.mix(1, torn, sprite.look.z)
+                    alpha := Math.clamp(sprite.colour.w * fill * dense, 0, 1)
+                    if alpha > 0.0005 {
+                        ls := lit[which]
+                        bx := sprite.right_radius.xyz
+                        by := sprite.up_softness.xyz
+                        amb_dir := 0.55 + 0.45 * (0.65 * pos_s.y + 0.35 * neg_s.y)
+                        *light := ls.ambient.xyz * amb_dir
+                        if ls.sun.w > 0 {
+                            light += ls.sun.xyz * smoke_directional_response(pos_s.xyz, neg_s.xyz, smoke_local_direction(p.sun.xyz, bx, by))
+                        }
+
+                        if ls.local0_dir.w > 0 {
+                            light += ls.local0_rad.xyz * smoke_directional_response(pos_s.xyz, neg_s.xyz, smoke_local_direction(ls.local0_dir.xyz, bx, by))
+                        }
+
+                        if ls.local1_dir.w > 0 {
+                            light += ls.local1_rad.xyz * smoke_directional_response(pos_s.xyz, neg_s.xyz, smoke_local_direction(ls.local1_dir.xyz, bx, by))
+                        }
+
+                        if ls.spot_dir.w > 0 {
+                            light += ls.spot_rad.xyz * smoke_directional_response(pos_s.xyz, neg_s.xyz, smoke_local_direction(ls.spot_dir.xyz, bx, by))
+                        }
+
+                        dist := Math.length(sprite.place.xyz - u.view.camera_pos_near.xyz)
+                        air := aerial_at(u.value, aerial, aerial_sampler, pixel_pos, dist)
+                        premul := smoke_aerial_premul(light * alpha, alpha, air)
+                        seen += premul * (through * u.exposure)
+                        through *= 1 - alpha
+                    }
+                }
+            }
+        }
+
+        behind := frame[index]
+        frame[index] = ⟨seen + behind.xyz * through, behind.w⟩
+
+        // What's hidden by smoke isn't where the surface behind it was: less of
+        // last frame's is kept there.
+        if p.has_motion != 0 {
+            *moved := motion[index]
+            moved.z = Math.max(moved.z, (1 - through) * 0.7)
+            out_motion[index] = moved
+        }
+    }
+
+
+    Draw_Sprites_Shader :: shader {
+        compute: draw_sprites_kernel
+        workgroup: ⟨8, 8, 1⟩
+    }
+
+
+    DRAW_SPRITES_CODE :: Draw_Sprites_Shader(Render_Graph.TARGET)
+
+    ////////////////////////////////
+    // The passes
+
+    create_sprite_state :: (renderer: *Renderer) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        if light := Render_Graph.create_compute_pipeline(renderer.device, LIGHT_SPRITES_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.sprites.light = light
+
+        if list := Render_Graph.create_compute_pipeline(renderer.device, LIST_SPRITES_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.sprites.list = list
+
+        if draw := Render_Graph.create_compute_pipeline(renderer.device, DRAW_SPRITES_CODE.code) is compile_error { fail: compile_error }
+        else if os_error { fail: os_error }
+        renderer.sprites.draw = draw
+
+        if buffer := Render_Graph.create_buffer(renderer.device, MAX_SPRITES * #size_of(Gpu_Sprite)) is os_error
+            fail: os_error
+
+        renderer.sprites.buffer = buffer
+
+        pos_desc := Render_Graph.Texture_Desc⟨name: "smoke_lightmap_pos", format: .RGBA8, width: SMOKE_LIGHTMAP_SIZE, height: SMOKE_LIGHTMAP_SIZE, levels: SMOKE_LIGHTMAP_MIPS⟩
+        neg_desc := Render_Graph.Texture_Desc⟨name: "smoke_lightmap_neg", format: .RGBA8, width: SMOKE_LIGHTMAP_SIZE, height: SMOKE_LIGHTMAP_SIZE, levels: SMOKE_LIGHTMAP_MIPS⟩
+        if *pos_tex := Render_Graph.create_texture(renderer.device, pos_desc) is os_error
+            fail: os_error
+
+        if *neg_tex := Render_Graph.create_texture(renderer.device, neg_desc) is os_error {
+            Render_Graph.destroy_texture(renderer.device, pos_tex)
+            fail: os_error
+        }
+
+        if Render_Graph.write_texture(renderer.device, pos_tex, SMOKE_LIGHTMAP_POS_DATA[:]) is os_error {
+            Render_Graph.destroy_texture(renderer.device, pos_tex)
+            Render_Graph.destroy_texture(renderer.device, neg_tex)
+            fail: os_error
+        }
+
+        if Render_Graph.write_texture(renderer.device, neg_tex, SMOKE_LIGHTMAP_NEG_DATA[:]) is os_error {
+            Render_Graph.destroy_texture(renderer.device, pos_tex)
+            Render_Graph.destroy_texture(renderer.device, neg_tex)
+            fail: os_error
+        }
+
+        renderer.sprites.smoke_pos = pos_tex
+        renderer.sprites.smoke_neg = neg_tex
+    }
+
+    destroy_sprite_state :: (renderer: *Renderer) {
+        Render_Graph.destroy_pipeline(renderer.device, renderer.sprites.light)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.sprites.list)
+        Render_Graph.destroy_pipeline(renderer.device, renderer.sprites.draw)
+        Render_Graph.destroy_buffer(renderer.device, renderer.sprites.buffer)
+        Render_Graph.destroy_texture(renderer.device, renderer.sprites.smoke_pos)
+        Render_Graph.destroy_texture(renderer.device, renderer.sprites.smoke_neg)
+    }
+
+    // The frame's sprites laid over `lit` (the lighting's image), and the
+    // motion vectors with less of last frame kept where they hide what's
+    // behind: what they were, where there's no sprite to see.
+    add_sprite_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        grid: Scene_GPU.Light_Grid,
+        sky: Sky_Frame,
+        stages: Stage_Images,
+        lit: Render_Graph.Buffer_Handle,
+        -> over: Render_Graph.Buffer_Handle, motion: Render_Graph.Buffer_Handle) [bad_frame: string, os_error: Render_Graph.Graph_Error] {
+        over = lit
+        motion = surfaces.motion
+
+        // The nearest first; past MAX_SPRITES, those further are left out.
+        *placed: [..] Gpu_Sprite
+        `scratch {
+            for sprite: inputs.sprites {
+                if seen := placed_sprite(sprite, inputs, view) is not hidden then placed.add(seen)
+            }
+
+            placed.pdq_sort((a, b) { a.place.w < b.place.w })
+        }
+
+        count := Math.min(placed.count, MAX_SPRITES)
+        if count == 0 then return
+
+        if Render_Graph.write_values(renderer.device, renderer.sprites.buffer, 0, placed[:count]) is os_error
+            fail: os_error
+
+        cfg := inputs.config
+        pixels := i64'cfg.render_width * i64'cfg.render_height
+        across := Scene_GPU.div_up_i32(cfg.render_width, SPRITE_TILE)
+        down := Scene_GPU.div_up_i32(cfg.render_height, SPRITE_TILE)
+
+        // (the resolve in time alone reads what they change of it)
+        has_motion := UPSCALER != .NONE and is_given(inputs.motion.resource)
+        params := Sprite_Params⟨
+            sun: ⟨-Math.normalize(cfg.sun_direction), renderer.settings.shadows.ray_reach⟩,
+            sun_irradiance: ⟨cfg.sun_irradiance, 0⟩,
+            count: u32'count,
+            lights: inputs.light_count,
+            tiles_across: u32'across,
+            tiles_down: u32'down,
+            ray_mask: renderer.settings.shadows.ray_mask,
+            has_motion: if has_motion then 1 else 0,
+            legacy: if inputs.legacy_sprites then 1 else 0,
+            has_sky_map: if stages.indirect.ran then 1 else 0,
+        ⟩
+        uniforms := shade_uniforms(renderer, inputs, view, grid, sky, ⟨⟩)
+        *light_u := Sprite_Light_Uniforms⟨
+            frame: uniforms,
+            spot: spot_shadow_uniforms(inputs, view, stages.spot),
+        ⟩
+        #if SHADOWS == .DRAWN {
+            if stages.shadow.ran then light_u.cascades = stages.shadow.cascades
+        }
+
+        sprites := frame.bind_buffer("sprites", renderer.sprites.buffer)
+        lights := frame.g.create_buffer(⟨name: "sprites_lit", bytes: count * #size_of(Lit_Sprite)⟩)
+        l := LIGHT_SPRITES_CODE.bindings
+        light := frame.g.add_pass("sprites_light", .COMPUTE)
+        frame.g.set_uniforms(light, l.u, light_u)
+        frame.g.set_push_constants(light, l.p, params)
+        frame.g.read_buffer(light, sprites, l.sprites)
+        frame.g.read_buffer(light, surfaces.lights, l.lights)
+        frame.g.read_texture(light, sky.luts.sky_view, l.sky_view, l.sky_sampler)
+        frame.read_texels(light, stages.spot.depth, l.spot_depth_tex)
+        frame.read_texels(light, stages.spot.caster_id, l.spot_id_tex)
+        #if SHADOWS == .TRACED {
+            if scene := bind_traced_scene(frame, inputs) is bad_frame
+                fail: bad_frame
+
+            frame.g.read_acceleration_structure(light, scene, l.scene)
+        }
+        #elseif SHADOWS == .DRAWN {
+            frame.g.read_texture(light, stages.indirect.image, l.sky_map_tex, l.sky_map_filter)
+            if stages.shadow.ran {
+                frame.read_texels(light, stages.shadow.cascade_maps[0], l.map_0)
+                frame.read_texels(light, stages.shadow.cascade_maps[1], l.map_1)
+                frame.read_texels(light, stages.shadow.cascade_maps[2], l.map_2)
+                frame.read_texels(light, stages.shadow.cascade_maps[3], l.map_3)
+            }
+            else {
+                frame.read_texels(light, surfaces.world_pos, l.map_0)
+                frame.read_texels(light, surfaces.world_pos, l.map_1)
+                frame.read_texels(light, surfaces.world_pos, l.map_2)
+                frame.read_texels(light, surfaces.world_pos, l.map_3)
+            }
+        }
+        #else {
+            frame.g.read_texture(light, stages.indirect.image, l.sky_map_tex, l.sky_map_filter)
+        }
+
+        frame.g.write_buffer(light, lights, l.out_lit)
+        frame.g.set_compute(light, renderer.sprites.light, ⟦i32'((count + 15) / 16), 1, 1⟧)
+
+        lists := frame.g.create_buffer(⟨name: "sprite_lists", bytes: i64'across * i64'down * i64'(SPRITES_A_TILE + 1) * 4⟩)
+        t := LIST_SPRITES_CODE.bindings
+        list := frame.g.add_pass("sprites_list", .COMPUTE)
+        frame.g.set_push_constants(list, t.p, params)
+        frame.g.read_buffer(list, sprites, t.sprites)
+        frame.g.write_buffer(list, lists, t.out_lists)
+        frame.g.set_compute(list, renderer.sprites.list, ⟦Scene_GPU.div_up_i32(across, 8), Scene_GPU.div_up_i32(down, 8), 1⟧)
+
+        // (drawn where they are, as most of a frame has none. With no motion
+        // vectors to change, the sprites stand in for them, never read, and
+        // what would be theirs is never written)
+        smoke_pos := frame.bind_texture("smoke_lightmap_pos", renderer.sprites.smoke_pos, levels: SMOKE_LIGHTMAP_MIPS)
+        smoke_neg := frame.bind_texture("smoke_lightmap_neg", renderer.sprites.smoke_neg, levels: SMOKE_LIGHTMAP_MIPS)
+        smoke_filter := Shader.Sampler⟨min_filter: .LINEAR, mag_filter: .LINEAR, mip_filter: .LINEAR, wrap_u: .CLAMP, wrap_v: .CLAMP⟩
+        out_motion := frame.g.create_buffer(⟨name: "sprites_motion", bytes: if has_motion then pixels * 16 else 16⟩)
+        d := DRAW_SPRITES_CODE.bindings
+        draw := frame.g.add_pass("sprites", .COMPUTE)
+        frame.g.set_uniforms(draw, d.u, uniforms)
+        frame.g.set_push_constants(draw, d.p, params)
+        frame.g.read_buffer(draw, sprites, d.sprites)
+        frame.g.read_buffer(draw, lights, d.lit)
+        frame.g.read_buffer(draw, lists, d.lists)
+        frame.read_texels(draw, surfaces.world_pos, d.world_pos_tex)
+        frame.g.read_texture(draw, smoke_pos, d.smoke_pos, d.smoke_pos_sampler, smoke_filter)
+        frame.g.read_texture(draw, smoke_neg, d.smoke_neg, d.smoke_neg_sampler, smoke_filter)
+        frame.g.read_texture(draw, sky.luts.aerial, d.aerial, d.aerial_sampler)
+        frame.g.read_buffer(draw, if has_motion then surfaces.motion else lists, d.motion)
+        frame.g.read_write_buffer(draw, lit, d.frame)
+        frame.g.write_buffer(draw, out_motion, d.out_motion)
+        frame.g.set_compute(draw, renderer.sprites.draw, ⟦Scene_GPU.div_up_i32(cfg.render_width, 8), Scene_GPU.div_up_i32(cfg.render_height, 8), 1⟧)
+        if has_motion then motion = out_motion
+        #if SHADOWS != .TRACED {
+            return
+
+            unreachable bad_frame
+        }
+    }
+}
+#else {
+    create_sprite_state :: (renderer: *Renderer) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+        return
+
+        unreachable compile_error, os_error
+    }
+
+    destroy_sprite_state :: (renderer: *Renderer) { }
+
+    // No sprites in this profile.
+    add_sprite_passes :: (
+        frame: *Frame_Graph,
+        renderer: *Renderer,
+        inputs: Frame_Inputs,
+        view: Frame_View,
+        surfaces: Surfaces,
+        grid: Scene_GPU.Light_Grid,
+        sky: Sky_Frame,
+        stages: Stage_Images,
+        lit: Render_Graph.Buffer_Handle,
+        -> over: Render_Graph.Buffer_Handle, motion: Render_Graph.Buffer_Handle) [bad_frame: string, os_error: Render_Graph.Graph_Error] {
+        if inputs.sprites.count > 0 then fail: bad_frame = "the frame has sprites, and the profile draws none (Renderer_3D's SPRITES: true)"
+
+        over = lit
+        motion = surfaces.motion
+
+        return
+
+        unreachable os_error
+    }
+}

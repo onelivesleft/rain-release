@@ -1,0 +1,569 @@
+// The GL and D3D11 triangle, drawn with Vulkan 1.3 dynamic rendering.
+// Windows, Linux (X11 or Wayland) or macOS (MoltenVK's). Resize it;
+// Escape closes it. Its shader is written in 'rain (Triangle, below), and
+// its SPIR-V made by rain while compiling, so running it needs a Vulkan
+// driver but no shader compiler.
+//
+//     rain -run modules/Vulkan/examples/triangle.rain
+//     rain -run modules/Vulkan/examples/triangle.rain --smoke
+//
+// --smoke renders 120 frames, resizes halfway through, then exits.
+
+
+Triangle :: program {
+    rain: "0.0.1"
+    subsystem: .WINDOWS
+}
+
+
+#import Console
+#import Math
+#import Shader
+#import System
+#import Vulkan
+#import Wide
+#import Window
+
+#if #program.os == .WINDOWS {
+    #import OS_Windows
+}
+
+
+Triangle :: shader {
+    vertex: place
+    fragment: shade
+}
+
+
+Vertex :: struct {
+    position: Math.Vector2(f32)
+    colour: Math.Vector3(f32)
+}
+
+place :: (v: Vertex -> position: Shader.Clip_Position, colour: Math.Vector3(f32)) {
+    position = ⟨v.position, 0, 1⟩
+    colour = v.colour
+}
+
+shade :: (colour: Math.Vector3(f32) -> result: Math.Vector4(f32)) {
+    result = ⟨colour, 1⟩
+}
+
+CODE :: Triangle(.SPIRV)
+
+VERTICES :: [15] f32⟦
+    0.0,
+    0.6,
+    1.0,
+    0.3,
+    0.3,
+    -0.6,
+    -0.5,
+    0.3,
+    1.0,
+    0.3,
+    0.6,
+    -0.5,
+    0.3,
+    0.4,
+    1.0,
+⟧
+
+FOREVER :: 0xFFFF_FFFF_FFFF_FFFF
+
+Graphics :: struct {
+    instance_api: Vulkan.Instance_Dispatch
+    device_api: Vulkan.Device_Dispatch
+    instance: Vulkan.Instance
+    surface: Vulkan.Surface_KHR
+    physical: Vulkan.Physical_Device
+    device: Vulkan.Device
+    queue: Vulkan.Queue
+    family: u32
+    vertices: Vulkan.Buffer
+    memory: Vulkan.Device_Memory
+    pool: Vulkan.Command_Pool
+    commands: Vulkan.Command_Buffer
+    acquired: Vulkan.Semaphore
+    finished: Vulkan.Fence
+    layout: Vulkan.Pipeline_Layout
+    messenger: Vulkan.Debug_Utils_Messenger_EXT // a debug build's, where the validation layer is installed
+}
+
+Swapchain :: struct {
+    handle: Vulkan.Swapchain_KHR
+    extent: Vulkan.Extent_2D
+    pipeline: Vulkan.Pipeline
+    images: [] Vulkan.Image
+    views: [] *Vulkan.Image_View
+    // Presentation waits on these. Index by acquired image, not frame.
+    presented: [] *Vulkan.Semaphore
+}
+
+initialize :: (g: *Graphics, window: Window.Window_Handle) [failed: string, vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    globals := Vulkan.load_global()
+    application: Vulkan.Application_Info = ⟨api_version: Vulkan.API_VERSION_1_3⟩
+
+    // In a debug build, validated where the layer's installed: its errors
+    // asserts.
+    validating := #program.mode == .DEBUG and globals.has_validation_layer()
+
+    // This system's surface extensions (two, or three on Linux with Wayland's),
+    // what every instance needs on it (macOS's portability enumeration), and
+    // with validation, debug utils.
+    *extensions: [..] string
+    `scratch {
+        for e: Vulkan.SURFACE_EXTENSIONS { extensions.add(e) }
+        for e: Vulkan.INSTANCE_EXTENSIONS { extensions.add(e) }
+        if validating then extensions.add(Vulkan.EXT_DEBUG_UTILS_EXTENSION_NAME)
+    }
+
+    layers := [1] string⟦Vulkan.VALIDATION_LAYER⟧
+    layer_count := if validating then 1 else 0
+
+    // (its names copied with C's 0, in scratch, which lasts past the call)
+    info := `scratch Vulkan.make_instance_create_info(flags: Vulkan.INSTANCE_FLAGS, application_info: ^application, enabled_extension_names: extensions[:], enabled_layer_names: layers[:layer_count])
+    if instance := globals.create_instance(info) is vk_error
+        fail: vk_error
+
+    g.instance = instance
+    g.instance_api = Vulkan.load_instance(instance)
+    if validating {
+        if messenger := g.instance_api.validation_messenger() is vk_error
+            fail: vk_error
+
+        g.messenger = messenger
+    }
+
+    if surface := g.instance_api.create_window_surface(window) is vk_error
+        fail: vk_error
+
+    g.surface = surface
+    if choose_device(g) is failed {
+        fail: failed
+    }
+    else if vk_error {
+        fail: vk_error
+    }
+
+    // (a view's elements are pointed at where they are: these last past the
+    // call)
+    priorities := [1] f32⟦1⟧
+    queues := [1] Vulkan.Device_Queue_Create_Info⟦Vulkan.make_device_queue_create_info(queue_family_index: g.family, queue_priorities: priorities)⟧
+    dynamic: Vulkan.Physical_Device_Dynamic_Rendering_Features = ⟨dynamic_rendering: Vulkan.TRUE⟩
+    *device_extensions: [..] string
+    `scratch {
+        device_extensions.add(Vulkan.KHR_SWAPCHAIN_EXTENSION_NAME)
+        for e: Vulkan.DEVICE_EXTENSIONS { device_extensions.add(e) }
+    }
+
+    device_info := `scratch Vulkan.make_device_create_info(next: ^dynamic, queue_create_infos: queues, enabled_extension_names: device_extensions[:])
+    if device := g.instance_api.create_device(g.physical, device_info) is vk_error
+        fail: vk_error
+
+    g.device = device
+    g.device_api = Vulkan.load_device(instance, device)
+    api := g.device_api
+    g.queue = api.get_device_queue(g.family, 0)
+    if pool := api.create_command_pool(⟨flags: .RESET_COMMAND_BUFFER, queue_family_index: g.family⟩) is vk_error
+        fail: vk_error
+
+    g.pool = pool
+    *commands: [1] Vulkan.Command_Buffer
+    if api.allocate_command_buffers(⟨command_pool: pool, level: .PRIMARY, command_buffer_count: 1⟩, commands) is vk_error
+        fail: vk_error
+
+    g.commands = commands[0]
+    if acquired := api.create_semaphore(⟨⟩) is vk_error
+        fail: vk_error
+
+    g.acquired = acquired
+    if finished := api.create_fence(⟨flags: .SIGNALED⟩) is vk_error
+        fail: vk_error
+
+    g.finished = finished
+    if layout := api.create_pipeline_layout(⟨⟩) is vk_error
+        fail: vk_error
+
+    g.layout = layout
+    if g.upload_vertices() is failed {
+        fail: failed
+    }
+    else if vk_error {
+        fail: vk_error
+    }
+}
+
+choose_device :: (g: *Graphics) [failed: string, vk_error: Vulkan.Result] {
+    with scratch.rewind()
+
+    api := g.instance_api
+    loop {
+        if count, _ := api.enumerate_physical_devices(⟨⟩) is vk_error
+            fail: vk_error
+
+        *devices: [count] Vulkan.Physical_Device in scratch
+        if written, status := api.enumerate_physical_devices(devices) is vk_error
+            fail: vk_error
+
+        if status == .INCOMPLETE then continue
+
+        for device: devices[:written] {
+            *properties: Vulkan.Physical_Device_Properties
+            api.get_physical_device_properties(device, properties)
+            if properties.api_version < Vulkan.API_VERSION_1_3 then continue device
+
+            *dynamic: Vulkan.Physical_Device_Dynamic_Rendering_Features
+            *features: Vulkan.Physical_Device_Features2 = ⟨next: ^dynamic⟩
+            api.get_physical_device_features2(device, features)
+            if !dynamic.dynamic_rendering then continue device
+
+            family_count := api.get_physical_device_queue_family_properties(device, ⟨⟩)
+            *families: [family_count] Vulkan.Queue_Family_Properties in scratch
+            family_written := api.get_physical_device_queue_family_properties(device, families)
+            for family, index: families[:family_written] {
+                if family.queue_count == 0 or !family.queue_flags.GRAPHICS
+                    continue family
+
+                if supported := api.get_physical_device_surface_support_khr(device, u32'index, g.surface) is vk_error
+                    fail: vk_error
+
+                if supported { g.physical = device; g.family = u32'index; return }
+            }
+        }
+
+        fail: failed = "no Vulkan 1.3 device with dynamic rendering and a graphics/present queue"
+    }
+}
+
+upload_vertices :: (g: *Graphics) [failed: string, vk_error: Vulkan.Result] {
+    api := g.device_api
+    if buffer := api.create_buffer(⟨size: #size_of(#type_of(VERTICES)), usage: .VERTEX_BUFFER, sharing_mode: .EXCLUSIVE⟩) is vk_error
+        fail: vk_error
+
+    g.vertices = buffer
+    *requirements: Vulkan.Memory_Requirements
+    api.get_buffer_memory_requirements(buffer, requirements)
+    *properties: Vulkan.Physical_Device_Memory_Properties
+    g.instance_api.get_physical_device_memory_properties(g.physical, properties)
+    for index: 0 < properties.memory_type_count {
+        if (requirements.memory_type_bits & (u32'1 << index)) == 0
+            continue
+
+        flags := properties.memory_types[index].property_flags
+        wanted: Vulkan.Memory_Property_Flags = .HOST_VISIBLE | .HOST_COHERENT
+        if (flags & wanted) != wanted
+            continue
+
+        if memory := api.allocate_memory(⟨allocation_size: requirements.size, memory_type_index: index⟩) is vk_error
+            fail: vk_error
+
+        g.memory = memory
+        if api.bind_buffer_memory(buffer, memory, 0) is vk_error
+            fail: vk_error
+
+        if mapped := api.map_memory(memory, 0, requirements.size, ⟨⟩) is vk_error
+            fail: vk_error
+
+        (^[15] f32'mapped)^ = VERTICES
+        api.unmap_memory(memory)
+
+        return
+    }
+
+    fail: failed = "no host-visible coherent memory for the triangle's vertex buffer"
+}
+
+make_swapchain :: (g: Graphics, size: Wide.i32x2 -> chain: Swapchain) [failed: string, vk_error: Vulkan.Result, suspended] {
+    chain = ⟨⟩
+    *complete := false
+    defer { if !complete then destroy_swapchain(g, chain) }
+    api := g.device_api
+    *caps: Vulkan.Surface_Capabilities_KHR
+    if g.instance_api.get_physical_device_surface_capabilities_khr(g.physical, g.surface, caps) is vk_error
+        fail: vk_error
+
+    chain.extent = caps.current_extent
+    if chain.extent.width == 0xFFFF_FFFF {
+        chain.extent = ⟨u32'size[0], u32'size[1]⟩
+        chain.extent.width = Math.max(caps.min_image_extent.width, Math.min(caps.max_image_extent.width, chain.extent.width))
+        chain.extent.height = Math.max(caps.min_image_extent.height, Math.min(caps.max_image_extent.height, chain.extent.height))
+    }
+
+    if chain.extent.width == 0 or chain.extent.height == 0
+        fail: suspended
+
+    if !caps.supported_usage_flags.COLOR_ATTACHMENT then fail: failed = "surface cannot be a color attachment"
+
+    *format: Vulkan.Surface_Format_KHR
+    with scratch.rewind() {
+        loop {
+            if count, _ := g.instance_api.get_physical_device_surface_formats_khr(g.physical, g.surface, ⟨⟩) is vk_error
+                fail: vk_error
+
+            if count == 0 then fail: failed = "surface has no formats"
+
+            *formats: [count] Vulkan.Surface_Format_KHR in scratch
+            if written, status := g.instance_api.get_physical_device_surface_formats_khr(g.physical, g.surface, formats) is vk_error
+                fail: vk_error
+
+            if status == .INCOMPLETE then continue
+
+            format = formats[0]
+            if format.format == .UNDEFINED then format.format = .B8G8R8A8_UNORM
+            for candidate: formats[:written] {
+                if candidate.format == .B8G8R8A8_UNORM and candidate.color_space == .SRGB_NONLINEAR { format = candidate; break candidate }
+            }
+
+            break
+        }
+    }
+
+    *count := caps.min_image_count + 1
+    if caps.max_image_count != 0 then count = Math.min(count, caps.max_image_count)
+    *alpha: Vulkan.Composite_Alpha_Flag_Bits_KHR = ⟨⟩
+    for bit: [] Vulkan.Composite_Alpha_Flag_Bits_KHR⟦.OPAQUE, .PRE_MULTIPLIED, .POST_MULTIPLIED, .INHERIT⟧ {
+        if caps.supported_composite_alpha & bit { alpha = bit; break }
+    }
+
+    info: Vulkan.Swapchain_Create_Info_KHR = ⟨surface: g.surface, min_image_count: count, image_format: format.format, image_color_space: format.color_space, image_extent: chain.extent, image_array_layers: 1, image_usage: .COLOR_ATTACHMENT, image_sharing_mode: .EXCLUSIVE, pre_transform: caps.current_transform, composite_alpha: alpha, present_mode: .FIFO, clipped: Vulkan.TRUE⟩
+    if handle := api.create_swapchain_khr(info) is vk_error
+        fail: vk_error
+
+    chain.handle = handle
+    if image_count, _ := api.get_swapchain_images_khr(handle, ⟨⟩) is vk_error
+        fail: vk_error
+
+    *images: [image_count] Vulkan.Image in #arena
+    chain.images = images
+    if image_written, image_status := api.get_swapchain_images_khr(handle, images) is vk_error
+        fail: vk_error
+
+    if image_status != .SUCCESS or image_written != image_count
+        fail: failed = "swapchain image count changed"
+
+    *views: [image_count] Vulkan.Image_View in #arena
+    *presented: [image_count] Vulkan.Semaphore in #arena
+    chain.views = views
+    chain.presented = presented
+    for image, index: images {
+        view_info: Vulkan.Image_View_Create_Info = ⟨image: image, view_type: .VALUE_2D, format: format.format, subresource_range: ⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩⟩
+        if view := api.create_image_view(view_info) is vk_error
+            fail: vk_error
+
+        views[index] = view
+        if semaphore := api.create_semaphore(⟨⟩) is vk_error
+            fail: vk_error
+
+        presented[index] = semaphore
+    }
+
+    if pipeline := make_pipeline(g, format.format) is vk_error
+        fail: vk_error
+
+    chain.pipeline = pipeline
+    complete = true
+}
+
+make_pipeline :: (g: Graphics, format: Vulkan.Format -> Vulkan.Pipeline) [vk_error: Vulkan.Result] {
+    api := g.device_api
+    if vertex, fragment := api.create_shader_modules(CODE.code) is vk_error
+        fail: vk_error
+
+    defer api.destroy_shader_module(vertex)
+    defer api.destroy_shader_module(fragment)
+    with scratch.rewind() {
+        // (the stages' names are copied with C's 0, in scratch; the arrays
+        // below are pointed at where they are, so they're locals that last past
+        // the call)
+        stages := [2] Vulkan.Pipeline_Shader_Stage_Create_Info⟦
+            `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .VERTEX, module: vertex, name: "main"),
+            `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .FRAGMENT, module: fragment, name: "main"),
+        ⟧
+        vertex_input := Vulkan.vertex_input_for(CODE.code)
+        bindings := [1] Vulkan.Vertex_Input_Binding_Description⟦vertex_input.binding⟧
+        inputs := Vulkan.make_pipeline_vertex_input_state_create_info(vertex_binding_descriptions: bindings, vertex_attribute_descriptions: vertex_input.attributes[:vertex_input.attribute_count])
+        assembly: Vulkan.Pipeline_Input_Assembly_State_Create_Info = ⟨topology: .TRIANGLE_LIST⟩
+        viewport: Vulkan.Pipeline_Viewport_State_Create_Info = ⟨viewport_count: 1, scissor_count: 1⟩
+        raster: Vulkan.Pipeline_Rasterization_State_Create_Info = ⟨polygon_mode: .FILL, line_width: 1⟩
+        samples: Vulkan.Pipeline_Multisample_State_Create_Info = ⟨rasterization_samples: .VALUE_1⟩
+        attachments := [1] Vulkan.Pipeline_Color_Blend_Attachment_State⟦⟨color_write_mask: .R | .G | .B | .A⟩⟧
+        blend := Vulkan.make_pipeline_color_blend_state_create_info(attachments: attachments)
+        dynamic_states := [2] Vulkan.Dynamic_State⟦.VIEWPORT, .SCISSOR⟧
+        dynamic := Vulkan.make_pipeline_dynamic_state_create_info(dynamic_states: dynamic_states)
+        color_formats := [1] Vulkan.Format⟦format⟧
+        rendering := Vulkan.make_pipeline_rendering_create_info(color_attachment_formats: color_formats)
+        info := Vulkan.make_graphics_pipeline_create_info(next: ^rendering, stages: stages, vertex_input_state: ^inputs, input_assembly_state: ^assembly, viewport_state: ^viewport, rasterization_state: ^raster, multisample_state: ^samples, color_blend_state: ^blend, dynamic_state: ^dynamic, layout: g.layout)
+        *pipelines: [1] Vulkan.Pipeline
+        if _ := api.create_graphics_pipelines(null, ⟦info⟧, pipelines: pipelines) is vk_error {
+            if pipelines[0] != null then api.destroy_pipeline(pipelines[0])
+            fail: vk_error
+        }
+
+        return pipelines[0]
+    }
+}
+
+draw_frame :: (g: Graphics, chain: Swapchain -> bool) [vk_error: Vulkan.Result] {
+    api := g.device_api
+    if _ := api.wait_for_fences(⟦g.finished⟧, true, FOREVER) is vk_error
+        fail: vk_error
+
+    if image, acquired_status := api.acquire_next_image_khr(chain.handle, FOREVER, g.acquired, null) is vk_error {
+        if vk_error == .ERROR_OUT_OF_DATE_KHR then return true
+
+        fail: vk_error
+    }
+
+    // Reset the fence only after acquisition succeeds, so an out-of-date
+    // swapchain cannot leave the next frame waiting on an unsignaled fence.
+    if api.reset_fences(⟦g.finished⟧) is vk_error
+        fail: vk_error
+
+    if api.reset_command_buffer(g.commands, ⟨⟩) is vk_error
+        fail: vk_error
+
+    if api.begin_command_buffer(g.commands, ⟨flags: .ONE_TIME_SUBMIT⟩) is vk_error
+        fail: vk_error
+
+    barrier: Vulkan.Image_Memory_Barrier = ⟨dst_access_mask: .COLOR_ATTACHMENT_WRITE, old_layout: .UNDEFINED, new_layout: .COLOR_ATTACHMENT_OPTIMAL, src_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED, dst_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED, image: chain.images[image], subresource_range: ⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩⟩
+    api.cmd_pipeline_barrier(g.commands, .TOP_OF_PIPE, .COLOR_ATTACHMENT_OUTPUT, ⟨⟩, ⟨⟩, ⟨⟩, ⟦barrier⟧)
+    colors := [1] Vulkan.Rendering_Attachment_Info⟦⟨image_view: chain.views[image], image_layout: .COLOR_ATTACHMENT_OPTIMAL, load_op: .CLEAR, store_op: .STORE, clear_value: ⟨color: ⟨float32: ⟦0.15, 0.2, 0.22, 1⟧⟩⟩⟩⟧
+    rendering := Vulkan.make_rendering_info(render_area: ⟨extent: chain.extent⟩, layer_count: 1, color_attachments: colors)
+    api.cmd_begin_rendering(g.commands, rendering)
+    api.cmd_bind_pipeline(g.commands, .GRAPHICS, chain.pipeline)
+    api.cmd_set_viewport(g.commands, 0, ⟦⟨width: f32'chain.extent.width, height: f32'chain.extent.height, max_depth: 1⟩⟧)
+    api.cmd_set_scissor(g.commands, 0, ⟦⟨extent: chain.extent⟩⟧)
+    api.cmd_bind_vertex_buffers(g.commands, 0, ⟦g.vertices⟧, ⟦0⟧)
+    api.cmd_draw(g.commands, 3, 1, 0, 0)
+    api.cmd_end_rendering(g.commands)
+    present_barrier: Vulkan.Image_Memory_Barrier = ⟨src_access_mask: .COLOR_ATTACHMENT_WRITE, old_layout: .COLOR_ATTACHMENT_OPTIMAL, new_layout: .PRESENT_SRC_KHR, src_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED, dst_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED, image: chain.images[image], subresource_range: ⟨aspect_mask: .COLOR, level_count: 1, layer_count: 1⟩⟩
+    api.cmd_pipeline_barrier(g.commands, .COLOR_ATTACHMENT_OUTPUT, .BOTTOM_OF_PIPE, ⟨⟩, ⟨⟩, ⟨⟩, ⟦present_barrier⟧)
+    if api.end_command_buffer(g.commands) is vk_error
+        fail: vk_error
+
+    acquired := [1] Vulkan.Semaphore⟦g.acquired⟧
+    stages := [1] Vulkan.Pipeline_Stage_Flags⟦.COLOR_ATTACHMENT_OUTPUT⟧
+    commands := [1] Vulkan.Command_Buffer⟦g.commands⟧
+    presented := [1] Vulkan.Semaphore⟦chain.presented[image]⟧
+    submit := Vulkan.make_submit_info(wait_semaphores_value: acquired, wait_dst_stage_mask: stages, command_buffers: commands, signal_semaphores: presented)
+    if api.queue_submit(g.queue, ⟦submit⟧, g.finished) is vk_error
+        fail: vk_error
+
+    handles := [1] Vulkan.Swapchain_KHR⟦chain.handle⟧
+    images := [1] u32⟦image⟧
+    present := Vulkan.make_present_info_khr(wait_semaphores_value: presented, swapchains: handles, image_indices: images)
+    if status := api.queue_present_khr(g.queue, present) {
+        return acquired_status == .SUBOPTIMAL_KHR or status == .SUBOPTIMAL_KHR
+    }
+    else if vk_error {
+        if vk_error == .ERROR_OUT_OF_DATE_KHR then return true
+
+        fail: vk_error
+    }
+}
+
+destroy_swapchain :: (g: Graphics, chain: *Swapchain) {
+    api := g.device_api
+    if chain.pipeline != null then api.destroy_pipeline(chain.pipeline)
+    for view: chain.views { if view != null then api.destroy_image_view(view) }
+    for semaphore: chain.presented { if semaphore != null then api.destroy_semaphore(semaphore) }
+    if chain.handle != null then api.destroy_swapchain_khr(chain.handle)
+    chain = ⟨⟩
+}
+
+destroy :: (g: *Graphics) {
+    api := g.device_api
+    if g.device != null {
+        if api.device_wait_idle() is { case vk_error: _ }
+        if g.layout != null then api.destroy_pipeline_layout(g.layout)
+        if g.vertices != null then api.destroy_buffer(g.vertices)
+        if g.memory != null then api.free_memory(g.memory)
+        if g.acquired != null then api.destroy_semaphore(g.acquired)
+        if g.finished != null then api.destroy_fence(g.finished)
+        if g.pool != null then api.destroy_command_pool(g.pool)
+        api.destroy_device()
+    }
+
+    if g.surface != null then g.instance_api.destroy_surface_khr(g.surface)
+    if g.messenger != null then g.instance_api.destroy_debug_utils_messenger_ext(g.messenger)
+    if g.instance != null then g.instance_api.destroy_instance()
+    g = ⟨⟩
+}
+
+main :: (args: [] string) [failed: string, vk_error: Vulkan.Result] {
+    smoke := args.count > 1 and args[1] == "--smoke"
+    with w := Window.create_window("Vulkan Triangle", ⟨960, 640⟩) {
+        *g: Graphics
+        defer g.destroy()
+        if g.initialize(w.handle) is failed {
+            fail: failed
+        }
+        else if vk_error {
+            fail: vk_error
+        }
+
+        *frames := 0
+        while Window.update_windows() {
+            with scratch.rewind()
+
+            if w.close_requested or w.keys[.ESCAPE].PRESSED
+                break
+
+            #if #program.os == .WINDOWS {
+                if OS_Windows.is_iconic(w.handle) { System.sleep(16); continue }
+            }
+            #elseif #program.os == .LINUX {
+                if !w.native.mapped { System.sleep(16); continue }
+            }
+
+            // Each size owns its swapchain arrays. Destroy the Vulkan objects
+            // before this arena goes away, including on a failure or close.
+            *storage := arena()
+            size := w.size
+            *chain: Swapchain
+            if made := `storage make_swapchain(g, size) is suspended { System.sleep(16); continue }
+            else if failed { fail: failed }
+            else if vk_error { fail: vk_error }
+
+            chain = made
+            defer {
+                if g.device_api.device_wait_idle() is { case vk_error: _ }
+                destroy_swapchain(g, chain)
+            }
+
+            while drawing: Window.update_windows() {
+                with scratch.rewind()
+
+                if w.close_requested or w.keys[.ESCAPE].PRESSED
+                    return
+
+                if w.size != size then break drawing
+
+                #if #program.os == .WINDOWS {
+                    if OS_Windows.is_iconic(w.handle) then break drawing
+                }
+                #elseif #program.os == .LINUX {
+                    if !w.native.mapped then break drawing
+                }
+
+                if changed := draw_frame(g, chain) is vk_error
+                    fail: vk_error
+
+                if changed then break drawing
+
+                frames += 1
+                if smoke and frames == 60 then w.set_size(⟨720, 480⟩)
+                if smoke and frames == 120 {
+                    echo("Vulkan triangle: «frames» frames, including resize")
+                    return
+                }
+            }
+        }
+    }
+    else if os_error {
+        fail: failed = "can't make the window"
+    }
+}

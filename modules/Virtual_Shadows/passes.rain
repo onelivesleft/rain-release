@@ -1,0 +1,378 @@
+// The GPU's passes, on Render_Graph: marking the pages each pixel needs,
+// rendering the casters' depth into the dirty pages, and projecting each
+// pixel's shadow from the pages, falling back to coarser levels.
+
+////////////////////////////////
+// Marking pages
+
+receiver_place :: (clip: Clipmap_Level, position: V3, normal: V3, normal_bias: f32 -> V3) #pure {
+    return position + normal * (clip.texel_world_size * normal_bias)
+}
+
+// Asks for the page of `clip` that `position` is in, if it covers it.
+request_page_at :: (clip: Clipmap_Level, position: V3, page_requests: *Shader.Storage(u32)) {
+    _, _, x, y, inside := project_to_virtual_page(clip, position)
+    if !inside then return
+
+    index := virtual_table_index(clip.virtual_map_id, x, y)
+    if index < i32'page_requests.count {
+        _ := Shader.atomic_or(page_requests[index], u32'1)
+    }
+}
+
+vsm_mark_pages_kernel :: (
+    pc: Shader.Push_Constants(Mark_Pages_Params),
+    world_pos_tex: Shader.Texture_2D(f32),
+    normal_tex: Shader.Texture_2D(f32),
+    clipmaps: Shader.Storage(Clipmap_Level),
+    page_requests: *Shader.Storage(u32),
+) {
+    gid := Shader.global_id()
+    if gid.x >= pc.width or gid.y >= pc.height
+        return
+
+    // A w of 0 is the sky, which needs no page.
+    pixel := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    wp := Shader.load(world_pos_tex, pixel, 0)
+    if wp.w <= 0 then return
+
+    // Its own level's page, or where that level's depth doesn't reach it
+    // (far down the light), the first coarser one's that does: each the
+    // page of the place the projection looks it up at (receiver_place's).
+    normal := Shader.load(normal_tex, pixel, 0).xyz
+    last := i32'pc.level_count - 1
+    first := select_clipmap_level(wp.xyz, pc.camera, pc.base_world_radius, i32'pc.level_count)
+    for level: first < last {
+        receiver := receiver_place(clipmaps[level], wp.xyz, normal, pc.normal_bias)
+        _, _, _, _, inside := project_to_virtual_page(clipmaps[level], receiver)
+        if inside {
+            request_page_at(clipmaps[level], receiver, page_requests)
+            break level
+        }
+    }
+
+    // The coarsest level's page too, so a lookup always has a page to fall
+    // back to while the finer wait for a slot.
+    request_page_at(clipmaps[last], receiver_place(clipmaps[last], wp.xyz, normal, pc.normal_bias), page_requests)
+}
+
+
+Vsm_Mark_Pages_Shader :: shader {
+    compute: vsm_mark_pages_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+////////////////////////////////
+// Rendering pages
+
+page_texel :: (page: Dirty_Page, x: i32, y: i32, page_size: u32, atlas_pages_x: u32 -> at: V2, place: Math.Vector2(i32)) #pure {
+    // Its middle across the page, 0 to 1 each way, y up as shadow space's
+    // is: row 0 the top.
+    size := f32'page_size
+    across := V2⟨(f32'x + 0.5) / size, 1 - (f32'y + 0.5) / size⟩
+    at = (V2⟨f32'page.local_x, f32'page.local_y⟩ + across) / f32'VIRTUAL_PAGE_TABLE_DIM * 2 - 1
+    column, row := Page_Cache.place_in_atlas(i32'page.slot, i32'atlas_pages_x)
+    place = ⟨column * i32'page_size + x, row * i32'page_size + y⟩
+}
+
+edge_function :: (a: V2, b: V2, p: V2 -> f32) #pure {
+    return (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)
+}
+
+caster_depth :: (shadow_from_world: M4, a: V3, b: V3, c: V3, at: V2 -> f32) #pure {
+    near_a := (shadow_from_world * V4⟨a, 1⟩).xyz
+    near_b := (shadow_from_world * V4⟨b, 1⟩).xyz
+    near_c := (shadow_from_world * V4⟨c, 1⟩).xyz
+
+    // Twice the area of each corner's opposite triangle with `at`, over
+    // the whole's: `at`'s weights of the corners, all 0 or more inside it
+    // (either way round).
+    area := edge_function(near_a.xy, near_b.xy, near_c.xy)
+    if Math.abs(area) < 1e-12
+        return NO_CASTER
+
+    weight_a := edge_function(near_b.xy, near_c.xy, at) / area
+    weight_b := edge_function(near_c.xy, near_a.xy, at) / area
+    weight_c := 1 - weight_a - weight_b
+    if weight_a < 0 or weight_b < 0 or weight_c < 0
+        return NO_CASTER
+
+    depth := weight_a * near_a.z + weight_b * near_b.z + weight_c * near_c.z
+
+    return if depth > 1 then NO_CASTER else Math.max(depth, 0)
+}
+
+vsm_render_pages_kernel :: (
+    pc: Shader.Push_Constants(Render_Pages_Params),
+    clipmaps: Shader.Storage(Clipmap_Level),
+    pages: Shader.Storage(Dirty_Page),
+    casters: Shader.Storage(Caster_Triangle),
+    physical_atlas: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= pc.page_size or gid.y >= pc.page_size or gid.z >= pc.page_count
+        return
+
+    page := pages[i32'gid.z]
+    clip := clipmaps[i32'page.map_id]
+    at, place := page_texel(page, i32'gid.x, i32'gid.y, pc.page_size, pc.atlas_pages_x)
+
+    *nearest_static: f32 = 1
+    *nearest_dynamic: f32 = 1
+    for i: 0 < i32'pc.caster_count {
+        triangle := casters[i]
+        depth := caster_depth(clip.shadow_from_world, triangle.a, triangle.b, triangle.c, at)
+        if triangle.dynamic != 0 {
+            nearest_dynamic = Math.min(nearest_dynamic, depth)
+        }
+        else {
+            nearest_static = Math.min(nearest_static, depth)
+        }
+    }
+
+    was := Shader.load(physical_atlas, place)
+    static_depth := if (page.layers & STATIC_LAYER) != 0 then nearest_static else was.x
+    dynamic_depth := if (page.layers & DYNAMIC_LAYER) != 0 then nearest_dynamic else was.y
+    Shader.store(physical_atlas, place, ⟨static_depth, dynamic_depth, 0, 1⟩)
+}
+
+
+Vsm_Render_Pages_Shader :: shader {
+    compute: vsm_render_pages_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+////////////////////////////////
+// Projecting the shadow
+
+// How lit a receiver at `compare_depth` is in a physical page, at
+// `local_uv` across it (y up, as shadow space's): the share of the (2r +
+// 1)² texels about it (r the radius, at most MAX_PCF_RADIUS, the taps kept
+// inside the page) whose nearest caster, of either layer, isn't nearer the
+// light. The page's rows are from its top, as page_texel lays them.
+vsm_sample_physical_shadow :: (
+    physical_atlas: Shader.Texture_2D(f32),
+    phys_index: u32,
+    local_uv: V2,
+    compare_depth: f32,
+    atlas_pages_x: u32,
+    page_size: u32,
+    pcf_radius: u32,
+    -> f32) {
+    column, row := Page_Cache.place_in_atlas(i32'phys_index, i32'atlas_pages_x)
+    base_x := column * i32'page_size
+    base_y := row * i32'page_size
+    last := i32'page_size - 1
+    centre_x := Math.clamp(i32'Math.floor(local_uv.x * f32'page_size), 0, last)
+    centre_y := Math.clamp(i32'Math.floor((1 - local_uv.y) * f32'page_size), 0, last)
+    radius := i32'Math.min(pcf_radius, u32'MAX_PCF_RADIUS)
+
+    *lit: f32 = 0
+    for dy: -radius <= radius {
+        y := Math.clamp(centre_y + dy, 0, last)
+        for dx: -radius <= radius {
+            x := Math.clamp(centre_x + dx, 0, last)
+            texel := Shader.load(physical_atlas, ⟨base_x + x, base_y + y⟩, 0)
+            if compare_depth <= Math.min(texel.x, texel.y) then lit += 1
+        }
+    }
+
+    side := f32'(2 * radius + 1)
+
+    return lit / (side * side)
+}
+
+vsm_project_shadow_kernel :: (
+    pc: Shader.Push_Constants(Project_Shadow_Params),
+    world_pos_tex: Shader.Texture_2D(f32),
+    normal_tex: Shader.Texture_2D(f32),
+    clipmaps: Shader.Storage(Clipmap_Level),
+    page_table: Shader.Storage(u32),
+    physical_atlas: Shader.Texture_2D(f32),
+    out_shadow: *Shader.Image_2D(.RGBA32F),
+) {
+    gid := Shader.global_id()
+    if gid.x >= pc.width or gid.y >= pc.height
+        return
+
+    pixel := Math.Vector2(i32)⟨i32'gid.x, i32'gid.y⟩
+    wp := Shader.load(world_pos_tex, pixel, 0)
+    if wp.w <= 0 {
+        Shader.store(out_shadow, pixel, ⟨1, 1, 1, 1⟩)
+        return
+    }
+
+    normal := Shader.load(normal_tex, pixel, 0).xyz
+    first := select_clipmap_level(wp.xyz, pc.camera, pc.base_world_radius, i32'pc.level_count)
+
+    // Its own level's page first, then the coarser levels', where the
+    // finer isn't mapped yet.
+    *visibility: f32 = 1
+    *used: f32 = -1
+    *fell_back: f32 = 0
+    for level: first < i32'pc.level_count {
+        clip := clipmaps[level]
+
+        // Moved along its normal by the level's texels, so a surface
+        // doesn't shadow itself.
+        receiver := receiver_place(clip, wp.xyz, normal, pc.normal_bias)
+        uv, depth, x, y, inside := project_to_virtual_page(clip, receiver)
+        if !inside then continue level
+
+        index := virtual_table_index(clip.virtual_map_id, x, y)
+        if index >= i32'page_table.count
+            continue level
+
+        entry := unpack_page_entry(page_table[index])
+        if !entry.mapped then continue level
+
+        visibility = vsm_sample_physical_shadow(
+            physical_atlas,
+            entry.physical_index,
+            Math.fract(uv * f32'VIRTUAL_PAGE_TABLE_DIM),
+            depth - clip.depth_bias,
+            pc.atlas_pages_x,
+            pc.page_size,
+            pc.pcf_radius,
+        )
+        used = f32'level
+        if level > first then fell_back = 1
+        break level
+    }
+
+    Shader.store(out_shadow, pixel, ⟨visibility, used, fell_back, 1⟩)
+}
+
+
+Vsm_Project_Shadow_Shader :: shader {
+    compute: vsm_project_shadow_kernel
+    workgroup: ⟨8, 8, 1⟩
+}
+
+
+////////////////////////////////
+// Pipelines
+
+VSM_MARK_CODE :: Vsm_Mark_Pages_Shader(Render_Graph.TARGET)
+VSM_RENDER_CODE :: Vsm_Render_Pages_Shader(Render_Graph.TARGET)
+VSM_PROJECT_CODE :: Vsm_Project_Shadow_Shader(Render_Graph.TARGET)
+
+create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    pipelines = ⟨⟩
+    if *mark := Render_Graph.create_compute_pipeline(device, VSM_MARK_CODE.code) is compile_error {
+        fail: compile_error
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    if *render := Render_Graph.create_compute_pipeline(device, VSM_RENDER_CODE.code) is compile_error {
+        Render_Graph.destroy_pipeline(device, mark)
+        fail: compile_error
+    }
+    else if os_error {
+        Render_Graph.destroy_pipeline(device, mark)
+        fail: os_error
+    }
+
+    if project := Render_Graph.create_compute_pipeline(device, VSM_PROJECT_CODE.code) is compile_error {
+        Render_Graph.destroy_pipeline(device, mark)
+        Render_Graph.destroy_pipeline(device, render)
+        fail: compile_error
+    }
+    else if os_error {
+        Render_Graph.destroy_pipeline(device, mark)
+        Render_Graph.destroy_pipeline(device, render)
+        fail: os_error
+    }
+
+    pipelines = ⟨mark_pages: mark, render_pages: render, project_shadow: project⟩
+}
+
+create_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error] {
+    if made := create_pipelines(device) is {
+        case compile_error: fail: compile_error
+        case os_error: fail: os_error
+    }
+
+    pipelines = made
+    defer destroy_pipelines(device, pipelines)
+}
+
+destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines) {
+    Render_Graph.destroy_pipeline(device, pipelines.mark_pages)
+    Render_Graph.destroy_pipeline(device, pipelines.render_pages)
+    Render_Graph.destroy_pipeline(device, pipelines.project_shadow)
+    pipelines = ⟨⟩
+}
+
+////////////////////////////////
+// Adding the passes
+
+add_mark_pages_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    world_pos_tex: Render_Graph.Texture_Handle,
+    normals: Render_Graph.Texture_Handle,
+    clipmaps: Render_Graph.Buffer_Handle,
+    page_requests: Render_Graph.Buffer_Handle,
+    params: Mark_Pages_Params,
+) {
+    b := VSM_MARK_CODE.bindings
+    pass := g.add_pass("vsm_mark_pages", .COMPUTE)
+    g.set_push_constants(pass, b.pc, params)
+    g.read_texture(pass, world_pos_tex, b.world_pos_tex)
+    g.read_texture(pass, normals, b.normal_tex)
+    g.read_buffer(pass, clipmaps, b.clipmaps)
+    g.read_write_buffer(pass, page_requests, b.page_requests)
+    g.set_compute(pass, pipelines.mark_pages, ⟦Scene_GPU.div_up_i32(i32'params.width, 8), Scene_GPU.div_up_i32(i32'params.height, 8), 1⟧)
+}
+
+add_render_pages_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    clipmaps: Render_Graph.Buffer_Handle,
+    pages: Render_Graph.Buffer_Handle,
+    casters: Render_Graph.Buffer_Handle,
+    physical_atlas: Render_Graph.Texture_Handle,
+    params: Render_Pages_Params,
+) {
+    if params.page_count == 0 then return
+
+    b := VSM_RENDER_CODE.bindings
+    pass := g.add_pass("vsm_render_pages", .COMPUTE)
+    g.set_push_constants(pass, b.pc, params)
+    g.read_buffer(pass, clipmaps, b.clipmaps)
+    g.read_buffer(pass, pages, b.pages)
+    g.read_buffer(pass, casters, b.casters)
+    g.read_write_texture(pass, physical_atlas, b.physical_atlas)
+    groups := Scene_GPU.div_up_i32(i32'params.page_size, 8)
+    g.set_compute(pass, pipelines.render_pages, ⟦groups, groups, i32'params.page_count⟧)
+}
+
+add_project_shadow_pass :: (
+    g: *Render_Graph.Graph,
+    pipelines: Pipelines,
+    world_pos_tex: Render_Graph.Texture_Handle,
+    normals: Render_Graph.Texture_Handle,
+    clipmaps: Render_Graph.Buffer_Handle,
+    page_table: Render_Graph.Buffer_Handle,
+    physical_atlas: Render_Graph.Texture_Handle,
+    params: Project_Shadow_Params,
+    -> Render_Graph.Texture_Handle) {
+    b := VSM_PROJECT_CODE.bindings
+    mask := g.create_texture(⟨name: "vsm_shadow_mask", format: .RGBA32F, width: i32'params.width, height: i32'params.height⟩)
+    pass := g.add_pass("vsm_project_shadow", .COMPUTE)
+    g.set_push_constants(pass, b.pc, params)
+    g.read_texture(pass, world_pos_tex, b.world_pos_tex)
+    g.read_texture(pass, normals, b.normal_tex)
+    g.read_buffer(pass, clipmaps, b.clipmaps)
+    g.read_buffer(pass, page_table, b.page_table)
+    g.read_texture(pass, physical_atlas, b.physical_atlas)
+    g.write_texture(pass, mask, b.out_shadow)
+    g.set_compute(pass, pipelines.project_shadow, ⟦Scene_GPU.div_up_i32(i32'params.width, 8), Scene_GPU.div_up_i32(i32'params.height, 8), 1⟧)
+
+    return mask
+}

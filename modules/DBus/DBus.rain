@@ -1,0 +1,1595 @@
+// DBus: a connection to a D-Bus message bus (the session's, or the
+// system's) in D-Bus's own protocol, with no libdbus, sd-bus or GDBus
+// between: connecting by the bus's Unix socket and proving who it is by the
+// socket's credentials (EXTERNAL); messages written and read in its wire
+// format; calls that wait for their replies; and what else comes (signals,
+// calls to this program) kept, in order, for `next_message`. Linux only.
+//
+//     if bus := session() is not absent or os_error or refused {
+//         if reply := bus.call("org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core",
+//                              "org.gnome.Mutter.IdleMonitor", "GetIdletime") is not os_error or timed_out or bus_error {
+//             *r := reply.reader()
+//             if idle := r.read_u64() is not invalid { ... }
+//         }
+//     }
+//
+// A call with arguments puts them between `begin_call` and `call` (or `send`,
+// for one that wants no reply), in its signature's order:
+//
+//     *w := bus.begin_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+//                          "org.freedesktop.DBus", "RequestName", "su")
+//     w.put_string("org.example.Thing")
+//     w.put_u32(4)
+//     if reply := w.call() is not os_error or timed_out or bus_error { ... }
+//
+// A connection belongs to one thread, and writes one message at a time.
+// The declarations in its module block are the interface.
+
+
+DBus :: module {
+    #import OS_Linux
+
+    Connection :: struct {
+        socket: i64
+        unique_name: string // the bus's name for this connection (":1.42"), from Hello
+        is_broken: bool // reading or writing failed, so it's no use now
+        broken: OS_Linux.Linux_Error // why
+
+        // The module's own.
+        serial: u32 // the last message's
+        output: [..] u8 // the message being written
+        input: [..] u8 // what's been read and not taken yet, from `input_start`
+        input_start: i64
+    }
+
+    Message_Type :: enum u8 {
+        INVALID :: 0
+        METHOD_CALL :: 1
+        METHOD_RETURN :: 2
+        ERROR :: 3
+        SIGNAL :: 4
+    }
+
+    // A message as it came: its header's fields ("" for one it hasn't) and its
+    // body, the values `signature` lists, read with `reader`.
+    Message :: struct {
+        type: Message_Type
+        flags: u8
+        serial: u32
+        reply_serial: u32 // a reply's or an error's: the serial of the call it answers
+        path: string
+        interface: string
+        member: string
+        error_name: string
+        destination: string
+        sender: string
+        signature: string // the body's types, in D-Bus's letters ("su", "a{sv}")
+        body: [] u8
+        big_endian: bool
+    }
+
+    // An error reply: the error's `name`
+    // (org.freedesktop.DBus.Error.ServiceUnknown, say) and its `message`, if it
+    // has one.
+    Bus_Error :: struct {
+        name: string
+        message: string
+    }
+
+    // A message's flags.
+    NO_REPLY_EXPECTED : u8 : 0x1
+    NO_AUTO_START : u8 : 0x2 // the bus isn't to start a service to take it
+
+    DEFAULT_TIMEOUT_MS :: 2000
+
+    ////////////////////////////////
+    // Connecting
+
+    // The session's bus (DBUS_SESSION_BUS_ADDRESS, or "bus" in the user's
+    // runtime folder), connected the first time and shared after, as a program
+    // has one connection to it; a broken one is connected again. `absent` if
+    // there's no bus to reach, `os_error` if its socket won't connect, and
+    // `refused` (with why) if the bus won't have this program.
+    session :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string]
+
+    // A connection of its own: to the session's bus; to the system's
+    // (DBUS_SYSTEM_BUS_ADDRESS, or /var/run/dbus/system_bus_socket); or to the
+    // bus at address, in D-Bus's form ("unix:path=/run/user/1000/bus", several
+    // separated by ;). Each has said Hello, so unique_name is set. It's in the
+    // current arena, so any thread can have one, until that's reset (after it's
+    // disconnected).
+    connect_session :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string]
+    connect_system :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string]
+    connect :: (address: string -> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string]
+
+    // Closes the connection.
+    disconnect :: (c: ^Connection)
+
+    // The Unix sockets an address names, in order: each one's path, or @ and
+    // its name for one in the abstract namespace (as connect_unix takes them).
+    // Other transports (tcp:, launchd:) are left out. In the current arena.
+    socket_paths :: (address: string -> paths: [] string)
+
+    ////////////////////////////////
+    // Writing
+
+    // A message being written into its connection's output: begun by
+    // `begin_call`, `begin_signal`, `begin_reply` or `begin_error`, its body's
+    // values put in its signature's order, then sent by send, or by call, which
+    // waits for its reply.
+    Writer :: struct {
+        connection: ^Connection
+        start: i64 // where the message starts in output
+        body_start: i64
+        serial: u32
+    }
+
+    // A method call to `destination`'s object at `path`. `signature` is the
+    // types of the arguments put after it ("" for none).
+    begin_call :: (c: ^Connection, destination: string, path: string, interface: string, member: string, signature: string = "", flags: u8 = 0 -> w: Writer)
+
+    // A signal from this program's object at `path`, to whoever listens.
+    begin_signal :: (c: ^Connection, path: string, interface: string, member: string, signature: string = "" -> w: Writer)
+
+    // The reply to a call that came (a METHOD_CALL from `next_message`), to its
+    // sender.
+    begin_reply :: (c: ^Connection, request: Message, signature: string = "" -> w: Writer)
+
+    // An error reply to a call that came: the error's `name` and `message`,
+    // written whole, for send.
+    begin_error :: (c: ^Connection, request: Message, name: string, message: string -> w: Writer)
+
+    // The body's values, each D-Bus's type its name says (a string is an s, an
+    // object path an o, a signature a g; a bool is a b).
+    put_byte :: (w: *Writer, value: u8)
+    put_bool :: (w: *Writer, value: bool)
+    put_i16 :: (w: *Writer, value: i16)
+    put_u16 :: (w: *Writer, value: u16)
+    put_i32 :: (w: *Writer, value: i32)
+    put_u32 :: (w: *Writer, value: u32)
+    put_i64 :: (w: *Writer, value: i64)
+    put_u64 :: (w: *Writer, value: u64)
+    put_f64 :: (w: *Writer, value: f64)
+    put_string :: (w: *Writer, value: string)
+    put_object_path :: (w: *Writer, value: string)
+    put_signature :: (w: *Writer, value: string)
+
+    // An array: `begin_array` with its elements' type ("s", "{sv}"), each
+    // element put, then `end_array` with what `begin_array` gave.
+    Array_Mark :: struct {
+        length_at: i64
+        elements_start: i64
+    }
+
+    begin_array :: (w: *Writer, element_signature: string -> mark: Array_Mark)
+    end_array :: (w: *Writer, mark: Array_Mark)
+
+    // A struct or a dict entry: `begin_struct`, then its values.
+    begin_struct :: (w: *Writer)
+
+    // A variant: `begin_variant` with its value's type, then the value.
+    begin_variant :: (w: *Writer, signature: string)
+
+    // Sends the message written.
+    send :: (w: *Writer) [os_error: OS_Linux.Linux_Error]
+
+    // Sends the call written and waits up to `timeout_ms` for its reply: the
+    // `reply`, or `bus_error` for an error. Other messages that come meanwhile
+    // are kept for `next_message`. The reply is in the current arena.
+    call :: (w: *Writer, timeout_ms: i64 = DEFAULT_TIMEOUT_MS -> reply: Message) [os_error: OS_Linux.Linux_Error, timed_out, bus_error: Bus_Error]
+
+    // A call with no arguments, sent and waited for.
+    call :: (c: ^Connection, destination: string, path: string, interface: string, member: string, timeout_ms: i64 = DEFAULT_TIMEOUT_MS -> reply: Message) [os_error: OS_Linux.Linux_Error, timed_out, bus_error: Bus_Error]
+
+    ////////////////////////////////
+    // Reading
+
+    // The next message that's come (a signal, or a call to this program), in
+    // the current arena. With `wait`, it waits for one; without, it fails with
+    // `none` if none has come.
+    next_message :: (c: ^Connection, wait: bool = false -> m: Message) [none, os_error: OS_Linux.Linux_Error]
+
+    // Whether a whole message has been read and not taken yet, so
+    // `next_message` has one without reading. A wait on the socket (poll) can't
+    // see it: it's what a call read past its reply, perhaps, and the socket has
+    // no more.
+    has_message :: (c: ^Connection -> bool)
+
+    // A message's body, read value by value in its signature's order. Each read
+    // fails with invalid when the body hasn't that much left, or what's there
+    // can't be that type's. Text read is a view of the body.
+    Reader :: struct {
+        bytes: [] u8
+        at: i64
+        big_endian: bool
+    }
+
+    reader :: (m: Message -> Reader)
+
+    read_byte :: (r: *Reader -> value: u8) [invalid]
+    read_bool :: (r: *Reader -> value: bool) [invalid]
+    read_i16 :: (r: *Reader -> value: i16) [invalid]
+    read_u16 :: (r: *Reader -> value: u16) [invalid]
+    read_i32 :: (r: *Reader -> value: i32) [invalid]
+    read_u32 :: (r: *Reader -> value: u32) [invalid]
+    read_i64 :: (r: *Reader -> value: i64) [invalid]
+    read_u64 :: (r: *Reader -> value: u64) [invalid]
+    read_f64 :: (r: *Reader -> value: f64) [invalid]
+    read_string :: (r: *Reader -> value: string) [invalid] // an s or an o
+    read_signature :: (r: *Reader -> value: string) [invalid] // a g
+
+    // An array: `begin_array` with its elements' type gives where it ends, and
+    // its elements are read while `r.at` < `end`.
+    begin_array :: (r: *Reader, element_signature: string -> end: i64) [invalid]
+
+    // A struct or a dict entry: `begin_struct`, then its values.
+    begin_struct :: (r: *Reader) [invalid]
+
+    // A variant: its value's type; the value is read next (or skipped).
+    read_variant :: (r: *Reader -> signature: string) [invalid]
+
+    // Passes over a value of the type `signature` names (one complete type:
+    // "s", "a{sv}", "(ii)").
+    skip :: (r: *Reader, signature: string) [invalid]
+}
+
+
+#import Bytes
+#import String
+
+MAX_MESSAGE :: 128 * 1024 * 1024 // the protocol's limit on a message
+MAX_ARRAY :: 64 * 1024 * 1024 // and on an array
+
+// The header's fields.
+FIELD_PATH : u8 : 1
+FIELD_INTERFACE : u8 : 2
+FIELD_MEMBER : u8 : 3
+FIELD_ERROR_NAME : u8 : 4
+FIELD_REPLY_SERIAL : u8 : 5
+FIELD_DESTINATION : u8 : 6
+FIELD_SENDER : u8 : 7
+FIELD_SIGNATURE : u8 : 8
+
+////////////////////////////////
+// Connecting
+
+shared_session: ^Connection
+
+session :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string] {
+    c = shared_session
+    if c != null and !c.is_broken
+        return
+
+    if c != null {
+        disconnect(c)
+        shared_session = null
+    }
+
+    if made := `global connect_session() is absent {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+    else if refused {
+        fail: refused
+    }
+
+    c = made
+
+    shared_session = c
+}
+
+connect_session :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string] {
+    c = null
+    *address := ""
+    if given := `scratch OS_Linux.environment("DBUS_SESSION_BUS_ADDRESS") is not absent then address = given
+    if address == "" {
+        *runtime := ""
+        if folder := `scratch OS_Linux.environment("XDG_RUNTIME_DIR") is not absent then runtime = folder
+        if runtime == "" then runtime = "/run/user/«OS_Linux.user_id()»"
+        address = "unix:path=«runtime»/bus"
+    }
+
+    if made := connect(address) is absent {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+    else if refused {
+        fail: refused
+    }
+
+    c = made
+}
+
+connect_system :: (-> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string] {
+    c = null
+    *address := "unix:path=/var/run/dbus/system_bus_socket"
+    if given := `scratch OS_Linux.environment("DBUS_SYSTEM_BUS_ADDRESS") is not absent {
+        if given != "" then address = given
+    }
+
+    if made := connect(address) is absent {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+    else if refused {
+        fail: refused
+    }
+
+    c = made
+}
+
+connect :: (address: string -> c: ^Connection) [absent, os_error: OS_Linux.Linux_Error, refused: string] {
+    c = null
+    *socket: i64 = -1
+    *error := OS_Linux.Linux_Error.ENOENT
+
+    // The address's paths are only tried here, in the scratch.
+    with scratch.rewind() {
+        paths := `scratch socket_paths(address)
+        if paths.count == 0 then fail: absent
+
+        for path: paths {
+            if s := OS_Linux.connect_unix(path) {
+                socket = s
+                break
+            }
+            else if os_error {
+                error = os_error
+            }
+        }
+    }
+
+    if socket < 0 {
+        if error == .ENOENT or error == .ECONNREFUSED
+            fail: absent
+
+        fail: os_error = error
+    }
+
+    // (its arrays made here, so they grow in its own arena whatever's current
+    // when they do)
+    *connection: Connection in #arena
+    connection.output.add(0)
+    connection.output.clear()
+    connection.input.add(0)
+    connection.input.clear()
+    connection.socket = socket
+    c = ^connection
+
+    if c.authenticate() is {
+        case os_error:
+            disconnect(c)
+            fail: os_error
+        case refused:
+            disconnect(c)
+            fail: refused
+    }
+
+    // The bus answers nothing else until it's been said Hello to. (Its
+    // answer is only read here, in an arena of its own: the name is copied
+    // out of it.)
+    *temp := arena()
+    if reply := `temp c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello") is os_error {
+        disconnect(c)
+        fail: os_error
+    }
+    else if timed_out {
+        disconnect(c)
+        fail: refused = "the bus didn't answer Hello"
+    }
+    else if bus_error {
+        disconnect(c)
+        fail: refused = `scratch "the bus answered Hello with «bus_error.name»: «bus_error.message»"
+    }
+
+    *r := reply.reader()
+    if name := r.read_string() is invalid {
+        disconnect(c)
+        fail: refused = "the bus's answer to Hello wasn't a name"
+    }
+
+    c.unique_name = String.copy(name)
+}
+
+// EXTERNAL: the bus knows who's at the other end of its socket, so the
+// client only says who it is, its user ID's digits in hex.
+authenticate :: (c: ^Connection) [os_error: OS_Linux.Linux_Error, refused: string] {
+    c.output.add(0) // the protocol starts with a zero byte
+    c.output.append([] u8'"AUTH EXTERNAL ")
+    for digit: "«OS_Linux.user_id()»" {
+        c.output.add(0x33) // '3', as each digit's hex is 30 to 39
+        c.output.add(digit)
+    }
+
+    c.output.append([] u8'"\r\n")
+    if c.flush() is os_error
+        fail: os_error
+
+    // Its answer: OK and the bus's GUID, or REJECTED and what it would take.
+    *end: i64 = -1
+    while end < 0 {
+        if found := String.first_index(string'c.input[c.input_start:], "\r\n") {
+            end = c.input_start + found
+        }
+        else if absent {
+            if c.fill(5000) is {
+                case none: fail: refused = "the bus didn't answer AUTH"
+                case os_error: fail: os_error
+            }
+        }
+    }
+
+    line := string'c.input[c.input_start:end]
+    c.input_start = end + 2
+    if !String.starts_with(line, "OK ") then fail: refused = "the bus answered AUTH EXTERNAL with «`scratch String.copy(line)»"
+
+    c.output.append([] u8'"BEGIN\r\n")
+    if c.flush() is os_error
+        fail: os_error
+}
+
+disconnect :: (c: ^Connection) {
+    if c.socket >= 0 then OS_Linux.close(c.socket)
+    c.socket = -1
+    c.is_broken = true
+    c.broken = .EPIPE
+    c.output.clear()
+    c.input.clear()
+    c.input_start = 0
+}
+
+socket_paths :: (address: string -> paths: [] string) {
+    *list: [16] string in #arena
+    *n := 0
+    for entry: String.split(address, ";") {
+        if !String.starts_with(entry, "unix:") then continue
+
+        for pair: String.split(entry[5:], ",") {
+            if n == list.count then break pair
+
+            if String.starts_with(pair, "path=") {
+                list[n] = String.percent_decoded(pair[5:])
+                n += 1
+            }
+            else if String.starts_with(pair, "abstract=") {
+                list[n] = "@«String.percent_decoded(pair[9:])»"
+                n += 1
+            }
+        }
+    }
+
+    paths = list[:n]
+}
+
+addresses_name_their_sockets :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        paths := socket_paths("unix:path=/run/user/1000/bus")
+        assert(paths.count == 1 and paths[0] == "/run/user/1000/bus")
+        both := socket_paths("unix:abstract=/tmp/dbus-AbC,guid=1234;tcp:host=localhost,port=1;unix:path=/tmp/a%20b")
+        assert(both.count == 2 and both[0] == "@/tmp/dbus-AbC" and both[1] == "/tmp/a b", both[1])
+        assert(socket_paths("tcp:host=localhost,port=1").count == 0)
+        assert(socket_paths("").count == 0)
+    }
+}
+
+////////////////////////////////
+// Writing
+
+// Where the next byte goes, from the message's start, which values align
+// by.
+offset :: (w: *Writer -> i64) {
+    return w.connection.output.count - w.start
+}
+
+pad_to :: (w: *Writer, alignment: i64) {
+    while w.offset() % alignment != 0 { w.connection.output.add(0) }
+}
+
+raw16 :: (w: *Writer, value: u16) {
+    w.connection.output.add(u8''value)
+    w.connection.output.add(u8''(value >> 8))
+}
+
+raw32 :: (w: *Writer, value: u32) {
+    w.raw16(u16''value)
+    w.raw16(u16''(value >> 16))
+}
+
+raw64 :: (w: *Writer, value: u64) {
+    w.raw32(u32''value)
+    w.raw32(u32''(value >> 32))
+}
+
+// Writes `value` over the 4 bytes at `at`.
+patch32 :: (w: *Writer, at: i64, value: u32) {
+    for k: 0 < 4 { w.connection.output[at + k] = u8''(value >> u32'(8 * k)) }
+}
+
+// A message's start: the fixed part of its header (the body's length and the
+// fields' length are filled in later), with a new serial.
+begin_message :: (c: ^Connection, message_type: Message_Type, flags: u8 -> w: Writer) {
+    c.serial += 1
+    if c.serial == 0 then c.serial = 1 // a serial is never 0
+    w = ⟨c, c.output.count, 0, c.serial⟩
+    c.output.add(0x6C) // 'l': little-endian
+    c.output.add(u8'message_type)
+    c.output.add(flags)
+    c.output.add(1) // the protocol's version
+    w.raw32(0) // the body's length
+    w.raw32(c.serial)
+    w.raw32(0) // the fields' length
+}
+
+// A header field, if it has a `value`: its `code`, then a variant of its type
+// (`kind`, one letter).
+put_field :: (w: *Writer, code: u8, kind: u8, value: string) {
+    if value.count == 0 then return
+
+    w.pad_to(8)
+    w.connection.output.add(code)
+    w.connection.output.add(1) // the variant's signature: one letter
+    w.connection.output.add(kind)
+    w.connection.output.add(0)
+    if kind == "g" { w.put_signature(value) } else { w.put_string(value) }
+}
+
+put_field :: (w: *Writer, code: u8, value: u32) {
+    w.pad_to(8)
+    w.connection.output.add(code)
+    w.connection.output.add(1)
+    w.connection.output.add("u")
+    w.connection.output.add(0)
+    w.put_u32(value)
+}
+
+// The fields' end: their length filled in, and the header padded to 8 so
+// the body starts there.
+end_fields :: (w: *Writer) {
+    w.patch32(w.start + 12, u32'(w.offset() - 16))
+    w.pad_to(8)
+    w.body_start = w.connection.output.count
+}
+
+begin_call :: (c: ^Connection, destination: string, path: string, interface: string, member: string, signature: string = "", flags: u8 = 0 -> w: Writer) {
+    w = begin_message(c, .METHOD_CALL, flags)
+    w.put_field(FIELD_PATH, "o", path)
+    w.put_field(FIELD_INTERFACE, "s", interface)
+    w.put_field(FIELD_MEMBER, "s", member)
+    w.put_field(FIELD_DESTINATION, "s", destination)
+    w.put_field(FIELD_SIGNATURE, "g", signature)
+    w.end_fields()
+}
+
+begin_signal :: (c: ^Connection, path: string, interface: string, member: string, signature: string = "" -> w: Writer) {
+    w = begin_message(c, .SIGNAL, NO_REPLY_EXPECTED)
+    w.put_field(FIELD_PATH, "o", path)
+    w.put_field(FIELD_INTERFACE, "s", interface)
+    w.put_field(FIELD_MEMBER, "s", member)
+    w.put_field(FIELD_SIGNATURE, "g", signature)
+    w.end_fields()
+}
+
+begin_reply :: (c: ^Connection, request: Message, signature: string = "" -> w: Writer) {
+    w = begin_message(c, .METHOD_RETURN, NO_REPLY_EXPECTED)
+    w.put_field(FIELD_REPLY_SERIAL, request.serial)
+    w.put_field(FIELD_DESTINATION, "s", request.sender)
+    w.put_field(FIELD_SIGNATURE, "g", signature)
+    w.end_fields()
+}
+
+begin_error :: (c: ^Connection, request: Message, name: string, message: string -> w: Writer) {
+    w = begin_message(c, .ERROR, NO_REPLY_EXPECTED)
+    w.put_field(FIELD_ERROR_NAME, "s", name)
+    w.put_field(FIELD_REPLY_SERIAL, request.serial)
+    w.put_field(FIELD_DESTINATION, "s", request.sender)
+    w.put_field(FIELD_SIGNATURE, "g", "s")
+    w.end_fields()
+    w.put_string(message)
+}
+
+put_byte :: (w: *Writer, value: u8) {
+    w.connection.output.add(value)
+}
+
+put_bool :: (w: *Writer, value: bool) {
+    n: u32 = if value then 1 else 0
+    w.put_u32(n)
+}
+
+put_u16 :: (w: *Writer, value: u16) {
+    w.pad_to(2)
+    w.raw16(value)
+}
+
+put_i16 :: (w: *Writer, value: i16) { w.put_u16(u16''value) }
+
+put_u32 :: (w: *Writer, value: u32) {
+    w.pad_to(4)
+    w.raw32(value)
+}
+
+put_i32 :: (w: *Writer, value: i32) { w.put_u32(u32''value) }
+
+put_u64 :: (w: *Writer, value: u64) {
+    w.pad_to(8)
+    w.raw64(value)
+}
+
+put_i64 :: (w: *Writer, value: i64) { w.put_u64(u64''value) }
+
+put_f64 :: (w: *Writer, value: f64) {
+    *v := value
+    w.put_u64((^u64'^v)^)
+}
+
+put_string :: (w: *Writer, value: string) {
+    w.pad_to(4)
+    w.raw32(u32'value.count)
+    w.connection.output.append([] u8'value)
+    w.connection.output.add(0)
+}
+
+put_object_path :: (w: *Writer, value: string) { w.put_string(value) }
+
+put_signature :: (w: *Writer, value: string) {
+    w.connection.output.add(u8'value.count)
+    w.connection.output.append([] u8'value)
+    w.connection.output.add(0)
+}
+
+begin_array :: (w: *Writer, element_signature: string -> mark: Array_Mark) {
+    w.pad_to(4)
+    mark.length_at = w.connection.output.count
+    w.raw32(0)
+
+    // The elements' padding comes even with no elements, and isn't counted.
+    alignment: i64 = if element_signature.count > 0 then alignment_of(element_signature[0]) else 1
+    w.pad_to(alignment)
+    mark.elements_start = w.connection.output.count
+}
+
+end_array :: (w: *Writer, mark: Array_Mark) {
+    w.patch32(mark.length_at, u32'(w.connection.output.count - mark.elements_start))
+}
+
+begin_struct :: (w: *Writer) { w.pad_to(8) }
+
+begin_variant :: (w: *Writer, signature: string) { w.put_signature(signature) }
+
+// The message's end: the body's length filled in.
+finish :: (w: *Writer) {
+    w.patch32(w.start + 4, u32'(w.connection.output.count - w.body_start))
+}
+
+send :: (w: *Writer) [os_error: OS_Linux.Linux_Error] {
+    w.finish()
+    if w.connection.flush() is os_error
+        fail: os_error
+}
+
+#include "../OS_Linux/stream.rain"
+
+call :: (w: *Writer, timeout_ms: i64 = DEFAULT_TIMEOUT_MS -> reply: Message) [os_error: OS_Linux.Linux_Error, timed_out, bus_error: Bus_Error] {
+    reply = ⟨⟩
+    c := w.connection
+    serial := w.serial
+    if w.send() is os_error
+        fail: os_error
+
+    deadline := OS_Linux.clock_milliseconds() + timeout_ms
+    loop {
+        if found := c.take_reply(serial) is {
+            case none: _
+            case invalid:
+                c.is_broken = true
+                c.broken = .EPROTO
+                fail: os_error = .EPROTO
+        }
+        else {
+            if found.type == .ERROR then fail: bus_error = bus_error_of(found)
+
+            reply = found
+
+            return
+        }
+
+        remaining := deadline - OS_Linux.clock_milliseconds()
+        if remaining <= 0 then fail: timed_out
+
+        if c.fill(remaining) is {
+            case none: fail: timed_out
+            case os_error: fail: os_error
+        }
+    }
+}
+
+call :: (c: ^Connection, destination: string, path: string, interface: string, member: string, timeout_ms: i64 = DEFAULT_TIMEOUT_MS -> reply: Message) [os_error: OS_Linux.Linux_Error, timed_out, bus_error: Bus_Error] {
+    reply = ⟨⟩
+    *w := c.begin_call(destination, path, interface, member)
+    if found := w.call(timeout_ms) is os_error {
+        fail: os_error
+    }
+    else if timed_out {
+        fail: timed_out
+    }
+    else if bus_error {
+        fail: bus_error
+    }
+
+    reply = found
+}
+
+// An error reply's name, and its message: the body's first value, when it's
+// text.
+bus_error_of :: (m: Message -> Bus_Error) {
+    *e := Bus_Error⟨m.error_name, ""⟩
+    if String.starts_with(m.signature, "s") {
+        *r := m.reader()
+        if text := r.read_string() is not invalid then e.message = text
+    }
+
+    return e
+}
+
+////////////////////////////////
+// Reading messages
+
+// The size of the message `bytes` start with, once all of it is there: `none`
+// while more is to come, `invalid` if it isn't a message.
+message_size :: (bytes: [] u8 -> size: i64) [none, invalid] {
+    size = 0
+    if bytes.count < 16 then fail: none
+
+    if bytes[0] != "l" and bytes[0] != "B"
+        fail: invalid
+
+    big := bytes[0] == "B"
+    body := i64'number_at_32(bytes, 4, big)
+    fields := i64'number_at_32(bytes, 12, big)
+    if body > MAX_MESSAGE or fields > MAX_MESSAGE
+        fail: invalid
+
+    total := 16 + ((fields + 7) & ~7) + body
+    if bytes.count < total then fail: none
+
+    size = total
+}
+
+// The message that's all of `bytes` (`message_size`'s): its fields, and its
+// body, views of `bytes`. A field this doesn't know is passed over.
+decode :: (bytes: [] u8 -> m: Message) [invalid] {
+    m = ⟨⟩
+    big := bytes[0] == "B"
+    m.big_endian = big
+    if bytes[1] >= 1 and bytes[1] <= 4 then m.type = Message_Type'bytes[1]
+    m.flags = bytes[2]
+    m.serial = number_at_32(bytes, 8, big)
+    fields := i64'number_at_32(bytes, 12, big)
+    *r := Reader⟨bytes[:16 + fields], 16, big⟩
+    while r.at < r.bytes.count {
+        if r.begin_struct() is invalid
+            fail: invalid
+
+        if code := r.read_byte() is invalid
+            fail: invalid
+
+        if kind := r.read_variant() is invalid
+            fail: invalid
+
+        if code == FIELD_REPLY_SERIAL and kind == "u" {
+            if serial := r.read_u32() is invalid
+                fail: invalid
+
+            m.reply_serial = serial
+        }
+        else if code == FIELD_SIGNATURE and kind == "g" {
+            if signature := r.read_signature() is invalid
+                fail: invalid
+
+            m.signature = signature
+        }
+        else if code >= FIELD_PATH and code <= FIELD_SENDER and code != FIELD_REPLY_SERIAL and (kind == "s" or kind == "o") {
+            if text := r.read_string() is invalid
+                fail: invalid
+
+            if code is {
+                case FIELD_PATH: m.path = text
+                case FIELD_INTERFACE: m.interface = text
+                case FIELD_MEMBER: m.member = text
+                case FIELD_ERROR_NAME: m.error_name = text
+                case FIELD_DESTINATION: m.destination = text
+                case FIELD_SENDER: m.sender = text
+                case: _
+            }
+        }
+        else {
+            if r.skip(kind) is invalid
+                fail: invalid
+        }
+    }
+
+    body_start := 16 + ((fields + 7) & ~7)
+    m.body = bytes[body_start:body_start + i64'number_at_32(bytes, 4, big)]
+}
+
+// The message `bytes` hold, copied into the current arena, so it outlives the
+// input it came in.
+copy_message :: (bytes: [] u8 -> m: Message) [invalid] {
+    m = ⟨⟩
+    *kept: [bytes.count] u8 in #arena
+    for b, i: bytes { kept[i] = b }
+    if decoded := decode(kept) is invalid
+        fail: invalid
+
+    m = decoded
+}
+
+// The reply (or error) to the call numbered `serial`, if it's come: taken out
+// of input, the messages around it left in order.
+take_reply :: (c: ^Connection, serial: u32 -> m: Message) [none, invalid] {
+    m = ⟨⟩
+    *at := c.input_start
+    loop {
+        if size := message_size(c.input[at:]) is none {
+            fail: none
+        }
+        else if invalid {
+            fail: invalid
+        }
+
+        view := c.input[at:at + size]
+        if header := decode(view) is invalid
+            fail: invalid
+
+        if (header.type == .METHOD_RETURN or header.type == .ERROR) and header.reply_serial == serial {
+            if kept := copy_message(view) is invalid
+                fail: invalid
+
+            m = kept
+            c.remove_input(at, size)
+
+            return
+        }
+
+        at += size
+    }
+}
+
+// Takes the `size` bytes at `at` out of input.
+remove_input :: (c: ^Connection, at: i64, size: i64) {
+    if at == c.input_start {
+        c.input_start += size
+    }
+    else {
+        for i: at + size < c.input.count { c.input[i - size] = c.input[i] }
+        *left := size
+        while left > 0 {
+            _ := c.input.pop()
+            left -= 1
+        }
+    }
+
+    if c.input_start == c.input.count {
+        c.input.clear()
+        c.input_start = 0
+    }
+}
+
+next_message :: (c: ^Connection, wait: bool = false -> m: Message) [none, os_error: OS_Linux.Linux_Error] {
+    m = ⟨⟩
+    loop {
+        if size := message_size(c.input[c.input_start:]) is {
+            case none: _
+            case invalid:
+                c.is_broken = true
+                c.broken = .EPROTO
+                fail: os_error = .EPROTO
+        }
+        else {
+            if kept := copy_message(c.input[c.input_start:c.input_start + size]) is invalid {
+                c.is_broken = true
+                c.broken = .EPROTO
+                fail: os_error = .EPROTO
+            }
+
+            c.remove_input(c.input_start, size)
+
+            // (a reply no call waits for any more, its time run out)
+            if kept.type == .METHOD_RETURN or kept.type == .ERROR
+                continue
+
+            m = kept
+
+            return
+        }
+
+        milliseconds: i64 = if wait then -1 else 0
+        if c.fill(milliseconds) is {
+            case none: fail: none
+            case os_error: fail: os_error
+        }
+    }
+}
+
+has_message :: (c: ^Connection -> bool) {
+    loop {
+        if size := message_size(c.input[c.input_start:]) is none or invalid
+            return false
+
+        // (a late reply isn't one: `next_message` passes over it)
+        type := c.input[c.input_start + 1]
+        if type != u8'Message_Type.METHOD_RETURN and type != u8'Message_Type.ERROR
+            return true
+
+        c.remove_input(c.input_start, size)
+    }
+}
+
+////////////////////////////////
+// Reading values
+
+// (a message's numbers are in the order its sender says)
+number_at_16 :: (bytes: [] u8, at: i64, big: bool -> u16) { return if big then Bytes.load_u16_be(bytes, at) else Bytes.load_u16_le(bytes, at) }
+number_at_32 :: (bytes: [] u8, at: i64, big: bool -> u32) { return if big then Bytes.load_u32_be(bytes, at) else Bytes.load_u32_le(bytes, at) }
+number_at_64 :: (bytes: [] u8, at: i64, big: bool -> u64) { return if big then Bytes.load_u64_be(bytes, at) else Bytes.load_u64_le(bytes, at) }
+
+// How a value of the type a signature's letter starts is aligned.
+alignment_of :: (code: u8 -> i64) {
+    return if code is {
+        case "n", "q": 2
+        case "b", "i", "u", "s", "o", "a", "h": 4
+        case "x", "t", "d", "(", "{": 8
+        case: 1
+    }
+}
+
+reader :: (m: Message -> Reader) {
+    return ⟨m.body, 0, m.big_endian⟩
+}
+
+// Where the next `n` bytes, aligned to `n`, start, with `r.at` moved past them.
+take :: (r: *Reader, n: i64 -> at: i64) [invalid] {
+    at = 0
+    aligned := (r.at + n - 1) & ~(n - 1)
+    if aligned + n > r.bytes.count
+        fail: invalid
+
+    at = aligned
+    r.at = aligned + n
+}
+
+read_byte :: (r: *Reader -> value: u8) [invalid] {
+    value = 0
+    if at := r.take(1) is invalid
+        fail: invalid
+
+    value = r.bytes[at]
+}
+
+read_u16 :: (r: *Reader -> value: u16) [invalid] {
+    value = 0
+    if at := r.take(2) is invalid
+        fail: invalid
+
+    value = number_at_16(r.bytes, at, r.big_endian)
+}
+
+read_i16 :: (r: *Reader -> value: i16) [invalid] {
+    value = 0
+    if n := r.read_u16() is invalid
+        fail: invalid
+
+    value = i16''n
+}
+
+read_u32 :: (r: *Reader -> value: u32) [invalid] {
+    value = 0
+    if at := r.take(4) is invalid
+        fail: invalid
+
+    value = number_at_32(r.bytes, at, r.big_endian)
+}
+
+read_i32 :: (r: *Reader -> value: i32) [invalid] {
+    value = 0
+    if n := r.read_u32() is invalid
+        fail: invalid
+
+    value = i32''n
+}
+
+read_bool :: (r: *Reader -> value: bool) [invalid] {
+    value = false
+    if n := r.read_u32() is invalid
+        fail: invalid
+
+    if n > 1 then fail: invalid
+
+    value = n == 1
+}
+
+read_u64 :: (r: *Reader -> value: u64) [invalid] {
+    value = 0
+    if at := r.take(8) is invalid
+        fail: invalid
+
+    value = number_at_64(r.bytes, at, r.big_endian)
+}
+
+read_i64 :: (r: *Reader -> value: i64) [invalid] {
+    value = 0
+    if n := r.read_u64() is invalid
+        fail: invalid
+
+    value = i64''n
+}
+
+read_f64 :: (r: *Reader -> value: f64) [invalid] {
+    value = 0
+    if n := r.read_u64() is invalid
+        fail: invalid
+
+    *bits := n
+    value = (^f64'^bits)^
+}
+
+read_string :: (r: *Reader -> value: string) [invalid] {
+    value = ""
+    if n := r.read_u32() is invalid
+        fail: invalid
+
+    length := i64'n
+    if r.at + length + 1 > r.bytes.count or r.bytes[r.at + length] != 0
+        fail: invalid
+
+    value = string'r.bytes[r.at:r.at + length]
+    r.at += length + 1
+}
+
+read_signature :: (r: *Reader -> value: string) [invalid] {
+    value = ""
+    if n := r.read_byte() is invalid
+        fail: invalid
+
+    length := i64'n
+    if r.at + length + 1 > r.bytes.count or r.bytes[r.at + length] != 0
+        fail: invalid
+
+    value = string'r.bytes[r.at:r.at + length]
+    r.at += length + 1
+}
+
+begin_array :: (r: *Reader, element_signature: string -> end: i64) [invalid] {
+    end = 0
+    if n := r.read_u32() is invalid
+        fail: invalid
+
+    length := i64'n
+    if length > MAX_ARRAY then fail: invalid
+
+    alignment: i64 = if element_signature.count > 0 then alignment_of(element_signature[0]) else 1
+    aligned := (r.at + alignment - 1) & ~(alignment - 1)
+    if aligned + length > r.bytes.count
+        fail: invalid
+
+    r.at = aligned
+    end = aligned + length
+}
+
+begin_struct :: (r: *Reader) [invalid] {
+    aligned := (r.at + 7) & ~7
+    if aligned > r.bytes.count then fail: invalid
+
+    r.at = aligned
+}
+
+read_variant :: (r: *Reader -> signature: string) [invalid] {
+    signature = ""
+    if s := r.read_signature() is invalid
+        fail: invalid
+
+    signature = s
+}
+
+skip :: (r: *Reader, signature: string) [invalid] {
+    if r.skip_inside(signature, 0) is invalid
+        fail: invalid
+}
+
+// (the protocol's most: deeper is no message)
+MOST_NESTED :: 64
+
+// `skip`, of a value inside `depth` others.
+skip_inside :: (r: *Reader, signature: string, depth: i64) [invalid] {
+    if depth > MOST_NESTED then fail: invalid
+
+    *at: i64 = 0
+    if r.skip_type(signature, at, depth) is invalid
+        fail: invalid
+
+    if at != signature.count then fail: invalid // one complete type, no more
+}
+
+// The size of a value of a fixed-size type (a number, a bool, a file
+// descriptor's index), or 0 for any other.
+fixed_size :: (code: u8 -> i64) {
+    return if code is {
+        case "y": 1
+        case "n", "q": 2
+        case "b", "i", "u", "h": 4
+        case "x", "t", "d": 8
+        case: 0
+    }
+}
+
+// The letter that ends a struct's or dict entry's type.
+closing_of :: (code: u8 -> u8) {
+    if code == "{" then return "}"
+
+    return ")"
+}
+
+// Passes over a value of the complete type that starts at `signature[at]`,
+// moving `at` past that type.
+skip_type :: (r: *Reader, signature: string, at: *i64, depth: i64) [invalid] {
+    if at >= signature.count or depth > MOST_NESTED
+        fail: invalid
+
+    code := signature[at]
+    at += 1
+    size := fixed_size(code)
+    if size > 0 {
+        if _ := r.take(size) is invalid
+            fail: invalid
+    }
+    else if code == "s" or code == "o" {
+        if _ := r.read_string() is invalid
+            fail: invalid
+    }
+    else if code == "g" {
+        if _ := r.read_signature() is invalid
+            fail: invalid
+    }
+    else if code == "v" {
+        if inner := r.read_variant() is invalid
+            fail: invalid
+
+        if r.skip_inside(inner, depth + 1) is invalid
+            fail: invalid
+    }
+    else if code == "a" {
+        start := at
+        if type_end(signature, at) is invalid
+            fail: invalid
+
+        if end := r.begin_array(signature[start:at]) is invalid
+            fail: invalid
+
+        r.at = end
+    }
+    else if code == "(" or code == "{" {
+        closing := closing_of(code)
+        if r.begin_struct() is invalid
+            fail: invalid
+
+        while at < signature.count and signature[at] != closing {
+            if r.skip_type(signature, at, depth + 1) is invalid
+                fail: invalid
+        }
+
+        if at >= signature.count then fail: invalid
+
+        at += 1
+    }
+    else {
+        fail: invalid
+    }
+}
+
+// Moves `at` past the complete type that starts at `signature[at]`.
+type_end :: (signature: string, at: *i64) [invalid] {
+    if at >= signature.count then fail: invalid
+
+    code := signature[at]
+    at += 1
+    if code is {
+        case "a":
+            if type_end(signature, at) is invalid
+                fail: invalid
+        case "(", "{":
+            closing := closing_of(code)
+            while at < signature.count and signature[at] != closing {
+                if type_end(signature, at) is invalid
+                    fail: invalid
+            }
+
+            if at >= signature.count then fail: invalid
+
+            at += 1
+        case: _
+    }
+}
+
+////////////////////////////////
+// Tests
+
+// A connection that isn't one: what's written stays in output.
+test_connection :: (-> c: ^Connection) {
+    *connection: Connection in #arena
+    connection.socket = -1
+    c = ^connection
+}
+
+// The D-Bus specification's own example: a call to
+// org.freedesktop.DBus.Hello, as dbus-daemon expects it byte for byte.
+hello_is_written_as_the_bus_expects :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        c := test_connection()
+        *w := c.begin_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello")
+        w.finish()
+        bytes := c.output[:]
+        assert(bytes.count % 8 == 0 and bytes[0] == "l" and bytes[1] == 1 and bytes[3] == 1)
+        assert(number_at_32(bytes, 4, false) == 0, "no body")
+        assert(number_at_32(bytes, 8, false) == 1, "the first serial")
+        if size := message_size(bytes) is not none or invalid {
+            assert(size == bytes.count)
+        }
+        else {
+            assert(false, "not a whole message")
+        }
+
+        if m := decode(bytes) {
+            assert(m.type == .METHOD_CALL and m.path == "/org/freedesktop/DBus" and m.member == "Hello")
+            assert(m.interface == "org.freedesktop.DBus" and m.destination == "org.freedesktop.DBus" and m.signature == "")
+        }
+        else if invalid {
+            assert(false, "can't read it back")
+        }
+    }
+}
+
+// A reply that comes once its call's time has run out is no message of the
+// program's.
+late_replies_are_passed_over :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        writer := test_connection()
+        *request: Message
+        request.serial = 41
+        request.sender = ":1.5"
+        *late := writer.begin_reply(request)
+        late.finish()
+        c := test_connection()
+        c.input.append(writer.output[:])
+        assert(!c.has_message())
+        *signal := writer.begin_signal("/a", "a.b", "First")
+        signal.finish()
+        c.input.append(writer.output[:])
+        if m := c.next_message() { assert(m.type == .SIGNAL and m.member == "First", "«m.type»") } else if none or os_error { assert(false) }
+    }
+}
+
+// Values nested deeper than the protocol lets them be are invalid, not the end
+// of the stack.
+deep_variants_are_invalid :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        *bytes: [900_000] u8 in #arena
+        for i: 0 < 300_000 {
+            bytes[i * 3] = 1
+            bytes[i * 3 + 1] = "v"
+        }
+
+        *r := Reader⟨bytes, 0, false⟩
+        if r.skip("v") is not invalid then assert(false, "that's no value")
+    }
+}
+
+// What's taken is let go though part of a message is always left after it.
+input_stays_small :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        writer := test_connection()
+        *signal := writer.begin_signal("/a", "a.b", "First")
+        signal.finish()
+        size := writer.output.count
+        c := test_connection()
+        c.input.append(writer.output[:8])
+        for 1 <= 5_000 {
+            // (as fill adds it: the rest of one, and the next's start)
+            drop_taken(c)
+            c.input.append(writer.output[8:])
+            c.input.append(writer.output[:8])
+            if m := c.next_message() { assert(m.member == "First") } else if none or os_error { assert(false) }
+        }
+
+        assert(c.input.count < 80 * 1024 and c.input.count - c.input_start == 8, "«c.input.count» bytes of «size»-byte messages kept")
+    }
+}
+
+// Every type, written then read back, at awkward alignments.
+values_round_trip :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        c := test_connection()
+        *w := c.begin_call("a.b", "/a", "a.b", "M", signature: "ybnqiuxtdsogva{sv}(yi)")
+        w.put_byte(7)
+        w.put_bool(true)
+        w.put_i16(-2)
+        w.put_u16(65535)
+        w.put_i32(-70000)
+        w.put_u32(4000000000)
+        w.put_i64(-5)
+        w.put_u64(0xFFFF_FFFF_FFFF)
+        w.put_f64(2.5)
+        w.put_string("text")
+        w.put_object_path("/org/a")
+        w.put_signature("a{sv}")
+        w.begin_variant("s")
+        w.put_string("inside")
+        mark := w.begin_array("{sv}")
+        for name: [] string⟦"one", "two"⟧ {
+            w.begin_struct()
+            w.put_string(name)
+            w.begin_variant("u")
+            w.put_u32(u32'name.count)
+        }
+
+        w.end_array(mark)
+        w.begin_struct()
+        w.put_byte(1)
+        w.put_i32(2)
+        w.finish()
+
+        *m: Message
+        if decoded := decode(c.output[:]) { m = decoded } else if invalid { assert(false, "can't read it back") }
+        assert(m.signature == "ybnqiuxtdsogva{sv}(yi)")
+        *r := m.reader()
+        if a := r.read_byte() { assert(a == 7) } else if invalid { assert(false, "y") }
+        if b := r.read_bool() { assert(b) } else if invalid { assert(false, "b") }
+        if n := r.read_i16() { assert(n == -2) } else if invalid { assert(false, "n") }
+        if q := r.read_u16() { assert(q == 65535) } else if invalid { assert(false, "q") }
+        if i := r.read_i32() { assert(i == -70000) } else if invalid { assert(false, "i") }
+        if u := r.read_u32() { assert(u == 4000000000) } else if invalid { assert(false, "u") }
+        if x := r.read_i64() { assert(x == -5) } else if invalid { assert(false, "x") }
+        if t := r.read_u64() { assert(t == 0xFFFF_FFFF_FFFF) } else if invalid { assert(false, "t") }
+        if d := r.read_f64() { assert(d == 2.5) } else if invalid { assert(false, "d") }
+        if s := r.read_string() { assert(s == "text") } else if invalid { assert(false, "s") }
+        if o := r.read_string() { assert(o == "/org/a") } else if invalid { assert(false, "o") }
+        if g := r.read_signature() { assert(g == "a{sv}") } else if invalid { assert(false, "g") }
+        if v := r.read_variant() { assert(v == "s") } else if invalid { assert(false, "v") }
+        if inside := r.read_string() { assert(inside == "inside") } else if invalid { assert(false, "the variant's") }
+        *names := 0
+        if end := r.begin_array("{sv}") {
+            while r.at < end { names += r.read_entry() }
+        }
+        else if invalid {
+            assert(false, "the array")
+        }
+
+        assert(names == 2)
+        if r.begin_struct() is invalid then assert(false, "the struct")
+        if first := r.read_byte() { assert(first == 1) } else if invalid { assert(false, "the struct's y") }
+        if second := r.read_i32() { assert(second == 2) } else if invalid { assert(false, "the struct's i") }
+        assert(r.at == r.bytes.count, "all of it read")
+        if _ := r.read_byte() is not invalid then assert(false, "past the end")
+    }
+}
+
+// One of `values_round_trip`'s {sv} entries: a name, and a variant holding
+// its length.
+read_entry :: (r: *Reader -> i64) {
+    if r.begin_struct() is invalid then assert(false, "the entry")
+    *name := ""
+    if s := r.read_string() { name = s } else if invalid { assert(false, "the entry's name") }
+    if v := r.read_variant() { assert(v == "u") } else if invalid { assert(false, "the entry's variant") }
+    if u := r.read_u32() { assert(i64'u == name.count) } else if invalid { assert(false, "the entry's value") }
+
+    return 1
+}
+
+// skip passes over each type whole, and a body read back by skipping lands
+// where reading would.
+values_are_skipped :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        c := test_connection()
+        *w := c.begin_call("a.b", "/a", "a.b", "M", signature: "a{sv}va(ii)s")
+        mark := w.begin_array("{sv}")
+        w.begin_struct()
+        w.put_string("k")
+        w.begin_variant("ay")
+        bytes := w.begin_array("y")
+        w.put_byte(1)
+        w.put_byte(2)
+        w.end_array(bytes)
+        w.end_array(mark)
+        w.begin_variant("(sx)")
+        w.begin_struct()
+        w.put_string("s")
+        w.put_i64(9)
+        empty := w.begin_array("(ii)")
+        w.end_array(empty)
+        w.put_string("last")
+        w.finish()
+
+        *m: Message
+        if decoded := decode(c.output[:]) { m = decoded } else if invalid { assert(false) }
+        *r := m.reader()
+        for skipped: [] string⟦"a{sv}", "v", "a(ii)"⟧ {
+            if r.skip(skipped) is invalid then assert(false, skipped)
+        }
+
+        if last := r.read_string() { assert(last == "last") } else if invalid { assert(false, "after skipping") }
+        *again := m.reader()
+        if again.skip("a{sv") is not invalid then assert(false, "an unfinished type")
+    }
+}
+
+// A reply found among other messages is taken out of input, and the
+// others stay, in order, for `next_message`.
+replies_are_taken_from_among_signals :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        writer := test_connection()
+        *signal := writer.begin_signal("/a", "a.b", "First", "s")
+        signal.put_string("one")
+        signal.finish()
+        *request: Message
+        request.serial = 41
+        request.sender = ":1.5"
+        *reply := writer.begin_reply(request, "u")
+        reply.put_u32(99)
+        reply.finish()
+        *later := writer.begin_signal("/a", "a.b", "Second")
+        later.finish()
+
+        c := test_connection()
+        c.input.append(writer.output[:])
+        if found := c.take_reply(41) {
+            assert(found.type == .METHOD_RETURN and found.reply_serial == 41 and found.destination == ":1.5")
+            *r := found.reader()
+            if answer := r.read_u32() { assert(answer == 99) } else if invalid { assert(false, "the answer") }
+        }
+        else if none or invalid {
+            assert(false, "the reply")
+        }
+
+        if _ := c.take_reply(41) is not none or invalid then assert(false, "taken once")
+        assert(c.has_message(), "the signals are there to take")
+        if first := c.next_message() {
+            assert(first.type == .SIGNAL and first.member == "First")
+        }
+        else if none {
+            assert(false, "the first signal")
+        }
+        else if os_error {
+            assert(false, "the first signal: «os_error»")
+        }
+
+        if second := c.next_message() {
+            assert(second.member == "Second" and second.body.count == 0)
+        }
+        else if none {
+            assert(false, "the second signal")
+        }
+        else if os_error {
+            assert(false, "the second signal: «os_error»")
+        }
+
+        assert(c.input.count == 0, "all taken")
+        assert(!c.has_message())
+    }
+}
+
+// A message is only taken once all of it has come.
+partial_messages_wait :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        writer := test_connection()
+        *w := writer.begin_signal("/a", "a.b", "Whole", "s")
+        w.put_string("body")
+        w.finish()
+        bytes := writer.output[:]
+        assert(size_state(bytes[:15]) == "partial", "a header not all there")
+        assert(size_state(bytes[:bytes.count - 1]) == "partial", "a body not all there")
+        assert(size_state(bytes) == "whole")
+        *junk: [16] u8
+        junk[0] = "x"
+        assert(size_state(junk) == "invalid", "not a message")
+    }
+}
+
+// What `message_size` makes of `bytes`, as a word.
+size_state :: (bytes: [] u8 -> string) {
+    if _ := message_size(bytes) {
+        return "whole"
+    }
+    else if none {
+        return "partial"
+    }
+    else if invalid {
+        return "invalid"
+    }
+}
+
+// An error reply gives its name and message.
+errors_give_their_message :: () #test {
+    with scratch.rewind()
+
+    `scratch {
+        writer := test_connection()
+        *request: Message
+        request.serial = 3
+        *e := writer.begin_error(request, "org.freedesktop.DBus.Error.ServiceUnknown", "nobody's there")
+        e.finish()
+        if m := decode(writer.output[:]) {
+            error := bus_error_of(m)
+            assert(m.type == .ERROR and m.reply_serial == 3)
+            assert(error.name == "org.freedesktop.DBus.Error.ServiceUnknown" and error.message == "nobody's there")
+        }
+        else if invalid {
+            assert(false)
+        }
+    }
+}
+
+// The session's bus, where there is one: its own Hello gave a name, and it
+// answers a call (with an error for a name nobody has).
+the_session_bus_answers :: () #test {
+    // No bus (a container, or WSL without systemd) leaves nothing to check.
+    if c := connect_session() is {
+        case absent: _
+        case os_error:
+            assert(false, "the session's bus is there, but won't connect: «os_error»")
+        case refused:
+            assert(false, "the session's bus is there, but won't connect: «refused»")
+    }
+    else {
+        defer disconnect(c)
+        assert(String.starts_with(c.unique_name, ":"), c.unique_name)
+        `scratch { // (the answers are only read here)
+            if reply := c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId") {
+                *r := reply.reader()
+                if id := r.read_string() { assert(id.count == 32, id) } else if invalid { assert(false, "GetId's answer") }
+            }
+            else if os_error {
+                assert(false, "GetId: «os_error»")
+            }
+            else if timed_out {
+                assert(false, "GetId")
+            }
+            else if bus_error {
+                assert(false, "GetId: «bus_error.name»: «bus_error.message»")
+            }
+
+            if _ := c.call("org.example.nobody", "/", "org.example.Nobody", "Nothing") is {
+                case os_error:
+                    assert(false, "a call to nobody: «os_error»")
+                case timed_out:
+                    assert(false, "a call to nobody")
+                case bus_error: _
+            }
+            else {
+                assert(false, "a call to nobody is an error")
+            }
+        }
+    }
+}

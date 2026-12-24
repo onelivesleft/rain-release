@@ -1,0 +1,473 @@
+// A frame: its view, its graph and the device's resources bound to it, and
+// the stages it's made of, in order.
+
+////////////////////////////////
+// The frame's graph
+
+// A frame's graph and the device's resources bound to what it imports.
+Frame_Graph :: struct {
+    g: Render_Graph.Graph
+    textures: [..] Render_Graph.Texture_Binding
+    buffers: [..] Render_Graph.Buffer_Binding
+    structures: [..] Render_Graph.Acceleration_Structure_Binding
+    caster_draws: [MAX_CASCADES] i64
+    cascades: [MAX_CASCADES] Cascade_Info
+    cascade_count: i32
+    spot_caster_draws: i64
+    spot_shadow_misses: i64
+    reflection_misses: i64
+}
+
+// The device's buffer imported into the frame's graph, bound when it's run.
+bind_buffer :: (frame: *Frame_Graph, name: string, buffer: Render_Graph.External_Buffer -> Render_Graph.Buffer_Handle) {
+    handle := frame.g.import_buffer(⟨name: name, bytes: buffer.bytes⟩)
+    frame.buffers.add(⟨handle, buffer⟩)
+
+    return handle
+}
+
+// The device's texture imported into the frame's graph, bound when it's run.
+bind_texture :: (frame: *Frame_Graph, name: string, texture: Render_Graph.External_Texture, shape: Shader.Texture_Shape = .D2, levels: i32 = 1 -> Render_Graph.Texture_Handle) {
+    handle := frame.g.import_texture(⟨name: name, format: texture.format, width: texture.width, height: texture.height, depth: texture.depth, levels: levels, shape: shape⟩)
+    frame.textures.add(⟨handle, texture⟩)
+
+    return handle
+}
+
+// The device's acceleration structure imported into the frame's graph.
+bind_structure :: (frame: *Frame_Graph, structure: Render_Graph.External_Acceleration_Structure -> Render_Graph.Acceleration_Structure_Handle) {
+    handle := frame.g.import_acceleration_structure()
+    frame.structures.add(⟨handle, structure⟩)
+
+    return handle
+}
+
+// Whether the device's resource is one: a field of the inputs left ⟨⟩ isn't.
+is_given :: (resource: Render_Graph.Device_Resource -> bool) #pure {
+    return resource.generation != 0
+}
+
+////////////////////////////////
+// The view
+
+// A frame's view: its origin and the last frame's, its matrices (the
+// projection jittered where there's an upscaler) and its uniforms, the
+// camera's place (frame-relative) and the way it looks, and the share of
+// history the resolves keep (0 on a reset).
+Frame_View :: struct {
+    origin: LWC.Frame_Origin
+    uniforms: Scene_GPU.View_Uniforms
+    view_from_world: M4
+    clip_from_view: M4
+    jitter: V2
+    camera: V3
+    forward: V3
+    history: f32
+}
+
+frame_view :: (renderer: *Renderer, inputs: Frame_Inputs -> view: Frame_View) [bad_frame: string] {
+    cfg := inputs.config
+    camera := inputs.camera
+    origin := LWC.make_origin(camera.position)
+    view_from_world := LWC.relative_view(camera.position, camera.target, camera.up, origin)
+    aspect := f32'cfg.display_width / f32'cfg.display_height
+    projection := Math.perspective(camera.fov_y_radians, aspect, camera.near_plane, camera.far_plane)
+    history := if cfg.reset_history or !renderer.has_prev_frame then f32'0 else 0.9
+    toward := camera.target - camera.position
+    view = ⟨
+        origin: origin,
+        view_from_world: view_from_world,
+        clip_from_view: projection,
+        camera: LWC.to_relative(camera.position, origin),
+        forward: Math.normalize(LWC.narrow(toward)),
+        history: history,
+    ⟩
+
+    if jittered := jitter(renderer, cfg, view) is bad_frame
+        fail: bad_frame
+
+    view = jittered
+    prev_origin := if renderer.has_prev_frame then renderer.prev_origin else origin
+    clip_from_world := view.clip_from_view * view_from_world
+    prev_clip_from_world := if renderer.has_prev_frame then renderer.prev_view_proj else clip_from_world
+
+    // The projection is Math.perspective's, depth 0 near to 1 far: not
+    // reversed.
+    view.uniforms = Scene_GPU.make_view_uniforms(
+        origin,
+        prev_origin,
+        camera.position,
+        view_from_world,
+        view.clip_from_view,
+        prev_clip_from_world,
+        cfg.render_width,
+        cfg.render_height,
+        camera.near_plane,
+        camera.far_plane,
+        renderer.frame_index,
+        instance_count: u32'inputs.instances.count,
+        light_count: inputs.light_count,
+        flags: ⟨⟩,
+        jitter: view.jitter,
+        prev_jitter: renderer.prev_jitter,
+    )
+}
+
+#if UPSCALER != .NONE {
+    // Temporal's frame: the render's and the display's sizes, the jitter
+    // and the history kept.
+    temporal_frame :: (cfg: Frame_Config, view: Frame_View -> Temporal.Frame) #pure {
+        return ⟨
+            width: cfg.render_width,
+            height: cfg.render_height,
+            display_width: cfg.display_width,
+            display_height: cfg.display_height,
+            offset: view.jitter,
+            history: view.history,
+        ⟩
+    }
+
+    // The view with this frame's jitter (Temporal's Halton sequence), its
+    // projection moved by it.
+    jitter :: (renderer: *Renderer, cfg: Frame_Config, view: Frame_View -> jittered: Frame_View) [bad_frame: string] {
+        jittered = view
+        jittered.jitter = Temporal.jitter(renderer.frame_index)
+        if projection := Temporal.project(view.clip_from_view, temporal_frame(cfg, jittered)) is bad_frame
+            fail: bad_frame = "Temporal can't jitter a projection for these sizes"
+
+        jittered.clip_from_view = projection
+    }
+}
+#else {
+    // No jitter: there's no resolve in time to take it out.
+    jitter :: (renderer: *Renderer, cfg: Frame_Config, view: Frame_View -> jittered: Frame_View) [bad_frame: string] {
+        jittered = view
+
+        return
+
+        unreachable bad_frame
+    }
+}
+
+// Why the profile can't render a frame of these sizes: none at all; TSR's
+// render bigger than the display; any other's render not the display's
+// size (TAA's resolve doesn't scale).
+check_sizes :: (cfg: Frame_Config) [bad_frame: string] {
+    if cfg.render_width <= 0 or cfg.render_height <= 0 or cfg.display_width <= 0 or cfg.display_height <= 0
+        fail: bad_frame = "the render's and the display's sizes must be more than 0"
+
+    if UPSCALER == .TSR {
+        if cfg.render_width > cfg.display_width or cfg.render_height > cfg.display_height
+            fail: bad_frame = "TSR renders at the display's size or less, and upscales"
+    }
+    else if cfg.render_width != cfg.display_width or cfg.render_height != cfg.display_height {
+        fail: bad_frame = "only TSR renders at another size than the display's"
+    }
+
+    if cfg.soft_light_share != 1 and (cfg.soft_light_share != 2 or GI != .SKY_TRACED)
+        fail: bad_frame = "soft_light_share is 1, or with GI: .SKY_TRACED, 2"
+}
+
+soft_light_size :: (size: i32, share: i32 -> i32) #pure { return Scene_GPU.div_up_i32(size, share) }
+
+// Why the profile can't render a frame of these inputs: one it needs isn't
+// given, or two that are written are one resource (the upscaler's
+// histories, the display's outputs, a stage's histories: each its own, as a
+// graph's handles, each import its own, can't tell), each said by its
+// fields' names. One given but since destroyed is found as the graph's run.
+check_inputs :: (inputs: Frame_Inputs) [bad_frame: string] {
+    with scratch.rewind()
+
+    // (a resource, or two, and what's said where it's missing, or they're
+    // one)
+    Check :: struct {
+        resource: Render_Graph.Device_Resource
+        other: Render_Graph.Device_Resource
+        message: string #constant
+    }
+
+    *needed: [..] Check
+    *apart: [..] Check
+    `scratch {
+        needed.add(⟨inputs.gbuffer.resource, ⟨⟩, "the frame needs a gbuffer, which isn't given"⟩)
+        needed.add(⟨inputs.world_pos.resource, ⟨⟩, "the frame needs world_pos, which isn't given"⟩)
+        needed.add(⟨inputs.lights.resource, ⟨⟩, "the frame needs lights, which aren't given"⟩)
+        apart.add(⟨inputs.out_display.resource, inputs.out_display_srgb.resource, "out_display and out_display_srgb are one buffer: each must be its own"⟩)
+        apart.add(⟨inputs.out_scene.resource, inputs.out_display.resource, "out_scene and out_display are one buffer: each must be its own"⟩)
+        apart.add(⟨inputs.out_scene.resource, inputs.out_display_srgb.resource, "out_scene and out_display_srgb are one buffer: each must be its own"⟩)
+        #if UPSCALER != .NONE {
+            needed.add(⟨inputs.motion.resource, ⟨⟩, "the upscaler needs motion, which isn't given"⟩)
+            needed.add(⟨inputs.history_prev.resource, ⟨⟩, "the upscaler needs history_prev, which isn't given"⟩)
+            needed.add(⟨inputs.history_next.resource, ⟨⟩, "the upscaler needs history_next, which isn't given"⟩)
+            apart.add(⟨inputs.history_prev.resource, inputs.history_next.resource, "history_prev and history_next are one buffer: each must be its own"⟩)
+            apart.add(⟨inputs.history_next.resource, inputs.out_display.resource, "history_next and out_display are one buffer: each must be its own"⟩)
+            apart.add(⟨inputs.history_next.resource, inputs.out_display_srgb.resource, "history_next and out_display_srgb are one buffer: each must be its own"⟩)
+        }
+
+        #if TRACED_GI {
+            gi := inputs.global_illumination
+            if gi.enabled {
+                needed.add(⟨gi.cards.resource, ⟨⟩, "global illumination needs global_illumination.cards, which aren't given"⟩)
+                needed.add(⟨gi.instance_cards.resource, ⟨⟩, "global illumination needs global_illumination.instance_cards, which aren't given"⟩)
+                needed.add(⟨gi.surface_cache_prev.resource, ⟨⟩, "global illumination needs global_illumination.surface_cache_prev, which isn't given"⟩)
+                needed.add(⟨gi.surface_cache_cur.resource, ⟨⟩, "global illumination needs global_illumination.surface_cache_cur, which isn't given"⟩)
+                needed.add(⟨gi.radiance_probes.resource, ⟨⟩, "global illumination needs global_illumination.radiance_probes, which aren't given"⟩)
+                needed.add(⟨gi.history.resource, ⟨⟩, "global illumination needs global_illumination.history, which isn't given"⟩)
+                needed.add(⟨gi.next_history.resource, ⟨⟩, "global illumination needs global_illumination.next_history, which isn't given"⟩)
+                apart.add(⟨gi.history.resource, gi.next_history.resource, "global_illumination.history and next_history are one texture: each must be its own"⟩)
+                apart.add(⟨gi.surface_cache_prev.resource, gi.surface_cache_cur.resource, "global_illumination.surface_cache_prev and surface_cache_cur are one buffer: each must be its own"⟩)
+            }
+        }
+
+        #if DIRECT_LIGHTING == .STOCHASTIC {
+            stochastic := inputs.stochastic_lighting
+            if stochastic.enabled {
+                needed.add(⟨stochastic.guide_cells.resource, ⟨⟩, "stochastic lighting needs stochastic_lighting.guide_cells, which aren't given"⟩)
+                needed.add(⟨stochastic.history.resource, ⟨⟩, "stochastic lighting needs stochastic_lighting.history, which isn't given"⟩)
+                needed.add(⟨stochastic.next_history.resource, ⟨⟩, "stochastic lighting needs stochastic_lighting.next_history, which isn't given"⟩)
+                apart.add(⟨stochastic.history.resource, stochastic.next_history.resource, "stochastic_lighting.history and next_history are one texture: each must be its own"⟩)
+            }
+        }
+    }
+
+    for n: needed {
+        if !is_given(n.resource) then fail: bad_frame = n.message
+    }
+
+    if inputs.light_count == 0 then fail: bad_frame = "the frame needs a light at least (light_count)"
+
+    if inputs.inspection != .NONE {
+        if SHADOWS != .DRAWN or (GI != .SKY_DRAWN and GI != .SKY_IBL) or DIRECT_LIGHTING != .TILED or UPSCALER != .NONE
+            fail: bad_frame = "inspection needs drawn shadows, sky, tiled lights and no upscaler"
+
+        out := inputs.out_display
+        if !is_given(out.resource) or is_given(inputs.out_display_srgb.resource) or out.bytes / 16 / i64'inputs.config.render_width < i64'inputs.config.render_height
+            fail: bad_frame = "inspection needs only out_display with a float4 per render pixel"
+
+        if out.resource == inputs.gbuffer.resource or out.resource == inputs.motion.resource or out.resource == inputs.lights.resource
+            fail: bad_frame = "inspection output must be independent of the surface and light inputs"
+
+        if (inputs.inspection == .LAMP or inputs.inspection == .OMIT_LAMP) and inputs.lamp_index >= inputs.light_count
+            fail: bad_frame = "inspection lamp_index outside lights"
+    }
+
+    shelter := inputs.shelter
+    if (inputs.inspection == .ACCESS or inputs.inspection == .BOUNCE) and !shelter.split
+        fail: bad_frame = "ACCESS and BOUNCE inspect the sky's light split (shelter.split), and it isn't"
+
+    spot := inputs.spot_shadow
+    if (inputs.inspection == .SPOT_VIS or inputs.inspection == .SPOT_DEPTH or inputs.inspection == .SPOT_PATTERN or inputs.inspection == .SPOT_CASTER) and !spot.enabled
+        fail: bad_frame = "SPOT_* inspection needs spot_shadow.enabled"
+
+    if spot.enabled {
+        if spot.light_index >= inputs.light_count then fail: bad_frame = "spot_shadow.light_index is outside lights"
+
+        if !Math.is_finite(spot.position) or !Math.is_finite(spot.direction) or Math.dot(spot.direction, spot.direction) <= 1e-12
+            fail: bad_frame = "spot_shadow needs finite position and nonzero direction"
+
+        if !(spot.cos_outer > 0 and spot.cos_outer < 1 and Math.is_finite(spot.cos_outer))
+            fail: bad_frame = "spot_shadow.cos_outer must lie strictly between 0 and 1"
+
+        if !(spot.width >= 0 and Math.is_finite(spot.width))
+            fail: bad_frame = "spot_shadow.width must be finite and >= 0"
+
+        if spot.width > 1 {
+            across := Math.cross(spot.right, Math.normalize(spot.direction))
+            if !Math.is_finite(spot.right) or !(Math.dot(across, across) > 1e-6)
+                fail: bad_frame = "a wide spot_shadow needs right, the axis it's wide along, square to its direction"
+        }
+
+        if !(spot.near_plane > 0 and spot.far_plane > spot.near_plane and Math.is_finite(spot.near_plane + spot.far_plane))
+            fail: bad_frame = "spot_shadow needs 0 < near_plane < far_plane"
+
+        if spot.size < 8 or spot.size > 4096
+            fail: bad_frame = "spot_shadow.size must be 8 to 4096"
+
+        if !(spot.bias_scale >= 0 and Math.is_finite(spot.bias_scale))
+            fail: bad_frame = "spot_shadow.bias_scale must be finite and >= 0"
+
+        if !(spot.pattern_strength >= 0 and spot.pattern_strength <= 1 and Math.is_finite(spot.pattern_strength + spot.pattern_rotation))
+            fail: bad_frame = "spot_shadow.pattern_strength must be 0 to 1 with finite rotation"
+    }
+
+    if check_reflections(inputs) is bad_frame
+        fail: bad_frame
+
+    if shelter.split {
+        if GI != .SKY_DRAWN then fail: bad_frame = "the sky's light is split (shelter.split) only with GI: .SKY_DRAWN"
+
+        if shelter.spans.count > MAX_COVERED_SPANS then fail: bad_frame = "shelter.spans has more than MAX_COVERED_SPANS"
+
+        b := shelter.bounce
+        if !(Math.min(b.x, Math.min(b.y, b.z)) >= 0 and Math.max(b.x, Math.max(b.y, b.z)) <= 1) or !Math.is_finite(b)
+            fail: bad_frame = "shelter.bounce is a share of the sky's light, 0 to 1"
+
+        for span: shelter.spans {
+            run := LWC.narrow(span.to - span.from)
+            if !(span.half_width > 0 and span.thickness >= 0 and Math.is_finite(span.half_width + span.thickness)) or !Math.is_finite(run)
+                fail: bad_frame = "a covered span needs a width, a thickness of 0 or more, and ends that are finite"
+
+            if Math.length(run.xz) < LEAST_SPAN
+                fail: bad_frame = "a covered span's ends are apart along the ground, by LEAST_SPAN or more"
+        }
+    }
+
+    for pair: apart {
+        if is_given(pair.resource) and pair.resource == pair.other
+            fail: bad_frame = pair.message
+    }
+}
+
+////////////////////////////////
+// The frame
+
+render_frame :: (renderer: *Renderer, inputs: Frame_Inputs -> result: Frame_Result) [bad_frame: string, cycle, os_error: Render_Graph.Graph_Error] {
+    with scratch.rewind()
+
+    cfg := inputs.config
+    if check_sizes(cfg) is bad_frame
+        fail: bad_frame
+
+    if check_inputs(inputs) is bad_frame
+        fail: bad_frame
+
+    if view := frame_view(renderer, inputs) is bad_frame
+        fail: bad_frame
+
+    // (the frame before's time on the GPU, without waiting: none where it's
+    // still running, as a frame is queued and nothing waits)
+    *before_total: Time.Duration = 0
+    if renderer.last_run > 0 {
+        if before := `scratch Render_Graph.run_timings(renderer.device, renderer.last_run) is not pending or gone then before_total = before.total
+    }
+
+    width := cfg.render_width
+    height := cfg.render_height
+
+    // The frame as the soft light's stages have it: of their size.
+    share := cfg.soft_light_share
+    *soft_inputs := inputs
+    soft_inputs.config.render_width = soft_light_size(width, share)
+    soft_inputs.config.render_height = soft_light_size(height, share)
+    #if GI == .SKY_TRACED {
+        if renderer.gi.history.fit_history(renderer.device, soft_inputs.config.render_width, soft_inputs.config.render_height) is os_error
+            fail: os_error
+    }
+
+    *frame: Frame_Graph
+    `scratch {
+        motion := if is_given(inputs.motion.resource) then frame.bind_buffer("motion", inputs.motion) else Render_Graph.Buffer_Handle⟨⟩
+        given := add_surface_passes(frame, renderer, inputs, view, motion)
+        hzb := Scene_GPU.add_hzb_passes(frame.g, renderer.scene_pipelines, given.depth, width, height)
+
+        // Virtual geometry drawn among the G-buffer's surfaces: every stage
+        // after reads the two as one.
+        if geometry := add_geometry_passes(frame, renderer, inputs, view, given, hzb, keep_stats: true) is bad_frame
+            fail: bad_frame
+
+        surfaces := surfaces_with_geometry(frame, renderer, inputs, view, given, geometry)
+        grid_settings := renderer.settings.light_grid
+        grid_params := Scene_GPU.make_light_grid_params(soft_inputs.config.render_width, soft_inputs.config.render_height, inputs.camera.near_plane, inputs.camera.far_plane, inputs.camera.fov_y_radians, inputs.light_count, z_slices: grid_settings.z_slices, max_per_cluster: grid_settings.max_per_cluster, room_per_cluster: grid_settings.room_per_cluster)
+        grid := Scene_GPU.add_light_grid_pass(frame.g, renderer.scene_pipelines, surfaces.lights, view.uniforms, grid_params)
+        if shadow := add_shadow_passes(frame, renderer, inputs, view, surfaces, geometry) is cycle {
+            fail: cycle
+        }
+        else if os_error {
+            fail: os_error
+        }
+        else if bad_frame {
+            fail: bad_frame
+        }
+
+        sky := add_sky_passes(frame, renderer, inputs, view)
+        soft := add_soft_surfaces(frame, renderer, inputs, surfaces)
+        if indirect := add_gi_passes(frame, renderer, soft_inputs, view, soft, hzb, geometry, soft.motion, grid, sky) is bad_frame
+            fail: bad_frame
+
+        if direct := add_stochastic_passes(frame, renderer, soft_inputs, view, soft, grid, soft.motion) is bad_frame
+            fail: bad_frame
+
+        spot := add_spot_shadow_pass(frame, renderer, inputs, view, surfaces)
+        if contacts := add_contact_passes(frame, renderer, inputs, view, surfaces) is os_error
+            fail: os_error
+
+        stages := Stage_Images⟨shadow: shadow, indirect: indirect, direct: direct, spot: spot, contacts: contacts⟩
+        lit := add_lighting_passes(frame, renderer, inputs, view, surfaces, soft, grid, sky, stages)
+        if inputs.inspection == .NONE {
+            if over, motion_over := add_sprite_passes(frame, renderer, inputs, view, surfaces, grid, sky, stages, lit) is bad_frame {
+                fail: bad_frame
+            }
+            else if os_error {
+                fail: os_error
+            }
+
+            if resolved := add_temporal_pass(frame, renderer, inputs, view, over, motion_over) is bad_frame
+                fail: bad_frame
+
+            if is_given(inputs.out_scene.resource) {
+                bytes := i64'cfg.display_width * i64'cfg.display_height * 16
+                if inputs.out_scene.bytes < bytes then fail: bad_frame = "out_scene is a Vector4(f32) for each of the display's pixels, and it's smaller"
+
+                copy := frame.g.add_pass("out_scene", .TRANSFER)
+                frame.g.set_copy_buffer(copy, resolved, frame.bind_buffer("out_scene", inputs.out_scene), bytes)
+            }
+
+            if add_post_passes(frame, renderer, inputs, resolved, surfaces.motion) is bad_frame
+                fail: bad_frame
+        }
+
+        if compiled := frame.g.compile(async_compute: renderer.settings.async_compute) is cycle
+            fail: cycle
+
+        bindings := Render_Graph.Execution_Bindings⟨
+            textures: frame.textures[:],
+            buffers: frame.buffers[:],
+            acceleration_structures: frame.structures[:],
+        ⟩
+
+        // (every resource the graph imports is bound as it's imported: one
+        // unbound is a device's resource destroyed since it was given)
+        if _ := Render_Graph.submit(renderer.device, compiled, bindings) is unbound {
+            fail: bad_frame = "a device resource the frame was given (a buffer, a texture or the acceleration structure) was destroyed"
+        }
+        else if os_error {
+            fail: os_error
+        }
+
+        #if GI == .SKY_TRACED { renderer.gi.history.turn() }
+        renderer.last_run = Render_Graph.runs_submitted(renderer.device)
+        pages_rendered := finish_shadow_frame(renderer)
+        result = ⟨
+            view: view.uniforms,
+            compile_stats: compiled.stats,
+            total: before_total,
+            hzb_levels: hzb.level_count,
+            shadow_pages_rendered: pages_rendered,
+            caster_draws: frame.caster_draws,
+            cascades: frame.cascades,
+            cascade_count: frame.cascade_count,
+            spot_caster_draws: frame.spot_caster_draws,
+            spot_shadow_misses: frame.spot_shadow_misses,
+            reflection_misses: frame.reflection_misses,
+            geometry_ran: geometry.ran,
+            gi_ran: indirect.ran,
+            stochastic_ran: direct.ran,
+            run: renderer.last_run,
+        ⟩
+
+        renderer.last_passes.clear()
+        if inputs.name_passes {
+            for p: compiled.execution_order {
+                *name: String.Array_String(40)
+                name.set(compiled.passes[p].setup.name)
+                `global renderer.last_passes.add(name)
+            }
+        }
+    }
+
+    renderer.prev_origin = view.origin
+    renderer.prev_view_proj = view.clip_from_view * view.view_from_world
+    renderer.prev_jitter = view.jitter
+    renderer.has_prev_frame = true
+    renderer.frame_index += 1
+}

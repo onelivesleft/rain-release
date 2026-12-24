@@ -1,0 +1,212 @@
+// Stochastic_Lighting (M14, MegaLights): direct light from hundreds or
+// thousands of local lights at a fixed budget of shadow rays a pixel.
+//
+// Each pixel weighs the lights of its Scene_GPU.Light_Grid cluster (or all
+// of them) once, by what each would give it (Scene_GPU.light_at's radiance ×
+// N·L) × its 8 × 8 tile's guide, the share of its rays that light's bucket
+// saw unoccluded lately; draws K (1 to 4) of them in proportion to their
+// weights, by weighted reservoir sampling in that one pass; traces a shadow
+// ray toward a point of each, as Global_Illumination's rays are traced (by
+// the hardware's `Shader.Ray_Query`, or in software through the instances'
+// tree to the boxes their cards make, as the pipelines' Trace says); and
+// adds what each
+// unoccluded one gives (`Materials.brdf`) over the chance it was drawn. So
+// its cost is a pass over the cluster's lights and K rays a pixel, however
+// many lights there are; a light's chance is never 0 where it gives light
+// (the guide stays above GUIDE_MIN_WEIGHT), so the sum's mean is the light's
+// whole (a rectangle's over its area, by a point of it drawn uniformly). A
+// denoiser then filters the noise in space and in time, last frame's
+// reprojected by the motion vectors, of the light over each pixel's albedo
+// (taken out first and put back after, so the filter blurs no texture).
+//
+// The declarations in its module block are the interface.
+
+
+Stochastic_Lighting :: module {
+    #import Global_Illumination
+    #import Materials
+    #import Math
+    #import Render_Graph
+    #import Scene_GPU
+
+    V2 :: #alias Math.Vector2(f32)
+    V3 :: #alias Math.Vector3(f32)
+    V4 :: #alias Math.Vector4(f32)
+
+    ////////////////////////////////
+    // Constants
+
+    // The side, in pixels, of a tile of the guide.
+    GUIDE_TILE_SIZE :: 8
+
+    // The guide's buckets a tile: a light's is its index modulo this.
+    GUIDE_SLOTS_PER_TILE :: 16
+
+    // The least a guide weighs a light by: never 0, so a light that was
+    // occluded is still drawn now and then (and the estimate stays
+    // unbiased).
+    GUIDE_MIN_WEIGHT : f32 : 0.1
+
+    // The shadow rays a pixel, unless given.
+    DEFAULT_SAMPLES_PER_PIXEL :: 2
+
+    ////////////////////////////////
+    // The guide
+
+    // A bucket of lights of a tile (16 bytes, std430): the share of its rays
+    // that were unoccluded lately, and this frame's counts.
+    Gpu_Guide_Cell :: struct {
+        vis_ema: f32 // an exponential moving average, kept in [GUIDE_MIN_WEIGHT, 1]
+        frame_hits: u32 // this frame's unoccluded shadow rays (atomic)
+        frame_rays: u32 // this frame's shadow rays (atomic)
+        pad: u32
+    }
+
+    // The guide's tiles along x and y of a width × height image: one every
+    // GUIDE_TILE_SIZE pixels, a part of one at an edge counting.
+    guide_tiles :: (width: u32, height: u32 -> Math.Vector2(u32)) #pure
+
+    // The guide's cells for a width × height image.
+    guide_buffer_cell_count :: (width: i32, height: i32 -> i64) #pure
+
+    // Every cell of `out` set to fully visible, nothing counted.
+    init_guide_cells :: (out: [] *Gpu_Guide_Cell)
+
+    // A cell's next average from the last and this frame's counts (`blend`
+    // of the new), kept in [GUIDE_MIN_WEIGHT, 1].
+    update_guide_ema :: (prev_ema: f32, visible_hits: u32, traced_rays: u32, blend: f32 = 0.25 -> f32) #pure
+
+    ////////////////////////////////
+    // Choosing and shading lights (the CPU's and a shader's stage's)
+
+    // What a light is weighed by at a surface, × its guide's weight (kept
+    // in [GUIDE_MIN_WEIGHT, 1]): the luminance of what arrives of it
+    // (Scene_GPU.light_at's radiance × N·L) times that of what the surface
+    // reflects of it toward `view` (Materials.brdf, its highlight as well as
+    // its diffuse light, as Unreal's MegaLights weighs: a light weighed by its
+    // diffuse light alone is drawn seldom where its highlight is, and comes
+    // out as a bright speck when it is), and never 0 where any of it arrives.
+    // A rectangle's light is what any of its points gives at most (its light
+    // at its nearest point, where the surface is before it and any of its
+    // corners above the surface's horizon).
+    light_importance_weight :: (light: Scene_GPU.Gpu_Light, surface: Materials.Surface, pos: V3, normal: V3, view: V3, guide_weight: f32 = 1.0 -> f32) #pure
+
+    // A point of a light to trace a shadow ray to, from `jitter` (two
+    // numbers from 0 to 1): a rectangle's, uniform over its area; a sphere's
+    // (a point or spot with a source radius), uniform over its disc facing
+    // `pos`; a sun's, toward a direction within its source radius's cone;
+    // else its position. The way to it and how far.
+    sample_light_target :: (light: Scene_GPU.Gpu_Light, pos: V3, jitter: V2 -> ldir: V3, dist: f32) #pure
+
+    // One sample of what a light gives the surface: the shadow ray (its way
+    // and length, to sample_light_target's point) and what comes along it
+    // where nothing's in the way (the BRDF × radiance × N·L). A rectangle's
+    // is light_at's at the point drawn, so over its points it averages to
+    // the integral over its area; the others' are light_at's at their
+    // representative point, the ray alone going to the point drawn (a soft
+    // shadow).
+    shade_sample :: (
+        light: Scene_GPU.Gpu_Light,
+        surface: Materials.Surface,
+        pos: V3,
+        normal: V3,
+        view: V3,
+        jitter: V2,
+        -> radiance: V3, direction: V3, distance: f32) #pure
+
+    // A pixel's stream of random numbers in a frame, for random_at:
+    // Patterns.hash3's.
+    pixel_seed :: (x: u32, y: u32, frame: u32 -> u32) #pure
+
+    // The index-th number of a stream (`seed`), from 0 up to 1: Patterns'
+    // integer hash, the same on every GPU and the CPU.
+    random_at :: (seed: u32, index: u32 -> f32) #pure
+
+    ////////////////////////////////
+    // The passes
+
+    // The uniforms the passes read (std140).
+    MegaLights_Uniforms :: struct {
+        grid: Scene_GPU.Light_Grid_Params
+        camera_pos_pad: V4 // xyz = the camera, camera-relative
+    }
+
+    // The push constants the passes read (40 bytes). The guide's tiles are
+    // guide_tiles' of the width and height.
+    MegaLights_Pass_Params :: struct {
+        width: u32
+        height: u32
+        light_count: u32
+        samples_per_pixel: u32 // the shadow rays a pixel, K (1 to 4)
+        frame_index: u32
+        use_light_grid: u32 // 1: each pixel's cluster's lights; 0: every light
+        temporal_alpha: f32 // the current frame's share: 1 keeps no history
+        guide_blend: f32 // the share of a frame's counts in a guide's average
+        spatial_radius: u32 // 0: time alone; 1: a 3 × 3 filter in space too
+        card_count: u32 // Trace.SOFTWARE's: the cards of `MegaLights_Inputs.cards` the instances' boxes are made of
+    }
+
+    // What the passes read of a frame.
+    MegaLights_Inputs :: struct {
+        gbuf_pos_depth: Render_Graph.Texture_Handle // RGBA32F: xyz = camera-relative position, w = linear depth (0 = sky)
+        gbuf_normal_rough: Render_Graph.Texture_Handle // RGBA32F: xyz = normal, w = roughness
+        gbuf_albedo_metal: Render_Graph.Texture_Handle // RGBA32F: xyz = albedo, w = metallic
+        history_lighting: Render_Graph.Texture_Handle // RGBA32F: last frame's denoised_lighting (w its depth)
+        next_history: Render_Graph.Texture_Handle // RGBA32F, of the frame's size: where the denoised light goes, for the next frame (⟨⟩ for a texture of the graph's own, to copy)
+        motion: Render_Graph.Buffer_Handle // Temporal's motion vectors (see its module's comment): a Vector4(f32) a render pixel, rows from the top, xy = last frame's place less this one's as a fraction of the screen, y down
+        lights: Render_Graph.Buffer_Handle // Storage(Scene_GPU.Gpu_Light)
+        cluster_headers: Render_Graph.Buffer_Handle // Storage(Scene_GPU.Light_Cluster_Header)
+        cluster_indices: Render_Graph.Buffer_Handle // Storage(u32)
+        guide_cells: Render_Graph.Buffer_Handle // Storage(Gpu_Guide_Cell), kept from frame to frame
+        tlas: Render_Graph.Acceleration_Structure_Handle // Trace.HARDWARE's
+        bvh_nodes: Render_Graph.Buffer_Handle // Trace.SOFTWARE's: Storage(Bvh.Packed_Node), Scene_GPU.build_instance_bvh's nodes
+        bvh_indices: Render_Graph.Buffer_Handle // Trace.SOFTWARE's: Storage(u32), its leaves' instances
+        cards: Render_Graph.Buffer_Handle // Trace.SOFTWARE's: Storage(Global_Illumination.Gpu_Mesh_Card)
+        instance_cards: Render_Graph.Buffer_Handle // Trace.SOFTWARE's: Storage(Global_Illumination.Gpu_Instance_Cards), an instance's at its id (its place among the instances the tree was built over)
+    }
+
+    // What `add_megalights_passes` makes.
+    MegaLights_Outputs :: struct {
+        raw_lighting: Render_Graph.Texture_Handle // RGBA16F: the K-ray estimate, noisy
+        denoised_lighting: Render_Graph.Texture_Handle // RGBA32F, filtered: w = linear depth (next frame's history_lighting; `MegaLights_Inputs.next_history` where that's given)
+    }
+
+    // The passes' compute pipelines, the shadow rays traced as `trace` says.
+    Pipelines :: struct {
+        trace: Global_Illumination.Trace
+        sample_trace: Render_Graph.Pipeline
+        guide_update: Render_Graph.Pipeline
+        denoise: Render_Graph.Pipeline
+    }
+
+    // The passes' pipelines on `device`, the shadow rays traced as `trace`
+    // says (.HARDWARE needs ray queries: a Vulkan device's has_ray_query),
+    // destroyed by destroy_pipelines (or nothing made, where one fails); a
+    // with's are destroyed as its block ends.
+    create_pipelines :: (device: *Render_Graph.Device, trace: Global_Illumination.Trace -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_pipelines :: #with (device: *Render_Graph.Device, trace: Global_Illumination.Trace -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines)
+
+    // The three passes added to `g`: the lights drawn and their shadow rays
+    // traced, the guide's averages updated, and the result denoised (over
+    // the albedo, in space, then last frame's reprojected by `inputs.motion`
+    // and clamped about the neighbourhood's range, by a span in proportion
+    // to it). The uniforms and push constants are copied into the graph.
+    add_megalights_passes :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        uniforms: MegaLights_Uniforms,
+        params: MegaLights_Pass_Params,
+        inputs: MegaLights_Inputs,
+        -> MegaLights_Outputs)
+}
+
+
+#import Bvh
+#import Color
+#import Patterns
+#import Shader
+#import Temporal
+
+#include "passes.rain"
+#include "sampling.rain"

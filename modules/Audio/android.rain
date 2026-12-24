@@ -1,0 +1,154 @@
+// Audio on Android: an AAudio stream (libaaudio.so, Android 8 and later) on
+// the default output, 32-bit float stereo at the device's own rate (or,
+// opened again, the mixer's), shared, for low latency, its buffer two of
+// the device's bursts. The mixer's thread writes a burst at a time, AAudio's
+// blocking write keeping it in step with what's played, the program's calls
+// taken between. If the device goes (headphones in or out: AAudio's stream
+// disconnected), the thread opens it again, every half second till it can. A
+// command-line program can't load AAudio (only an app can): it's unsupported
+// there.
+
+aaudio :: #system_library "libaaudio.so"
+
+AAudio_createStreamBuilder :: (builder: ^^void -> i32) #foreign aaudio
+AAudioStreamBuilder_setFormat :: (builder: ^void, format: i32) #foreign aaudio
+AAudioStreamBuilder_setChannelCount :: (builder: ^void, channels: i32) #foreign aaudio
+AAudioStreamBuilder_setSampleRate :: (builder: ^void, rate: i32) #foreign aaudio
+AAudioStreamBuilder_setSharingMode :: (builder: ^void, mode: i32) #foreign aaudio
+AAudioStreamBuilder_setPerformanceMode :: (builder: ^void, mode: i32) #foreign aaudio
+AAudioStreamBuilder_setUsage :: (builder: ^void, usage: i32) #foreign aaudio
+AAudioStreamBuilder_openStream :: (builder: ^void, stream: ^^void -> i32) #foreign aaudio
+AAudioStreamBuilder_delete :: (builder: ^void -> i32) #foreign aaudio
+AAudioStream_requestStart :: (stream: ^void -> i32) #foreign aaudio
+AAudioStream_requestStop :: (stream: ^void -> i32) #foreign aaudio
+AAudioStream_close :: (stream: ^void -> i32) #foreign aaudio
+AAudioStream_write :: (stream: ^void, buffer: ^void, frames: i32, timeout_nanoseconds: i64 -> i32) #foreign aaudio
+AAudioStream_getSampleRate :: (stream: ^void -> i32) #foreign aaudio
+AAudioStream_getChannelCount :: (stream: ^void -> i32) #foreign aaudio
+AAudioStream_getFormat :: (stream: ^void -> i32) #foreign aaudio
+AAudioStream_getFramesPerBurst :: (stream: ^void -> i32) #foreign aaudio
+AAudioStream_setBufferSizeInFrames :: (stream: ^void, frames: i32 -> i32) #foreign aaudio
+
+FORMAT_PCM_FLOAT :: 2 // AAUDIO_FORMAT_PCM_FLOAT
+SHARING_SHARED :: 1 // AAUDIO_SHARING_MODE_SHARED
+PERFORMANCE_LOW_LATENCY :: 12 // AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+USAGE_GAME :: 14 // AAUDIO_USAGE_GAME
+FRAME_BYTES :: 8 // (a stereo frame of f32s)
+// (the fewest and most frames written at once: a device's burst, within
+// these)
+LEAST_BURST :: 64
+MOST_BURST :: 1024
+// (how long a write waits for room before it's let be: the stream stopped
+// by the system, say)
+WRITE_WAIT_NS : i64 : 100_000_000
+
+start_mixer :: () { mixer_thread = thread(device_thread()) }
+
+// The stream, its rate, how many frames go at once, and the frames mixed
+// for them.
+Output :: struct {
+    stream: ^void
+    rate: i32
+    burst: i32
+    samples: [MOST_BURST * 2] f32
+}
+
+// The mixer's thread: the stream opened (or why not, to `start`), then a
+// burst mixed and written at a time, the program's calls taken first, till
+// quit.
+device_thread :: () {
+    *memory := arena()
+    *mixer: Mixer in memory
+    *out: Output in memory
+    if open_output(out, 0) is {
+        case os_error:
+            close_output(out)
+            started.send_waiting(⟨error: os_error⟩)
+
+            return
+        case unsupported:
+            close_output(out)
+            started.send_waiting(⟨unsupported: true⟩)
+
+            return
+    }
+
+    mixer.rate = out.rate
+    started.send_waiting(⟨ok: true, rate: out.rate⟩)
+    loop {
+        // (what it read of the places last time let go of, so the versions
+        // since can be freed)
+        scratch.reset()
+        if take_calls(mixer) then break
+
+        if out.stream == null {
+            // (the device gone: opened again, at the mixer's rate)
+            OS_Linux.sleep(REOPEN_WAIT)
+            if open_output(out, mixer.rate) is { case os_error, unsupported: close_output(out) }
+            continue
+        }
+
+        frames := out.burst
+        mix(mixer, out.samples[:frames * 2])
+        if write_all(out, frames) is os_error then close_output(out)
+    }
+
+    close_output(out)
+}
+
+// The stream opened on the default output and started: float stereo, at
+// `rate` (0: the device's own), its buffer two bursts.
+open_output :: (out: *Output, rate: i32) [os_error: Audio_Error, unsupported] {
+    if #program.subsystem != .WINDOWS then fail: unsupported
+
+    *builder: ^void
+    made := AAudio_createStreamBuilder(^builder)
+    if made != 0 then fail: os_error = made
+
+    AAudioStreamBuilder_setFormat(builder, FORMAT_PCM_FLOAT)
+    AAudioStreamBuilder_setChannelCount(builder, 2)
+    if rate > 0 then AAudioStreamBuilder_setSampleRate(builder, rate)
+    AAudioStreamBuilder_setSharingMode(builder, SHARING_SHARED)
+    AAudioStreamBuilder_setPerformanceMode(builder, PERFORMANCE_LOW_LATENCY)
+    AAudioStreamBuilder_setUsage(builder, USAGE_GAME)
+    *stream: ^void
+    opened := AAudioStreamBuilder_openStream(builder, ^stream)
+    _ := AAudioStreamBuilder_delete(builder)
+    if opened != 0 then fail: os_error = opened
+
+    out.stream = stream
+    if AAudioStream_getFormat(stream) != FORMAT_PCM_FLOAT or AAudioStream_getChannelCount(stream) != 2
+        fail: unsupported
+
+    out.rate = AAudioStream_getSampleRate(stream)
+    if rate > 0 and out.rate != rate
+        fail: unsupported
+
+    out.burst = Math.clamp(AAudioStream_getFramesPerBurst(stream), LEAST_BURST, MOST_BURST)
+    _ := AAudioStream_setBufferSizeInFrames(stream, 2 * out.burst)
+    begun := AAudioStream_requestStart(stream)
+    if begun != 0 then fail: os_error = begun
+}
+
+// The stream stopped and closed, if it's open.
+close_output :: (out: *Output) {
+    if out.stream != null {
+        _ := AAudioStream_requestStop(out.stream)
+        _ := AAudioStream_close(out.stream)
+    }
+
+    out.stream = null
+}
+
+// The frames mixed written, waiting for room as the stream plays; what
+// won't go within WRITE_WAIT_NS let be (the stream paused by the system).
+write_all :: (out: *Output, frames: i32) [os_error: Audio_Error] {
+    *done: i32 = 0
+    while done < frames {
+        wrote := AAudioStream_write(out.stream, ^out.samples[done * 2], frames - done, WRITE_WAIT_NS)
+        if wrote < 0 then fail: os_error = wrote
+        if wrote == 0 then return
+
+        done += wrote
+    }
+}

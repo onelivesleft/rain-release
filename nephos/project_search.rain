@@ -1,0 +1,704 @@
+// Find in files: Control+Shift+F, or the Search tab on the left. Its query
+// (with find's options: case, whole words, a regular expression) is
+// searched for in every file of the project once typing pauses, a slice of
+// the work a frame (listing folders, then reading and searching files, for
+// 8 ms), so the window keeps going while it runs. The file open is searched
+// as it is in the editor, not as it was saved. Folders named .git, build or
+// node_modules (and any whose name starts with a .) are left out, as are
+// files over 4 MB and those that look binary. Results are grouped by file,
+// each line found shown with what matched marked: a click goes to it (as
+// does F4, Shift+F4 the one before), a click on a file's row folds its
+// lines away. Each search is made in an arena of its own, emptied for the
+// next. Its files field limits it to files whose paths match (*.rain, or a
+// part of the path, src/; several, commas between). Control+Shift+H shows
+// a replace field: Replace All (Control+Alt+Enter) replaces every result,
+// in the editor for a file that's open (one change to undo), and in the
+// file for the rest, each backed up first (in %TEMP%/nephos-backups).
+
+MAX_HITS :: 20_000
+MAX_SEARCH_BYTES :: #if ON_A_PAGE { 1024 * 1024 } #else { 4 * 1024 * 1024 } // (a page's are fetched)
+PREVIEW_BYTES :: 160
+
+// A place found: its file (an index into Search_Run.found), its line, and
+// where on it (bytes from the line's start); and the line as shown, with
+// where the match is in that.
+Search_Hit :: struct {
+    file: i64
+    line: i64
+    start: i64
+    end: i64
+    preview: string
+    preview_from: i64
+    preview_to: i64
+    cut: bool // the preview starts partway through the line
+    note: string // a reference's: "write", "declared" ("" for a search's)
+}
+
+// A file with hits: its path, its name and the folder it's in (from the
+// project's), and its hits (hits[first_hit:first_hit + hit_count]).
+Search_File :: struct {
+    path: string
+    name: string
+    folder: string
+    first_hit: i64
+    hit_count: i64
+    collapsed: bool
+}
+
+// A search, as it goes: what's still to list and to search, and what's found.
+Search_Run :: struct {
+    running: bool
+    query: string
+    match_case: bool
+    whole_word: bool
+    use_regex: bool
+    root: string
+    include: [] string // what the paths must match (none: any)
+    folders: [..] string // still to list (the next last)
+    paths: [..] string // the files to search, in order
+    next_path: i64
+    found: [..] Search_File
+    hits: [..] Search_Hit
+    matches: [..] Match // a file's, emptied for the next (one array for them all)
+    pattern: Regex // the query compiled, as a regular expression
+    bad: string // why the query isn't a pattern
+    truncated: bool // it stopped at `MAX_HITS`
+    started: f64
+    took: f64
+}
+
+// Which of the panel's fields has the keys.
+Search_Focus :: enum u8 {
+    QUERY
+    REPLACEMENT
+    INCLUDE
+}
+
+// The panel: its fields and options, and where it's scrolled to.
+Project_Search :: struct {
+    field: Find_Field
+    replacement: Find_Field
+    include: Find_Field // the files to search (*.rain, src/)
+    replacing: bool // its replace field shown
+    focus: Search_Focus
+    match_case: bool
+    whole_word: bool
+    use_regex: bool
+    focused: bool // a field of it has the keys
+    wanted: bool // the query or an option changed: searched again once typing pauses
+    typed_at: f64 // when
+    scroll: i64
+    chosen: i64 = -1 // the hit last gone to
+}
+
+////////////////////////////////
+// Searching
+
+// A new search of the folder for the panel's query (none if it's empty),
+// in place, emptied first.
+start_run :: (ps: Project_Search, root: string, place: *Arena -> run: Search_Run) {
+    reset(place)
+    run = ⟨⟩
+    if ps.field.text.count == 0 then return
+
+    run.match_case = ps.match_case
+    run.whole_word = ps.whole_word
+    run.use_regex = ps.use_regex
+    run.started = Time.since_launch().in_seconds()
+    `place {
+        run.query = String.copy(string'ps.field.text)
+        run.root = String.copy(root)
+        run.folders.add(run.root)
+
+        // (the files field's patterns, commas between)
+        *include: [..] string
+        for part: (string'ps.include.text).split(",") {
+            trimmed := String.trim(part)
+            if trimmed.count > 0 then include.add(String.copy(trimmed))
+        }
+
+        run.include = include
+
+        // (a pattern that isn't one: said once, rather than for each file)
+        if ps.use_regex {
+            if compiled := `scratch Regex.regex(pattern_source(run.query, run.match_case, run.whole_word)) {
+                run.pattern = compiled
+            }
+            else if bad_pattern {
+                run.bad = `place String.copy(bad_pattern.why)
+            }
+        }
+    }
+
+    run.running = run.bad.count == 0
+}
+
+// Whether a path is one of the files field's: *.ext by its end, anything
+// else a part of it (none given: every path is).
+is_included :: (include: [] string, path: string -> bool) {
+    if include.count == 0 then return true
+
+    for p: include {
+        if String.starts_with(p, "*") {
+            if String.ends_with(path, p[1:], .IGNORING_CASE)
+                return true
+        }
+        else if String.contains(path, p, .IGNORING_CASE) {
+            return true
+        }
+    }
+
+    return false
+}
+
+// Whether a folder's left out of searches.
+skipped_folder :: (name: string -> bool) {
+    return name.count == 0 or name[0] == "." or name == "build" or name == "node_modules"
+}
+
+// A folder's files added to those to search, and its folders to those to
+// list (so the first is listed next: its files follow these).
+list_folder :: (run: *Search_Run, place: *Arena, folder: string) {
+    with scratch.rewind()
+
+    if entries := `scratch project_files_in(folder) is not absent or os_error {
+        *sorted: [entries.count] File.Entry in scratch
+        for e, i: entries { sorted[i] = e }
+        sorted.merge_sort(before)
+        for e: sorted {
+            if ON_A_PAGE and is_binary_name(e.name)
+                continue
+
+            if !e.is_folder and e.size <= MAX_SEARCH_BYTES and is_included(run.include, e.path) {
+                `place { run.paths.add(String.copy(e.path)) }
+            }
+        }
+
+        for k: 0 < sorted.count {
+            e := sorted[sorted.count - 1 - k]
+            if e.is_folder and !skipped_folder(e.name) {
+                `place { run.folders.add(String.copy(e.path)) }
+            }
+        }
+    }
+}
+
+// A file read and searched (one that looks binary left out).
+search_path :: (run: *Search_Run, place: *Arena, path: string) {
+    with scratch.rewind()
+
+    if text := `scratch project_read_file(path) is not absent or os_error {
+        if !looks_binary(text) then search_text(run, place, path, text)
+    }
+}
+
+// A file's text searched: its hits added, under it.
+search_text :: (run: *Search_Run, place: *Arena, path: string, text: string) {
+    run.matches.clear()
+    `place { find_matches_into(text, run.query, run.match_case, run.whole_word, run.use_regex, run.pattern, run.matches) }
+    add_file_hits(run, place, path, text, run.matches, ⟨⟩)
+}
+
+// A file's places as results (each with a note, if notes has them: a
+// reference's "write"), under it.
+add_file_hits :: (run: *Search_Run, place: *Arena, path: string, text: string, found: [] Match, notes: [] string) {
+    with scratch.rewind()
+
+    `scratch {
+        if found.count > 0 {
+            file := run.found.count
+            `place {
+                relative := if String.starts_with(path, run.root) and path.count > run.root.count then path[run.root.count + 1:] else path
+                name := File.file_name(relative)
+                folder := if relative.count > name.count then relative[:relative.count - name.count - 1] else ""
+                run.found.add(⟨String.copy(path), String.copy(name), String.copy(folder), run.hits.count, 0, false⟩)
+            }
+
+            *line: i64 = 0
+            *line_start: i64 = 0
+            *at: i64 = 0
+            for m, k: found {
+                if run.hits.count >= MAX_HITS then break
+
+                while at < m.start {
+                    if text[at] == "\n" {
+                        line += 1
+                        line_start = at + 1
+                    }
+
+                    at += 1
+                }
+
+                *line_stop := m.start
+                while line_stop < text.count and text[line_stop] != "\n" { line_stop += 1 }
+                if line_stop > line_start and text[line_stop - 1] == "\r" then line_stop -= 1
+
+                // the line shown: from its first character (or a little
+                // before the match, if that's far in), at most `PREVIEW_BYTES`
+                *from := line_start
+                while from < m.start and (text[from] == " " or text[from] == "\t") { from += 1 }
+                cut := m.start - from > 24
+                if cut {
+                    from = m.start - 12
+                    while from > line_start and (text[from] & 0xC0) == 0x80 { from -= 1 }
+                }
+
+                *to := Math.min(line_stop, from + PREVIEW_BYTES)
+                while to > from and to < line_stop and (text[to] & 0xC0) == 0x80 { to -= 1 }
+                match_end := Math.min(m.end, line_stop)
+                note := if k < notes.count then notes[k] else ""
+                `place {
+                    run.hits.add(⟨file, line, m.start - line_start, match_end - line_start, String.copy(text[from:to]), m.start - from, Math.max(Math.min(match_end, to) - from, m.start - from), cut, String.copy(note)⟩)
+                }
+            }
+
+            run.found[file].hit_count = run.hits.count - run.found[file].first_hit
+        }
+    }
+}
+
+// The search taken on for a while (`budget` seconds): folders listed, then
+// files searched. The files open are searched as they are there (a 'rain
+// file as it's shown, in the user's style: shown.rain).
+step_run :: (run: *Search_Run, place: *Arena, open: [] Path_Text, budget: f64) {
+    if !run.running then return
+
+    until := Time.since_launch().in_seconds() + budget
+    while Time.since_launch().in_seconds() < until {
+        if run.folders.count > 0 {
+            list_folder(run, place, run.folders.pop())
+        }
+        else if run.next_path < run.paths.count and run.hits.count < MAX_HITS {
+            // (a page's file is waited for a frame at a time, fetched on a
+            // thread, with those after it: remote.rain)
+            #if #program.os == .WEB {
+                if !fetched_ahead(run.paths, run.next_path) then return
+            }
+
+            path := run.paths[run.next_path]
+            run.next_path += 1
+            *searched := false
+            for o: open {
+                if o.path == path and !searched {
+                    search_text(run, place, path, o.text)
+                    searched = true
+                }
+            }
+
+            if !searched then search_path(run, place, path)
+        }
+        else {
+            run.truncated = run.hits.count >= MAX_HITS
+            run.running = false
+            run.took = Time.since_launch().in_seconds() - run.started
+
+            return
+        }
+    }
+}
+
+////////////////////////////////
+// The results' rows: each file's, then (unless it's collapsed) each of its
+// hits'
+
+search_row_count :: (run: Search_Run -> i64) {
+    *rows: i64 = 0
+    for f: run.found {
+        rows += 1
+        if !f.collapsed then rows += f.hit_count
+    }
+
+    return rows
+}
+
+// What a row is: a file's (hit -1) or a hit's (-1 and -1: none).
+search_row_at :: (run: Search_Run, row: i64 -> file: i64, hit: i64) {
+    file = -1
+    hit = -1
+    if row < 0 then return
+
+    *r := row
+    for f, k: run.found {
+        if r == 0 {
+            file = k
+            return
+        }
+
+        r -= 1
+        if !f.collapsed {
+            if r < f.hit_count {
+                file = k
+                hit = f.first_hit + r
+
+                return
+            }
+
+            r -= f.hit_count
+        }
+    }
+}
+
+// A hit's row.
+search_row_of_hit :: (run: Search_Run, hit: i64 -> i64) {
+    *rows: i64 = 0
+    for f: run.found {
+        rows += 1
+        if hit >= f.first_hit and hit < f.first_hit + f.hit_count
+            return rows + hit - f.first_hit
+
+        if !f.collapsed then rows += f.hit_count
+    }
+
+    return -1
+}
+
+// The hit after the one chosen (or before it), round to the first (or last).
+next_hit :: (run: Search_Run, chosen: i64, forward: bool -> i64) {
+    if run.hits.count == 0 then return -1
+
+    if chosen < 0
+        return if forward then 0 else run.hits.count - 1
+
+    if forward
+        return (chosen + 1) % run.hits.count
+
+    return (chosen - 1 + run.hits.count) % run.hits.count
+}
+
+////////////////////////////////
+// The keys and the mouse
+
+// The panel's field given the keys (Control+Shift+F; Control+Shift+H with
+// its replace field), with what's selected, if that's on one line, as its
+// query.
+open_search :: (ps: *Project_Search, doc: Document, replacing: bool = false) {
+    ps.focused = true
+    ps.focus = .QUERY
+    if replacing then ps.replacing = true
+    from, to := selection(doc)
+    if doc.path.count > 0 and to > from and line_of(doc, from) == line_of(doc, to) {
+        with scratch.rewind()
+
+        *selected := string'doc.text[from:to]
+        if ps.use_regex then selected = `scratch Regex.escape_pattern(selected)
+        field_replace(ps.field, 0, ps.field.text.count, selected)
+        ps.wanted = true
+        ps.typed_at = 0
+    }
+
+    select_all(ps.field)
+    ps.field.cursor = ps.field.text.count
+}
+
+// A command of the search panel's own (commands.rain's): whether it's one.
+// Each searches again at once.
+search_command :: (ps: *Project_Search, command: Command -> bool) {
+    if command is {
+        case .SEARCH_RUN: _
+        case .SEARCH_TOGGLE_CASE:
+            ps.match_case = !ps.match_case
+        case .SEARCH_TOGGLE_WORD:
+            ps.whole_word = !ps.whole_word
+        case .SEARCH_TOGGLE_REGEX:
+            ps.use_regex = !ps.use_regex
+        case .SEARCH_LEAVE:
+            ps.focused = false
+
+            return true
+        case .SEARCH_NEXT_FIELD:
+            // (the query, the replacement if it's shown, the files)
+            ps.focus = if ps.focus is {
+                case .QUERY: if ps.replacing then Search_Focus.REPLACEMENT else .INCLUDE
+                case .REPLACEMENT: .INCLUDE
+                case .INCLUDE: .QUERY
+            }
+
+            return true
+        case .SEARCH_TOGGLE_REPLACE:
+            ps.replacing = !ps.replacing
+            if !ps.replacing and ps.focus == .REPLACEMENT then ps.focus = .QUERY
+
+            return true
+        case:
+            return false
+    }
+
+    ps.wanted = true
+    ps.typed_at = 0
+
+    return true
+}
+
+// Typing in its field that has the keys: the query's or the files' searched
+// again once it pauses.
+search_typing :: (ps: *Project_Search, w: ^Window) {
+    if ps.focus == .REPLACEMENT {
+        _ := field_keys(ps.replacement, w)
+        return
+    }
+
+    if ps.focus == .INCLUDE {
+        if !field_keys(ps.include, w) then return
+    }
+    else if !field_keys(ps.field, w) {
+        return
+    }
+
+    ps.wanted = true
+    ps.typed_at = Time.since_launch().in_seconds()
+}
+
+Search_Layout :: struct {
+    box: Box // the panel's
+    field: Box
+    replace_field: Box // (when it's shown)
+    replace_button: Box
+    include_field: Box
+    case_button: Box
+    word_button: Box
+    regex_button: Box
+    status: Box
+    rows_top: f32
+}
+
+// Where the panel's parts are in its box.
+search_layout :: (ps: Project_Search, box: Box, l: Layout -> sl: Search_Layout) {
+    pad := 8 * l.scale
+    row := l.row_height
+    left := box.at.x
+    width := box.size.x
+    sl = ⟨⟩
+    sl.box = box
+    sl.field = ⟨⟨left + pad, box.at.y + pad⟩, ⟨width - 2 * pad, row⟩⟩
+    *y := box.at.y + 2 * pad + row
+    if ps.replacing {
+        button := 4 * row
+        sl.replace_field = ⟨⟨left + pad, y⟩, ⟨Math.max(width - 3 * pad - button, 0), row⟩⟩
+        sl.replace_button = ⟨⟨left + width - pad - button, y⟩, ⟨button, row⟩⟩
+        y += row + pad
+    }
+
+    sl.include_field = ⟨⟨left + pad, y⟩, ⟨width - 2 * pad, row⟩⟩
+    y += row + pad
+    sl.case_button = ⟨⟨left + pad, y⟩, ⟨row, row⟩⟩
+    sl.word_button = ⟨⟨left + pad + row, y⟩, ⟨row, row⟩⟩
+    sl.regex_button = ⟨⟨left + pad + 2 * row, y⟩, ⟨row, row⟩⟩
+    sl.status = ⟨⟨left + pad + 3 * row + pad, y⟩, ⟨Math.max(width - 3 * row - 3 * pad, 0), row⟩⟩
+    sl.rows_top = y + row + pad
+}
+
+// A click on the panel: the hit to go to (-1: none; -2: Replace All).
+search_click :: (ps: *Project_Search, run: *Search_Run, sl: Search_Layout, at: Math.Vector2(f32), row: i64 -> i64) {
+    if inside(sl.field, at) {
+        ps.focused = true
+        ps.focus = .QUERY
+        ps.field.anchor = -1
+
+        return -1
+    }
+
+    if ps.replacing and inside(sl.replace_field, at) {
+        ps.focused = true
+        ps.focus = .REPLACEMENT
+        ps.replacement.anchor = -1
+
+        return -1
+    }
+
+    if ps.replacing and inside(sl.replace_button, at)
+        return -2
+
+    if inside(sl.include_field, at) {
+        ps.focused = true
+        ps.focus = .INCLUDE
+        ps.include.anchor = -1
+
+        return -1
+    }
+
+    *option := false
+    if inside(sl.case_button, at) {
+        ps.match_case = !ps.match_case
+        option = true
+    }
+    else if inside(sl.word_button, at) {
+        ps.whole_word = !ps.whole_word
+        option = true
+    }
+    else if inside(sl.regex_button, at) {
+        ps.use_regex = !ps.use_regex
+        option = true
+    }
+
+    if option {
+        ps.wanted = true
+        ps.typed_at = 0
+
+        return -1
+    }
+
+    if at.y < sl.rows_top then return -1
+
+    file, hit := search_row_at(run, row)
+    if hit >= 0 then return hit
+
+    if file >= 0 then run.found[file].collapsed = !run.found[file].collapsed
+
+    return -1
+}
+
+////////////////////////////////
+// Drawing
+
+// The panel, in its box (its background drawn already).
+draw_search :: (canvas: *Draw.Canvas, code_font: Draw.Font, ui_font: Draw.Font, ps: Project_Search, run: Search_Run, sl: Search_Layout, hovered: i64, mouse: Math.Vector2(f32), l: Layout, shift: f32 = 0) {
+    with scratch.rewind()
+
+    bottom := sl.box.at.y + sl.box.size.y
+    canvas.clip(⟨i32'sl.box.at.x, i32'sl.box.at.y⟩, ⟨i32'sl.box.size.x, i32'sl.box.size.y⟩)
+    query_colours := if ps.use_regex then Field_Colours.PATTERN else .PLAIN
+    draw_field(canvas, code_font, ps.field, sl.field, ps.focused and ps.focus == .QUERY, "Search", run.bad.count > 0, l, query_colours)
+    if ps.replacing {
+        replacement_colours := if ps.use_regex then Field_Colours.REPLACEMENT else .PLAIN
+        draw_field(canvas, code_font, ps.replacement, sl.replace_field, ps.focused and ps.focus == .REPLACEMENT, "Replace", false, l, replacement_colours)
+        draw_button(canvas, ui_font, sl.replace_button, "Replace All", false, inside(sl.replace_button, mouse), l)
+    }
+
+    draw_field(canvas, code_font, ps.include, sl.include_field, ps.focused and ps.focus == .INCLUDE, "Files: *.rain, src/", false, l)
+    draw_button(canvas, ui_font, sl.case_button, "Aa", ps.match_case, inside(sl.case_button, mouse), l)
+    draw_button(canvas, ui_font, sl.word_button, "ab", ps.whole_word, inside(sl.word_button, mouse), l)
+    draw_button(canvas, ui_font, sl.regex_button, ".*", ps.use_regex, inside(sl.regex_button, mouse), l)
+
+    // how it's going
+    *status := ""
+    *colour := STATUS_TEXT
+    if run.bad.count > 0 {
+        status = run.bad
+        colour = FIELD_BAD
+    }
+    else if run.running {
+        status = `scratch "Searching… «run.next_path» of «run.paths.count» files"
+    }
+    else if run.query.count > 0 and run.hits.count == 0 {
+        status = "No results"
+    }
+    else if run.query.count > 0 {
+        more := if run.truncated then " (the first)" else ""
+        files := if run.found.count == 1 then "file" else "files"
+        results := if run.hits.count == 1 then "result" else "results"
+        status = `scratch "«run.hits.count» «results»«more» in «run.found.count» «files»"
+    }
+
+    canvas.clip(⟨i32'sl.status.at.x, i32'sl.status.at.y⟩, ⟨i32'sl.status.size.x, i32'sl.status.size.y⟩)
+    canvas.draw_text(ui_font, ⟨sl.status.at.x, sl.status.at.y + (sl.status.size.y + f32'ui_font.cap_height) / 2⟩, status, colour)
+
+    // the results
+    canvas.clip(⟨i32'sl.box.at.x, i32'sl.rows_top⟩, ⟨i32'sl.box.size.x, i32'Math.max(bottom - sl.rows_top, 0)⟩)
+    *row: i64 = 0
+    for f: run.found {
+        if draw_search_row(canvas, ui_font, run, f, -1, row, ps, hovered, sl, l, shift)
+            break
+
+        row += 1
+        if f.collapsed then continue
+
+        for h: f.first_hit < f.first_hit + f.hit_count {
+            if row >= ps.scroll and draw_search_row(canvas, ui_font, run, f, h, row, ps, hovered, sl, l, shift)
+                break h
+
+            row += 1
+        }
+
+        if sl.rows_top + shift + f32'(row - ps.scroll) * l.row_height > bottom
+            break
+    }
+
+    canvas.unclip()
+}
+
+// A row of the results, if it's in view: whether it's past the bottom.
+draw_search_row :: (canvas: *Draw.Canvas, ui_font: Draw.Font, run: Search_Run, f: Search_File, hit: i64, row: i64, ps: Project_Search, hovered: i64, sl: Search_Layout, l: Layout, shift: f32 = 0 -> bool) {
+    with scratch.rewind()
+
+    if row < ps.scroll then return false
+
+    left := sl.box.at.x
+    box_width := sl.box.size.x
+    y := sl.rows_top + shift + f32'(row - ps.scroll) * l.row_height
+    if y > sl.box.at.y + sl.box.size.y
+        return true
+
+    if hit >= 0 and hit == ps.chosen then canvas.fill_rect(⟨left, y⟩, ⟨box_width, l.row_height⟩, CHOSEN)
+    else if row == hovered then canvas.fill_rect(⟨left, y⟩, ⟨box_width, l.row_height⟩, HOVER)
+    baseline := y + (l.row_height + f32'ui_font.cap_height) / 2
+    if hit < 0 {
+        // the file: its name, its folder, how many
+        x := left + 8 * l.scale
+        mark := if f.collapsed then "▸" else "▾"
+        canvas.draw_text(ui_font, ⟨x, baseline⟩, mark, TREE_FOLDER)
+        name_x := x + 14 * l.scale
+        canvas.draw_text(ui_font, ⟨name_x, baseline⟩, f.name, TREE_TEXT)
+        count := `scratch "«f.hit_count»"
+        count_w := f32'ui_font.text_width(count) + 12 * l.scale
+        count_x := left + box_width - count_w - 6 * l.scale
+        folder_x := name_x + f32'ui_font.text_width(f.name) + 8 * l.scale
+        canvas.clip(⟨i32'folder_x, i32'y⟩, ⟨i32'Math.max(count_x - folder_x - 4 * l.scale, 0), i32'l.row_height⟩)
+        canvas.draw_text(ui_font, ⟨folder_x, baseline⟩, f.folder, GUTTER_TEXT)
+        canvas.clip(⟨i32'left, i32'sl.rows_top⟩, ⟨i32'box_width, i32'Math.max(sl.box.at.y + sl.box.size.y - sl.rows_top, 0)⟩)
+        canvas.fill_rounded_rect(⟨count_x, y + 4 * l.scale⟩, ⟨count_w, l.row_height - 8 * l.scale⟩, (l.row_height - 8 * l.scale) / 2, HOVER_EDGE)
+        canvas.draw_text(ui_font, ⟨count_x + 6 * l.scale, baseline⟩, count, TREE_TEXT)
+
+        return false
+    }
+
+    // a line: what matched marked in it
+    h := run.hits[hit]
+    *pen := left + 30 * l.scale
+    if h.cut {
+        canvas.draw_text(ui_font, ⟨pen, baseline⟩, "…", GUTTER_TEXT)
+        pen += f32'ui_font.text_width("…")
+    }
+
+    leading := h.preview[:h.preview_from]
+    matched := h.preview[h.preview_from:h.preview_to]
+    after := h.preview[h.preview_to:]
+    canvas.draw_text(ui_font, ⟨pen, baseline⟩, leading, STATUS_TEXT)
+    pen += f32'ui_font.text_width(leading)
+    width := f32'ui_font.text_width(matched)
+    canvas.fill_rect(⟨pen, y + 3 * l.scale⟩, ⟨width, l.row_height - 6 * l.scale⟩, FOUND_HERE)
+    canvas.draw_text(ui_font, ⟨pen, baseline⟩, matched, TREE_TEXT)
+    pen += width
+    canvas.draw_text(ui_font, ⟨pen, baseline⟩, after, STATUS_TEXT)
+
+    // (a reference's note, at the right, over what's under it)
+    if h.note.count > 0 {
+        note_w := f32'ui_font.text_width(h.note) + 12 * l.scale
+        note_x := left + box_width - note_w - 6 * l.scale
+        canvas.fill_rounded_rect(⟨note_x, y + 4 * l.scale⟩, ⟨note_w, l.row_height - 8 * l.scale⟩, (l.row_height - 8 * l.scale) / 2, HOVER_EDGE)
+        canvas.draw_text(ui_font, ⟨note_x + 6 * l.scale, baseline⟩, h.note, TREE_TEXT)
+    }
+
+    return false
+}
+
+// The panel's results made a list of places (a name's references): its
+// status said by what (title), each file's places in order.
+places_run :: (title: string, root: string, place: *Arena, files: [] Places_In_File -> run: Search_Run) {
+    reset(place)
+    run = ⟨⟩
+    `place {
+        run.query = String.copy(title)
+        run.root = String.copy(root)
+    }
+
+    for f: files { add_file_hits(run, place, f.path, f.text, f.places, f.notes) }
+}
+
+// A file's places, for `places_run`: its path, its text, and the places
+// (each with a note).
+Places_In_File :: struct {
+    path: string
+    text: string
+    places: [] Match
+    notes: [] string
+}

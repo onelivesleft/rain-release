@@ -1,0 +1,558 @@
+// The mixer: the clips it keeps, the voices playing them, and how they're
+// added into a block of stereo frames. The device's thread runs it (or,
+// offline, the calling thread): `take_calls` takes what the program sent,
+// then `mix` makes the next block.
+
+// What the program sends: each call's own (plain data, so sent with no arena:
+// samples and a generator's bytes are named by the block they're in).
+Command :: union {
+    load_clip: Loaded
+    remove_clip: u32
+    start_voice: Play
+    start_generator: Source
+    controls: Control_Change
+    stop_voice: u64
+    volume: Voice_Value
+    pan: Voice_Value
+    pitch: Voice_Value
+    fade: Fade
+    stop_group: u32
+    group_volume: Group_Value
+    master_volume: f32
+    remove_emitter: u32
+    stop_every_voice
+    quit
+}
+
+// A piece of the one arena the clips' samples and the generators' bytes are
+// all in (the program's: `take_block`), its address and size (0 bytes: none).
+// It's the mixer's from the command that names it until `let_go` gives it
+// back.
+Block :: struct {
+    at: u64
+    bytes: i64
+}
+
+// A generator started: how its voice is played, its bytes (`size` of the
+// block's), which it changes as it goes, and its first controls.
+Source :: struct {
+    play: Play
+    generator: Generator
+    block: Block
+    size: i64
+    controls: Controls
+}
+
+Control_Change :: struct { voice: u64; values: Controls }
+
+// A voice played; at an emitter, the emitter's place and the listener's as
+// the program had them, and how many updates it had published then: the
+// voice is heard from there till a newer update gives its emitter's place.
+Play :: struct {
+    voice: u64
+    clip: u32
+    group: u32
+    volume: f32
+    pan: f32
+    pitch: f32
+    looping: bool
+    from: f64 // (seconds into the clip)
+    emitter: u32
+    sequence: u64
+    place: Emitter_Place
+    listener: Listener
+}
+
+// Where the listener is, how quickly it's moving (a second), and its right.
+Listener :: struct {
+    at: Math.Vector3(f32)
+    velocity: Math.Vector3(f32)
+    right: Math.Vector3(f32) = ⟨1, 0, 0⟩
+}
+
+// An emitter: its handle's id (0: none there), where it is and how quickly
+// it's moving, and how it's heard with distance.
+Emitter_Place :: struct {
+    id: u32
+    position: Math.Vector3(f32)
+    velocity: Math.Vector3(f32)
+    near: f32
+    far: f32
+    rolloff: f32
+}
+
+// Every place, as `update` publishes them: how many updates there have been
+// (this one's number), the seconds since the last, the listener, Doppler's
+// settings, and the emitters (emitter n's at n - 1, by its id's low bits).
+Scene :: struct {
+    sequence: u64
+    seconds: f32
+    listener: Listener
+    speed_of_sound: f32 = 343
+    doppler: f32 = 1
+    emitters: [MAX_EMITTERS] Emitter_Place
+}
+
+Voice_Value :: struct {
+    voice: u64
+    value: f32
+}
+
+Fade :: struct {
+    voice: u64
+    volume: f32
+    seconds: f64
+    then_stop: bool
+}
+
+Group_Value :: struct {
+    group: u32
+    value: f32
+}
+
+// A clip added: its samples' block, `frames` of them, mono or stereo, at
+// `rate`.
+Loaded :: struct {
+    clip: u32
+    channels: i32
+    rate: i32
+    frames: i64
+    block: Block
+}
+
+// What the mixer says of its voices (published as they change): the newest
+// voice it's seen played, and those playing.
+Voices_Now :: struct {
+    seen: u64
+    ids: [MAX_VOICES] u64
+    count: i64
+}
+
+// A clip the mixer keeps: its samples, in its block (a removed one's too, till
+// its voices have glided to silence), `alive` while it can be played.
+Clip_Data :: struct {
+    alive: bool
+    channels: i32
+    rate: i32
+    frames: i64
+    samples: [] f32
+    block: Block
+}
+
+// A voice: where it is in its clip (in frames, a fraction between), how
+// quickly it goes (its pitch, by the clip's rate to the mixer's), its volume
+// (and a fade's two ends, its frames and how many have gone: each frame's
+// volume is worked out from those, as a long fade's step is too small to add to
+// an f32), its pan's gains, and
+// the gains it's playing at now, gliding toward those; at an emitter, the
+// places it was played with (Play's). A generator's has its bytes, the block's
+// first `size`.
+Voice_Data :: struct {
+    generator: Generator
+    block: Block
+    size: i64
+    controls: Controls
+    id: u64
+    clip: u32
+    group: u32
+    position: f64
+    pitch: f32
+    looping: bool
+    volume: f32
+    fade_from: f32
+    fade_target: f32
+    fade_frames: f64
+    fade_gone: f64
+    fading: bool
+    stop_after: bool
+    stopping: bool
+    pan: f32
+    left: f32
+    right: f32
+    begun: bool
+    emitter: u32
+    sequence: u64
+    place: Emitter_Place
+    listener: Listener
+}
+
+Group_Data :: struct {
+    volume: f32 = 1
+}
+
+Mixer :: struct {
+    rate: i32
+    clips: [MAX_CLIPS] Clip_Data // (clip n at n - 1)
+    voices: [MAX_VOICES] Voice_Data
+    voice_count: i64
+    groups: [MAX_GROUPS] Group_Data
+    master: f32 = 1
+    seen: u64
+    changed: bool // voices begun or ended since what was published
+    scene: Scene // the newest places the program's published
+    scene_frame: i64 // the frame they came at
+    frames_mixed: i64
+}
+
+// The longest the mixer moves places on by their speeds past an update: two
+// of its frames (a program that's stalled leaves its sounds near where they
+// were).
+MOVED_ON_FRAMES :: 2
+
+// The part of an emitter's far over which a sound fades to silence: its last
+// tenth.
+FAR_FADE :: 0.1
+
+// The most and least Doppler moves a pitch by: an octave either way.
+DOPPLER_MOST :: 2
+DOPPLER_LEAST :: 0.5
+
+// The fastest a gain moves, in the fraction of the full range a second: the
+// whole of it in 5 ms, so a change of volume or pan, or a stop, never clicks.
+GLIDE_SECONDS :: 0.005
+
+// What the program has sent since the last block, in order. Whether one was
+// `quit`.
+take_calls :: (m: *Mixer -> quit: bool) {
+    quit = false
+    if scene := scene_now.read() is not empty {
+        if scene.sequence != m.scene.sequence {
+            m.scene = scene
+            m.scene_frame = m.frames_mixed
+        }
+    }
+
+    loop {
+        if _, command := commands.receive() is empty
+            break
+
+        if apply(m, command) then quit = true
+    }
+
+    if m.changed then publish_voices(m)
+}
+
+// A block given back to the program, which nothing here refers to now. (There's
+// room for every one there can be: `BLOCKS_KEPT`.)
+give_back :: (block: Block) {
+    if block.bytes == 0 then return
+
+    if let_go.send(block) is full then unreachable "let_go has room for every block"
+}
+
+// A removed clip's block given back, once no voice is gliding out of it.
+let_go_clip :: (m: *Mixer, id: u32) {
+    if id == 0 or m.clips[i64'id - 1].alive
+        return
+
+    for v: m.voices[:m.voice_count] { if v.clip == id then return }
+
+    give_back(m.clips[i64'id - 1].block)
+    m.clips[i64'id - 1] = ⟨⟩
+}
+
+// A call done; true for quit.
+apply :: (m: *Mixer, command: Command -> bool) {
+    if command is {
+        case load_clip:
+            samples := view_from(^f32'load_clip.block.at, load_clip.frames * i64'load_clip.channels)
+            m.clips[i64'load_clip.clip - 1] = ⟨true, load_clip.channels, load_clip.rate, load_clip.frames, samples, load_clip.block⟩
+        case remove_clip:
+            if remove_clip > 0 and remove_clip <= MAX_CLIPS {
+                m.clips[i64'remove_clip - 1].alive = false
+                for *v: m.voices[:m.voice_count] { if v.clip == remove_clip then v.stopping = true }
+                let_go_clip(m, remove_clip)
+            }
+        case start_voice:
+            m.seen = Math.max(m.seen, start_voice.voice)
+            m.changed = true
+
+            if start_voice.clip == 0 or start_voice.clip > MAX_CLIPS or m.voice_count == MAX_VOICES
+                return false
+
+            if !m.clips[i64'start_voice.clip - 1].alive
+                return false
+
+            begin_voice(m, start_voice)
+            if start_voice.from > 0 {
+                // (a wave cut in at its middle glides up from silence, or it'd
+                // click)
+                *v := ^m.voices[m.voice_count - 1]
+                v.position = start_voice.from * f64'm.clips[i64'start_voice.clip - 1].rate
+                v.begun = true
+            }
+        case start_generator:
+            m.seen = Math.max(m.seen, start_generator.play.voice)
+            m.changed = true
+            if m.voice_count == MAX_VOICES {
+                give_back(start_generator.block)
+                return false
+            }
+
+            begin_voice(m, start_generator.play)
+            *v := ^m.voices[m.voice_count - 1]
+            v.generator = start_generator.generator
+            v.controls = start_generator.controls
+            v.block = start_generator.block
+            v.size = start_generator.size
+        case controls:
+            if at := voice_at(m, controls.voice) is not absent then m.voices[at].controls = controls.values
+        case stop_voice:
+            if at := voice_at(m, stop_voice) is not absent then m.voices[at].stopping = true
+        case volume:
+            if at := voice_at(m, volume.voice) is not absent {
+                m.voices[at].volume = volume.value
+                m.voices[at].fading = false
+            }
+        case pan:
+            if at := voice_at(m, pan.voice) is not absent then m.voices[at].pan = Math.clamp(pan.value, -1, 1)
+        case pitch:
+            if at := voice_at(m, pitch.voice) is not absent then m.voices[at].pitch = Math.max(pitch.value, 0)
+        case fade:
+            if at := voice_at(m, fade.voice) is not absent {
+                *v := ^m.voices[at]
+                v.fade_from = v.volume
+                v.fade_target = fade.volume
+                v.fade_frames = Math.max(fade.seconds * f64'm.rate, 1)
+                v.fade_gone = 0
+                v.fading = true
+                v.stop_after = fade.then_stop
+            }
+        case stop_group:
+            for *v: m.voices[:m.voice_count] { if v.group == stop_group then v.stopping = true }
+        case group_volume:
+            if group_volume.group < MAX_GROUPS then m.groups[group_volume.group].volume = group_volume.value
+        case master_volume:
+            m.master = master_volume
+        case remove_emitter:
+            for *v: m.voices[:m.voice_count] { if v.emitter == remove_emitter then v.stopping = true }
+        case stop_every_voice:
+            for *v: m.voices[:m.voice_count] { v.stopping = true }
+        case quit:
+            return true
+    }
+
+    return false
+}
+
+begin_voice :: (m: *Mixer, p: Play) {
+    m.voices[m.voice_count] = ⟨id: p.voice, clip: p.clip, group: p.group, pitch: Math.max(p.pitch, 0), looping: p.looping, volume: p.volume, pan: Math.clamp(p.pan, -1, 1), emitter: p.emitter, sequence: p.sequence, place: p.place, listener: p.listener⟩
+    m.voice_count += 1
+}
+
+// Where the voice of that id is among those playing.
+voice_at :: (m: Mixer, id: u64 -> at: i64) [absent] {
+    at = 0
+    for v, i: m.voices[:m.voice_count] {
+        if v.id == id {
+            at = i
+            return
+        }
+    }
+
+    fail: absent
+}
+
+is_playing :: (m: Mixer, id: u64 -> bool) {
+    if _ := voice_at(m, id) is absent
+        return false
+
+    return true
+}
+
+// The next block: `into`'s stereo frames, each voice added in; voices that
+// end are let go.
+mix :: (m: *Mixer, into: [] *f32) {
+    for *s: into { s = 0 }
+    frames := into.count / 2
+    glide := f32'(1 / (GLIDE_SECONDS * f64'm.rate))
+    *v := 0
+    while v < m.voice_count {
+        if mix_voice(m, ^m.voices[v], into, frames, glide) {
+            v += 1
+            continue
+        }
+
+        clip := m.voices[v].clip
+        give_back(m.voices[v].block)
+        m.voices[v] = m.voices[m.voice_count - 1]
+        m.voice_count -= 1
+        m.voices[m.voice_count] = ⟨⟩
+        m.changed = true
+        let_go_clip(m, clip)
+    }
+
+    m.frames_mixed += frames
+    if m.changed then publish_voices(m)
+}
+
+// One voice added into `into`'s `frames`; false once it's ended.
+mix_voice :: (m: *Mixer, voice: ^Voice_Data, into: [] *f32, frames: i64, glide: f32 -> bool) {
+    generated := voice.generator != null
+    clip := if generated then Clip_Data⟨channels: 1, rate: m.rate⟩ else m.clips[i64'voice.clip - 1]
+    if !generated and voice.position >= f64'clip.frames
+        return false
+
+    // (at an emitter: its pan, its gain by distance and its pitch's Doppler
+    // from where it's heard as this block begins)
+    *pan := voice.pan
+    *distance_gain: f32 = 1
+    *shift: f32 = 1
+    if voice.emitter != 0 {
+        if gain, direction, doppler := heard(m, voice^) {
+            distance_gain = gain
+            pan = direction
+            shift = doppler
+        }
+        else if gone {
+            voice.stopping = true
+        }
+    }
+
+    step := f64'voice.pitch * f64'shift * f64'clip.rate / f64'm.rate
+
+    // (its pan's gains: a mono clip's by equal power, a stereo one's by
+    // balance)
+    *pan_left: f32 = 1
+    *pan_right: f32 = 1
+    if clip.channels == 1 {
+        angle := (pan + 1) * f32'Math.PI / 4
+        pan_left = Math.cos(angle)
+        pan_right = Math.sin(angle)
+    }
+    else {
+        pan_left = Math.min(1 - pan, 1)
+        pan_right = Math.min(1 + pan, 1)
+    }
+
+    loudness := m.groups[voice.group].volume * m.master * distance_gain
+    *block: [256] f32
+    for f: 0 < frames {
+        // (a fade's step, to its end)
+        if voice.fading {
+            voice.fade_gone += 1
+            voice.volume = voice.fade_from + f32'(f64'(voice.fade_target - voice.fade_from) * (voice.fade_gone / voice.fade_frames))
+            if voice.fade_gone >= voice.fade_frames {
+                voice.volume = voice.fade_target
+                voice.fading = false
+                if voice.stop_after then voice.stopping = true
+            }
+        }
+
+        volume := if voice.stopping then f32'0 else voice.volume * loudness
+        target_left := volume * pan_left
+        target_right := volume * pan_right
+        if !voice.begun {
+            // (begun at its gains at once: its own start is the clip's)
+            voice.left = target_left
+            voice.right = target_right
+            voice.begun = true
+        }
+
+        voice.left += Math.clamp(target_left - voice.left, 0 - glide, glide)
+        voice.right += Math.clamp(target_right - voice.right, 0 - glide, glide)
+        if voice.stopping and voice.left == 0 and voice.right == 0
+            return false
+
+        // (its sample here: between two frames, a line between them)
+        whole := i64'voice.position
+        between := f32'(voice.position - f64'whole)
+        if generated {
+            index := f % block.count
+            if index == 0 {
+                voice.generator(view_from(^u8'voice.block.at, voice.size), voice.controls, m.rate, f32'step, block[:Math.min(frames - f, block.count)])
+            }
+
+            into[f * 2] += block[index] * voice.left
+            into[f * 2 + 1] += block[index] * voice.right
+            continue
+        }
+        else if clip.channels == 1 {
+            s := sample_between(clip, whole, 0, between, voice.looping)
+            into[f * 2] += s * voice.left
+            into[f * 2 + 1] += s * voice.right
+        }
+        else {
+            into[f * 2] += sample_between(clip, whole, 0, between, voice.looping) * voice.left
+            into[f * 2 + 1] += sample_between(clip, whole, 1, between, voice.looping) * voice.right
+        }
+
+        voice.position += step
+        if voice.position >= f64'clip.frames {
+            if !voice.looping then return false
+
+            voice.position -= f64'clip.frames * Math.floor(voice.position / f64'clip.frames)
+        }
+    }
+
+    return true
+}
+
+// Where a voice at an emitter is heard from as this block begins: its gain
+// by distance, its pan by direction from the listener, and its pitch's
+// factor by Doppler. Till an update newer than its play, from the places it
+// was played with; then from the newest, each moved on by its speed since
+// (up to MOVED_ON_FRAMES of the program's); `gone` if those haven't its
+// emitter.
+heard :: (m: Mixer, voice: Voice_Data -> gain: f32, pan: f32, doppler: f32) [gone] {
+    gain = 0
+    pan = 0
+    doppler = 1
+    *place := voice.place
+    *listener := voice.listener
+    *since: f32 = 0
+    if m.scene.sequence > voice.sequence {
+        slot := i64'(voice.emitter & 0xFFFF) - 1
+        if m.scene.emitters[slot].id != voice.emitter then fail: gone
+
+        place = m.scene.emitters[slot]
+        listener = m.scene.listener
+        since = Math.min(f32'(m.frames_mixed - m.scene_frame) / f32'm.rate, MOVED_ON_FRAMES * m.scene.seconds)
+    }
+
+    offset := (place.position + place.velocity * since) - (listener.at + listener.velocity * since)
+    distance := Math.length(offset)
+    if distance >= place.far then return
+
+    gain = place.near / (place.near + place.rolloff * (Math.max(distance, place.near) - place.near))
+    fade_from := place.far * (1 - FAR_FADE)
+    if distance > fade_from then gain *= (place.far - distance) / (place.far - fade_from)
+
+    // (at the listener: in the middle, its pitch its own)
+    if distance < 0.0001 then return
+
+    toward := offset / distance
+    pan = Math.clamp(Math.dot(toward, listener.right), -1, 1)
+
+    // (f (c + listener's speed toward it) / (c - its speed toward the
+    // listener))
+    c := m.scene.speed_of_sound
+    k := m.scene.doppler
+    closing := 0 - Math.dot(place.velocity, toward)
+    approaching := Math.dot(listener.velocity, toward)
+    doppler = Math.clamp((c + approaching * k) / Math.max(c - closing * k, c * 0.01), DOPPLER_LEAST, DOPPLER_MOST)
+}
+
+// A channel's sample a fraction `between` of the way from frame `at` to the
+// next: past the end, its start again if it loops, else silence.
+sample_between :: (clip: Clip_Data, at: i64, channel: i64, between: f32, looping: bool -> f32) {
+    channels := i64'clip.channels
+    here := clip.samples[at * channels + channel]
+    *next_at := at + 1
+    if next_at >= clip.frames {
+        if !looping
+            return here * (1 - between)
+
+        next_at = 0
+    }
+
+    return here + (clip.samples[next_at * channels + channel] - here) * between
+}
+
+// What the mixer says of its voices, published for `playing`.
+publish_voices :: (m: *Mixer) {
+    *now: Voices_Now = ⟨seen: m.seen, count: m.voice_count⟩
+    for v, i: m.voices[:m.voice_count] { now.ids[i] = v.id }
+    voices_now.publish(now)
+    m.changed = false
+}

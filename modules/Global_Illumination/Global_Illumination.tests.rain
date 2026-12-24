@@ -1,0 +1,1363 @@
+// Tests of Global_Illumination: the hemisphere's rays, the Surface Cache's
+// atlas, the World Radiance Cache, the temporal resolve's arithmetic and its
+// history, the software trace against Scene_GPU's walk of the instances'
+// tree, the cards' lights, and the passes on a Cornell box over two bounces,
+// traced by the hardware and in software alike, under a slab that hides the
+// sky (the radiance cache's probes too), and lit by a sun; and the screen
+// trace, its march on the CPU against a depth pyramid made there as
+// Scene_GPU's passes make it, and the passes seeing by it what the cards
+// haven't.
+
+#import Bvh
+#import Math
+#import Render_Graph
+#import Scene_GPU
+#import Shader
+
+near_f :: (a: f32, b: f32, eps: f32 = 0.002 -> bool) {
+    return Math.abs(a - b) <= eps
+}
+
+// An axis-aligned box's 12 triangles, each facing out (anticlockwise seen
+// from outside).
+box_triangles :: (bmin: V3, bmax: V3 -> [12] Shader.Ray_Triangle) #pure {
+    c000 := V3⟨bmin.x, bmin.y, bmin.z⟩
+    c100 := V3⟨bmax.x, bmin.y, bmin.z⟩
+    c010 := V3⟨bmin.x, bmax.y, bmin.z⟩
+    c110 := V3⟨bmax.x, bmax.y, bmin.z⟩
+    c001 := V3⟨bmin.x, bmin.y, bmax.z⟩
+    c101 := V3⟨bmax.x, bmin.y, bmax.z⟩
+    c011 := V3⟨bmin.x, bmax.y, bmax.z⟩
+    c111 := V3⟨bmax.x, bmax.y, bmax.z⟩
+
+    tris := [12] [3] V3⟦
+        ⟦c101, c100, c110⟧,
+        ⟦c101, c110, c111⟧, // +X
+        ⟦c000, c001, c011⟧,
+        ⟦c000, c011, c010⟧, // -X
+        ⟦c011, c111, c110⟧,
+        ⟦c011, c110, c010⟧, // +Y
+        ⟦c000, c100, c101⟧,
+        ⟦c000, c101, c001⟧, // -Y
+        ⟦c001, c101, c111⟧,
+        ⟦c001, c111, c011⟧, // +Z
+        ⟦c100, c000, c010⟧,
+        ⟦c100, c010, c110⟧, // -Z
+    ⟧
+    *made: [12] Shader.Ray_Triangle
+    for t, i: tris { made[i] = ⟨t[0], t[1], t[2]⟩ }
+
+    return made
+}
+
+// The unit box, 0 to 1 each way: every box's ray mesh, each box an instance
+// of it (`box_instances`).
+UNIT_BOX :: box_triangles(⟨0, 0, 0⟩, ⟨1, 1, 1⟩)
+
+// An instance of the unit box for each box, from its low corner to its high
+// one, its id its place among them, in scratch.
+box_instances :: (cube: Render_Graph.External_Ray_Mesh, boxes: [] Scene_Box -> [] Render_Graph.Ray_Instance) {
+    *placed: [boxes.count] Render_Graph.Ray_Instance in scratch
+    for box, i: boxes {
+        placed[i] = ⟨mesh: cube, world_from_mesh: Math.translation(box.low) * Math.scaling(box.high - box.low), id: u32'i⟩
+    }
+
+    return placed
+}
+
+hemisphere_rays :: () #test {
+    normal := Math.normalize(V3⟨0.2, 0.9, -0.3⟩)
+    for i: 0 < u32'32 {
+        ray := cosine_hemisphere_ray(normal, i, 32, ⟨0.31, 0.73⟩)
+        assert(Math.dot(ray, normal) >= -0.001, "hemisphere ray went below surface")
+        assert(near_f(Math.length(ray), 1.0, 0.001), "hemisphere ray not unit length")
+    }
+
+    // The jitter is the same on every run and differs from texel to texel.
+    a := random_pair(3, 5, 7)
+    assert(a.x == random_pair(3, 5, 7).x and a.x != random_pair(4, 5, 7).x)
+    assert(a.x >= 0 and a.x < 1 and a.y >= 0 and a.y < 1)
+}
+
+surface_cache_cards :: () #test {
+    *atlas := init_surface_cache(max_tiles: 8, tile_res: 8)
+    *cards: [..] Gpu_Mesh_Card
+
+    ic0 := generate_instance_cards(atlas, 0, ⟨-1, 0, -1⟩, ⟨1, 2, 1⟩, ⟨0.8, 0.2, 0.2⟩, out_cards: cards)
+    assert(ic0.card_count == 6 and cards.count == 6)
+    assert(dominant_card_axis(⟨0.9, 0.1, 0.0⟩) == .POSITIVE_X)
+    assert(dominant_card_axis(⟨-0.9, 0.1, 0.0⟩) == .NEGATIVE_X)
+    assert(dominant_card_axis(⟨0.0, 1.0, 0.0⟩) == .POSITIVE_Y)
+    assert(dominant_card_axis(⟨0.0, -1.0, 0.0⟩) == .NEGATIVE_Y)
+
+    // A card asked for again keeps its tile.
+    begin_frame(atlas)
+    if slot, _, outcome := allocate_card_tile(atlas, ⟨0, .POSITIVE_X⟩) is full {
+        assert(false, "a card's own tile was refused")
+    }
+    else {
+        assert(slot == 0 and outcome == .HIT)
+    }
+
+    up := cards[u32'Card_Axis.POSITIVE_Y]
+    uv, inside := project_onto_card(up, ⟨0.0, 2.0, 0.0⟩)
+    assert(inside and near_f(uv.x, 0.5) and near_f(uv.y, 0.5))
+    assert(near_f(up.axis_x_half.w, 1) and near_f(up.axis_y_half.w, 1) and near_f(up.normal_depth.w, 1))
+}
+
+// Each live card's tile is its own: no two cards that have tiles share one.
+tiles_unshared :: (cards: [] Gpu_Mesh_Card -> bool) {
+    for a, i: cards {
+        if !card_has_tile(a) then continue a
+
+        for b: cards[i + 1:] {
+            if card_has_tile(b) and a.emissive_meta.w == b.emissive_meta.w
+                return false
+        }
+    }
+
+    return true
+}
+
+surface_cache_evicts_whole_cards :: () #test {
+    // Seven instances, one a frame, into six tiles: each takes the tiles of
+    // the one before, whose cards are left with none.
+    *atlas := init_surface_cache(max_tiles: 6, tile_res: 4)
+    *cards: [..] Gpu_Mesh_Card
+    *entries: [..] Gpu_Instance_Cards
+    for instance: 0 < u32'7 {
+        begin_frame(atlas)
+        at := V3⟨f32'instance * 3, 0, 0⟩
+        entries.add(generate_instance_cards(atlas, instance, at, at + 1, ⟨0.5, 0.5, 0.5⟩, out_cards: cards))
+        assert(tiles_unshared(cards[:]), "two live cards share a tile after instance «instance»")
+    }
+
+    for entry, instance: entries {
+        assert(entry.card_count == 6, "instance «instance» got «entry.card_count» cards")
+        for index: entry.card_indices {
+            assert(card_has_tile(cards[index]) == (instance == 6), "instance «instance»'s card kept its tile: «card_has_tile(cards[index])»")
+        }
+    }
+
+    // Two instances in one frame: the second's cards find every tile taken
+    // this frame, and get none.
+    begin_frame(atlas)
+    late := generate_instance_cards(atlas, 7, ⟨0, 5, 0⟩, ⟨1, 6, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: cards)
+    assert(late.card_count == 6)
+    refused := generate_instance_cards(atlas, 8, ⟨0, 8, 0⟩, ⟨1, 9, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: cards)
+    assert(refused.card_count == 0)
+    for index: refused.card_indices { assert(index == NO_CARD) }
+    assert(tiles_unshared(cards[:]))
+
+    // An instance's cards made again (moved) keep their tiles and their
+    // places: written over where they were, the list no longer.
+    for 1 <= 3 {
+        begin_frame(atlas)
+        count_before := cards.count
+        again := generate_instance_cards(atlas, 7, ⟨0, 5.5, 0⟩, ⟨1, 6.5, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: cards)
+        assert(again.card_count == 6 and tiles_unshared(cards[:]) and cards.count == count_before, "made again: «again.card_count» cards, «cards.count» in all (were «count_before»)")
+        for index, axis: again.card_indices {
+            assert(index == late.card_indices[axis] and card_has_tile(cards[index]) and cards[index].origin_pad.y > 5.4)
+        }
+    }
+}
+
+cards_in_a_list_made_each_frame :: () #test {
+    // A caller that makes its list of cards again each frame: the cards that
+    // held a tile last are a list's that's gone, and the new list's cards at
+    // those places are others', which keep their tiles.
+    *atlas := init_surface_cache(max_tiles: 12, tile_res: 4)
+    *first: [..] Gpu_Mesh_Card
+    begin_frame(atlas)
+    _ := generate_instance_cards(atlas, 0, ⟨0, 0, 0⟩, ⟨1, 1, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: first)
+    *again: [..] Gpu_Mesh_Card
+    begin_frame(atlas)
+    other := generate_instance_cards(atlas, 1, ⟨3, 0, 0⟩, ⟨4, 1, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: again)
+    moved := generate_instance_cards(atlas, 0, ⟨0, 2, 0⟩, ⟨1, 3, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: again)
+    assert(other.card_count == 6 and moved.card_count == 6 and again.count == 12)
+    for card, i: again { assert(card_has_tile(card), "card «i» of the list made again lost its tile") }
+    assert(tiles_unshared(again[:]))
+    for index: moved.card_indices { assert(index >= 6 and again[index].origin_pad.y > 1.5) }
+}
+
+radiance_cache_clipmap_lookup :: () #test {
+    cfg := make_radiance_cache_config(⟨0, 2, 0⟩, cell_size: 2.0, dim_x: 4, dim_y: 4, dim_z: 4)
+    count := radiance_cache_probe_count(cfg)
+    assert(count == 64)
+    *probes: [64] Gpu_Radiance_Probe
+    fill_radiance_cache_sky(cfg, ⟨0.2, 0.5, 1.0, 1⟩, ⟨0.7, 0.7, 0.8⟩, probes[:])
+
+    up_rad := sample_radiance_cache(cfg, probes[:], ⟨0, 2, 0⟩, ⟨0, 1, 0⟩)
+    down_rad := sample_radiance_cache(cfg, probes[:], ⟨0, 2, 0⟩, ⟨0, -1, 0⟩)
+    assert(near_f(up_rad.z, 1.0) and near_f(up_rad.x, 0.2))
+    assert(near_f(down_rad.x, 0.7) and near_f(down_rad.z, 0.8))
+
+    // The probes' sky is the passes': the sky's intensity in both.
+    u := Lumen_Uniforms⟨sky_zenith_intensity: ⟨0.2, 0.5, 1.0, 3⟩, sky_horizon_bounce: ⟨0.7, 0.7, 0.8, 0.85⟩⟩
+    *bright: [64] Gpu_Radiance_Probe
+    fill_radiance_cache_sky(cfg, u.sky_zenith_intensity, u.sky_horizon_bounce.xyz, bright[:])
+    assert(Math.length(sky_radiance(u.sky_zenith_intensity, u.sky_horizon_bounce.xyz, ⟨1, 0, 0⟩) - u.sky_horizon_bounce.xyz * 3) < 0.0001, "the sky at the horizon is the horizon's colour")
+    assert(Math.length(sky_radiance(u.sky_zenith_intensity, u.sky_horizon_bounce.xyz, ⟨0, 1, 0⟩) - u.sky_zenith_intensity.xyz * 3) < 0.0001, "and overhead, the zenith's")
+    for way: 0 < u32'6 {
+        along := probe_way(way)
+        probe_says := sample_radiance_cache(cfg, bright[:], ⟨0, 2, 0⟩, along)
+        sky_says := lumen_sky_eval(u, along)
+        assert(Math.length(probe_says - sky_says) < 0.001, "along «along» the probes give «probe_says», the sky «sky_says»")
+    }
+
+    // Trilinear: halfway between two probes, half of each.
+    probes[0].radiance[2] = ⟨1, 1, 1, 1⟩
+    probes[1].radiance[2] = ⟨3, 3, 3, 1⟩
+    first := radiance_cache_probe_pos(cfg, 0, 0, 0)
+    second := radiance_cache_probe_pos(cfg, 1, 0, 0)
+    middle := sample_radiance_cache(cfg, probes[:], (first + second) * 0.5, ⟨0, 1, 0⟩)
+    assert(near_f(middle.x, 2), "trilinear between probes gave «middle.x»")
+    at_first := sample_radiance_cache(cfg, probes[:], first, ⟨0, 1, 0⟩)
+    assert(near_f(at_first.x, 1))
+}
+
+// A rough surface's reflection is its neighbours' rays' too, one very bright
+// one no speck; another surface's rays are left out, and a mirror's is its
+// own.
+a_rough_reflection_is_its_surfaces_rays :: () #test {
+    *rays: [9] V4
+    *places: [9] V4
+    *normals: [9] V4
+    for i: 0 < 9 {
+        rays[i] = ⟨1, 1, 1, 1⟩
+        places[i] = ⟨0, 0, 0, 5⟩
+        normals[i] = ⟨0, 0, 1, 0.3⟩
+    }
+
+    as_texture :: (pixels: [] V4 -> Shader.Texture_2D(f32)) { return ⟨image: ⟨format: .RGBA32F, width: 3, height: 3, bytes: [] u8''pixels⟩⟩ }
+    about :: (roughness: f32 -> V4) { return glossy_about(as_texture(rays[:]), as_texture(places[:]), as_texture(normals[:]), ⟨1, 1⟩, ⟨3, 3⟩, 5, ⟨0, 0, 1⟩, roughness) }
+    rays[4] = ⟨100, 100, 100, 1⟩
+    rough := about(0.3)
+    assert(rough.x < 5 and rough.w == 1, "one bright ray of nine gave «rough»")
+
+    // Another surface's rays (far behind, or turned away) are left out.
+    for i: [4] i64⟦0, 1, 2, 3⟧ { rays[i] = ⟨50, 0, 0, 1⟩; places[i].w = 50 }
+    for i: [2] i64⟦5, 6⟧ { rays[i] = ⟨0, 50, 0, 1⟩; normals[i] = ⟨1, 0, 0, 0.3⟩ }
+    rays[4] = ⟨1, 1, 1, 1⟩
+    edge := about(0.3)
+    assert(Math.abs(edge.x - 1) < 0.1 and Math.abs(edge.y - 1) < 0.05, "beside other surfaces it gave «edge»")
+    rays[4] = ⟨7, 8, 9, 1⟩
+    for *n: normals { n.w = 0 }
+    assert(about(0) == rays[4], "a mirror's is its own ray's")
+}
+
+temporal_resolve_without_probes :: () #pure #test {
+    // No valid probe about the pixel: its range is empty (low past high, as
+    // the shader's accumulators start). The history is kept as it is, not
+    // clamped into a firefly.
+    low := V3⟨100_000, 100_000, 100_000⟩
+    high := V3⟨0, 0, 0⟩
+    kept := resolve_temporal(⟨0, 0, 0⟩, low, high, false, ⟨0.5, 0.4, 0.3⟩, true, 0.5)
+    assert(near_f(kept.x, 0.5) and near_f(kept.y, 0.4) and near_f(kept.z, 0.3), "history without probes gave «kept»")
+    none := resolve_temporal(⟨0, 0, 0⟩, low, high, false, ⟨0, 0, 0⟩, false, 0.5)
+    assert(none.x == 0)
+
+    // With probes, the history is clamped to their range, then blended.
+    clamped := resolve_temporal(⟨1, 1, 1⟩, ⟨0.9, 0.9, 0.9⟩, ⟨1.1, 1.1, 1.1⟩, true, ⟨50, 50, 50⟩, true, 0.5)
+    assert(clamped.x < 1.2, "an outlying history was kept: «clamped»")
+    fresh := resolve_temporal(⟨1, 1, 1⟩, ⟨0.9, 0.9, 0.9⟩, ⟨1.1, 1.1, 1.1⟩, true, ⟨0, 0, 0⟩, false, 0.5)
+    assert(near_f(fresh.x, 1))
+}
+
+rough_metal_gets_indirect_specular :: () #pure #test {
+    // A rough metal (no diffuse albedo) past the glossy cutoff has no glossy
+    // ray (w 0): its specular is lit by the diffuse GI.
+    gi := V3⟨0.5, 0.5, 0.5⟩
+    rough_metal := combine_indirect(⟨0.9, 0.8, 0.6⟩, 1, 0.9, gi, ⟨0, 0, 0, 0⟩)
+    assert(rough_metal.x > 0.1, "a rough metal got «rough_metal» of indirect light")
+
+    // A glossy one takes its traced reflection.
+    glossy := combine_indirect(⟨0.9, 0.8, 0.6⟩, 1, 0.2, gi, ⟨2, 2, 2, 1⟩)
+    assert(glossy.x > rough_metal.x * 2)
+}
+
+card_box_is_its_instances :: () #test {
+    *atlas := init_surface_cache(max_tiles: 8, tile_res: 4)
+    *cards: [..] Gpu_Mesh_Card
+    low := V3⟨-1, 0.5, -3⟩
+    high := V3⟨2, 0.75, -1⟩
+    entry := generate_instance_cards(atlas, 0, low, high, ⟨0.5, 0.5, 0.5⟩, out_cards: cards)
+    assert(entry.card_count == 6)
+    for card: cards {
+        box_low, box_high := card_box(card)
+        assert(Math.length(box_low - low) < 0.001 and Math.length(box_high - high) < 0.001, "a card's box was «box_low» to «box_high»")
+    }
+}
+
+////////////////////////////////
+// The software trace on the CPU
+
+software_trace_meets_the_nearest_box :: () #test {
+    // Five boxes, each an instance with its six cards, and Scene_GPU's tree
+    // over them, in buffers as a shader's are given them.
+    BOXES :: 5
+    lows := [BOXES] V3⟦⟨-1, 0, -5⟩, ⟨2, -1, -8⟩, ⟨-4, 1, -12⟩, ⟨-0.5, -0.5, -20⟩, ⟨3, 2, -3⟩⟧
+    highs := [BOXES] V3⟦⟨1, 2, -4⟩, ⟨3, 1, -7⟩, ⟨-2, 3, -10⟩, ⟨0.5, 0.5, -19⟩, ⟨4, 3, -2⟩⟧
+    *atlas := init_surface_cache(max_tiles: BOXES * CARDS_PER_INSTANCE, tile_res: 2)
+    begin_frame(atlas)
+    *made: [..] Gpu_Mesh_Card
+    *cards: [BOXES * CARDS_PER_INSTANCE] Gpu_Mesh_Card
+    *inst_cards: [BOXES] Gpu_Instance_Cards
+    *instances: [BOXES] Scene_GPU.Gpu_Instance
+    for low, i: lows {
+        inst_cards[i] = generate_instance_cards(atlas, u32'i, low, highs[i], ⟨0.5, 0.5, 0.5⟩, out_cards: made)
+        instances[i] = ⟨bounds_min_pad: ⟨low, 0⟩, bounds_max_pad: ⟨highs[i], 0⟩⟩
+    }
+
+    assert(made.count == cards.count)
+    for card, i: made { cards[i] = card }
+    tree_nodes, tree_indices := Scene_GPU.build_instance_bvh(instances[:])
+    *nodes: [2 * BOXES] Bvh.Packed_Node
+    *indices: [BOXES] u32
+    assert(tree_nodes.count <= nodes.count and tree_indices.count == indices.count)
+    for node, i: [] Bvh.Packed_Node''tree_nodes { nodes[i] = node }
+    for index, i: tree_indices { indices[i] = index }
+
+    // closest_hit_software and occluded_software on them.
+    trace_cards :: (from: V3, toward: V3, near: f32 = 0.0001, far: f32 = 1000 -> hit: bool, distance: f32, instance: u32) {
+        hit, distance, instance = closest_hit_software(⟨nodes[:tree_nodes.count]⟩, ⟨indices[:]⟩, ⟨cards[:]⟩, ⟨inst_cards[:]⟩, u32'cards.count, from, toward, near, far)
+    }
+
+    occluded_cards :: (from: V3, toward: V3, far: f32 -> bool) {
+        return occluded_software(⟨nodes[:tree_nodes.count]⟩, ⟨indices[:]⟩, ⟨cards[:]⟩, ⟨inst_cards[:]⟩, u32'cards.count, from, toward, 0.001, far)
+    }
+
+    // The rays from outside every box meet what Scene_GPU's walk of the
+    // same tree meets, as far along.
+    *hits := 0
+    for r: 0 < 64 {
+        fr := f32'r
+        toward := Math.normalize(V3⟨Math.sin(fr * 0.73) * 0.6, Math.cos(fr * 1.17) * 0.35, -1.0⟩)
+        from := V3⟨0, 0.7, 2⟩
+        hit, distance, instance := trace_cards(from, toward)
+        if id, t := Scene_GPU.nearest_instance(tree_nodes, tree_indices, instances[:], from, toward) {
+            assert(hit and instance == id and near_f(distance, t, 0.001), "ray «r»: software «hit» «instance» at «distance», the walk «id» at «t»")
+            hits += 1
+        }
+        else if absent {
+            assert(!hit, "ray «r» hit «instance» at «distance», which the walk missed")
+        }
+    }
+
+    assert(hits > 4 and hits < 64, "«hits» of the rays hit: the scene tests too little")
+
+    // From inside a box, through it: not its own far face, but what's past
+    // it, or nothing.
+    inside, out_at, out_of := trace_cards(⟨0, 1, -4.5⟩, ⟨1, 0, 0⟩)
+    assert(!inside, "from inside box 0, out of it: «inside» «out_of» at «out_at»")
+    beyond, beyond_at, beyond_of := trace_cards(⟨0, 0.2, -4.5⟩, ⟨0, 0, -1⟩)
+    assert(beyond and beyond_of == 3 and near_f(beyond_at, 14.5), "from inside box 0 to box 3: «beyond» «beyond_of» at «beyond_at»")
+    assert(!occluded_cards(⟨0, 1, -4.5⟩, ⟨1, 0, 0⟩, 5), "a shadow ray from inside box 0 met it")
+
+    // Nothing past far.
+    short, _, _ := trace_cards(⟨0, 1, -2⟩, ⟨0, 0, -1⟩, far: 1.5)
+    long, long_at, long_of := trace_cards(⟨0, 1, -2⟩, ⟨0, 0, -1⟩, far: 10)
+    assert(!short and long and long_of == 0 and near_f(long_at, 2))
+    assert(!occluded_cards(⟨0, 1, -2⟩, ⟨0, 0, -1⟩, 1.5) and occluded_cards(⟨0, 1, -2⟩, ⟨0, 0, -1⟩, 10))
+}
+
+surface_cache_by_instance_id :: () #test {
+    // An instance's cards found by its id; an id past the instances (a hit
+    // on an instance with no cards) gives nothing, not a fault.
+    *atlas := init_surface_cache(max_tiles: 12, tile_res: 2)
+    begin_frame(atlas)
+    *made: [..] Gpu_Mesh_Card
+    *owned: [2] Gpu_Instance_Cards
+    owned[0] = generate_instance_cards(atlas, 0, ⟨0, 0, 0⟩, ⟨1, 1, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: made)
+    owned[1] = generate_instance_cards(atlas, 1, ⟨3, 0, 0⟩, ⟨4, 1, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: made)
+    *cards: [12] Gpu_Mesh_Card
+    for card, i: made { cards[i] = card }
+
+    // Each tile's texels the tile's number.
+    *cache: [12 * 4] V4
+    for *texel, i: cache { texel = ⟨f32'(i / 4), 0, 0, 1⟩ }
+
+    at :: (id: u32 -> V3) {
+        return lumen_sample_surface_cache(⟨cards[:]⟩, ⟨owned[:]⟩, ⟨cache[:]⟩, id, ⟨3.5, 1, 0.5⟩, ⟨0, 1, 0⟩, 12)
+    }
+
+    top := cards[owned[1].card_indices[u32'Card_Axis.POSITIVE_Y]]
+    assert(near_f(at(1).x, top.emissive_meta.w / 4), "instance 1's top gave «at(1)»")
+    assert(at(2).x == 0 and at(1000).x == 0)
+}
+
+cards_are_lit_by_the_lights_that_reach_them :: () #test {
+    // A card's lights are those whose reach touches its face, and the sun:
+    // never one that gives a texel of it light.
+    *atlas := init_surface_cache(max_tiles: 6, tile_res: 4)
+    begin_frame(atlas)
+    *cards: [..] Gpu_Mesh_Card
+    entry := generate_instance_cards(atlas, 0, ⟨-1, -1, -1⟩, ⟨1, 0, 1⟩, ⟨0.5, 0.5, 0.5⟩, out_cards: cards)
+    top := cards[entry.card_indices[u32'Card_Axis.POSITIVE_Y]]
+    *held: [6] Gpu_Mesh_Card
+    for card, i: cards { held[i] = card }
+
+    point :: (at: V3, range: f32 -> Scene_GPU.Gpu_Light) {
+        return ⟨position_radius: ⟨at, range⟩, direction: ⟨0, -1, 0⟩, kind: .POINT, color_intensity: ⟨1, 1, 1, 5⟩⟩
+    }
+
+    sun := Scene_GPU.Gpu_Light⟨direction: ⟨0, -1, 0⟩, kind: .DIRECTIONAL, color_intensity: ⟨1, 1, 1, 2⟩⟩
+    assert(light_reaches_card(sun, top) and light_reaches_card(point(⟨0, 1, 0⟩, 2), top))
+    assert(!light_reaches_card(point(⟨0, 5, 0⟩, 2), top) and !light_reaches_card(point(⟨9, 0, 0⟩, 5), top))
+    assert(!light_reaches_card(Scene_GPU.Gpu_Light⟨direction: sun.direction, kind: sun.kind⟩, top), "a sun of no intensity")
+
+    // Lights about the card at every distance: one that gives any texel
+    // light is among its lights.
+    for k: 0 < 64 {
+        fk := f32'k
+        light := point(⟨Math.sin(fk * 1.3) * 3, 0.2 + fk * 0.05, Math.cos(fk * 0.7) * 3⟩, 1 + f32'(k % 7) * 0.5)
+        *lit := false
+        for y: 0 < u32'4 {
+            for x: 0 < u32'4 {
+                params := Lumen_Pass_Params⟨card_count: 6⟩
+                _, _, place, _, _ := lumen_card_texel(params, ⟨held[:]⟩, x, y, entry.card_indices[u32'Card_Axis.POSITIVE_Y])
+                given, _, _, _ := lumen_card_light(light, place, top.normal_depth.xyz, top.albedo_rough.xyz)
+                if given.x > 0 then lit = true
+            }
+        }
+
+        assert(!lit or light_reaches_card(light, top), "light «k» lights the card but isn't among its lights")
+    }
+}
+
+// Whether SPIR-V `code` declares the ray query capability (OpCapability
+// RayQueryKHR), which a device without ray queries can't take.
+asks_ray_queries :: (code: string -> bool) {
+    words := [] u32''[] u8'code
+    for word, i: words[:# - 1] {
+        if word == 0x0002_0011 and words[i + 1] == 4472
+            return true
+    }
+
+    return false
+}
+
+software_pipelines_need_no_ray_queries :: () #test {
+    // The same check finds it in the hardware's.
+    assert(asks_ray_queries(Lumen_Screen_Probe_Trace_Shader(.SPIRV).code.compute))
+    codes := [4] Shader.Code⟦
+        Lumen_Card_Update_Software_Shader(.SPIRV).code,
+        Lumen_Radiance_Update_Software_Shader(.SPIRV).code,
+        Lumen_Screen_Probe_Trace_Software_Shader(.SPIRV).code,
+        Lumen_Glossy_Reflect_Software_Shader(.SPIRV).code,
+    ⟧
+    for code: codes {
+        assert(!asks_ray_queries(code.compute), "«code.name» asks for ray queries")
+        for binding: code.bindings[:code.binding_count] {
+            assert(binding.kind != .ACCELERATION_STRUCTURE, "«code.name» binds «binding.name», an acceleration structure")
+        }
+    }
+}
+
+////////////////////////////////
+// The passes
+
+// A box of a scene: an instance, its corners and its surface.
+Scene_Box :: struct {
+    low: V3
+    high: V3
+    albedo: V3
+    roughness: f32 = 0.8
+}
+
+// A Cornell box: a red left wall (x = -2), a green right wall (x = +2), a
+// white floor (y = 0), ceiling (y = 4) and back wall (z = -6).
+CORNELL :: [5] Scene_Box⟦
+    ⟨⟨-2.2, 0.0, -6.2⟩, ⟨-2.0, 4.0, -0.5⟩, ⟨0.95, 0.05, 0.05⟩⟩,
+    ⟨⟨2.0, 0.0, -6.2⟩, ⟨2.2, 4.0, -0.5⟩, ⟨0.05, 0.95, 0.05⟩⟩,
+    ⟨⟨-2.2, -0.2, -6.2⟩, ⟨2.2, 0.0, -0.5⟩, ⟨0.85, 0.85, 0.85⟩, 0.25⟩,
+    ⟨⟨-2.2, 4.0, -6.2⟩, ⟨2.2, 4.2, -0.5⟩, ⟨0.85, 0.85, 0.85⟩⟩,
+    ⟨⟨-2.2, 0.0, -6.2⟩, ⟨2.2, 4.0, -6.0⟩, ⟨0.85, 0.85, 0.85⟩⟩,
+⟧
+
+// The Cornell box's overhead point light, at (0, 2.4, -3.5).
+CORNELL_LIGHT :: Scene_GPU.Gpu_Light⟨
+    position_radius: ⟨0.0, 2.4, -3.5, 16.0⟩,
+    direction: ⟨0.0, -1.0, 0.0⟩,
+    kind: .POINT,
+    color_intensity: ⟨1.0, 0.98, 0.95, 32.0⟩,
+⟩
+
+// The floor's G-buffer each run_floor renders: FLOOR_W × FLOOR_H pixels.
+FLOOR_W :: 32
+FLOOR_H :: 16
+
+// Whether `dev` can trace by the hardware: the Software backend's always
+// can; Vulkan's where the GPU has ray queries.
+traces_by_hardware :: (dev: *Render_Graph.Device -> bool) {
+    return #if Render_Graph.BACKEND == .VULKAN or (Render_Graph.BACKEND == .GPU and #program.os != .WEB) { dev.has_ray_query } #else { true }
+}
+
+// A floor's G-buffer (y 0.01, facing up, x from -1.6 to 1.6 and z from -2.5 to
+// -4.5: the Cornell box's floor) through the passes `frames` times on `dev`,
+// traced as `trace` says against `boxes` (each an instance), lit by `light` and
+// a sky of `sky`, the Surface Cache and the radiance cache's probes (about
+// `cache_centre`) carried from frame to frame: the last frame's diffuse GI
+// into `diffuse`, its Surface Cache into `surface` and its probes into
+// `probes` where they're given, the cards into `cards_out` where it's given,
+// and the first frame's and the last's totals of the GI.
+run_floor :: (
+    dev: *Render_Graph.Device,
+    trace: Trace,
+    boxes: [] Scene_Box,
+    light: Scene_GPU.Gpu_Light,
+    sky: V3,
+    frames: u32,
+    diffuse: [] *V4,
+    cache_centre := V3⟨0, 2, -3⟩,
+    surface: [] *V4 = ⟨⟩,
+    probes: [] *Gpu_Radiance_Probe = ⟨⟩,
+    cards_out: [] *Gpu_Mesh_Card = ⟨⟩,
+    -> first_energy: f32, last_energy: f32) {
+    first_energy = 0
+    last_energy = 0
+    *atlas := `scratch init_surface_cache(max_tiles: 64, tile_res: 8)
+    begin_frame(atlas)
+    *cards: [..] Gpu_Mesh_Card
+    *inst_cards: [..] Gpu_Instance_Cards
+    *instances: [..] Scene_GPU.Gpu_Instance
+    for box, i: boxes {
+        entry := `scratch generate_instance_cards(atlas, u32'i, box.low, box.high, box.albedo, roughness: box.roughness, out_cards: cards)
+        `scratch inst_cards.add(entry)
+        `scratch instances.add(⟨bounds_min_pad: ⟨box.low, 0⟩, bounds_max_pad: ⟨box.high, 0⟩⟩)
+    }
+
+    nodes, indices := `scratch Scene_GPU.build_instance_bvh(instances[:])
+    lights := [1] Scene_GPU.Gpu_Light⟦light⟧
+    rc_cfg := make_radiance_cache_config(cache_centre, cell_size: 2.0, dim_x: 4, dim_y: 4, dim_z: 4)
+    *rc_probes: [64] Gpu_Radiance_Probe
+    fill_radiance_cache_sky(rc_cfg, ⟨sky, 1⟩, sky, rc_probes[:])
+    for card, i: cards[:cards_out.count] { cards_out[i] = card }
+
+    *g_pos: [FLOOR_W * FLOOR_H] V4
+    *g_norm: [FLOOR_W * FLOOR_H] V4
+    *g_alb: [FLOOR_W * FLOOR_H] V4
+    *g_hist: [FLOOR_W * FLOOR_H] V4
+    *g_motion: [FLOOR_W * FLOOR_H] V4
+    for y: 0 < FLOOR_H {
+        for x: 0 < FLOOR_W {
+            idx := y * FLOOR_W + x
+            fx := -1.6 + 3.2 * ((f32'x + 0.5) / f32'FLOOR_W)
+            fz := -2.5 - 2.0 * ((f32'y + 0.5) / f32'FLOOR_H)
+            g_pos[idx] = ⟨fx, 0.01, fz, -fz⟩
+            g_norm[idx] = ⟨0.0, 1.0, 0.0, 0.2⟩
+            g_alb[idx] = ⟨0.85, 0.85, 0.85, 0.0⟩
+        }
+    }
+
+    *pipes: Pipelines
+    if p := create_pipelines(dev, trace) { pipes = p }
+    else if compile_error { assert(false, compile_error) }
+    else if os_error { assert(false, "create_pipelines failed") }
+    defer destroy_pipelines(dev, pipes)
+
+    tex_desc := Render_Graph.Texture_Desc⟨name: "g", format: .RGBA32F, width: FLOOR_W, height: FLOOR_H⟩
+    *t_pos: Render_Graph.External_Texture
+    if t1 := dev.create_texture(tex_desc) { t_pos = t1 } else if os_error { assert(false) }
+    if dev.write_texture(t_pos, [] u8''g_pos[:]) is os_error then assert(false)
+
+    *t_norm: Render_Graph.External_Texture
+    if t2 := dev.create_texture(tex_desc) { t_norm = t2 } else if os_error { assert(false) }
+    if dev.write_texture(t_norm, [] u8''g_norm[:]) is os_error then assert(false)
+
+    *t_alb: Render_Graph.External_Texture
+    if t3 := dev.create_texture(tex_desc) { t_alb = t3 } else if os_error { assert(false) }
+    if dev.write_texture(t_alb, [] u8''g_alb[:]) is os_error then assert(false)
+
+    *t_hist: Render_Graph.External_Texture
+    if t4 := dev.create_texture(tex_desc) { t_hist = t4 } else if os_error { assert(false) }
+    if dev.write_texture(t_hist, [] u8''g_hist[:]) is os_error then assert(false)
+
+    *t_diff_out: Render_Graph.External_Texture
+    if t5 := dev.create_texture(tex_desc) { t_diff_out = t5 } else if os_error { assert(false) }
+
+    *t_comb_out: Render_Graph.External_Texture
+    if t6 := dev.create_texture(tex_desc) { t_comb_out = t6 } else if os_error { assert(false) }
+
+    card_bytes := cards.count * #size_of(Gpu_Mesh_Card)
+    ic_bytes := inst_cards.count * #size_of(Gpu_Instance_Cards)
+    cache_bytes := i64'(atlas.max_tiles * atlas.tile_res * atlas.tile_res) * #size_of(V4)
+    rc_bytes := i64'64 * #size_of(Gpu_Radiance_Probe)
+    motion_bytes := i64'(FLOOR_W * FLOOR_H) * #size_of(V4)
+    node_bytes := nodes.count * #size_of(Scene_GPU.Bvh_Node)
+    index_bytes := indices.count * #size_of(u32)
+
+    *b_cards: Render_Graph.External_Buffer
+    if b1 := dev.create_buffer(card_bytes) { b_cards = b1 } else if os_error { assert(false) }
+    if dev.write_values(b_cards, 0, cards[:]) is os_error then assert(false)
+
+    *b_ic: Render_Graph.External_Buffer
+    if b2 := dev.create_buffer(ic_bytes) { b_ic = b2 } else if os_error { assert(false) }
+    if dev.write_values(b_ic, 0, inst_cards[:]) is os_error then assert(false)
+
+    *b_lights: Render_Graph.External_Buffer
+    if b3 := dev.create_buffer(#size_of(Scene_GPU.Gpu_Light)) { b_lights = b3 } else if os_error { assert(false) }
+    if dev.write_values(b_lights, 0, lights[:]) is os_error then assert(false)
+
+    *b_rc: Render_Graph.External_Buffer
+    if b4 := dev.create_buffer(rc_bytes) { b_rc = b4 } else if os_error { assert(false) }
+    if dev.write_values(b_rc, 0, rc_probes[:]) is os_error then assert(false)
+
+    *b_cache_a: Render_Graph.External_Buffer
+    if b5 := dev.create_buffer(cache_bytes) { b_cache_a = b5 } else if os_error { assert(false) }
+    *b_cache_b: Render_Graph.External_Buffer
+    if b6 := dev.create_buffer(cache_bytes) { b_cache_b = b6 } else if os_error { assert(false) }
+
+    // A still camera: no motion.
+    *b_motion: Render_Graph.External_Buffer
+    if b7 := dev.create_buffer(motion_bytes) { b_motion = b7 } else if os_error { assert(false) }
+    if dev.write_values(b_motion, 0, g_motion[:]) is os_error then assert(false)
+
+    *b_nodes: Render_Graph.External_Buffer
+    if b8 := dev.create_buffer(node_bytes) { b_nodes = b8 } else if os_error { assert(false) }
+    if dev.write_values(b_nodes, 0, nodes) is os_error then assert(false)
+
+    *b_indices: Render_Graph.External_Buffer
+    if b9 := dev.create_buffer(index_bytes) { b_indices = b9 } else if os_error { assert(false) }
+    if dev.write_values(b_indices, 0, indices) is os_error then assert(false)
+
+    // The acceleration structure only where it's traced by the hardware
+    // (software's needs none): the unit box, an instance for each box.
+    hardware := trace == .HARDWARE
+    *cube: Render_Graph.External_Ray_Mesh
+    *tlas: Render_Graph.External_Acceleration_Structure
+    if hardware {
+        if m := dev.create_ray_mesh(UNIT_BOX) { cube = m } else if os_error { assert(false) }
+        if a := dev.create_acceleration_structure(`scratch box_instances(cube, boxes)) { tlas = a } else if os_error { assert(false) }
+    }
+
+    defer if hardware {
+        dev.destroy_acceleration_structure(tlas)
+        dev.destroy_ray_mesh(cube)
+    }
+
+    uniforms := Lumen_Uniforms⟨
+        sky_zenith_intensity: ⟨sky, 1.0⟩,
+        sky_horizon_bounce: ⟨sky, 0.85⟩,
+        camera_trace: ⟨0, 0, 0, 20⟩,
+        rc_origin_cell: ⟨rc_cfg.origin, rc_cfg.cell_size⟩,
+        rc_dims: ⟨rc_cfg.dim_x, rc_cfg.dim_y, rc_cfg.dim_z, 0⟩,
+    ⟩
+
+    for frame: 0 < frames {
+        with scratch.rewind()
+
+        params := Lumen_Pass_Params⟨
+            width: u32'FLOOR_W,
+            height: u32'FLOOR_H,
+            card_count: u32'cards.count,
+            light_count: 1,
+            ray_count: 24,
+            frame_index: frame,
+            temporal_alpha: if frame == 0 then 1.0 else 0.5,
+            glossy_roughness_cutoff: 0.6,
+        ⟩
+
+        *g: Render_Graph.Graph
+        h_pos := g.import_texture(⟨name: "pos", format: .RGBA32F, width: FLOOR_W, height: FLOOR_H⟩)
+        h_norm := g.import_texture(⟨name: "norm", format: .RGBA32F, width: FLOOR_W, height: FLOOR_H⟩)
+        h_alb := g.import_texture(⟨name: "alb", format: .RGBA32F, width: FLOOR_W, height: FLOOR_H⟩)
+        h_hist := g.import_texture(⟨name: "hist", format: .RGBA32F, width: FLOOR_W, height: FLOOR_H⟩)
+        h_motion := g.import_buffer(⟨name: "motion", bytes: motion_bytes⟩)
+        h_cards := g.import_buffer(⟨name: "cards", bytes: card_bytes⟩)
+        h_ic := g.import_buffer(⟨name: "ic", bytes: ic_bytes⟩)
+        h_lights := g.import_buffer(⟨name: "lights", bytes: #size_of(Scene_GPU.Gpu_Light)⟩)
+        h_rc := g.import_buffer(⟨name: "rc", bytes: rc_bytes⟩)
+        h_cprev := g.import_buffer(⟨name: "cprev", bytes: cache_bytes⟩)
+        h_ccur := g.import_buffer(⟨name: "ccur", bytes: cache_bytes⟩)
+        h_nodes := g.import_buffer(⟨name: "bvh_nodes", bytes: node_bytes⟩)
+        h_indices := g.import_buffer(⟨name: "bvh_indices", bytes: index_bytes⟩)
+        h_tlas := g.import_acceleration_structure()
+
+        outs := add_lumen_passes(g, pipes, atlas, uniforms, params, ⟨
+            gbuf_pos_depth: h_pos,
+            gbuf_normal_rough: h_norm,
+            gbuf_albedo_metal: h_alb,
+            history_gi: h_hist,
+            motion: h_motion,
+            cards: h_cards,
+            instance_cards: h_ic,
+            surface_cache_prev: h_cprev,
+            surface_cache_cur: h_ccur,
+            lights: h_lights,
+            radiance_probes: h_rc,
+            tlas: h_tlas,
+            bvh_nodes: h_nodes,
+            bvh_indices: h_indices,
+        ⟩)
+
+        h_diff_exp := g.import_texture(⟨name: "diff_exp", format: .RGBA32F, width: FLOOR_W, height: FLOOR_H⟩)
+        h_comb_exp := g.import_texture(⟨name: "comb_exp", format: .RGBA32F, width: FLOOR_W, height: FLOOR_H⟩)
+        cp1 := g.add_pass("copy_diff", .TRANSFER)
+        g.set_copy_texture(cp1, outs.diffuse_gi, h_diff_exp)
+        cp2 := g.add_pass("copy_comb", .TRANSFER)
+        g.set_copy_texture(cp2, outs.combined_indirect, h_comb_exp)
+
+        prev_buf := if frame % 2 == 0 then b_cache_a else b_cache_b
+        cur_buf := if frame % 2 == 0 then b_cache_b else b_cache_a
+        structures := [1] Render_Graph.Acceleration_Structure_Binding⟦⟨h_tlas, tlas⟩⟧
+        if compiled := `scratch g.compile() {
+            if _ := `scratch dev.submit(compiled, ⟨
+                textures: ⟦⟨h_pos, t_pos⟩, ⟨h_norm, t_norm⟩, ⟨h_alb, t_alb⟩, ⟨h_hist, t_hist⟩, ⟨h_diff_exp, t_diff_out⟩, ⟨h_comb_exp, t_comb_out⟩⟧,
+                buffers: ⟦⟨h_motion, b_motion⟩, ⟨h_cards, b_cards⟩, ⟨h_ic, b_ic⟩, ⟨h_lights, b_lights⟩, ⟨h_rc, b_rc⟩, ⟨h_cprev, prev_buf⟩, ⟨h_ccur, cur_buf⟩, ⟨h_nodes, b_nodes⟩, ⟨h_indices, b_indices⟩⟧,
+                acceleration_structures: structures[:if hardware then 1 else 0],
+            ⟩) is {
+                case unbound: assert(false, "lumen's «unbound» was unbound")
+                case os_error: assert(false, "lumen's submit failed")
+            }
+        }
+        else if cycle {
+            assert(false, "unexpected lumen graph cycle")
+        }
+
+        if dev.read_texture(t_diff_out, [] *u8''diffuse) is os_error then assert(false)
+        if dev.write_texture(t_hist, [] u8''diffuse) is os_error then assert(false)
+
+        *energy: f32 = 0.0
+        for px: diffuse { energy += px.x + px.y + px.z }
+        if frame == 0 then first_energy = energy
+        last_energy = energy
+        if surface.count > 0 {
+            if dev.read_values(cur_buf, 0, surface) is os_error then assert(false)
+        }
+
+        if probes.count > 0 {
+            if dev.read_values(b_rc, 0, probes) is os_error then assert(false)
+        }
+    }
+}
+
+cornell_box_multi_bounce :: () #test {
+    // Red bleeds onto the floor by the left wall (x = 4, y = 8), green by
+    // the right (x = 27, y = 8), and the second bounce adds light, traced
+    // either way.
+    if *dev := Render_Graph.create_device() {
+        defer dev.destroy()
+
+        *hardware: [FLOOR_W * FLOOR_H] V4
+        *software: [FLOOR_W * FLOOR_H] V4
+        hardware_traced := traces_by_hardware(dev)
+        for trace: [2] Trace⟦.SOFTWARE, .HARDWARE⟧ {
+            if trace == .HARDWARE and !hardware_traced
+                continue trace
+
+            diffuse := if trace == .HARDWARE then hardware[:] else software[:]
+            first, last := run_floor(dev, trace, CORNELL[:], CORNELL_LIGHT, ⟨0.04, 0.04, 0.05⟩, 2, diffuse)
+            left_px := diffuse[8 * FLOOR_W + 4]
+            right_px := diffuse[8 * FLOOR_W + 27]
+            assert(left_px.x > left_px.y * 1.15, "«trace»: expected red color bleed near left red wall")
+            assert(right_px.y > right_px.x * 1.15, "«trace»: expected green color bleed near right green wall")
+            assert(left_px.x > right_px.x and right_px.y > left_px.y, "«trace»: expected asymmetric wall bleed")
+            assert(last > first, "«trace»: expected 2nd-bounce GI energy increase")
+            assert(near_f(left_px.w, 2.5 + 2.0 * (8.5 / f32'FLOOR_H)), "«trace»: the resolved GI's w is its depth")
+        }
+
+        // The two traces meet the same boxes, so they light the floor alike.
+        if hardware_traced {
+            *total: f32 = 0
+            *apart: f32 = 0
+            for h, i: hardware {
+                s := software[i]
+                total += h.x + h.y + h.z
+                apart += Math.abs(h.x - s.x) + Math.abs(h.y - s.y) + Math.abs(h.z - s.z)
+                assert(Math.length(h.xyz - s.xyz) <= 0.05 * Math.length(h.xyz) + 0.01, "pixel «i»: the hardware's «h.xyz», software's «s.xyz»")
+            }
+
+            assert(apart <= 0.01 * total, "the traces' GI differs by «apart» of «total»")
+        }
+    }
+    else if unsupported {
+        assert(false)
+    }
+    else if os_error {
+        assert(false)
+    }
+}
+
+software_occluder_hides_the_sky :: () #test {
+    // A floor under an open sky, then under a black slab far wider than it:
+    // traced in software, the slab's underside stands where the sky was.
+    if *dev := Render_Graph.create_device() {
+        defer dev.destroy()
+
+        sky := V3⟨1, 1, 1⟩
+        dark := Scene_GPU.Gpu_Light⟨⟩
+        floor := Scene_Box⟨⟨-2.2, -0.2, -6.2⟩, ⟨2.2, 0.0, -0.5⟩, ⟨0.85, 0.85, 0.85⟩⟩
+        slab := Scene_Box⟨⟨-30, 0.5, -40⟩, ⟨30, 0.7, 30⟩, ⟨0, 0, 0⟩⟩
+        open_scene := [1] Scene_Box⟦floor⟧
+        covered_scene := [2] Scene_Box⟦floor, slab⟧
+        *open: [FLOOR_W * FLOOR_H] V4
+        *covered: [FLOOR_W * FLOOR_H] V4
+        *open_probes: [64] Gpu_Radiance_Probe
+        *covered_probes: [64] Gpu_Radiance_Probe
+        _, open_energy := run_floor(dev, .SOFTWARE, open_scene[:], dark, sky, 1, open[:], probes: open_probes[:])
+        _, covered_energy := run_floor(dev, .SOFTWARE, covered_scene[:], dark, sky, 1, covered[:], probes: covered_probes[:])
+
+        middle := 8 * FLOOR_W + 16
+        assert(open[middle].x > 0.5, "the open sky gave the floor «open[middle].xyz»")
+        assert(covered[middle].x < 0.1 * open[middle].x, "under the slab the floor got «covered[middle].xyz» (open: «open[middle].xyz»)")
+        assert(covered_energy < 0.1 * open_energy)
+
+        // The radiance cache's probes are lit by what's about them: one under
+        // the slab (x 3, y -1, z -2, past the floor's side) sees its black
+        // underside above it, where under the open sky it sees the sky; one
+        // above the slab (y 1) sees the sky either way.
+        under := (2 * 4 + 0) * 4 + 3
+        over := (2 * 4 + 1) * 4 + 3
+        open_up := open_probes[under].radiance[2]
+        covered_up := covered_probes[under].radiance[2]
+        assert(open_up.x > 0.5 and covered_up.x < 0.1 * open_up.x, "the probe under the slab sees «covered_up.xyz» above it (open: «open_up.xyz»)")
+        assert(covered_probes[over].radiance[2].x > 0.5, "the probe over the slab sees «covered_probes[over].radiance[2].xyz» above it")
+    }
+    else if unsupported {
+        assert(false)
+    }
+    else if os_error {
+        assert(false)
+    }
+}
+
+a_sun_lights_a_card_once :: () #test {
+    // A floor lit by a sun straight above it (among the lights, as every
+    // light is), under a black sky: its top card's texels take the sun's
+    // light once, albedo × intensity / π, traced either way.
+    if *dev := Render_Graph.create_device() {
+        defer dev.destroy()
+
+        floor := Scene_Box⟨⟨-2, -0.2, -6⟩, ⟨2, 0, -1⟩, ⟨0.5, 0.6, 0.7⟩⟩
+        scene := [1] Scene_Box⟦floor⟧
+        sun := Scene_GPU.Gpu_Light⟨direction: ⟨0, -1, 0⟩, kind: .DIRECTIONAL, color_intensity: ⟨1, 1, 1, 3⟩⟩
+        want := floor.albedo * (3 / f32'Math.PI)
+        for trace: [2] Trace⟦.SOFTWARE, .HARDWARE⟧ {
+            if trace == .HARDWARE and !traces_by_hardware(dev)
+                continue trace
+
+            *lit: [FLOOR_W * FLOOR_H] V4
+            *surface: [64 * 8 * 8] V4
+            *cards: [6] Gpu_Mesh_Card
+            _, _ := run_floor(dev, trace, scene[:], sun, ⟨0, 0, 0⟩, 1, lit[:], surface: surface[:], cards_out: cards[:])
+            first := i64'cards[u32'Card_Axis.POSITIVE_Y].emissive_meta.w
+            for texel: surface[first:first + 64] {
+                assert(Math.length(texel.xyz - want) < 0.001, "«trace»: the sun gave a texel «texel.xyz», not «want»")
+            }
+        }
+    }
+    else if unsupported {
+        assert(false)
+    }
+    else if os_error {
+        assert(false)
+    }
+}
+
+////////////////////////////////
+// The screen trace
+
+// A depth pyramid of `depths` (`width` × `height`, each texel's x its depth)
+// made on the CPU as Scene_GPU's passes make it: each level's texel the least
+// of the 2 × 2 below it, a level's last column and row taking an odd one left
+// over (and its corner), down to 1 × 1; each level's texels as a texture's,
+// in scratch.
+cpu_pyramid :: (depths: [] V4, width: i32, height: i32 -> [] Shader.Cpu_Texture) {
+    count := Scene_GPU.hzb_level_count(width, height)
+    *levels: [count] Shader.Cpu_Texture in scratch
+    levels[0] = ⟨format: .RGBA32F, width: width, height: height, bytes: [] u8''depths⟩
+    *below: [] V4 = depths
+    *below_size := Math.Vector2(i32)⟨width, height⟩
+    for k: 1 < count {
+        size := Scene_GPU.hzb_level_size(width, height, i32'k)
+        *texels: [size.x * size.y] V4 in scratch
+        for y: 0 < size.y {
+            for x: 0 < size.x {
+                // The source texels this one takes: its 2 × 2, and at its
+                // level's last column (row) an odd one left over.
+                last_x: i32 = if x + 1 == size.x and below_size.x % 2 == 1 then 2 else 1
+                last_y: i32 = if y + 1 == size.y and below_size.y % 2 == 1 then 2 else 1
+                *least: f32 = 2
+                for dy: 0 <= last_y {
+                    for dx: 0 <= last_x {
+                        sx := Math.min(2 * x + dx, below_size.x - 1)
+                        sy := Math.min(2 * y + dy, below_size.y - 1)
+                        least = Math.min(least, below[sy * below_size.x + sx].x)
+                    }
+                }
+
+                texels[y * size.x + x] = ⟨least, least, 0, 1⟩
+            }
+        }
+
+        levels[k] = ⟨format: .RGBA32F, width: size.x, height: size.y, bytes: [] u8''texels⟩
+        below = texels
+        below_size = size
+    }
+
+    return levels
+}
+
+pyramid_cells_hold_their_pixels :: () #test {
+    // At sizes no power of two divides, each pixel's texel at each level (as
+    // the march finds it) holds it: the texel's depth no more than the
+    // pixel's, among random depths. (A texel `size / level_size` pixels
+    // across isn't the pyramid's.)
+    with scratch.rewind()
+
+    sizes := [3] Math.Vector2(i32)⟦⟨100, 67⟩, ⟨37, 23⟩, ⟨130, 72⟩⟧
+    for size: sizes {
+        *depths: [size.x * size.y] V4 in scratch
+        for *d, i: depths {
+            r := Patterns.unit_of(Patterns.hash_u32(u32'i))
+            d = ⟨r, r, 0, 1⟩
+        }
+
+        levels := cpu_pyramid(depths, size.x, size.y)
+        for level, k: levels {
+            texels := [] V4''level.bytes
+            level_size := Math.Vector2(i32)⟨level.width, level.height⟩
+            for y: 0 < size.y {
+                for x: 0 < size.x {
+                    cell := Scene_GPU.hzb_texel(V2⟨f32'x + 0.5, f32'y + 0.5⟩, size, i32'k)
+                    held := texels[cell.y * level_size.x + cell.x].x
+                    assert(held <= depths[y * size.x + x].x, "«size»: pixel («x», «y») at level «k» is texel «cell», whose least «held» is past its «depths[y * size.x + x].x»")
+                }
+            }
+        }
+    }
+}
+
+// A screen `width` by `height` (90 degrees high) of a wall 6 away and, before
+// it, a panel 3 away (from `panel_left` to `panel_right` across, in clip
+// space's x, and a quarter of the way to the top and bottom: its middle
+// unless they say), its depth pyramid made on the CPU as Scene_GPU's passes
+// make it, and a ray from `from` toward `target` marched across it: whether
+// it met a surface, the depth of the pixel it met, which, how far it's known
+// to be in front, and the pixel `target` is at.
+march_screen :: (
+    width: i32,
+    height: i32,
+    from: V3,
+    target: V3,
+    thickness: f32 = 0.3,
+    steps: f32 = 64,
+    panel_left: f32 = -0.25,
+    panel_right: f32 = 0.25,
+    -> hit: bool, depth: f32, pixel: Math.Vector2(i32), known: f32, target_pixel: Math.Vector2(i32)) {
+    with scratch.rewind()
+
+    QUARTER_TURN : f32 : 1.5707964
+    aspect := f32'width / f32'height
+    projection := Math.perspective(QUARTER_TURN, aspect, 0.1, 100)
+    *places: [width * height] V4 in scratch
+    *depths: [width * height] V4 in scratch
+    for y: 0 < height {
+        for x: 0 < width {
+            ndc := V2⟨(f32'x + 0.5) / f32'width * 2 - 1, 1 - (f32'y + 0.5) / f32'height * 2⟩
+            away: f32 = if ndc.x > panel_left and ndc.x < panel_right and Math.abs(ndc.y) < 0.25 then 3 else 6
+            place := V3⟨ndc.x * aspect * away, ndc.y * away, -away⟩
+            clip := projection * V4⟨place, 1⟩
+            places[y * width + x] = ⟨place, away⟩
+            depths[y * width + x] = ⟨clip.z / clip.w, clip.z / clip.w, 0, 1⟩
+        }
+    }
+
+    levels := cpu_pyramid(depths, width, height)
+    hzb := Shader.Texture_2D_Table(f32)⟨textures: levels⟩
+    gbuf_pos := Shader.Texture_2D(f32)⟨image: ⟨format: .RGBA32F, width: width, height: height, bytes: [] u8''places⟩⟩
+    u := Lumen_Uniforms⟨
+        camera_trace: ⟨0, 0, 0, 20⟩,
+        screen_trace: ⟨steps, thickness, 1, f32'levels.count⟩,
+        screen_sizes: ⟨u32'width, u32'height, u32'width, u32'height⟩,
+        clip_from_world: projection,
+        prev_clip_from_world: projection,
+    ⟩
+    hit, pixel, known = screen_march(u, hzb, gbuf_pos, from, Math.normalize(target - from))
+    depth = places[pixel.y * width + pixel.x].w
+    at := screen_place(projection * V4⟨target, 1⟩, V2⟨f32'width, f32'height⟩)
+    target_pixel = ⟨i32'Math.floor(at.x), i32'Math.floor(at.y)⟩
+}
+
+screen_march_meets_the_right_depth :: () #test {
+    // A screen 32 pixels square.
+    march :: (from: V3, target: V3, thickness: f32 = 0.3, steps: f32 = 64 -> hit: bool, depth: f32, pixel: Math.Vector2(i32), known: f32) {
+        hit, depth, pixel, known, _ = march_screen(32, 32, from, target, thickness: thickness, steps: steps)
+    }
+
+    // To a place on the wall beside the panel: met there, at its pixel, the
+    // ray known to be in front of all that's drawn nearly all the way.
+    wall_hit, wall_depth, wall_pixel, wall_known := march(⟨-1.5, 0, -2⟩, ⟨-3, -1, -6⟩)
+    to_wall := Math.length(V3⟨-3, -1, -6⟩ - V3⟨-1.5, 0, -2⟩)
+    assert(wall_hit and wall_depth == 6, "the wall: «wall_hit» at depth «wall_depth»")
+    assert(Math.abs(wall_pixel.x - 8) <= 1 and Math.abs(wall_pixel.y - 18) <= 1, "the wall's pixel: «wall_pixel»")
+    assert(wall_known > 0.75 * to_wall and wall_known <= to_wall + 0.01, "known in front to «wall_known» of «to_wall»")
+
+    // To the panel: met there, not at the wall behind it.
+    panel_hit, panel_depth, panel_pixel, _ := march(⟨0, 0, -1⟩, ⟨0.2, 0.1, -3⟩)
+    assert(panel_hit and panel_depth == 3, "the panel: «panel_hit» at depth «panel_depth»")
+    assert(Math.abs(panel_pixel.x - 17) <= 1 and Math.abs(panel_pixel.y - 15) <= 1, "the panel's pixel: «panel_pixel»")
+
+    // Behind the panel (thin, as the thickness says): it falls through, known
+    // in front only to where the panel's pixels start; and with a thickness
+    // past the panel's, it's met.
+    behind := V3⟨-1.5, 0, -4.5⟩
+    beyond := behind + V3⟨1, 0, -0.2⟩ * 3
+    through, _, _, through_known := march(behind, beyond)
+    assert(!through and through_known > 0.1 and through_known < 0.45, "behind the panel: «through», known to «through_known»")
+    thick, thick_depth, _, _ := march(behind, beyond, thickness: 3)
+    assert(thick and thick_depth == 3, "behind the panel, thick: «thick» at depth «thick_depth»")
+
+    // No steps: no screen trace, the world's from the start.
+    none, _, _, none_known := march(⟨-1.5, 0, -2⟩, ⟨-3, -1, -6⟩, steps: 0)
+    assert(!none and none_known == 0)
+}
+
+screen_march_at_sizes_no_power_of_two_divides :: () #test {
+    // Each level's last texel takes an odd column or row: the wall and the
+    // panel are met where they are at screens of such sizes too.
+    sizes := [3] Math.Vector2(i32)⟦⟨100, 67⟩, ⟨37, 23⟩, ⟨130, 72⟩⟧
+    for size: sizes {
+        wall_hit, wall_depth, wall_pixel, _, wall_at := march_screen(size.x, size.y, ⟨-1.5, 0, -2⟩, ⟨-3, -1, -6⟩)
+        assert(wall_hit and wall_depth == 6 and Math.abs(wall_pixel.x - wall_at.x) <= 1 and Math.abs(wall_pixel.y - wall_at.y) <= 1, "«size»: the wall «wall_hit» at depth «wall_depth», pixel «wall_pixel», not «wall_at»")
+        panel_hit, panel_depth, panel_pixel, _, panel_at := march_screen(size.x, size.y, ⟨0, 0, -1⟩, ⟨0.2, 0.1, -3⟩)
+        assert(panel_hit and panel_depth == 3 and Math.abs(panel_pixel.x - panel_at.x) <= 1 and Math.abs(panel_pixel.y - panel_at.y) <= 1, "«size»: the panel «panel_hit» at depth «panel_depth», pixel «panel_pixel», not «panel_at»")
+    }
+
+    // A panel from a column right of the middle to near the edge, and a ray
+    // from the middle to its first column: met there, wherever that column
+    // is. (Where a texel's taken as a share of its level's size, the texel
+    // read about a last texel's first columns is the one before it, all
+    // wall, and the march steps over the panel's first columns.)
+    for size: sizes {
+        aspect := f32'size.x / f32'size.y
+        for column: size.x / 2 + 2 < size.x - 3 {
+            left := f32'column / f32'size.x * 2 - 1
+            across := (f32'column + 0.5) / f32'size.x * 2 - 1
+            hit, depth, pixel, _, at := march_screen(size.x, size.y, ⟨0, 0, -1⟩, ⟨across * aspect * 3, 0, -3⟩, panel_left: left, panel_right: 0.95)
+            assert(at.x == column, "«size»: column «column»'s place is at «at»")
+            assert(hit and depth == 3 and Math.abs(pixel.x - column) <= 1, "«size»: the panel from column «column»: «hit» at depth «depth», pixel «pixel»")
+        }
+    }
+}
+
+// The screen-trace scene's screen and camera (at the origin, looking down
+// -z).
+SCREEN_W :: 64
+SCREEN_H :: 48
+SCREEN_FOV : f32 : 1.0
+
+// Its world: a floor (y = -1) and a wall behind it, each an instance with
+// cards; and a red block on the floor that's drawn (in the G-buffer, and
+// bright red in last frame's lit image) but has no cards and isn't in the
+// acceleration structure or the tree, as a thing too small for the cards.
+SCREEN_SCENE :: [2] Scene_Box⟦
+    ⟨⟨-4, -1.2, -10⟩, ⟨4, -1, -1⟩, ⟨0.8, 0.8, 0.8⟩⟩,
+    ⟨⟨-4, -1.2, -10.2⟩, ⟨4, 4, -10⟩, ⟨0.8, 0.8, 0.8⟩⟩,
+⟧
+
+RED_BLOCK :: Scene_Box⟨⟨-0.4, -1, -3.4⟩, ⟨0.4, -0.2, -2.6⟩, ⟨0.9, 0.1, 0.1⟩⟩
+
+// What the camera sees along `direction` of `boxes`: how far (0 for
+// nothing), the face's normal, and which box (-1 for none).
+first_seen :: (boxes: [] Scene_Box, direction: V3 -> distance: f32, normal: V3, box: i64) {
+    distance = 0
+    normal = ⟨0, 1, 0⟩
+    box = -1
+    inverse := V3⟨1, 1, 1⟩ / direction
+    for b, i: boxes {
+        near, far := Math.ray_box(V3⟨0, 0, 0⟩, inverse, b.low, b.high)
+        if near <= far and near > 0 and (box < 0 or near < distance) {
+            distance = near
+            box = i
+        }
+    }
+
+    if box < 0 then return
+
+    place := direction * distance
+    b := boxes[box]
+    normal = if Math.abs(place.y - b.high.y) < 0.001 {
+        V3⟨0, 1, 0⟩
+    }
+    else if Math.abs(place.z - b.high.z) < 0.001 {
+        V3⟨0, 0, 1⟩
+    }
+    else if Math.abs(place.x - b.low.x) < 0.001 {
+        V3⟨-1, 0, 0⟩
+    }
+    else if Math.abs(place.x - b.high.x) < 0.001 {
+        V3⟨1, 0, 0⟩
+    }
+    else {
+        V3⟨0, 0, -1⟩
+    }
+}
+
+// A texture of the device's of the screen's size, holding `pixels` where
+// there are any.
+screen_texture :: (dev: *Render_Graph.Device, pixels: [] V4 -> texture: Render_Graph.External_Texture) {
+    texture = ⟨⟩
+    if made := dev.create_texture(⟨name: "screen", format: .RGBA32F, width: SCREEN_W, height: SCREEN_H⟩) { texture = made } else if os_error { assert(false, "«os_error»") }
+    if pixels.count > 0 {
+        if dev.write_texture(texture, [] u8''pixels) is os_error then assert(false)
+    }
+}
+
+// A buffer of the device's holding `values`.
+values_buffer :: (dev: *Render_Graph.Device, values: [] $T -> buffer: Render_Graph.External_Buffer) {
+    buffer = ⟨⟩
+    if made := dev.create_buffer(Math.max(values.count * #size_of(T), 16)) { buffer = made } else if os_error { assert(false, "«os_error»") }
+    if dev.write_values(buffer, 0, values) is os_error then assert(false)
+}
+
+// The screen-trace scene through the passes once on `dev`, traced as
+// `trace` says, with `steps` screen-trace steps and, where `given`, the
+// depth pyramid and last frame's lit image: the diffuse GI into `diffuse`
+// and the indirect light combined into `combined`.
+run_screen_scene :: (dev: *Render_Graph.Device, trace: Trace, steps: f32, given: bool, diffuse: [] *V4, combined: [] *V4) {
+    PIXELS :: SCREEN_W * SCREEN_H
+    aspect := f32'SCREEN_W / f32'SCREEN_H
+    projection := Math.perspective(SCREEN_FOV, aspect, 0.1, 100)
+    tan_half := Math.tan(SCREEN_FOV * 0.5)
+
+    // The G-buffer as the camera sees it, the red block among it, its
+    // depth, and last frame's lit image: the block bright red, the rest dim.
+    seen_boxes := [3] Scene_Box⟦SCREEN_SCENE[0], SCREEN_SCENE[1], RED_BLOCK⟧
+    *g_pos: [PIXELS] V4 in scratch
+    *g_norm: [PIXELS] V4 in scratch
+    *g_alb: [PIXELS] V4 in scratch
+    *g_depth: [PIXELS] V4 in scratch
+    *g_zero: [PIXELS] V4 in scratch
+    *lit: [PIXELS] V4 in scratch
+    for y: 0 < SCREEN_H {
+        for x: 0 < SCREEN_W {
+            i := y * SCREEN_W + x
+            ndc := V2⟨(f32'x + 0.5) / f32'SCREEN_W * 2 - 1, 1 - (f32'y + 0.5) / f32'SCREEN_H * 2⟩
+            direction := Math.normalize(V3⟨ndc.x * tan_half * aspect, ndc.y * tan_half, -1⟩)
+            distance, normal, box := first_seen(seen_boxes[:], direction)
+            if box < 0 {
+                g_depth[i] = ⟨1, 1, 0, 1⟩
+                continue x
+            }
+
+            place := direction * distance
+            clip := projection * V4⟨place, 1⟩
+            block := box == 2
+            g_pos[i] = ⟨place, -place.z⟩
+            g_norm[i] = ⟨normal, if box == 0 then f32'0.3 else 0.8⟩
+            g_alb[i] = ⟨seen_boxes[box].albedo, 0⟩
+            g_depth[i] = ⟨clip.z / clip.w, clip.z / clip.w, 0, 1⟩
+            colour := if block then V3⟨3, 0.1, 0.1⟩ else V3⟨0.02, 0.02, 0.02⟩
+            lit[i] = ⟨colour, -place.z⟩
+        }
+    }
+
+    // The world: the floor's and the wall's cards and tree, and the
+    // acceleration structure's instances of the unit box.
+    *atlas := `scratch init_surface_cache(max_tiles: 16, tile_res: 8)
+    begin_frame(atlas)
+    *cards: [..] Gpu_Mesh_Card
+    *inst_cards: [..] Gpu_Instance_Cards
+    *instances: [..] Scene_GPU.Gpu_Instance
+    for box, i: SCREEN_SCENE {
+        entry := `scratch generate_instance_cards(atlas, u32'i, box.low, box.high, box.albedo, roughness: box.roughness, out_cards: cards)
+        `scratch inst_cards.add(entry)
+        `scratch instances.add(⟨bounds_min_pad: ⟨box.low, 0⟩, bounds_max_pad: ⟨box.high, 0⟩⟩)
+    }
+
+    nodes, indices := `scratch Scene_GPU.build_instance_bvh(instances[:])
+    sky := V3⟨0.05, 0.05, 0.05⟩
+    rc_cfg := make_radiance_cache_config(⟨0, 1, -5⟩, cell_size: 4.0, dim_x: 4, dim_y: 4, dim_z: 4)
+    *rc_probes: [64] Gpu_Radiance_Probe
+    fill_radiance_cache_sky(rc_cfg, ⟨sky, 1⟩, sky, rc_probes[:])
+    lights := [1] Scene_GPU.Gpu_Light⟦⟨⟩⟧
+    *cache: [16 * 8 * 8] V4 in scratch
+
+    *pipes: Pipelines
+    if p := create_pipelines(dev, trace) { pipes = p }
+    else if compile_error { assert(false, compile_error) }
+    else if os_error { assert(false, "create_pipelines failed") }
+    defer destroy_pipelines(dev, pipes)
+
+    *scene_pipes: Scene_GPU.Pipelines
+    if made := Scene_GPU.create_pipelines(dev) { scene_pipes = made }
+    else if compile_error { assert(false, compile_error) }
+    else if os_error { assert(false, "Scene_GPU's pipelines failed") }
+    defer Scene_GPU.destroy_pipelines(dev, scene_pipes)
+
+    t_pos := screen_texture(dev, g_pos)
+    t_norm := screen_texture(dev, g_norm)
+    t_alb := screen_texture(dev, g_alb)
+    t_hist := screen_texture(dev, g_zero)
+    t_depth := screen_texture(dev, g_depth)
+    t_diffuse := screen_texture(dev, ⟨⟩)
+    t_combined := screen_texture(dev, ⟨⟩)
+    b_motion := values_buffer(dev, g_zero[:])
+    b_lit := values_buffer(dev, lit[:])
+    b_cards := values_buffer(dev, cards[:])
+    b_ic := values_buffer(dev, inst_cards[:])
+    b_lights := values_buffer(dev, lights[:])
+    b_rc := values_buffer(dev, rc_probes[:])
+    b_cache_prev := values_buffer(dev, cache[:])
+    b_cache_cur := values_buffer(dev, cache[:])
+    b_nodes := values_buffer(dev, nodes)
+    b_indices := values_buffer(dev, indices)
+    hardware := trace == .HARDWARE
+    *cube: Render_Graph.External_Ray_Mesh
+    *tlas: Render_Graph.External_Acceleration_Structure
+    if hardware {
+        if m := dev.create_ray_mesh(UNIT_BOX) { cube = m } else if os_error { assert(false) }
+        if a := dev.create_acceleration_structure(`scratch box_instances(cube, SCREEN_SCENE)) { tlas = a } else if os_error { assert(false) }
+    }
+
+    defer if hardware {
+        dev.destroy_acceleration_structure(tlas)
+        dev.destroy_ray_mesh(cube)
+    }
+
+    uniforms := Lumen_Uniforms⟨
+        sky_zenith_intensity: ⟨sky, 1.0⟩,
+        sky_horizon_bounce: ⟨sky, 0.85⟩,
+        camera_trace: ⟨0, 0, 0, 20⟩,
+        rc_origin_cell: ⟨rc_cfg.origin, rc_cfg.cell_size⟩,
+        rc_dims: ⟨rc_cfg.dim_x, rc_cfg.dim_y, rc_cfg.dim_z, 0⟩,
+        screen_trace: ⟨steps, 0.3, 1, 0⟩,
+        screen_sizes: ⟨0, 0, SCREEN_W, SCREEN_H⟩,
+        clip_from_world: projection,
+        prev_clip_from_world: projection,
+    ⟩
+    params := Lumen_Pass_Params⟨
+        width: SCREEN_W,
+        height: SCREEN_H,
+        card_count: u32'cards.count,
+        light_count: 1,
+        ray_count: 64,
+        frame_index: 0,
+        temporal_alpha: 1,
+        glossy_roughness_cutoff: 0.6,
+    ⟩
+
+    *g: Render_Graph.Graph
+    desc := Render_Graph.Texture_Desc⟨name: "screen", format: .RGBA32F, width: SCREEN_W, height: SCREEN_H⟩
+    h_pos := g.import_texture(desc)
+    h_norm := g.import_texture(desc)
+    h_alb := g.import_texture(desc)
+    h_hist := g.import_texture(desc)
+    h_depth := g.import_texture(desc)
+    h_diffuse := g.import_texture(desc)
+    h_combined := g.import_texture(desc)
+    h_motion := g.import_buffer(⟨name: "motion", bytes: b_motion.bytes⟩)
+    h_lit := g.import_buffer(⟨name: "lit", bytes: b_lit.bytes⟩)
+    h_cards := g.import_buffer(⟨name: "cards", bytes: b_cards.bytes⟩)
+    h_ic := g.import_buffer(⟨name: "ic", bytes: b_ic.bytes⟩)
+    h_lights := g.import_buffer(⟨name: "lights", bytes: b_lights.bytes⟩)
+    h_rc := g.import_buffer(⟨name: "rc", bytes: b_rc.bytes⟩)
+    h_cache_prev := g.import_buffer(⟨name: "cache_prev", bytes: b_cache_prev.bytes⟩)
+    h_cache_cur := g.import_buffer(⟨name: "cache_cur", bytes: b_cache_cur.bytes⟩)
+    h_nodes := g.import_buffer(⟨name: "bvh_nodes", bytes: b_nodes.bytes⟩)
+    h_indices := g.import_buffer(⟨name: "bvh_indices", bytes: b_indices.bytes⟩)
+    h_tlas := g.import_acceleration_structure()
+    hzb := Scene_GPU.add_hzb_passes(g, scene_pipes, h_depth, SCREEN_W, SCREEN_H)
+    outs := add_lumen_passes(g, pipes, atlas, uniforms, params, ⟨
+        gbuf_pos_depth: h_pos,
+        gbuf_normal_rough: h_norm,
+        gbuf_albedo_metal: h_alb,
+        history_gi: h_hist,
+        motion: h_motion,
+        cards: h_cards,
+        instance_cards: h_ic,
+        surface_cache_prev: h_cache_prev,
+        surface_cache_cur: h_cache_cur,
+        lights: h_lights,
+        radiance_probes: h_rc,
+        tlas: h_tlas,
+        bvh_nodes: h_nodes,
+        bvh_indices: h_indices,
+        hzb: if given then hzb else ⟨⟩,
+        prev_lit: if given then h_lit else ⟨⟩,
+    ⟩)
+    copy_diffuse := g.add_pass("copy_diffuse", .TRANSFER)
+    g.set_copy_texture(copy_diffuse, outs.diffuse_gi, h_diffuse)
+    copy_combined := g.add_pass("copy_combined", .TRANSFER)
+    g.set_copy_texture(copy_combined, outs.combined_indirect, h_combined)
+
+    structures := [1] Render_Graph.Acceleration_Structure_Binding⟦⟨h_tlas, tlas⟩⟧
+    if compiled := `scratch g.compile() {
+        if _ := `scratch dev.submit(compiled, ⟨
+            textures: ⟦⟨h_pos, t_pos⟩, ⟨h_norm, t_norm⟩, ⟨h_alb, t_alb⟩, ⟨h_hist, t_hist⟩, ⟨h_depth, t_depth⟩, ⟨h_diffuse, t_diffuse⟩, ⟨h_combined, t_combined⟩⟧,
+            buffers: ⟦⟨h_motion, b_motion⟩, ⟨h_lit, b_lit⟩, ⟨h_cards, b_cards⟩, ⟨h_ic, b_ic⟩, ⟨h_lights, b_lights⟩, ⟨h_rc, b_rc⟩, ⟨h_cache_prev, b_cache_prev⟩, ⟨h_cache_cur, b_cache_cur⟩, ⟨h_nodes, b_nodes⟩, ⟨h_indices, b_indices⟩⟧,
+            acceleration_structures: structures[:if hardware then 1 else 0],
+        ⟩) is {
+            case unbound: assert(false, "the screen scene's «unbound» was unbound")
+            case os_error: assert(false, "the screen scene's submit failed")
+        }
+    }
+    else if cycle {
+        assert(false, "the screen scene's graph has a cycle")
+    }
+
+    if dev.read_texture(t_diffuse, [] *u8''diffuse) is os_error then assert(false)
+    if dev.read_texture(t_combined, [] *u8''combined) is os_error then assert(false)
+    for texture: [7] Render_Graph.External_Texture⟦t_pos, t_norm, t_alb, t_hist, t_depth, t_diffuse, t_combined⟧ {
+        *kept := texture
+        dev.destroy_texture(kept)
+    }
+
+    for buffer: [10] Render_Graph.External_Buffer⟦b_motion, b_lit, b_cards, b_ic, b_lights, b_rc, b_cache_prev, b_cache_cur, b_nodes, b_indices⟧ {
+        *kept := buffer
+        dev.destroy_buffer(kept)
+    }
+}
+
+screen_trace_sees_what_the_cards_lack :: () #test {
+    // The red block in front of the camera has no cards: the floor before
+    // it is lit red by it only with the screen trace, which sees it in last
+    // frame's image. Without the screen trace (no steps, or no depth pyramid
+    // and image), the passes give what they gave before it, to the bit.
+    if *dev := Render_Graph.create_device() {
+        defer dev.destroy()
+
+        PIXELS :: SCREEN_W * SCREEN_H
+        *on_diffuse: [PIXELS] V4
+        *on_combined: [PIXELS] V4
+        *off_diffuse: [PIXELS] V4
+        *off_combined: [PIXELS] V4
+        *bare_diffuse: [PIXELS] V4
+        *bare_combined: [PIXELS] V4
+        for trace: [2] Trace⟦.SOFTWARE, .HARDWARE⟧ {
+            if trace == .HARDWARE and !traces_by_hardware(dev)
+                continue trace
+
+            run_screen_scene(dev, trace, 32, true, on_diffuse[:], on_combined[:])
+            run_screen_scene(dev, trace, 0, true, off_diffuse[:], off_combined[:])
+            run_screen_scene(dev, trace, 32, false, bare_diffuse[:], bare_combined[:])
+
+            // The floor just before the block (a probe's pixel).
+            front := 44 * SCREEN_W + 36
+            on := on_diffuse[front]
+            off := off_diffuse[front]
+            assert(on.x > 4 * off.x and on.x > 2 * on.y, "«trace»: the floor before the block, screen traced «on.xyz», not «off.xyz»")
+            assert(on_combined[front].x > off_combined[front].x, "«trace»: the floor's indirect light, screen traced «on_combined[front].xyz», not «off_combined[front].xyz»")
+
+            // Far from the block, at the floor's right, less of its light.
+            aside := 44 * SCREEN_W + 60
+            near_red := on.x - off.x
+            far_red := on_diffuse[aside].x - off_diffuse[aside].x
+            assert(near_red > 2 * far_red, "«trace»: the block's red on the floor before it «near_red», far from it «far_red»")
+            for d, i: off_diffuse {
+                bare := bare_diffuse[i]
+                c := off_combined[i]
+                bare_c := bare_combined[i]
+                assert(d.x == bare.x and d.y == bare.y and d.z == bare.z and d.w == bare.w and c.x == bare_c.x and c.y == bare_c.y and c.z == bare_c.z, "«trace»: pixel «i» differs with no screen trace: «d» and «bare»")
+            }
+        }
+    }
+    else if unsupported {
+        assert(false)
+    }
+    else if os_error {
+        assert(false)
+    }
+}

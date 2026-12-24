@@ -1,0 +1,293 @@
+// Deterministic, cell-local scatter. A graph may branch, for instance
+// into trees and rocks sharing a sampler. Evaluating one output visits
+// just its ancestors and allocates only the surviving placements.
+//
+// A tile is a cell of LWC's grid (`LWC.Cell_XZ`, its corner
+// `LWC.lower_corner`), the grid World_Partition bakes into, so a placement
+// is in the chunk of the tile it was scattered on.
+
+
+PCG :: module {
+    #import LWC
+    #import World_Partition
+
+    ////////////////////////////////
+    // Terrain and the graph's operations
+
+    // A square XZ tile, LWC's cell of `size`, with elevations in row order,
+    // increasing Z. Adjacent tiles share their edge samples. An empty grid is
+    // flat at Y=0.
+    Terrain :: struct {
+        cell: LWC.Cell_XZ
+        size: f64
+        side: i64
+        heights: [] f64
+    }
+
+    // One candidate in each square of a divisions-by-divisions grid.
+    // Jitter runs from zero (centred) to one (the whole square).
+    Sample :: struct {
+        divisions: i64
+        jitter: f64 = 1
+        seed: u64
+    }
+
+    // Keep points within the elevation interval, with at least this upward
+    // normal component, outside all exclusion boxes. Density is a probability.
+    Filter :: struct {
+        low: f64 = -1e30
+        high: f64 = 1e30
+        up: f64
+        density: f64 = 1
+        exclude: [] LWC.World_Bounds
+        seed: u64
+    }
+
+    // Random yaw in radians, uniform scale and a vertical offset.
+    Transform :: struct {
+        yaw: f64 = 6.283185307179586
+        minimum: f64 = 1
+        maximum: f64 = 1
+        lift: f64
+        seed: u64
+    }
+
+    // Assets share a conservative horizontal radius and height, measured
+    // before scaling. Give independent output branches distinct keys.
+    Output :: struct {
+        assets: [] World_Partition.Asset_Id
+        radius: f64
+        height: f64
+        layers: u64
+        key: u64
+    }
+
+    // What a node does: start with input (the requested terrain), then
+    // sample, any filters and transforms, and one output.
+    Operation :: union {
+        input
+        sample: Sample
+        filter: Filter
+        transform: Transform
+        output: Output
+    }
+
+    // A step of the graph, its parent the index of an earlier node.
+    Node :: struct { parent: i64; operation: Operation }
+
+    ////////////////////////////////
+    // Evaluating
+
+    // The root of the model is at position. The entity can go straight
+    // into a World_Partition bake. Filtering preserves surviving ids.
+    Placement :: struct {
+        position: LWC.World_Point
+        normal: LWC.World_Point
+        yaw: f64
+        scale: f64
+        entity: World_Partition.Entity
+    }
+
+    // Evaluate one output in one cell into the current arena. Reject an
+    // invalid height grid or cell with bad_terrain, and a broken path,
+    // invalid parameter or sampler outside 1..1024 divisions with bad_graph.
+    evaluate :: (nodes: [] Node, output_index: i64, terrain: Terrain -> [] Placement) [bad_terrain, bad_graph]
+}
+
+
+#import Math
+#import Patterns
+#import Random
+
+Point :: #alias LWC.World_Point
+
+////////////////////////////////
+// Checks
+
+fraction :: (x: f64 -> bool) #pure { return x >= 0 and x <= 1 }
+
+validate :: (terrain: Terrain) [bad_terrain] #pure {
+    n := terrain.side
+    if n < 0 or n == 1 or n > 65536 or terrain.heights.count != n * n
+        fail: bad_terrain
+
+    if !(terrain.size > 0) or !Math.is_finite(terrain.size)
+        fail: bad_terrain
+
+    // The cell must be one LWC's grid places, with its far corner finite.
+    low := LWC.lower_corner(terrain.cell, terrain.size)
+    high := LWC.lower_corner(LWC.Cell_XZ⟨terrain.cell.x + 1, terrain.cell.z + 1⟩, terrain.size)
+    if !Math.is_finite(high.x) or !Math.is_finite(high.z)
+        fail: bad_terrain
+
+    if cell := LWC.cell_xz_at(Math.mix(low, high, 0.5), terrain.size) is out_of_range
+        fail: bad_terrain
+
+    if cell.x != terrain.cell.x or cell.z != terrain.cell.z
+        fail: bad_terrain
+
+    for h: terrain.heights {
+        if !Math.is_finite(h) then fail: bad_terrain
+    }
+}
+
+validate :: (op: Operation) [bad_graph] #pure {
+    if op is {
+        case input: _
+        case sample:
+            if sample.divisions < 1 or sample.divisions > 1024 or !fraction(sample.jitter)
+                fail: bad_graph
+        case filter:
+            if !fraction(filter.up) or !fraction(filter.density) or !Math.is_finite(filter.low) or !Math.is_finite(filter.high) or filter.high < filter.low
+                fail: bad_graph
+        case transform:
+            if transform.minimum <= 0 or transform.maximum < transform.minimum or !Math.is_finite(transform.minimum) or !Math.is_finite(transform.maximum) or !Math.is_finite(transform.yaw) or !Math.is_finite(transform.lift)
+                fail: bad_graph
+        case output:
+            if output.assets.count == 0 or output.radius < 0 or output.height < 0 or !Math.is_finite(output.radius) or !Math.is_finite(output.height)
+                fail: bad_graph
+    }
+}
+
+////////////////////////////////
+// Scattering
+
+// Bilinear interpolation and its two spatial derivatives, including
+// the conversion from grid intervals to world units.
+ground :: (terrain: Terrain, u: f64, v: f64 -> height: f64, normal: Point) #pure {
+    n := terrain.side
+    if n == 0
+        return 0, Point⟨0, 1, 0⟩
+
+    x := u * f64'(n - 1)
+    z := v * f64'(n - 1)
+    i := Math.min(i64'x, n - 2)
+    j := Math.min(i64'z, n - 2)
+    tx := x - f64'i
+    tz := z - f64'j
+    at := j * n + i
+    a := terrain.heights[at]
+    b := terrain.heights[at + 1]
+    c := terrain.heights[at + n]
+    d := terrain.heights[at + n + 1]
+    height = Math.mix(Math.mix(a, b, tx), Math.mix(c, d, tx), tz)
+    dx := Math.mix(b - a, d - c, tz)
+    dz := Math.mix(c - a, d - b, tx)
+    normal = Math.normalize(Point⟨-dx, terrain.size / f64'(n - 1), -dz⟩)
+}
+
+// Whether `p` passes `rule`: its height, its slope, outside every exclusion
+// box, and its id's draw against the density.
+keep :: (p: Placement, rule: Filter -> bool) #pure {
+    pos := p.position
+    if pos.y < rule.low or pos.y > rule.high or p.normal.y < rule.up
+        return false
+
+    for box: rule.exclude {
+        if LWC.contains(box, pos) then return false
+    }
+
+    *random := Random.generator(random_seed(u64'p.entity.id, rule.seed ~ 0x6A09_E667_F3BC_C909))
+
+    return random.below(0.0, 1.0) < rule.density
+}
+
+scatter :: (terrain: Terrain, sampler: Sample, operations: [] i64, nodes: [] Node, destination: Output -> [] Placement) {
+    n := sampler.divisions
+    *out: [..] Placement = ⟨max_count: n * n⟩
+    corner := LWC.lower_corner(terrain.cell, terrain.size)
+    *row := Random.generator(random_seed(u64''terrain.cell.x, sampler.seed))
+    *stream := Random.generator(row.next() ~ u64''terrain.cell.z)
+    for i: 0 < n * n {
+        id := stream.next()
+        *random := Random.generator(id)
+        u := (f64'(i % n) + 0.5 + sampler.jitter * random.below(-0.5, 0.5)) / f64'n
+        v := (f64'(i / n) + 0.5 + sampler.jitter * random.below(-0.5, 0.5)) / f64'n
+        y, normal := ground(terrain, u, v)
+        position := corner + Point⟨u, 0, v⟩ * terrain.size + Point⟨0, y, 0⟩
+        *p := Placement⟨position: position, normal: normal, scale: 1, entity: ⟨id: World_Partition.Entity_Id'id⟩⟩
+
+        // Whether every filter keeps `p`, as the transforms before each
+        // have moved it.
+        passes :: (-> bool) {
+            for k: operations {
+                if nodes[k].operation is {
+                    case filter: if !keep(p, filter) then return false
+                    case transform:
+                        *variation := Random.generator(random_seed(id, transform.seed ~ 0xBB67_AE85_84CA_A73B))
+                        p.yaw += transform.yaw * variation.below(0.0, 1.0)
+                        p.scale *= Math.mix(transform.minimum, transform.maximum, variation.below(0.0, 1.0))
+                        p.position.y += transform.lift
+                    case input, sample, output: unreachable
+                }
+            }
+
+            return true
+        }
+
+        if !passes() then continue
+
+        *model := Random.generator(random_seed(id, destination.key))
+        radius := destination.radius * p.scale
+        lo := p.position - Point⟨radius, 0, radius⟩
+        hi := p.position + Point⟨radius, destination.height * p.scale, radius⟩
+        p.entity = ⟨World_Partition.Entity_Id'model.next(), destination.assets[model.below(destination.assets.count)], destination.layers, ⟨lo, hi⟩⟩
+        out.add(p)
+    }
+
+    return out
+}
+
+// `id` and `key` mixed into a generator's seed: each half of it a hash of
+// their four words in turn, the halves started apart.
+random_seed :: (id: u64, key: u64 -> u64) #pure {
+    mix :: (start: u32 -> u32) {
+        *h := Patterns.hash_u32(start ~ u32'(key >> 32))
+        h = Patterns.hash_u32(h ~ u32'(key & 0xFFFF_FFFF))
+        h = Patterns.hash_u32(h ~ u32'(id >> 32))
+
+        return Patterns.hash_u32(h ~ u32'(id & 0xFFFF_FFFF))
+    }
+
+    return (u64'mix(0x9E37_79B9) << 32) | u64'mix(0x85EB_CA6B)
+}
+
+evaluate :: (nodes: [] Node, output_index: i64, terrain: Terrain -> [] Placement) [bad_terrain, bad_graph] {
+    if validate(terrain) is bad_terrain
+        fail: bad_terrain
+
+    if output_index < 0 or output_index >= nodes.count
+        fail: bad_graph
+
+    if nodes[output_index].operation is output {
+        if validate(nodes[output_index].operation) is bad_graph
+            fail: bad_graph
+
+        *work := arena()
+        *path: [output_index] i64 in work
+        *start := output_index
+        *index := nodes[output_index].parent
+        while index > 0 and index < output_index {
+            node := nodes[index]
+            if validate(node.operation) is bad_graph
+                fail: bad_graph
+
+            if node.parent < 0 or node.parent >= index
+                fail: bad_graph
+
+            if node.operation is {
+                case sample:
+                    if nodes[node.parent].operation is not input then fail: bad_graph
+
+                    return scatter(terrain, sample, path[start:], nodes, output)
+                case transform, filter:
+                    start -= 1
+                    path[start] = index
+                    index = node.parent
+                case input, output: fail: bad_graph
+            }
+        }
+    }
+
+    fail: bad_graph
+}

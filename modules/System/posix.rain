@@ -1,0 +1,889 @@
+// System on Linux and macOS: programs run as a C library's posix_spawn
+// would run them (fork, then in the child its folder, its standard input,
+// output and error, and execve), and the environment, current folder and
+// sleeping by the system's calls (OS_Linux's, or OS_MacOS's: one
+// interface). System.rain loads it with #if POSIX. Keeping awake and listing
+// processes are each system's own, below.
+
+////////////////////////////////
+// Running programs
+
+// The program's path: the `command` if it has a /, or else the first
+// executable file of that name in a folder on the PATH (an empty one: the
+// current folder).
+find_program :: (command: string -> path: string) [absent] {
+    path = command
+    for c: command { if c == "/" then return }
+    folders := if found := `scratch OS.environment("PATH") is absent then "/usr/local/bin:/usr/bin:/bin" else found
+    *at := 0
+    while at <= folders.count {
+        *end := at
+        while end < folders.count and folders[end] != ":" { end += 1 }
+        folder := if end == at then "." else folders[at:end]
+        candidate := "«folder»/«command»"
+        if status := OS.status(candidate) is not os_error {
+            // a file that someone may run
+            if status.mode & OS.S_IFMT == OS.S_IFREG and status.mode & 0x49 != 0 {
+                path = candidate
+                return
+            }
+        }
+
+        at = end + 1
+    }
+
+    fail: absent
+}
+
+// The child's, once forked: it goes to its folder, takes its standard input,
+// output and errors, and becomes the program. It returns only if something of
+// that couldn't be done, with why (so never the program in another folder than
+// the one asked for).
+become :: (options: Run_Options, path: string, arguments: [] string, variables: [] string, input: i64, output: i64, errors: i64 -> System_Error) {
+    if options.folder.count > 0 {
+        if OS.change_folder(options.folder) is os_error
+            return os_error
+    }
+
+    if OS.duplicate(input, 0) is os_error
+        return os_error
+
+    if OS.duplicate(output, 1) is os_error
+        return os_error
+
+    if OS.duplicate(errors, 2) is os_error
+        return os_error
+
+    return OS.exec(path, arguments, variables)
+}
+
+// A program started, as run_with and start do: its process, in a process group
+// of its own (so ending that ends what it starts too), and this program's ends
+// of its input, output and errors, which are pipes.
+spawn :: (options: Run_Options, command: string, arguments: [] string -> process: i64, input: i64, output: i64, errors: i64) [absent, os_error: System_Error] {
+    process = 0
+    input = -1
+    output = -1
+    errors = -1
+    for change: options.environment { if !good_change(change) then fail: os_error = .EINVAL }
+    if path := find_program(command) is absent
+        fail: absent
+
+    // Four pipes: the program's input, output and errors, and one its exec
+    // closes (O_CLOEXEC, as every end here is), down which it says why, if it
+    // couldn't.
+    *ends: [8] i64 = ⟦-1, -1, -1, -1, -1, -1, -1, -1⟧
+    defer {
+        for end: ends { if end >= 0 then OS.close(end) }
+    }
+
+    for k: 0 < 4 {
+        if r, w := OS.pipe() is os_error
+            fail: os_error
+
+        ends[2 * k] = r
+        ends[2 * k + 1] = w
+    }
+
+    {
+        // The `arguments` as exec takes them, the `command` first: only the
+        // child's, in the scratch.
+        with scratch.rewind()
+
+        *argv: [arguments.count + 1] string in scratch
+        argv[0] = command
+        for argument, i: arguments { argv[i + 1] = argument }
+        variables := `scratch environment_with(OS.environment_entries(), options.environment, false)
+        if pid := OS.fork() is os_error
+            fail: os_error
+
+        process = pid
+        if process == 0 {
+            OS.own_process_group()
+            error := become(options, path, argv, variables, ends[0], ends[3], ends[5])
+            *code: [4] u8 = ⟦u8'(i32'error & 0xFF), u8'((i32'error >> 8) & 0xFF), 0, 0⟧
+            if _ := OS.write(ends[7], code) is { case os_error: _ }
+            OS.exit(127)
+        }
+    }
+
+    // Here: the child's end of the last closed, so it ends when exec succeeds,
+    // or when it's said why not.
+    OS.close(ends[7])
+    ends[7] = -1
+    *said: [4] u8
+    if n := OS.read(ends[6], said) is not os_error {
+        if n > 0 {
+            if _ := OS.wait(process) is { case os_error: _ }
+            fail: os_error = System_Error'i32'(i64'said[0] | (i64'said[1] << 8))
+        }
+    }
+
+    input = ends[1]
+    output = ends[2]
+    errors = ends[4]
+    ends[1] = -1
+    ends[2] = -1
+    ends[4] = -1
+}
+
+run_with :: (options: Run_Options, command: string, .. arguments: string -> exit_code: u32, output: string, errors: string, timed_out: bool, cut: bool) [absent, os_error: System_Error] {
+    exit_code = 0
+    output = ""
+    errors = ""
+    timed_out = false
+    cut = false
+    if child, *to_input, *from_output, *from_errors := spawn(options, command, arguments) is absent {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    defer {
+        if to_input >= 0 then OS.close(to_input)
+        if from_output >= 0 then OS.close(from_output)
+        if from_errors >= 0 then OS.close(from_errors)
+    }
+
+    started := Time.instant()
+
+    // Its input written as it can take it, and its output and errors read
+    // as they come, so it never waits on a full pipe while this waits on
+    // another. Each holds up to output_limit bytes (reserved, whatever arena
+    // the caller's in, and committed as they come).
+    limit := if options.output_limit > 0 then options.output_limit else 0
+    most := if limit > 0 then limit else 1
+    *out: [..] u8 = ⟨max_count: most⟩
+    *err: [..] u8 = ⟨max_count: most⟩
+
+    // (ended, with what it started, its group: past its time, or its output's
+    // limit)
+    end_it :: () {
+        if OS.kill(-child, OS.SIGKILL) is { case os_error: _ }
+        if OS.kill(child, OS.SIGKILL) is { case os_error: _ }
+    }
+
+    *sent := 0
+    if options.input.count == 0 {
+        OS.close(to_input)
+        to_input = -1
+    }
+
+    *ended := false // waited for, and how it ended:
+    *state := 0
+    *looks := 0
+    loop {
+        killed := timed_out or cut
+        reading := from_output >= 0 or from_errors >= 0
+        if killed or !reading {
+            // Ended, or it's closed its output and its errors (as it does by
+            // ending): now it's the program itself that's waited for, still
+            // given its input, and no longer than its time.
+            if !ended {
+                if killed or (to_input < 0 and options.timeout <= 0) {
+                    if how := OS.wait(child) is os_error
+                        fail: os_error
+
+                    ended = true
+                    state = how
+                }
+                else if over, how := OS.wait_if_ended(child) is os_error {
+                    fail: os_error
+                }
+                else {
+                    ended = over
+                    state = how
+                }
+            }
+
+            if ended and !reading
+                break
+        }
+
+        // (killed, only what it had written is read: something it started
+        // may be out of its group, with its output still open)
+        *wait: i64 = if killed then 0 else -1
+        if !killed and !reading {
+            looks += 1
+            wait = if looks < 20 then 1 else 10
+        }
+
+        if options.timeout > 0 and !killed {
+            left := i64'(options.timeout * 1000) - Time.since(started).whole_milliseconds()
+            if left <= 0 {
+                // Past its time: ended, with what it started (its group), and
+                // what it wrote is kept.
+                timed_out = true
+                end_it()
+                continue
+            }
+
+            if wait < 0 or left < wait then wait = left
+        }
+
+        *entries: [3] OS.Poll_Entry
+        *count := 0
+        if to_input >= 0 and !killed { entries[count] = ⟨i32'to_input, OS.POLLOUT, 0⟩; count += 1 }
+        if from_output >= 0 { entries[count] = ⟨i32'from_output, OS.POLLIN, 0⟩; count += 1 }
+        if from_errors >= 0 { entries[count] = ⟨i32'from_errors, OS.POLLIN, 0⟩; count += 1 }
+        if ready := OS.poll(entries[:count], wait) is os_error
+            fail: os_error
+
+        if killed and ready == 0
+            break
+
+        for k: 0 < count {
+            happened := i64'entries[k].returned
+            if happened == 0 then continue k
+
+            descriptor := i64'entries[k].descriptor
+            if descriptor == to_input {
+                // (POLLOUT: a pipe's worth, 4096 bytes, fits without waiting)
+                left := options.input.count - sent
+                chunk := if left > 4096 then 4096 else left
+                if wrote := OS.write_pipe(descriptor, [] u8'options.input[sent:sent + chunk]) {
+                    sent += wrote
+                }
+                else if os_error {
+                    sent = options.input.count // it stopped reading: the rest is dropped
+                }
+
+                if sent >= options.input.count {
+                    OS.close(to_input)
+                    to_input = -1
+                }
+
+                continue k
+            }
+
+            *buffer: [4096] u8
+            if read := OS.read(descriptor, buffer) is os_error then read = 0
+            if read == 0 {
+                OS.close(descriptor)
+                if descriptor == from_output then from_output = -1 else from_errors = -1
+                continue k
+            }
+
+            // (up to its limit: past it, it's ended, and what it wrote up to it
+            // kept)
+            held_now := if descriptor == from_output then out.count else err.count
+            room := limit - held_now
+            kept := if read > room then room else read
+            if kept > 0 {
+                if descriptor == from_output then out.append(buffer[:kept]) else err.append(buffer[:kept])
+            }
+
+            if read > room {
+                OS.close(descriptor)
+                if descriptor == from_output then from_output = -1 else from_errors = -1
+                if !cut {
+                    cut = true
+                    end_it()
+                }
+            }
+        }
+    }
+
+    exit_code = if timed_out or cut then 1 else OS.exit_code_of(state)
+    output = string'out
+    errors = string'err
+}
+
+////////////////////////////////
+// Programs left running (start's)
+
+start :: (options: Run_Options, command: string, .. arguments: string -> child: Child) [absent, os_error: System_Error] {
+    child = ⟨⟩
+    if process, input, output, errors := spawn(options, command, arguments) is absent {
+        fail: absent
+    }
+    else if os_error {
+        fail: os_error
+    }
+
+    child.native = ⟨process: process, input: input, output: output, errors: errors⟩
+    if options.input.count > 0 {
+        if child.send(options.input) is { case ended, os_error: _ }
+    }
+}
+
+send :: (child: *Child, text: string) [ended, os_error: System_Error] {
+    if child.native.input < 0 then fail: ended
+
+    *sent := 0
+    while sent < text.count {
+        if wrote := OS.write_pipe(child.native.input, [] u8'text[sent:]) is os_error {
+            if os_error == .EPIPE then fail: ended
+
+            fail: os_error
+        }
+
+        sent += wrote
+    }
+}
+
+// What's waiting on a pipe, appended, without waiting (poll first).
+take_from :: (descriptor: i64, into: *[..] u8 -> count: i64) [ended, os_error: System_Error] {
+    count = 0
+    if descriptor < 0 then fail: ended
+
+    loop {
+        *entries: [1] OS.Poll_Entry = ⟦⟨i32'descriptor, OS.POLLIN, 0⟩⟧
+        if _ := OS.poll(entries, 0) is os_error
+            fail: os_error
+
+        if entries[0].returned == 0 then return
+
+        *buffer: [4096] u8
+        if read := OS.read(descriptor, buffer) is os_error
+            fail: os_error
+
+        if read == 0 {
+            if count > 0 then return
+
+            fail: ended
+        }
+
+        into.append(buffer[:read])
+        count += read
+    }
+}
+
+take_output :: (child: *Child, into: *[..] u8 -> count: i64) [ended, os_error: System_Error] {
+    count = 0
+    if taken := take_from(child.native.output, into) is ended { fail: ended }
+    else if os_error { fail: os_error }
+
+    count = taken
+}
+
+take_errors :: (child: *Child, into: *[..] u8 -> count: i64) [ended, os_error: System_Error] {
+    count = 0
+    if taken := take_from(child.native.errors, into) is ended { fail: ended }
+    else if os_error { fail: os_error }
+
+    count = taken
+}
+
+close_input :: (child: *Child) {
+    if child.native.input < 0 then return
+
+    OS.close(child.native.input)
+    child.native.input = -1
+}
+
+is_running :: (child: *Child -> bool) {
+    if child.native.process <= 0 or child.native.ended
+        return false
+
+    if ended, state := OS.wait_if_ended(child.native.process) {
+        if ended {
+            child.native.ended = true
+            child.native.state = state
+        }
+
+        return !ended
+    }
+    else if os_error {
+        return false
+    }
+}
+
+finish :: (child: *Child, milliseconds: i64 = -1 -> exit_code: u32) [timed_out, os_error: System_Error] {
+    exit_code = 0
+    if child.native.process <= 0 then return
+
+    // (waited for a few milliseconds at a time, when there's a limit)
+    *waited: i64 = 0
+    while !child.native.ended {
+        if milliseconds < 0 {
+            if state := OS.wait(child.native.process) is os_error
+                fail: os_error
+
+            child.native.ended = true
+            child.native.state = state
+            break
+        }
+
+        if !child.is_running() then break
+        if waited >= milliseconds then fail: timed_out
+
+        OS.sleep(5)
+        waited += 5
+    }
+
+    exit_code = OS.exit_code_of(child.native.state)
+    release(child)
+}
+
+stop :: (child: *Child) {
+    if child.native.process <= 0 then return
+
+    if !child.native.ended {
+        if OS.kill(-child.native.process, OS.SIGKILL) is { case os_error: _ }
+        if OS.kill(child.native.process, OS.SIGKILL) is { case os_error: _ }
+        if _ := OS.wait(child.native.process) is { case os_error: _ }
+    }
+
+    release(child)
+}
+
+release :: (child: *Child) {
+    close_input(child)
+    if child.native.output >= 0 then OS.close(child.native.output)
+    if child.native.errors >= 0 then OS.close(child.native.errors)
+    child.native = ⟨⟩
+}
+
+////////////////////////////////
+// The environment, the current folder, and sleeping
+
+set_environment :: (name: string, value: string) [os_error: System_Error] {
+    if bad_name(name) then fail: os_error = .EINVAL
+
+    for c: value { if c == 0 then fail: os_error = .EINVAL }
+    OS.set_environment(name, value)
+}
+
+remove_environment :: (name: string) [os_error: System_Error] {
+    if bad_name(name) then fail: os_error = .EINVAL
+
+    OS.remove_environment(name)
+}
+
+sleep :: (milliseconds: i64) {
+    if milliseconds > 0 then OS.sleep(milliseconds)
+}
+
+#if LINUX_KERNEL {
+    SCREEN_SAVER :: "org.freedesktop.ScreenSaver"
+
+    keep_awake :: #with (display := true) {
+        // (The screen saver lets go of an inhibition if the connection that
+        // asked for it closes, so the program ending lets go too.)
+        *cookie: u32 = 0
+        *held := false
+        if bus := DBus.session() is not absent or os_error or refused {
+            with scratch.rewind()
+
+            *w := bus.begin_call(SCREEN_SAVER, "/org/freedesktop/ScreenSaver", SCREEN_SAVER, "Inhibit", signature: "su")
+            w.put_string(#program.name)
+            w.put_string("kept awake")
+            if reply := `scratch w.call() is not os_error or timed_out or bus_error {
+                *r := reply.reader()
+                if got := r.read_u32() is not invalid {
+                    cookie = got
+                    held = true
+                }
+            }
+        }
+
+        defer let_sleep(held, cookie)
+    }
+
+    // The screen saver's inhibition (`keep_awake`'s) let go, if it was had.
+    let_sleep :: (held: bool, cookie: u32) {
+        if !held then return
+
+        if bus := DBus.session() is not absent or os_error or refused {
+            with scratch.rewind()
+
+            *w := bus.begin_call(SCREEN_SAVER, "/org/freedesktop/ScreenSaver", SCREEN_SAVER, "UnInhibit", signature: "u")
+            w.put_u32(cookie)
+            if _ := `scratch w.call() is { case os_error, timed_out, bus_error: _ }
+        }
+    }
+}
+#elseif #program.os == .MACOS {
+    // macOS's power assertions (IOKit's), named in CoreFoundation's strings:
+    // one that the display mustn't sleep (which keeps the system awake too), or
+    // only the system. Released as the block ends; the program ending releases
+    // it too.
+    iokit :: #system_library "IOKit.framework"
+    core_foundation :: #system_library "CoreFoundation.framework"
+    IOPMAssertionCreateWithName :: (type: ^void, level: u32, name: ^void, id: ^u32 -> i32) #foreign iokit
+    IOPMAssertionRelease :: (id: u32 -> i32) #foreign iokit
+    CFStringCreateWithCString :: (allocator: ^void, text: ^u8, encoding: u32 -> ^void) #foreign core_foundation
+    CFRelease :: (object: ^void) #foreign core_foundation
+    CF_STRING_ENCODING_UTF8 : u32 : 0x0800_0100 // kCFStringEncodingUTF8
+    ASSERTION_LEVEL_ON : u32 : 255 // kIOPMAssertionLevelOn
+
+    keep_awake :: #with (display := true) {
+        *id: u32 = 0
+        *held := false
+        with scratch.rewind() {
+            kind := if display then "PreventUserIdleDisplaySleep" else "PreventUserIdleSystemSleep"
+            type := CFStringCreateWithCString(null, `scratch String.to_c(kind), CF_STRING_ENCODING_UTF8)
+            name := CFStringCreateWithCString(null, `scratch String.to_c("«#program.name» kept awake"), CF_STRING_ENCODING_UTF8)
+            if type != null and name != null and IOPMAssertionCreateWithName(type, ASSERTION_LEVEL_ON, name, ^id) == 0 then held = true
+            if type != null then CFRelease(type)
+            if name != null then CFRelease(name)
+        }
+
+        defer if held then _ := IOPMAssertionRelease(id)
+    }
+}
+
+// `keep_awake` holds and lets go (and where there's nothing to ask, as on a
+// Linux server, does nothing, quietly).
+keeps_awake_or_does_nothing :: () #test {
+    with keep_awake() {
+        sleep(1)
+    }
+
+    with keep_awake(display: false) {
+    }
+}
+
+set_current_folder :: (path: string) [absent, os_error: System_Error] {
+    if OS.change_folder(path) is os_error {
+        if os_error == .ENOENT or os_error == .ENOTDIR
+            fail: absent
+
+        fail: os_error
+    }
+}
+
+////////////////////////////////
+// Processes
+
+#if LINUX_KERNEL {
+    // Each in /proc, a folder named by its ID: its parent and name from its
+    // stat.
+    processes :: (-> list: [] Process) [os_error: System_Error] {
+        list = ⟨⟩
+
+        // /proc's entries are only read here: in an arena of their own (the
+        // list is made after, from them).
+        *temp := arena()
+        *entries: [] OS.Folder_Entry
+        if found := `temp OS.folder_entries("/proc") is os_error
+            fail: os_error
+
+        entries = found
+        *all: [entries.count] Process in #arena
+        *n := 0
+        for entry: entries {
+            if id := process_id_of(entry.name) is not absent {
+                // (one that's ended meanwhile is absent)
+                if parent, name := OS.process_parent(id) is not absent {
+                    all[n] = ⟨id, parent, name⟩
+                    n += 1
+                }
+            }
+        }
+
+        list = all[:n]
+    }
+
+    // A /proc entry's `name` as a process ID, if it's one (all digits).
+    process_id_of :: (name: string -> id: u32) [absent] {
+        id = 0
+        if name.count == 0 or name.count > 9
+            fail: absent
+
+        for c: name {
+            if c < "0" or c > "9"
+                fail: absent
+
+            id = id * 10 + u32'(c - "0")
+        }
+    }
+}
+#elseif #program.os == .MACOS {
+    // Each the system lists (proc_listallpids): its parent and name from
+    // proc_pidinfo.
+    processes :: (-> list: [] Process) [os_error: System_Error] {
+        list = ⟨⟩
+        ids := `scratch OS.process_ids()
+        *all: [ids.count] Process in #arena
+        *n := 0
+        for id: ids {
+            // (one that's ended meanwhile is absent)
+            if parent, name := OS.process_parent(id) is not absent {
+                all[n] = ⟨id, parent, name⟩
+                n += 1
+            }
+        }
+
+        list = all[:n]
+
+        return
+
+        unreachable os_error
+    }
+}
+
+process_id :: (-> u32) {
+    return OS.current_process_id()
+}
+
+end_process :: (id: u32) [absent, os_error: System_Error] {
+    // (0 would be this program's process group, and above 2^22 is no ID)
+    if id == 0 or id > 0x40_0000
+        fail: absent
+
+    if OS.kill(i64'id, OS.SIGKILL) is os_error {
+        if os_error == .ESRCH then fail: absent
+
+        fail: os_error
+    }
+}
+
+////////////////////////////////
+// Tests
+
+runs_programs :: () #test {
+    if code, output, errors := run("sh", "-c", "echo hello") {
+        assert(code == 0 and output == "hello\n" and errors == "", "«code» «output» «errors»")
+    }
+    else if absent {
+        assert(false, "can't run sh")
+    }
+    else if os_error {
+        assert(false, "can't run sh: «os_error»")
+    }
+
+    if code2, output2, errors2 := run("/bin/sh", "-c", "echo oops 1>&2; exit 3") {
+        assert(code2 == 3 and output2 == "" and errors2 == "oops\n", "«code2» «output2» «errors2»")
+    }
+    else if absent {
+        assert(false, "can't run /bin/sh")
+    }
+    else if os_error {
+        assert(false, "can't run /bin/sh: «os_error»")
+    }
+
+    // More than a pipe holds, on both at once.
+    if code3, output3, errors3 := run("sh", "-c", "i=0; while [ $i -lt 3000 ]; do echo line $i; echo error $i 1>&2; i=$((i+1)); done") {
+        // "line 0\n" to "line 2999\n": 28890 bytes, and the errors' 31890
+        assert(code3 == 0 and output3.count == 28890 and errors3.count == 31890, "«output3.count» «errors3.count»")
+    }
+    else if absent {
+        assert(false, "can't run the loop")
+    }
+    else if os_error {
+        assert(false, "can't run the loop: «os_error»")
+    }
+
+    // Arguments as they are, spaces and quotes and all.
+    if _, output4, _ := run("printf", "[%s]", "two words", #"say "hi""#, #"a\b"#) {
+        assert(output4 == #"[two words][say "hi"][a\b]"#, output4)
+    }
+    else if absent {
+        assert(false, "can't run printf")
+    }
+    else if os_error {
+        assert(false, "can't run printf: «os_error»")
+    }
+
+    if _, _, _ := run("rain_no_such_program_here") is not absent or os_error then assert(false, "ran a program that isn't there")
+}
+
+runs_with_input_folder_and_timeout :: () #test {
+    if _, output, _, timed_out, _ := run_with(⟨folder: "/", input: "one\ntwo\n"⟩, "sh", "-c", "pwd; cat") {
+        assert(output == "/\none\ntwo\n" and !timed_out, output)
+    }
+    else if absent {
+        assert(false, "can't run sh with input")
+    }
+    else if os_error {
+        assert(false, "can't run sh with input: «os_error»")
+    }
+
+    if code2, _, _, timed_out2, _ := run_with(⟨timeout: 0.2⟩, "sleep", "5") {
+        assert(timed_out2 and code2 == 1, "«code2» «timed_out2»")
+    }
+    else if absent {
+        assert(false, "can't run sleep")
+    }
+    else if os_error {
+        assert(false, "can't run sleep: «os_error»")
+    }
+}
+
+// A folder that can't be gone into is an error: the program isn't run in this
+// one's instead.
+runs_in_no_folder_but_the_one_given :: () #test {
+    if _, output, _, _, _ := run_with(⟨folder: "/no/such/folder"⟩, "sh", "-c", "pwd") is not absent or os_error then assert(false, "run_with ran it in «output»")
+    if *child := start(⟨folder: "/no/such/folder"⟩, "sh", "-c", "pwd") is not absent or os_error {
+        child.stop()
+        assert(false, "start ran it")
+    }
+}
+
+// A program that doesn't read what it's given isn't this one's end (by
+// SIGPIPE): the rest is dropped, or said to have nowhere to go.
+outlives_a_program_that_stops_reading :: () #test {
+    *big: [300_000] u8
+    for *b: big { b = "x" }
+    if code, _, _, _, _ := run_with(⟨input: string'big[:]⟩, "true") { assert(code == 0) }
+    else if absent or os_error { assert(false, "can't run true") }
+    if *child := start(⟨⟩, "true") {
+        while child.is_running() { sleep(1) }
+        if child.send("hello") is {
+            case ended: _
+            case os_error: assert(false, "sending to it is «os_error»")
+        }
+        else {
+            assert(false, "sent to a program that's ended")
+        }
+
+        child.stop()
+    }
+    else if absent or os_error {
+        assert(false, "can't start true")
+    }
+}
+
+// One that closes its output and errors is still given its input, and still
+// ended at its timeout; and one that's timed out isn't waited for through what
+// it started, in a session of its own, holding its output open.
+times_out_whatever_it_closes :: () #test {
+    before := Time.instant()
+    if _, _, _, timed_out, _ := run_with(⟨timeout: 0.3⟩, "sh", "-c", "exec >&- 2>&-; sleep 5") { assert(timed_out, "it wasn't timed out") }
+    else if absent or os_error { assert(false, "can't run sh") }
+    closed := Time.since(before)
+    assert(closed < 2 * Time.SECOND, "its output closed, it took «closed»")
+
+    *big: [300_000] u8
+    for *b: big { b = "x" }
+    if code, _, _, late, _ := run_with(⟨input: string'big[:], timeout: 5⟩, "sh", "-c", "exec >&- 2>&-; cat >/dev/null; exit 7") { assert(code == 7 and !late, "«code» «late»") }
+    else if absent or os_error { assert(false, "can't run sh with input") }
+
+    between := Time.instant()
+    if _, output, _, held, _ := run_with(⟨timeout: 0.3⟩, "sh", "-c", "echo said; setsid sleep 3 & wait") { assert(held and output == "said\n", "«held» «output»") }
+    else if absent or os_error { assert(false, "can't run setsid") }
+    holding := Time.since(between)
+    assert(holding < 2 * Time.SECOND, "what it started held it «holding»")
+}
+
+// A program run with its environment changed sees the change, and this
+// program's own is as it was: one variable set, another (set here) removed.
+runs_with_an_environment :: () #test {
+    set_name := "RAIN_SYSTEM_SET_«OS.current_thread_id()»"
+    gone_name := "RAIN_SYSTEM_GONE_«OS.current_thread_id()»"
+    if set_environment(gone_name, "here") is os_error then assert(false, "can't set «gone_name»")
+    defer { if remove_environment(gone_name) is { case os_error: _ } }
+    changes := [] Environment_Change⟦⟨set_name, "given"⟩, ⟨name: gone_name, removed: true⟩⟧
+    if code, output, errors, _, _ := run_with(⟨environment: changes⟩, "sh", "-c", "echo \"${«set_name»:-none} ${«gone_name»:-none}\"") {
+        assert(code == 0 and output == "given none\n", "«output»«errors»")
+    }
+    else if absent or os_error {
+        assert(false, "can't run sh")
+    }
+
+    if value := environment(gone_name) { assert(value == "here", "its own kept: «value»") } else if absent or os_error { assert(false, "its own lost") }
+    if _ := environment(set_name) is not absent or os_error then assert(false, "its own not set")
+    if _, _, _, _, _ := run_with(⟨environment: ⟦⟨"A=B", "x"⟩⟧⟩, "true") is not absent or os_error then assert(false, "a name with = refused")
+}
+
+sets_the_environment :: () #test {
+    name := "RAIN_SYSTEM_TEST_«OS.current_thread_id()»"
+    if _ := environment(name) is not absent or os_error then assert(false, "«name» is set already")
+    if set_environment(name, "a value") is os_error then assert(false, "can't set «name»: «os_error»")
+    if value := environment(name) {
+        assert(value == "a value", value)
+    }
+    else if absent {
+        assert(false, "«name» isn't set")
+    }
+    else if os_error {
+        assert(false, "«name» isn't set: «os_error»")
+    }
+
+    if set_environment(name, "") is os_error then assert(false, "can't empty «name»: «os_error»")
+    if empty := environment(name) {
+        assert(empty == "", empty)
+    }
+    else if absent {
+        assert(false, "«name» isn't set when empty")
+    }
+    else if os_error {
+        assert(false, "«name» isn't set when empty: «os_error»")
+    }
+
+    // and a program run sees it
+    if set_environment(name, "seen") is os_error then assert(false, "can't set «name» again: «os_error»")
+    if _, output, _ := run("sh", "-c", "echo $«name»") {
+        assert(output == "seen\n", output)
+    }
+    else if absent {
+        assert(false, "can't run sh")
+    }
+    else if os_error {
+        assert(false, "can't run sh: «os_error»")
+    }
+
+    // and removed, it isn't set at all, for this program or one it runs
+    if remove_environment(name) is os_error then assert(false, "can't remove «name»: «os_error»")
+    if _ := environment(name) is not absent or os_error then assert(false, "«name» is set after it's removed")
+    if remove_environment(name) is os_error then assert(false, "removing «name» again fails: «os_error»")
+    if _, unset, _ := run("sh", "-c", "echo ${«name»-not set}") {
+        assert(unset == "not set\n", unset)
+    }
+    else if absent {
+        assert(false, "can't run sh")
+    }
+    else if os_error {
+        assert(false, "can't run sh: «os_error»")
+    }
+}
+
+talks_to_a_program_left_running :: () #test {
+    // cat gives back what it's given, as it's given it.
+    if *child := start(⟨⟩, "cat") {
+        assert(child.is_running())
+        if child.send("one\ntwo\n") is ended or os_error then assert(false, "can't write to it")
+        child.close_input()
+        *output: [..] u8
+        loop {
+            if _ := child.take_output(output) is ended { break }
+            else if os_error { assert(false, "can't read it: «os_error»"); break }
+            sleep(1)
+        }
+
+        assert(string'output == "one\ntwo\n", string'output)
+        if code := child.finish(5000) { assert(code == 0, "«code»") } else if timed_out or os_error { assert(false, "it didn't end") }
+    }
+    else if absent {
+        assert(false, "no cat")
+    }
+    else if os_error {
+        assert(false, "can't start cat: «os_error»")
+    }
+
+    // and one stopped while it's waiting for input
+    if *waiting := start(⟨⟩, "cat") {
+        assert(waiting.is_running())
+        waiting.stop()
+        assert(!waiting.is_running())
+    }
+    else if absent or os_error {
+        assert(false, "can't start cat again")
+    }
+}
+
+changes_the_current_folder :: () #test {
+    home := current_folder()
+    assert(home.count > 0 and home[0] == "/", home)
+    if set_current_folder("..") is {
+        case absent:
+            assert(false, "can't go up from «home»")
+        case os_error:
+            assert(false, "can't go up from «home»: «os_error»")
+    }
+
+    up := current_folder()
+    assert(up.count < home.count and home[:up.count] == up, "«up» from «home»")
+    if set_current_folder(home) is {
+        case absent:
+            assert(false, "can't go back to «home»")
+        case os_error:
+            assert(false, "can't go back to «home»: «os_error»")
+    }
+
+    assert(current_folder() == home)
+    if set_current_folder("rain_no_such_folder_here") is not absent or os_error then assert(false, "went into a folder that isn't there")
+}

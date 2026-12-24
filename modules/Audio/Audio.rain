@@ -1,0 +1,741 @@
+// Audio: sound played as a program runs, mixed on a thread of its own. Clips
+// (Audio_Files' sounds, copied in) are played as voices, each with its own
+// volume, pan, pitch, looping and fades, in groups with their own volumes
+// (music and effects), under one volume for all. Windows' output is WASAPI's
+// shared stream, about 10 ms ahead, following the default device as it
+// changes; Linux's is the sound server's (PulseAudio's protocol, which
+// PipeWire serves too), about 40 ms ahead, connected again if it goes;
+// macOS's an AudioQueue's, about 32 ms ahead, following the default device;
+// Android's an AAudio stream's, two of the device's bursts ahead (a few ms),
+// opened again if the device goes; the web's the page's Web Audio, an
+// AudioWorklet's, about 32 ms ahead, playing once the
+// user has clicked or pressed a key on the page (unsupported in Node).
+//
+//     with Audio.start() {
+//         click := Audio.add(Audio_Files.tone(880, 0.05, 48000))
+//         music := Audio.new_group()
+//         Audio.play(click, volume: 0.5, pan: -0.3)
+//         song := Audio.play(theme, looping: true, group: music)
+//         ...
+//         song.fade_to(0, 2, then_stop: true)
+//     }
+//     else if os_error or unsupported { ... }
+//
+// Calls never wait for the mixer: each goes to it through a channel and
+// takes effect at its next block (a few milliseconds). Changes of volume and
+// pan glide over 5 ms, so none clicks.
+//
+// With no device, `start_offline` and `render` run the same mixer on the
+// calling thread, into a buffer: for tests (exact samples), and for sound
+// made to go with frames rendered offline (a video's).
+//
+// Sound in a world: an emitter is a place voices are played at
+// (`play(clip, at: e)`), heard as the listener hears it, quieter with
+// distance, panned by direction, its pitch moved as it and the listener close
+// or part (Doppler). A program that has them moves them as it likes, then
+// calls `update` once a frame, which gives the mixer every place at once and
+// how quickly each moves; between frames the mixer moves them on by those
+// speeds, so nothing steps. A 2D program is a 3D one with z 0, its listener
+// above the plane (`listen_2d`): x pans, y is only distance.
+//
+//     car := Audio.new_emitter(near: 2, far: 80)
+//     engine := Audio.play(hum, looping: true, at: car)
+//     ... each frame:
+//     car.set_position(car_at)
+//     Audio.listen_3d(camera.at, camera.forward, camera.up)
+//     Audio.update(frame_seconds)
+//
+// The declarations in its module block are the interface.
+
+
+Audio :: module {
+    #import Audio_Files
+    #import Math
+
+    #if #program.os == .WINDOWS {
+        #import OS_Windows
+
+        Audio_Error :: #alias OS_Windows.HRESULT // what fails: WASAPI's HRESULT
+    }
+    #elseif #program.os == .MACOS {
+        Audio_Error :: #alias i32 // what fails: Core Audio's OSStatus
+    }
+    #elseif #program.os == .ANDROID {
+        Audio_Error :: #alias i32 // what fails: AAudio's aaudio_result_t
+    }
+    #elseif LINUX_KERNEL {
+        #import OS_Linux
+
+        Audio_Error :: #alias OS_Linux.Linux_Error
+    }
+    #elseif #program.os == .WEB {
+        #import OS_Web
+
+        Audio_Error :: #alias OS_Web.Web_Error // what fails: the page's errno
+    }
+
+    // A sound added to be played (`add`'s): a handle, plain data, kept
+    // anywhere.
+    Clip :: struct {
+        id: u32
+    }
+
+    // A clip playing (`play`'s): a handle, plain data. One that's finished,
+    // stopped or never was does nothing.
+    Voice :: struct {
+        id: u64
+    }
+
+    // Voices given one volume of their own (music, effects): a handle; the
+    // default ⟨⟩ is none's, under the volume for all alone.
+    Group :: struct {
+        id: u32
+    }
+
+    // The most voices playing at once (a play past it isn't played), and
+    // the most groups.
+    MAX_VOICES :: 256
+    MAX_GROUPS :: 64
+
+    // The most clips added while Audio's started.
+    MAX_CLIPS :: 1024
+
+    // A place sound comes from (`new_emitter`'s): a handle, plain data. One
+    // removed, or the default ⟨⟩, is none.
+    Emitter :: struct {
+        id: u32
+    }
+
+    // The most emitters at once.
+    MAX_EMITTERS :: 256
+
+    // The system's default output opened, and the mixer's thread started, for
+    // the with's block; both ended as it ends. One at a time. It fails with
+    // `os_error` if there's no output device (on Linux, no sound server), or
+    // it won't play, and with `unsupported` if it won't play float stereo
+    // (WASAPI's device, Linux's server, or Core Audio, refusing the stream).
+    start :: #with () [os_error: Audio_Error, unsupported]
+
+    // The same, started for as long as the program likes, not a block's (a
+    // main loop that can't sit inside one): `stop` ends it.
+    start :: () [os_error: Audio_Error, unsupported]
+
+    // Audio started by the plain `start` ended: the device closed and the
+    // mixer's thread stopped.
+    stop :: ()
+
+    // The mixer with no device, for the with's block: `render` mixes on the
+    // calling thread, at `rate` frames a second.
+    start_offline :: #with (rate: i32 = 48000)
+
+    // The next frames of the mix, offline: `into` filled with stereo frames
+    // (left then right, as many as it holds pairs of samples), what the calls
+    // since the last render asked for begun at its first frame. Only within
+    // `start_offline`'s block.
+    render :: (into: [] *f32)
+
+    // The mixer's rate, frames a second: the device's (48000, usually), or
+    // offline's; 0 outside start's and start_offline's blocks.
+    mix_rate :: (-> i32)
+
+    // A sound copied in to be played, resampled to the mixer's rate if it
+    // isn't at it (Audio_Files' resample) and kept as mono or stereo (a
+    // sound of more channels its first two). It's kept until it's removed,
+    // its memory then the next clips' (all of them share one arena).
+    add :: (sound: Audio_Files.Sound -> clip: Clip)
+
+    // A clip let go of: its voices stop, and it's played no more.
+    remove :: (clip: Clip)
+
+    // The clip played: `volume` (1 as it is), `pan` (-1 left to 1 right; a
+    // mono clip by equal power, a stereo one by balance), `pitch` (its rate:
+    // 2 an octave up and twice as quick), from its start, or `from` seconds
+    // into it (none's played from past its end), again from its start at its
+    // end if `looping`, in `group`. Played `at` an emitter, it's heard
+    // from there: its pan is the emitter's direction, its volume is lowered
+    // by distance, and its pitch moved by Doppler. (A play at an emitter
+    // removed isn't played.)
+    play :: (clip: Clip, volume: f32 = 1, pan: f32 = 0, pitch: f32 = 1, looping := false, group: Group = ⟨⟩, at: Emitter = ⟨⟩, from: f64 = 0 -> voice: Voice)
+
+    // A mono instrument running on the mixer thread. Fill the whole block
+    // without waiting, allocating or calling back into Audio. The mixer
+    // owns a private copy of the initial bytes (aligned for u64) until
+    // the voice stops. Give it plain numbers only, never pointers. Rate
+    // is the current device rate, pitch includes the emitter's Doppler.
+    Controls :: #alias [8] f32
+    Generator :: #signature (state: [] *u8, controls: Controls, rate: i32, pitch: f32, into: [] *f32) #any_thread
+
+    // Start a continuous generator with the same gain, group and placement
+    // as play. It uses a voice slot without consuming a clip. Control
+    // changes arrive together before the next block. Smooth them in the
+    // generator if needed. Changes sent to a clip voice do nothing.
+    generate :: (generator: Generator #kept, initial: [] u8, controls: Controls = ⟨⟩, volume: f32 = 1, pan: f32 = 0, pitch: f32 = 1, group: Group = ⟨⟩, at: Emitter = ⟨⟩ -> Voice)
+    set_controls :: (voice: Voice, controls: Controls)
+
+    // A voice stopped, or its volume, pan or pitch set.
+    stop :: (voice: Voice)
+    set_volume :: (voice: Voice, volume: f32)
+    set_pan :: (voice: Voice, pan: f32)
+    set_pitch :: (voice: Voice, pitch: f32)
+
+    // A voice's volume moved to `volume` over `seconds`, in a straight line,
+    // and with `then_stop`, stopped once it's there (a fade out).
+    fade_to :: (voice: Voice, volume: f32, seconds: f64, then_stop := false)
+
+    // Whether a voice is playing, as far as the mixer has said (a voice just
+    // played is; one just stopped still is until its next block).
+    playing :: (voice: Voice -> bool)
+
+    // A new group, at volume 1.
+    new_group :: (-> Group)
+
+    // A group's volume set, or all its voices stopped.
+    set_volume :: (group: Group, volume: f32)
+    stop :: (group: Group)
+
+    // The volume for all, and every voice stopped.
+    set_volume :: (volume: f32)
+    stop_all :: ()
+
+    // A new emitter, at the origin: what's played at it heard whole within
+    // `near` of the listener, then as `near / (near + rolloff * (distance -
+    // near))` (half at twice near, with rolloff 1; 0 for none), fading over
+    // the last tenth to `far` and silent past it (still playing).
+    new_emitter :: (near: f32 = 1, far: f32 = 100, rolloff: f32 = 1 -> Emitter)
+
+    // Where an emitter is: in 3D, or on the plane (z 0). Its voices move
+    // there at the next `update`; one played before it is played from here.
+    set_position :: (emitter: Emitter, position: Math.Vector3(f32))
+    set_position :: (emitter: Emitter, position: Math.Vector2(f32))
+
+    // An emitter let go of: its voices stop.
+    remove :: (emitter: Emitter)
+
+    // Where the listener is, facing `forward`, with `up` above (Math's
+    // look_at's eye and its up): what's to its right is in the right
+    // channel. Until it's said, at the origin with x to its right.
+    listen_3d :: (at: Math.Vector3(f32), forward: Math.Vector3(f32), up: Math.Vector3(f32))
+
+    // A 2D program's listener: `height` above the plane at `at`, facing into
+    // it, x to its right, so an emitter's x pans it and its y is only
+    // distance. The higher, the gentler the pan and the falloff.
+    listen_2d :: (at: Math.Vector2(f32), height: f32 = 10)
+
+    // How much an emitter's pitch moves as it and the listener close or
+    // part: sound's speed, in the world's units a second (343: metres, in
+    // air), and `scale` times the effect (0 for none). At the next update.
+    set_doppler :: (speed_of_sound: f32 = 343, scale: f32 = 1)
+
+    // Once a frame, by a program with emitters, after moving them: every
+    // emitter's place and the listener's given to the mixer together, with
+    // `seconds` since the last (the frame's), from which it works out how
+    // quickly each moves, for Doppler and to move them on till the next. In
+    // a debug build, emitters moved with no update for half a second is an
+    // assert.
+    update :: (seconds: f32)
+}
+
+
+#import Audio_Files
+#import Math
+#import Time
+
+#include "mixer.rain"
+
+#if #program.os == .WINDOWS {
+    #import Core_Audio
+    #import OS_Windows
+
+    #include "windows.rain"
+}
+#elseif #program.os == .MACOS {
+    #import OS_MacOS
+    #import String
+
+    #include "macos.rain"
+}
+#elseif #program.os == .ANDROID {
+    #import OS_Linux
+
+    #include "android.rain"
+}
+#elseif LINUX_KERNEL {
+    #import Bytes
+    #import File
+    #import OS_Linux
+    #import String
+
+    #include "linux.rain"
+}
+#elseif #program.os == .WEB {
+    #import OS_Web
+
+    #include "web.rain"
+}
+
+////////////////////////////////
+// The program's thread
+
+// Where the mixer runs: nowhere, on the device's thread, or on the calling
+// thread (offline).
+Mode :: enum u8 { STOPPED; DEVICE; OFFLINE }
+
+// The program's thread's own: the mode, the mixer's rate, the next of each
+// handle, and (offline) where the mixer is, start_offline's local; the arena
+// every clip's samples and generator's bytes are in, with what of it's been
+// given back; the places as the program has set them, which `update` publishes,
+// and where each was at the last (to work out its velocity), with whether
+// it was there; and, for the debug build's check, whether anything's moved
+// since that update, and when it first did.
+Calls :: struct {
+    mode: Mode
+    rate: i32
+    next_clip: u32 = 1
+    next_voice: u64 = 1
+    next_group: u32 = 1
+    offline: ^Mixer
+    memory: Arena
+    newest: ^u64 // (the last made there: a Block has its address as a number, which no check can follow)
+    free: [..] Block = ⟨max_count: BLOCKS_KEPT⟩
+    scene: Scene
+    emitter_was: [MAX_EMITTERS] Was
+    listener_was: Was
+    generation: u32
+    moved: bool
+    moved_at: Time.Instant
+}
+
+Was :: struct {
+    position: Math.Vector3(f32)
+    known: bool
+}
+
+calls: Calls
+
+// The calls to the mixer, the blocks it's done with, and what it says of its
+// voices.
+commands: Channel(Command) = ⟨max_count: COMMANDS_KEPT⟩
+let_go: Channel(Block) = ⟨max_count: BLOCKS_KEPT⟩
+COMMANDS_KEPT :: 4096
+
+// More blocks than there can be at once: each clip's, and a generator's for
+// each voice and each command on its way. (What's been given back is taken
+// as each is made, so no more than those are ever waiting.)
+BLOCKS_KEPT :: 8192
+#assert(MAX_CLIPS + MAX_VOICES + COMMANDS_KEPT < BLOCKS_KEPT)
+voices_now: Published(Voices_Now)
+scene_now: Published(Scene)
+
+// What's published begun again as Audio starts, so a mixer never reads the
+// last start's.
+begin_published :: () {
+    voices_now.publish(⟨⟩)
+    scene_now.publish(⟨⟩)
+}
+
+// The mixer's thread, while Audio's started (each system's plain start
+// starts it).
+mixer_thread: Thread
+
+// (each system's file gives start_mixer, which starts its device_thread: the
+// thread says in `started` how opening the device went)
+start :: () [os_error: Audio_Error, unsupported] {
+    assert(calls.mode == .STOPPED, "Audio is started already: one start or start_offline at a time")
+    begin_published()
+    start_mixer()
+    _, began := started.wait()
+    if !began.ok {
+        mixer_thread.join()
+        if began.unsupported then fail: unsupported
+
+        fail: os_error = began.error
+    }
+
+    calls = ⟨mode: .DEVICE, rate: began.rate⟩
+    calls.memory = arena()
+}
+
+start :: #with () [os_error: Audio_Error, unsupported] {
+    if start() is os_error { fail: os_error }
+    else if unsupported { fail: unsupported }
+    defer stop()
+}
+
+stop :: () {
+    assert(calls.mode == .DEVICE, "Audio isn't started (by start): nothing to stop")
+    commands.send_waiting(Command.quit)
+    mixer_thread.join()
+    end_calls()
+}
+
+start_offline :: #with (rate: i32 = 48000) {
+    assert(calls.mode == .STOPPED, "Audio is started already: one start or start_offline at a time")
+    assert(rate > 0, "a rate of «rate» frames a second")
+    begin_published()
+    *memory := arena()
+    *mixer: Mixer in memory
+    mixer.rate = rate
+    calls = ⟨mode: .OFFLINE, rate: rate, offline: ^mixer⟩
+    calls.memory = arena()
+    defer end_calls()
+}
+
+render :: (into: [] *f32) {
+    assert(calls.mode == .OFFLINE, "render is start_offline's: within its block")
+    assert(into.count % 2 == 0, "«into.count» samples isn't a whole number of stereo frames")
+    _ := take_calls(calls.offline^)
+    mix(calls.offline^, into)
+}
+
+mix_rate :: (-> i32) {
+    return calls.rate
+}
+
+add :: (sound: Audio_Files.Sound -> clip: Clip) {
+    with scratch.rewind()
+
+    assert(calls.mode != .STOPPED, "Audio isn't started: add within start's or start_offline's block")
+    assert(sound.channels > 0 and sound.rate > 0, "a sound of «sound.channels» channels at «sound.rate» frames a second")
+    assert(calls.next_clip <= MAX_CLIPS, "MAX_CLIPS clips added already")
+    clip = ⟨calls.next_clip⟩
+    calls.next_clip += 1
+    `scratch {
+        at_rate := if sound.rate != calls.rate then Audio_Files.resample(sound, calls.rate) else sound
+        channels := Math.min(at_rate.channels, 2)
+        frames := Audio_Files.frame_count(at_rate)
+        count := frames * i64'channels
+        block := take_block(count * #size_of(f32))
+        samples := view_from(^f32'block.at, count)
+        for f: 0 < frames {
+            for c: 0 < i64'channels { samples[f * i64'channels + c] = at_rate.samples[f * i64'at_rate.channels + c] }
+        }
+
+        send(Command.load_clip(⟨clip.id, channels, calls.rate, frames, block⟩))
+    }
+}
+
+remove :: (clip: Clip) { send(Command.remove_clip(clip.id)) }
+
+play :: (clip: Clip, volume: f32 = 1, pan: f32 = 0, pitch: f32 = 1, looping := false, group: Group = ⟨⟩, at: Emitter = ⟨⟩, from: f64 = 0 -> voice: Voice) {
+    assert(from >= 0, "a clip played from «from» seconds into it")
+    *played := new_play(clip, volume, pan, pitch, looping, group, at)
+    played.from = from
+    voice = ⟨played.voice⟩
+    send(Command.start_voice(played))
+}
+
+new_play :: (clip: Clip, volume: f32, pan: f32, pitch: f32, looping: bool, group: Group, at: Emitter -> Play) {
+    assert(calls.mode != .STOPPED, "Audio isn't started: play within start's or start_offline's block")
+    assert(group.id < MAX_GROUPS, "a group past MAX_GROUPS")
+    voice := Voice⟨calls.next_voice⟩
+    calls.next_voice += 1
+    *played := Play⟨voice: voice.id, clip: clip.id, group: group.id, volume: volume, pan: pan, pitch: pitch, looping: looping⟩
+    if at.id != 0 {
+        if slot := emitter_slot(at) {
+            // (where it is now, and the listener: the mixer's till the next
+            // update gives it newer places)
+            played.emitter = at.id
+            played.sequence = calls.scene.sequence
+            played.place = calls.scene.emitters[slot]
+            played.listener = calls.scene.listener
+        }
+        else if absent {
+            // (a clip of none: a voice the mixer sees, and doesn't play)
+            played.clip = 0
+        }
+    }
+
+    return played
+}
+
+generate :: (generator: Generator #kept, initial: [] u8, controls: Controls = ⟨⟩, volume: f32 = 1, pan: f32 = 0, pitch: f32 = 1, group: Group = ⟨⟩, at: Emitter = ⟨⟩ -> Voice) {
+    assert(generator != null)
+    played := new_play(⟨⟩, volume, pan, pitch, true, group, at)
+    if at.id != 0 and played.emitter == 0 {
+        send(Command.start_voice(played))
+        return ⟨played.voice⟩
+    }
+
+    block := take_block(initial.count)
+    bytes := view_from(^u8'block.at, initial.count)
+    for b, i: initial { bytes[i] = b }
+    send(Command.start_generator(⟨played, generator, block, initial.count, controls⟩))
+
+    return ⟨played.voice⟩
+}
+
+set_controls :: (voice: Voice, controls: Controls) {
+    send(Command.controls(⟨voice.id, controls⟩))
+}
+
+stop :: (voice: Voice) { send(Command.stop_voice(voice.id)) }
+set_volume :: (voice: Voice, volume: f32) { send(Command.volume(⟨voice.id, volume⟩)) }
+set_pan :: (voice: Voice, pan: f32) { send(Command.pan(⟨voice.id, pan⟩)) }
+set_pitch :: (voice: Voice, pitch: f32) { send(Command.pitch(⟨voice.id, pitch⟩)) }
+
+fade_to :: (voice: Voice, volume: f32, seconds: f64, then_stop := false) {
+    send(Command.fade(⟨voice.id, volume, seconds, then_stop⟩))
+}
+
+playing :: (voice: Voice -> bool) {
+    if calls.mode == .STOPPED or voice.id == 0 or voice.id >= calls.next_voice
+        return false
+
+    if calls.mode == .OFFLINE {
+        // (one played since the last render is on its way)
+        if voice.id > calls.offline.seen then return true
+
+        return is_playing(calls.offline^, voice.id)
+    }
+
+    if now := voices_now.read() {
+        // (one the mixer hasn't seen yet is on its way)
+        if voice.id > now.seen then return true
+
+        for id: now.ids[:now.count] { if id == voice.id then return true }
+
+        return false
+    }
+    else if empty {
+        return true
+    }
+}
+
+new_group :: (-> Group) {
+    assert(calls.next_group < MAX_GROUPS, "MAX_GROUPS groups made already")
+    made := Group⟨calls.next_group⟩
+    calls.next_group += 1
+
+    return made
+}
+
+set_volume :: (group: Group, volume: f32) { send(Command.group_volume(⟨group.id, volume⟩)) }
+stop :: (group: Group) { send(Command.stop_group(group.id)) }
+set_volume :: (volume: f32) { send(Command.master_volume(volume)) }
+stop_all :: () { send(Command.stop_every_voice) }
+
+new_emitter :: (near: f32 = 1, far: f32 = 100, rolloff: f32 = 1 -> Emitter) {
+    assert(calls.mode != .STOPPED, "Audio isn't started: make emitters within start's or start_offline's block")
+    assert(near > 0 and far > near and rolloff >= 0, "an emitter heard whole to «near» and silent past «far», with a rolloff of «rolloff»")
+    for *e, i: calls.scene.emitters {
+        if e.id != 0 then continue
+
+        // (its place's number, and above it how many have been made, so a
+        // handle kept after its remove never names the next made there)
+        calls.generation = (calls.generation + 1) & 0xFFFF
+        e = ⟨id: (calls.generation << 16) | u32'(i + 1), near: near, far: far, rolloff: rolloff⟩
+        calls.emitter_was[i] = ⟨⟩
+
+        return ⟨e.id⟩
+    }
+
+    assert(false, "MAX_EMITTERS emitters at once already")
+
+    return ⟨⟩
+}
+
+// Where an emitter is in the program's places: absent if it's been removed,
+// or is none.
+emitter_slot :: (emitter: Emitter -> slot: i64) [absent] {
+    slot = i64'(emitter.id & 0xFFFF) - 1
+    if slot < 0 or slot >= MAX_EMITTERS
+        fail: absent
+
+    if calls.scene.emitters[slot].id != emitter.id then fail: absent
+}
+
+set_position :: (emitter: Emitter, position: Math.Vector3(f32)) {
+    if slot := emitter_slot(emitter) is not absent {
+        calls.scene.emitters[slot].position = position
+        moved()
+    }
+}
+
+set_position :: (emitter: Emitter, position: Math.Vector2(f32)) {
+    set_position(emitter, Math.Vector3(f32)⟨position.x, position.y, 0⟩)
+}
+
+remove :: (emitter: Emitter) {
+    if slot := emitter_slot(emitter) is not absent {
+        calls.scene.emitters[slot] = ⟨⟩
+        send(Command.remove_emitter(emitter.id))
+    }
+}
+
+listen_3d :: (at: Math.Vector3(f32), forward: Math.Vector3(f32), up: Math.Vector3(f32)) {
+    right := Math.cross(forward, up)
+    across := Math.length(right)
+    assert(across > 0, "a listener facing «forward» with «up» above: they're one line, so it has no right")
+    if across == 0 then return
+
+    calls.scene.listener.at = at
+    calls.scene.listener.right = right / across
+    moved()
+}
+
+listen_2d :: (at: Math.Vector2(f32), height: f32 = 10) {
+    assert(height >= 0, "a listener «height» above the plane")
+    calls.scene.listener.at = ⟨at.x, at.y, 0 - height⟩
+    calls.scene.listener.right = ⟨1, 0, 0⟩
+    moved()
+}
+
+set_doppler :: (speed_of_sound: f32 = 343, scale: f32 = 1) {
+    assert(speed_of_sound > 0 and scale >= 0, "Doppler at a speed of sound of «speed_of_sound», scaled by «scale»")
+    calls.scene.speed_of_sound = speed_of_sound
+    calls.scene.doppler = scale
+}
+
+update :: (seconds: f32) {
+    assert(calls.mode != .STOPPED, "Audio isn't started: update within start's or start_offline's block")
+    assert(seconds >= 0, "an update «seconds» seconds since the last")
+    for *e, i: calls.scene.emitters {
+        if e.id == 0 then continue
+
+        e.velocity = velocity(calls.emitter_was[i], e.position, seconds)
+        calls.emitter_was[i] = ⟨e.position, true⟩
+    }
+
+    calls.scene.listener.velocity = velocity(calls.listener_was, calls.scene.listener.at, seconds)
+    calls.listener_was = ⟨calls.scene.listener.at, true⟩
+    calls.scene.seconds = seconds
+    calls.scene.sequence += 1
+    calls.moved = false
+    scene_now.publish(calls.scene)
+}
+
+// How quickly a place moved since the last update, from where it was then:
+// none for one that wasn't there (just made, or the first update).
+velocity :: (was: Was, now: Math.Vector3(f32), seconds: f32 -> Math.Vector3(f32)) {
+    if !was.known or seconds == 0
+        return ⟨⟩
+
+    return (now - was.position) / seconds
+}
+
+// A place set: in a debug build with the device, an assert if places have
+// been moved for half a second with no update, a program that forgot it
+// (whose sounds would stay where they began).
+moved :: () {
+    #if #program.mode == .DEBUG {
+        if calls.mode != .DEVICE then return
+
+        if !calls.moved {
+            calls.moved = true
+            calls.moved_at = Time.instant()
+
+            return
+        }
+
+        assert(Time.since(calls.moved_at) < Time.milliseconds(500), "emitters moved with no Audio.update for half a second: call it once a frame, after moving them")
+    }
+}
+
+////////////////////////////////
+// The device's thread, each system's
+
+// What the device's thread says as it starts: its rate, or why it couldn't.
+Started :: struct {
+    ok: bool
+    unsupported: bool
+    rate: i32
+    error: Audio_Error
+}
+
+started: Channel(Started) = ⟨max_count: 4⟩
+
+// How long the thread waits between tries to open the output again (ms),
+// once it's gone.
+REOPEN_WAIT :: 500
+
+// The mixer stopped: what was sent and never taken let go (the next start's
+// mixer would take it), and the clips' memory released.
+end_calls :: () {
+    loop {
+        if _, _ := commands.receive() is empty
+            break
+    }
+
+    loop {
+        if _, _ := let_go.receive() is empty
+            break
+    }
+
+    *memory := calls.memory // (released as this ends)
+    calls.memory = ⟨⟩
+    calls = ⟨⟩
+    memory.reset()
+}
+
+// A block of at least `bytes` (none for 0), aligned for a u64: the smallest of
+// those given back that holds it, what's left of it kept, or else new.
+take_block :: (bytes: i64 -> Block) {
+    if bytes == 0 then return ⟨⟩
+
+    loop {
+        if _, block := let_go.receive() is empty
+            break
+
+        keep_free(calls.memory, calls.free, block)
+    }
+
+    size := (bytes + BLOCK_ALIGN - 1) & ~i64'(BLOCK_ALIGN - 1)
+    *best := -1
+    for f, i: calls.free { if f.bytes >= size and (best < 0 or f.bytes < calls.free[best].bytes) then best = i }
+    if best < 0 {
+        calls.newest = `calls.memory new_words(size / 8)
+
+        return ⟨u64'calls.newest, size⟩
+    }
+
+    at := calls.free[best].at
+    calls.free[best] = ⟨at + u64'size, calls.free[best].bytes - size⟩
+    if calls.free[best].bytes == 0 {
+        calls.free[best] = calls.free[# - 1]
+        _ := calls.free.pop()
+    }
+
+    return ⟨at, size⟩
+}
+
+BLOCK_ALIGN :: 16
+
+new_words :: (count: i64 -> ^u64) {
+    *words: [count] u64 in #arena
+
+    return words.data
+}
+
+// A block put back among those free, made one with the (two at most) that it
+// touches.
+keep_free :: (memory: *Arena, free: *[..] Block, block: Block) {
+    *whole := block
+    for f: free {
+        if f.at + u64'f.bytes == whole.at {
+            whole = ⟨f.at, f.bytes + whole.bytes⟩
+            remove f
+        }
+        else if whole.at + u64'whole.bytes == f.at {
+            whole.bytes += f.bytes
+            remove f
+        }
+    }
+
+    `memory free.add(whole)
+}
+
+// A call sent to the mixer: offline, taken at once if the channel's full
+// (nothing else takes them); with the device, waiting for room.
+send :: (command: Command) {
+    if calls.mode == .STOPPED then return
+
+    if commands.send(command) is full {
+        if calls.mode == .OFFLINE {
+            _ := take_calls(calls.offline^)
+            commands.send_waiting(command)
+        }
+        else {
+            commands.send_waiting(command)
+        }
+    }
+}

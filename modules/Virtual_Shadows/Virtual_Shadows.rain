@@ -1,0 +1,575 @@
+// Virtual_Shadows: virtual shadow maps for a directional light, as Unreal
+// Engine 5's (Lauritzen and Olsson's).
+//
+// Each clipmap level is a square virtual map of 128 by 128 pages (each the
+// caller's page size across, its texels: 64 makes a map of 8,192 texels),
+// twice as wide and twice as deep as the level before, centred on the
+// camera. Only the pages something on the screen needs are real: each has a
+// slot in a physical atlas, kept by a Page_Cache (the least recently used
+// page put out when another's wanted, never one used this frame). A page's
+// depth stays cached from frame to frame, in two layers: what static
+// geometry casts, and what moving geometry does, so a moving actor
+// re-renders only the dynamic layer of the pages it touches.
+//
+// The page grid is anchored to the world, not to the frame origin: a level
+// moves a whole page at a time (pages leaving it put out, those staying
+// kept), its depth range a quarter of the range at a time (its pages
+// re-rendered), and moving the frame origin (LWC's rebasing) moves nothing.
+//
+// A frame:
+//
+//     clips := Virtual_Shadows.build_directional_clipmaps(sun, camera, page_size: 64, frame: origin)
+//     pool.begin_frame(clips[:levels])
+//     Virtual_Shadows.add_mark_pages_pass(...)       // each pixel's page, and the coarsest level's
+//     // read the requests back, then:
+//     _ := Virtual_Shadows.process_page_requests(pool, requests)
+//     pages := pool.dirty_pages()                    // written to a buffer, then:
+//     Virtual_Shadows.add_render_pages_pass(...)     // the casters' depth into those pages
+//     pool.mark_pages_rendered(pages)
+//     Virtual_Shadows.add_project_shadow_pass(...)   // each pixel's visibility
+//
+// Positions are relative to the frame's `LWC.Frame_Origin` (camera-relative
+// f32s), as Scene_GPU's are. The declarations in its module block are the
+// interface.
+
+
+Virtual_Shadows :: module {
+    #import LWC
+    #import Math
+    #import Page_Cache
+    #import Render_Graph
+    #import Scene_GPU
+
+    // Math's f32 vectors and matrices, by their short names.
+    V2 :: #alias Math.Vector2(f32)
+    V3 :: #alias Math.Vector3(f32)
+    V4 :: #alias Math.Vector4(f32)
+    M4 :: #alias Math.Matrix4(f32)
+
+    ////////////////////////////////
+    // Sizes
+
+    // The pages along a virtual map's side: 128 by 128 pages, each as many
+    // texels across as the pool's pages are (the page size the caller gives
+    // build_directional_clipmaps and the passes).
+    VIRTUAL_PAGE_TABLE_DIM :: 128
+
+    // The most levels a clipmap has.
+    MAX_CLIPMAP_LEVELS :: 16
+
+    // The most virtual maps a pool holds (a clipmap's levels are its maps).
+    MAX_VIRTUAL_MAPS :: 64
+
+    // The widest filtering a projection does: a radius of 3 texels, 7 by 7
+    // taps.
+    MAX_PCF_RADIUS :: 3
+
+    // The fraction of a level's depth range its depth moves by at a time:
+    // the camera is never further than this fraction of the range past the
+    // middle of it.
+    DEPTH_STEP :: 0.25
+
+    // A level's depth bias, in its texels (made a fraction of the depth
+    // range, as depth is).
+    DEPTH_BIAS_TEXELS :: 0.5
+
+    ////////////////////////////////
+    // Page table entries
+
+    // A page table entry's physical index where it maps no page; and so the
+    // most pages a pool holds is one fewer.
+    UNMAPPED_PAGE : u32 : 0xFFFF
+
+    // A page table entry is a u32: its page's physical index in the low 16
+    // bits (`PAGE_INDEX_MASK`), then these flags (the shader emitter takes
+    // no `#bits` struct, so they're shifts): the entry maps a page; the
+    // page's static layer, or its dynamic one, needs rendering. A lookup
+    // whose entry maps no page (not asked for yet, or refused a slot) falls
+    // back to a coarser level's.
+    PAGE_INDEX_MASK : u32 : 0xFFFF
+    PAGE_FLAG_MAPPED : u32 : 1 << 16
+    PAGE_FLAG_DIRTY_STATIC : u32 : 1 << 17
+    PAGE_FLAG_DIRTY_DYNAMIC : u32 : 1 << 18
+
+    // A page table entry, unpacked.
+    Page_Entry :: struct {
+        physical_index: u32 = UNMAPPED_PAGE
+        mapped: bool
+        dirty_static: bool
+        dirty_dynamic: bool
+    }
+
+    // The entry's u32. A physical index of UNMAPPED_PAGE or more is an
+    // assert.
+    pack_page_entry :: (entry: Page_Entry -> u32) #pure
+
+    // The entry a u32 holds.
+    unpack_page_entry :: (word: u32 -> Page_Entry) #pure
+
+    ////////////////////////////////
+    // Clipmaps
+
+    // A clipmap level, as the GPU reads it (96 bytes, std430). Its map is
+    // the one `virtual_map_id` names (a clipmap's level n is map n).
+    Clipmap_Level :: struct {
+        shadow_from_world: M4 // a frame-relative position to shadow space: x and y -1 to 1, depth 0 (toward the light) to 1, y up
+        page_offset_x: i32 // the virtual page coordinate of the level's first column of pages (wrapped into the table)
+        page_offset_y: i32 // and of its first row
+        world_radius: f32 // half the width the level covers
+        texel_world_size: f32 // the width of one of its texels (its pages' size's)
+        virtual_map_id: u32
+        depth_bias: f32 // what's taken from a receiver's depth before it's compared (in depth's units)
+        depth_slice: i32 // which step of the light's depth the range is placed by (DEPTH_STEP of it a step)
+        pad: f32
+    }
+
+    // The levels of a directional light's clipmap around the camera
+    // (`camera_rel_pos`, relative to `frame`), for pages `page_size` texels
+    // across (the passes' page size): the first `base_world_radius` across
+    // each way and `depth_range` deep along the light, each after it twice
+    // the one before both ways (so a coarse level reaches as far down the
+    // light as across it); the rest of the array is ⟨⟩. Each level's window
+    // is placed on the world's page grid in the light's view, and its depth
+    // range on steps of the world's depth, so a level's pages hold the same
+    // place however the camera and `frame` move. Its texel's width and its
+    // depth bias are its page size's. `level_count` is clamped to 1 to
+    // MAX_CLIPMAP_LEVELS.
+    build_directional_clipmaps :: (
+        sun_dir: V3,
+        camera_rel_pos: V3,
+        page_size: i32,
+        base_world_radius: f32 = 8.0,
+        level_count: i32 = 8,
+        depth_range: f32 = 512.0,
+        frame: LWC.Frame_Origin = ⟨⟩,
+        -> [MAX_CLIPMAP_LEVELS] Clipmap_Level) #pure
+
+    // The finest level of `level_count` that covers a frame-relative point
+    // well, the camera at `camera_rel_pos`.
+    select_clipmap_level :: (
+        world_rel_pos: V3,
+        camera_rel_pos: V3,
+        base_world_radius: f32,
+        level_count: i32,
+        -> i32) #pure
+
+    // Where a frame-relative point is in a level: its place across the
+    // level (0 to 1 each way), its depth (0 to 1), and its page, wrapped
+    // into the table (0 to VIRTUAL_PAGE_TABLE_DIM - 1). Not in bounds
+    // where the level doesn't cover it.
+    project_to_virtual_page :: (
+        clip: Clipmap_Level,
+        world_rel_pos: V3,
+        -> uv: V2, depth: f32, page_x: i32, page_y: i32, in_bounds: bool) #pure
+
+    ////////////////////////////////
+    // The pool of physical pages
+
+    // The virtual page a slot of the atlas holds: its map and its place in
+    // the map's page grid, not wrapped.
+    Physical_Page :: struct {
+        map_id: u32
+        x: i32
+        y: i32
+    }
+
+    // What a pool did this frame, beyond its Page_Cache's requests
+    // (`pool.cache.stats`).
+    Cache_Stats :: struct {
+        static_invalidations: u32 // pages whose static layer something made dirty
+        dynamic_invalidations: u32 // pages whose dynamic layer something made dirty
+        depth_invalidations: u32 // pages made dirty as their level's depth range moved
+        released: u32 // pages put out as their level moved off them, or its projection changed
+        coarse_fallbacks: u32 // pages asked for and refused (every slot used this frame)
+        pages_rendered_static: u32
+        pages_rendered_dynamic: u32
+    }
+
+    // A pool's physical pages, the virtual page tables that point at them,
+    // and each map's level as `begin_frame` was last given it. Its members
+    // are this module's to change (pages and tables must agree): read them.
+    // The cache makes its memory at its first request, in the arena current
+    // then: so not in scratch, but where the pool is.
+    Page_Pool :: struct #sealed {
+        atlas_pages_x: u32
+        atlas_pages_y: u32
+        map_count: u32
+        cache: Page_Cache.Page_Cache(i32) // each slot's page, keyed by its virtual_table_index
+        pages: [] *Physical_Page // the page each slot holds, by slot
+        virtual_tables: [] *u32 // each map's VIRTUAL_PAGE_TABLE_DIM² entries, a map after the one before
+        levels: [MAX_VIRTUAL_MAPS] Clipmap_Level // each map's level, as begin_frame last had it
+        followed: [MAX_VIRTUAL_MAPS] bool // whether begin_frame has had the map's level
+        stats: Cache_Stats
+    }
+
+    // A pool of `map_count` maps (1 to MAX_VIRTUAL_MAPS) and an atlas of
+    // `atlas_pages_x` by `atlas_pages_y` pages (fewer than UNMAPPED_PAGE),
+    // its tables in the current arena.
+    create_page_pool :: (map_count: u32, atlas_pages_x: u32, atlas_pages_y: u32 -> Page_Pool)
+
+    // Starts a frame whose clipmap hasn't moved: the pages asked for last
+    // frame may be put out again, and the stats start from nothing.
+    begin_frame :: (pool: *Page_Pool)
+
+    // Starts a frame with this frame's levels: as above, and a level that
+    // moved has the pages it left put out (a page staying where it was in
+    // the world keeps its depth), one whose depth range moved has its pages
+    // made dirty, and one whose projection changed (the light turned) has
+    // every page put out.
+    begin_frame :: (pool: *Page_Pool, clips: [] Clipmap_Level)
+
+    // Where a map's page (x, y, either wrapped or not) is in the page
+    // tables.
+    virtual_table_index :: (map_id: u32, vx: i32, vy: i32 -> i32) #pure
+
+    // The slot holding a map's page (x, y wrapped or not), mapping it in
+    // one (both its layers dirty) where it isn't: a free one, or the least
+    // recently used page's, which is put out. Pinned, with `pin`, until
+    // unpinned with `pool.cache.unpin`. Fails with full when every slot
+    // holds a page used this frame or pinned (counted in the pool's
+    // `stats.coarse_fallbacks`): its entry maps nothing, and a lookup draws
+    // it from a coarser level.
+    map_page :: (pool: *Page_Pool, map_id: u32, vx: i32, vy: i32, pin := false -> physical_index: u32, newly_allocated: bool) [full]
+
+    // Makes the pages under an instance's last bounds (`previous`) and its
+    // bounds now dirty in each level: a static instance's static layer,
+    // and a moving one's dynamic layer alone, so moving actors leave the
+    // static pages cached.
+    invalidate_instance :: (
+        pool: *Page_Pool,
+        clips: [] Clipmap_Level,
+        inst: Scene_GPU.Gpu_Instance,
+        previous: LWC.Local_Bounds,
+    )
+
+    // Makes a map's page clean in the layers given, as they've been
+    // rendered.
+    mark_page_rendered :: (pool: *Page_Pool, map_id: u32, vx: i32, vy: i32, static_layer: bool, dynamic_layer: bool)
+
+    // Maps each page the mark pass asked for (a word of `request_words`
+    // not 0 for each page of each map's table), the coarsest level's
+    // first, so a fallback is there when the finer are refused. Gives how
+    // many were newly mapped.
+    process_page_requests :: (pool: *Page_Pool, request_words: [] u32 -> allocated_count: u32)
+
+    ////////////////////////////////
+    // Rendering pages
+
+    // A Dirty_Page's layers: its static one, and its dynamic one.
+    STATIC_LAYER : u32 : 1
+    DYNAMIC_LAYER : u32 : 2
+
+    // A page whose depth needs rendering, as the render pass reads it: its
+    // map (and level), its slot in the atlas, its layers to render
+    // (STATIC_LAYER, DYNAMIC_LAYER), and its place among the level's pages
+    // (0 to VIRTUAL_PAGE_TABLE_DIM - 1 each way, from the level's first).
+    Dirty_Page :: struct {
+        map_id: u32
+        slot: u32
+        layers: u32
+        local_x: i32
+        local_y: i32
+    }
+
+    // A triangle that casts a shadow, its corners frame-relative; dynamic
+    // (not 0) for moving geometry's, drawn into the dynamic layer.
+    Caster_Triangle :: struct {
+        a: V3
+        dynamic: u32
+        b: V3
+        pad_b: u32
+        c: V3
+        pad_c: u32
+    }
+
+    // No caster's depth: past the far end.
+    NO_CASTER :: 2.0
+
+    // Where texel (`x`, `y`) of a dirty page is: its middle in its level's
+    // shadow space (`at`, x and y -1 to 1), and its place in the atlas
+    // (`place`), its page in its slot's place (Page_Cache.place_in_atlas's,
+    // `atlas_pages_x` pages across, a row at a time from the top) and its
+    // rows from the top, as the atlas's are: row 0 is the page's top, the
+    // greatest y of shadow space it covers. A shader's stage calls it (the
+    // render pass's texels, and Renderer_3D's for virtual geometry).
+    page_texel :: (page: Dirty_Page, x: i32, y: i32, page_size: u32, atlas_pages_x: u32 -> at: V2, place: Math.Vector2(i32)) #pure
+
+    // Twice the signed area of the triangle `a`, `b`, `p` on a plane: as
+    // much positive as `p` is to one side of the line from `a` to `b`, and
+    // negative on the other, so three of them (each edge's) are a point's
+    // weights of a triangle's corners. A shader's stage calls it (this
+    // module's casters' depth, and Virtual_Geometry's raster).
+    edge_function :: (a: V2, b: V2, p: V2 -> f32) #pure
+
+    // The depth of the triangle `a`, `b`, `c` (frame-relative) at `at` in a
+    // light's shadow space (`shadow_from_world`: x and y -1 to 1, depth 0
+    // toward the light to 1), as the render pass draws a page's: NO_CASTER
+    // where it doesn't cover `at` or is past the far end, 0 where it's
+    // nearer the light than the near end. A shader's stage calls it
+    // (Renderer_3D's cascades draw theirs by it).
+    caster_depth :: (shadow_from_world: M4, a: V3, b: V3, c: V3, at: V2 -> f32) #pure
+
+    // Where a receiver at frame-relative `position`, facing `normal`, is
+    // looked up in a level: moved along its normal by `normal_bias` of the
+    // level's texels (so a surface doesn't shadow itself). The mark pass
+    // asks for that place's page and the projection reads it, so the two
+    // agree on a page's edge. A shader's stage calls it.
+    receiver_place :: (clip: Clipmap_Level, position: V3, normal: V3, normal_bias: f32 -> V3) #pure
+
+    // The pages whose depth needs rendering (in the current arena), as
+    // `begin_frame`'s clipmap places them: the render pass's input, at most
+    // the atlas's pages.
+    dirty_pages :: (pool: *Page_Pool -> [] Dirty_Page)
+
+    // Makes each page clean in the layers it was rendered in.
+    mark_pages_rendered :: (pool: *Page_Pool, pages: [] Dirty_Page)
+
+    ////////////////////////////////
+    // Passes
+
+    // The passes' pipelines.
+    Pipelines :: struct {
+        mark_pages: Render_Graph.Pipeline
+        render_pages: Render_Graph.Pipeline
+        project_shadow: Render_Graph.Pipeline
+    }
+
+    // The mark pass's settings: the world-position texture's size, the
+    // clipmap's levels, the camera, frame-relative, and the receivers'
+    // normal bias, the projection's (Project_Shadow_Params' `normal_bias`:
+    // give both the same, so each pixel's page is the one it's looked up
+    // in).
+    Mark_Pages_Params :: struct {
+        camera: V3
+        base_world_radius: f32
+        width: u32
+        height: u32
+        level_count: u32
+        normal_bias: f32
+    }
+
+    // The render pass's settings: how many dirty pages and casters its
+    // buffers hold, the atlas's pages across, and a page's texels across.
+    Render_Pages_Params :: struct {
+        page_count: u32
+        caster_count: u32
+        atlas_pages_x: u32
+        page_size: u32
+    }
+
+    // The projection's settings: the world-position texture's size, the
+    // clipmap's levels, the camera (frame-relative), the atlas's pages and
+    // a page's texels, the filter's radius in texels (0 one tap; at most
+    // MAX_PCF_RADIUS, a (2r + 1)² square of taps), and how far a receiver
+    // is moved along its normal before it's looked up, in its level's
+    // texels (so a surface doesn't shadow itself; 0 for none).
+    Project_Shadow_Params :: struct {
+        camera: V3
+        base_world_radius: f32
+        width: u32
+        height: u32
+        level_count: u32
+        page_size: u32
+        atlas_pages_x: u32
+        atlas_pages_y: u32
+        pcf_radius: u32
+        normal_bias: f32
+    }
+
+    // The passes' pipelines, destroyed by `destroy_pipelines`, or by the
+    // `with` form as its block ends (none made, where one fails).
+    create_pipelines :: (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    create_pipelines :: #with (device: *Render_Graph.Device -> pipelines: Pipelines) [compile_error: string, os_error: Render_Graph.Graph_Error]
+    destroy_pipelines :: (device: *Render_Graph.Device, pipelines: *Pipelines)
+
+    // The pass that marks the pages each pixel needs: its own level's (or,
+    // where that level's depth range doesn't reach it, the first coarser one's
+    // that does), and the coarsest level's to fall back to (in `page_requests`,
+    // a u32 for each page of each map, 0 or not), each at its receiver_place
+    // (`normals` a texture of the pixels' normals, xyz, as the projection's).
+    // Its world positions' w is 0 where there's nothing (the sky).
+    add_mark_pages_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        world_pos_tex: Render_Graph.Texture_Handle,
+        normals: Render_Graph.Texture_Handle,
+        clipmaps: Render_Graph.Buffer_Handle,
+        page_requests: Render_Graph.Buffer_Handle,
+        params: Mark_Pages_Params,
+    )
+
+    // The pass that renders the casters' depth into each dirty page of the
+    // atlas (an RGBA32F texture: x the static layer's depth, y the dynamic
+    // layer's, 1 where nothing casts), each texel the nearest caster along the
+    // light in its page's level, a layer not dirty left as it was. A caster
+    // nearer the light than the level's range is at its near end. Its buffers:
+    // the levels, the pages `dirty_pages` gave, and the casters (at least one
+    // element each, though the counts may be 0). Adds nothing for no pages.
+    add_render_pages_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        clipmaps: Render_Graph.Buffer_Handle,
+        pages: Render_Graph.Buffer_Handle,
+        casters: Render_Graph.Buffer_Handle,
+        physical_atlas: Render_Graph.Texture_Handle,
+        params: Render_Pages_Params,
+    )
+
+    // The pass that works out each pixel's visibility of the light, in one
+    // pass over every level: the finest page mapped of those covering it,
+    // from its own level's up. Gives an RGBA32F texture: x the visibility
+    // (0 to 1), y the level used (-1 for none), z 1 where a coarser level
+    // than its own was used. `normals` is a texture of the pixels' normals
+    // (xyz), for the normal bias.
+    add_project_shadow_pass :: (
+        g: *Render_Graph.Graph,
+        pipelines: Pipelines,
+        world_pos_tex: Render_Graph.Texture_Handle,
+        normals: Render_Graph.Texture_Handle,
+        clipmaps: Render_Graph.Buffer_Handle,
+        page_table: Render_Graph.Buffer_Handle,
+        physical_atlas: Render_Graph.Texture_Handle,
+        params: Project_Shadow_Params,
+        -> Render_Graph.Texture_Handle)
+}
+
+
+#import Shader
+
+#include "cache.rain"
+#include "passes.rain"
+
+////////////////////////////////
+// Page table entries
+
+pack_page_entry :: (entry: Page_Entry -> u32) #pure {
+    assert(entry.physical_index <= UNMAPPED_PAGE, "physical page «entry.physical_index» is past a page table entry's 16 bits")
+    assert(!entry.mapped or entry.physical_index < UNMAPPED_PAGE, "a mapped entry's physical page is UNMAPPED_PAGE")
+    *word := entry.physical_index & PAGE_INDEX_MASK
+    if entry.mapped then word |= PAGE_FLAG_MAPPED
+    if entry.dirty_static then word |= PAGE_FLAG_DIRTY_STATIC
+    if entry.dirty_dynamic then word |= PAGE_FLAG_DIRTY_DYNAMIC
+
+    return word
+}
+
+unpack_page_entry :: (word: u32 -> Page_Entry) #pure {
+    return ⟨
+        physical_index: word & PAGE_INDEX_MASK,
+        mapped: (word & PAGE_FLAG_MAPPED) != 0,
+        dirty_static: (word & PAGE_FLAG_DIRTY_STATIC) != 0,
+        dirty_dynamic: (word & PAGE_FLAG_DIRTY_DYNAMIC) != 0,
+    ⟩
+}
+
+////////////////////////////////
+// Clipmaps
+
+build_directional_clipmaps :: (
+    sun_dir: V3,
+    camera_rel_pos: V3,
+    page_size: i32,
+    base_world_radius: f32 = 8.0,
+    level_count: i32 = 8,
+    depth_range: f32 = 512.0,
+    frame: LWC.Frame_Origin = ⟨⟩,
+    -> [MAX_CLIPMAP_LEVELS] Clipmap_Level) #pure {
+    assert(page_size > 0, "pages «page_size» texels across")
+    *out: [MAX_CLIPMAP_LEVELS] Clipmap_Level
+    count := Math.clamp(level_count, 1, i32'MAX_CLIPMAP_LEVELS)
+
+    // The light's view, looking along it: x and y across it (y up), depth
+    // along it. The f32 one is the levels' own; the f64 one places the
+    // frame origin and the camera in the world's light space.
+    forward := Math.normalize(sun_dir)
+    up := if Math.abs(forward.y) < 0.99 then V3⟨0, 1, 0⟩ else V3⟨1, 0, 0⟩
+    light_from_world := Math.look_at(V3⟨0, 0, 0⟩, forward, up)
+    light_64 := Math.look_at(LWC.World_Point⟨0, 0, 0⟩, LWC.to_double(forward), LWC.to_double(up))
+    origin_ls := (light_64 * Math.Vector4(f64)⟨frame.origin.xyz, 1⟩).xyz
+    camera := frame.origin + LWC.to_double(camera_rel_pos)
+    camera_ls := (light_64 * Math.Vector4(f64)⟨camera.xyz, 1⟩).xyz
+
+    *radius := f64'base_world_radius
+    *depth := f64'depth_range
+    for level: i32'0 < count {
+        // The depth range, placed on steps of the light's depth (the
+        // distance along the light, -z in the view): the camera is within a
+        // step past the range's middle, and the range moves only as it
+        // leaves that step. Its middle's distance is from the frame
+        // origin's.
+        step := depth * DEPTH_STEP
+        slice := Math.floor(-camera_ls.z / step)
+        middle := slice * step + origin_ls.z
+
+        // The window, placed on the world's page grid in the light's view,
+        // and its middle relative to the frame origin's.
+        page_world_size := 2 * radius / VIRTUAL_PAGE_TABLE_DIM
+        page_x := Math.floor(camera_ls.x / page_world_size)
+        page_y := Math.floor(camera_ls.y / page_world_size)
+        middle_ls := V3⟨f32'(page_x * page_world_size - origin_ls.x), f32'(page_y * page_world_size - origin_ls.y), f32'-middle⟩
+
+        // The light's view moved to the window's middle, then a box about
+        // it: so the projection's first three columns are the same for the
+        // same light, width and depth wherever the window is.
+        half_width := f32'radius
+        half_depth := f32'depth * 0.5
+        projection := Math.orthographic(-half_width, half_width, -half_width, half_width, -half_depth, half_depth)
+        texel_size := f32'(page_world_size / f64'page_size)
+
+        out[level] = ⟨
+            shadow_from_world: projection * Math.translation(-middle_ls) * light_from_world,
+            page_offset_x: i32'page_x - VIRTUAL_PAGE_TABLE_DIM / 2,
+            page_offset_y: i32'page_y - VIRTUAL_PAGE_TABLE_DIM / 2,
+            world_radius: f32'radius,
+            texel_world_size: texel_size,
+            virtual_map_id: u32'level,
+            depth_bias: texel_size * DEPTH_BIAS_TEXELS / f32'depth,
+            depth_slice: i32'slice,
+        ⟩
+
+        radius *= 2
+        depth *= 2
+    }
+
+    return out
+}
+
+select_clipmap_level :: (
+    world_rel_pos: V3,
+    camera_rel_pos: V3,
+    base_world_radius: f32,
+    level_count: i32,
+    -> i32) #pure {
+    reach := base_world_radius * 0.85
+    distance := Math.length(world_rel_pos - camera_rel_pos)
+    if level_count <= 1 or distance <= reach
+        return 0
+
+    return Math.clamp(i32'Math.ceil(Math.log2(distance / reach)), 0, level_count - 1)
+}
+
+// A page coordinate wrapped into the table, 0 to VIRTUAL_PAGE_TABLE_DIM - 1.
+wrap_page_coord :: (p: i32 -> i32) #pure {
+    m := p % VIRTUAL_PAGE_TABLE_DIM
+
+    return if m < 0 then m + VIRTUAL_PAGE_TABLE_DIM else m
+}
+
+project_to_virtual_page :: (
+    clip: Clipmap_Level,
+    world_rel_pos: V3,
+    -> uv: V2, depth: f32, page_x: i32, page_y: i32, in_bounds: bool) #pure {
+    p := clip.shadow_from_world * V4⟨world_rel_pos.xyz, 1⟩
+    uv = p.xy * 0.5 + 0.5
+    depth = p.z
+    page_x = 0
+    page_y = 0
+    in_bounds = uv.x >= 0 and uv.x < 1 and uv.y >= 0 and uv.y < 1 and depth >= 0 and depth <= 1
+    if !in_bounds then return
+
+    // The page among the level's, from its first, then wrapped with the
+    // level's offset: the same world place is the same page however the
+    // level has moved.
+    page_x = wrap_page_coord(i32'Math.floor(uv.x * VIRTUAL_PAGE_TABLE_DIM) + clip.page_offset_x)
+    page_y = wrap_page_coord(i32'Math.floor(uv.y * VIRTUAL_PAGE_TABLE_DIM) + clip.page_offset_y)
+}
