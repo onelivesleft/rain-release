@@ -1,0 +1,502 @@
+// What nephos asks of Linux or macOS itself: the same names as
+// system_windows.rain's, whose comments say what each is.
+
+////////////////////////////////
+// An agent's pipe (mcp.rain): the window's side, a Unix domain socket, its
+// links what connected to it
+
+Link_System :: struct {
+    socket: i64 = -1
+}
+
+Server_System :: struct {
+    listening: i64 = -1
+}
+
+// The folder of every window's socket, this user's alone: one that doesn't
+// come from the environment, which an agent's may differ in.
+socket_folder :: (-> string) {
+    user := OS.user_id()
+    `scratch {
+        if found := OS.status("/run/user/«user»") is not os_error {
+            if found.mode & OS.S_IFMT == OS.S_IFDIR
+                return String.copy("/run/user/«user»/nephos")
+        }
+    }
+
+    return "/tmp/nephos-«user»"
+}
+
+// Whether the sockets' folder is there, a folder of this user's that no one
+// else can reach into (/tmp is everyone's to make one in).
+socket_folder_is_ours :: (folder: string -> bool) {
+    if found := OS.status(folder, follow_links: false) is os_error
+        return false
+
+    return found.mode & OS.S_IFMT == OS.S_IFDIR and found.mode & 0x3F == 0 and found.user == OS.user_id()
+}
+
+// The socket for a project's folder: a hash of its path, by whatever links
+// it's reached (in the current arena).
+agent_pipe_name :: (folder: string -> string) {
+    *hash: u64 = 0
+    `scratch {
+        *normal := String.trim_end(folder, "/")
+        if whole := OS.real_path(if normal.count == 0 then "/" else normal) is not os_error then normal = whole
+        hash = u64''Hash.meow(normal)
+    }
+
+    sockets := `scratch socket_folder()
+
+    return String.copy(`scratch "«sockets»/«hash, ⦃base: 16⦄»")
+}
+
+prepare_links :: (server: *Agent_Server -> bool) {
+    _ := server.running
+    folder := `scratch socket_folder()
+    if OS.make_folder(folder, 0x1C0) is { case os_error: _ } // (0700; there already, as a rule)
+
+    return socket_folder_is_ours(folder)
+}
+
+open_link :: (server: *Agent_Server, i: i64, first: bool -> connected: bool) [refused] {
+    connected = false
+    server.links[i].system.socket = -1
+    if first {
+        if made := OS.listen_unix(server.name) is taken or os_error
+            fail: refused
+
+        server.system.listening = made
+    }
+
+    if server.system.listening < 0 then fail: refused
+}
+
+// (what a link's sent is there to read when it's looked for)
+begin_read :: (server: *Agent_Server, i: i64 -> bool) {
+    return server.links[i].system.socket >= 0
+}
+
+link_result :: (server: *Agent_Server, i: i64 -> count: i64) [incomplete, gone] {
+    count = 0
+    listening := server.links[i].state == .LISTENING
+    socket := if listening then server.system.listening else server.links[i].system.socket
+    if ready := OS.wait_readable(socket, 0) is os_error
+        fail: gone
+
+    if !ready then fail: incomplete
+
+    if listening {
+        if made := OS.accept(socket) is os_error
+            fail: incomplete
+
+        server.links[i].system.socket = made
+
+        return
+    }
+
+    if n := OS.read(socket, server.links[i].buffer[:]) is os_error
+        fail: gone
+
+    if n == 0 then fail: gone
+
+    count = n
+}
+
+write_to_link :: (server: *Agent_Server, i: i64, line: string -> bool) {
+    socket := server.links[i].system.socket
+    *written: i64 = 0
+    until := Time.since_launch().in_seconds() + f64'WRITE_WAIT / 1000
+    while written < line.count {
+        left := i64'((until - Time.since_launch().in_seconds()) * 1000)
+        if left <= 0 then return false
+
+        OS.set_socket_timeout(socket, left)
+        if n := OS.send_socket(socket, [] u8'(line[written:])) is os_error
+            return false
+
+        written += n
+    }
+
+    return true
+}
+
+shut_link :: (server: *Agent_Server, i: i64) {
+    if server.links[i].system.socket >= 0 then OS.close(server.links[i].system.socket)
+    server.links[i].system.socket = -1
+}
+
+link_event :: (server: Agent_Server, i: i64 -> Window.Event_Handle) {
+    return if server.links[i].state == .LISTENING then server.system.listening else server.links[i].system.socket
+}
+
+// (the socket's file is this window's to take away only while it's the one
+// listening)
+stop_listening :: (server: *Agent_Server) {
+    if server.system.listening < 0 then return
+
+    OS.close(server.system.listening)
+    server.system.listening = -1
+    if OS.unlink(server.name) is { case os_error: _ }
+}
+
+////////////////////////////////
+// ...and the stub's side
+
+Pipe_Handle :: #alias i64
+NO_PIPE : Pipe_Handle : -1
+
+standard_input :: (-> pipe: Pipe_Handle) [absent] {
+    return 0
+    unreachable absent
+}
+
+standard_output :: (-> pipe: Pipe_Handle) [absent] {
+    return 1
+    unreachable absent
+}
+
+read_pipe :: (pipe: Pipe_Handle, buffer: [] *u8 -> i64) {
+    if got := OS.read(pipe, buffer) is os_error
+        return 0
+
+    return got
+}
+
+write_pipe :: (pipe: Pipe_Handle, text: string -> bool) {
+    *written: i64 = 0
+    while written < text.count {
+        if n := OS.write_pipe(pipe, [] u8'(text[written:])) is os_error
+            return false
+
+        written += n
+    }
+
+    return true
+}
+
+// (a write of more than 4096 bytes to a pipe may be mixed with another
+// thread's: one at a time)
+output_lock: u32
+
+write_output :: (output: Pipe_Handle, text: string) {
+    while Atomics.compare_exchange(^output_lock, 0, 1) != 0 { System.sleep(1) }
+    _ := write_pipe(output, text)
+    Atomics.store(^output_lock, 0)
+}
+
+close_pipe :: (pipe: Pipe_Handle) {
+    if pipe >= 0 then OS.close(pipe)
+}
+
+open_window_pipe :: (name: string -> pipe: Pipe_Handle) [absent] {
+    pipe = NO_PIPE
+    if !socket_folder_is_ours(File.folder_of(name))
+        fail: absent
+
+    if made := OS.connect_unix(name) is os_error
+        fail: absent
+
+    pipe = made
+}
+
+window_listening :: (name: string -> bool) {
+    if pipe := open_window_pipe(name) is absent
+        return false
+
+    close_pipe(pipe)
+
+    return true
+}
+
+// (one left by a window that was killed has nothing listening)
+window_pipe_names :: (-> names: [..] string) {
+    names = ⦃⦄
+    folder := `scratch socket_folder()
+    if entries := `scratch OS.folder_entries(folder) is os_error
+        return
+
+    for e: entries {
+        if e.name == "." or e.name == ".."
+            continue
+
+        full := `scratch "«folder»/«e.name»"
+        if window_listening(full) then names.add(String.copy(full))
+    }
+}
+
+////////////////////////////////
+// Programs, this one and others
+
+NEPHOS_PROGRAM :: "nephos"
+RAIN_PROGRAM :: "rain"
+
+process_id :: (-> u32) {
+    return OS.current_process_id()
+}
+
+own_path :: (-> path: string) [absent] {
+    path = ""
+    if found := OS.executable_path() is os_error
+        fail: absent
+
+    path = found
+}
+
+// (each desktop decides for itself)
+let_others_to_front :: () { }
+
+start_nephos_on :: (project: string -> bool) {
+    with scratch.rewind()
+
+    if exe := `scratch nephos_exe() is absent
+        return false
+
+    if OS.spawn_detached(exe, [] string⟦exe, project⟧) is os_error
+        return false
+
+    return true
+}
+
+restart_window :: (folder: string, file: string, line: i64) [failed: string] {
+    with scratch.rewind()
+
+    if exe := `scratch nephos_exe() is absent
+        fail: failed = "nephos wasn't found"
+
+    `scratch {
+        *arguments: [..] string
+        arguments.append([] string⟦exe, "--after", "«process_id()»"⟧)
+        if file.count > 0 then arguments.append([] string⟦"--open", file, "--line", "«line»"⟧)
+        arguments.add(folder)
+        if OS.spawn_detached(exe, arguments) is os_error
+            fail: failed = "nephos couldn't be started again"
+    }
+}
+
+wait_for_restart :: (id: u32) {
+    for 1 <= 200 {
+        if OS.kill(i64'id, 0) is os_error { if os_error == .ESRCH then return }
+
+        System.sleep(50)
+    }
+}
+
+// (by the user's login shell, whose PATH has what they've put on it since the
+// desktop started nephos, and which stays when the program ends, to show why)
+run_in_terminal :: (folder: string, command: [] string -> bool) {
+    with scratch.rewind()
+
+    `scratch {
+        shell := if found := System.environment("SHELL") is absent or os_error then "/bin/sh" else found
+        *b: String.Builder
+        b.add("cd ", shell_quoted(folder), ";")
+        for part: command { b.add(" ", shell_quoted(part)) }
+        b.add("; exec ", shell_quoted(shell))
+        line := b.build_and_reset()
+
+        #if #program.os == .MACOS {
+            // (Terminal opens a file of commands: one that's its own, gone as
+            // it's begun)
+            now := Time.now()
+            file := "/tmp/nephos-«OS.user_id()»-«now.unix_seconds()».command"
+            if File.write_file(file, "#!/bin/sh\nrm -- \"$0\"\nexec «shell_quoted(shell)» -l -i -c «shell_quoted(line)»\n") is absent or os_error
+                return false
+
+            if OS.change_mode(file, 0x1C0) is os_error
+                return false
+
+            if code, _, _ := System.run("/usr/bin/open", "-a", "Terminal", file) is absent or os_error
+                return false
+
+            return code == 0
+        }
+        #else {
+            for terminal: TERMINALS {
+                *name := terminal.name
+                if name == "$TERMINAL" {
+                    if own := System.environment("TERMINAL") is absent or os_error
+                        continue
+
+                    name = own
+                }
+
+                if name.count == 0 then continue
+
+                if path := System.find_program(name) is absent
+                    continue
+
+                *arguments: [..] string
+                arguments.add(name)
+                for given: terminal.arguments.split(" ") { if given.count > 0 then arguments.add(given) }
+                arguments.append([] string⟦shell, "-l", "-i", "-c", line⟧)
+                if OS.spawn_detached(path, arguments) is not os_error
+                    return true
+            }
+
+            return false
+        }
+    }
+}
+
+#if #program.os == .LINUX {
+    // The terminals there may be, and what each takes before the program it's
+    // to run: the user's own first, then the system's choice.
+    Terminal_Program :: struct {
+        name: string
+        arguments: string
+    }
+
+    TERMINALS :: [] Terminal_Program⟦
+        ⦃"$TERMINAL", "-e"⦄,
+        ⦃"x-terminal-emulator", "-e"⦄,
+        ⦃"ptyxis", "--"⦄,
+        ⦃"gnome-terminal", "--"⦄,
+        ⦃"kgx", "--"⦄,
+        ⦃"konsole", "-e"⦄,
+        ⦃"xfce4-terminal", "-x"⦄,
+        ⦃"kitty", ""⦄,
+        ⦃"alacritty", "-e"⦄,
+        ⦃"wezterm", "start --"⦄,
+        ⦃"ghostty", "-e"⦄,
+        ⦃"xterm", "-e"⦄,
+    ⟧
+}
+
+// A shell's argument, whatever's in it (in the current arena).
+shell_quoted :: (argument: string -> string) {
+    return "'«String.replace(argument, "'", #"'\''"#)»'"
+}
+
+// nephos --run: a .rain file run as a script (the file manager's Run 'rain), by
+// the rain nephos checks it with (`compiler_for`'s), in a terminal of its own
+// that stays open once it's done, in the file's folder.
+run_in_console :: (path: string) [failed: string] {
+    file := `scratch whole_path(path)
+    if rain := `scratch compiler_for(file, "") is absent
+        fail: failed = "there's no rain to run «path» with: put rain on the PATH"
+
+    if !run_in_terminal(File.folder_of(file), [] string⟦rain, "-run", file⟧)
+        fail: failed = "a terminal couldn't be started for «path»"
+}
+
+////////////////////////////////
+// Threads, files and the window
+
+on_deep_stack :: () {
+    *own: OS.Fiber
+    *deep: OS.Fiber
+    if OS.make_fiber(^deep, deep_fiber, DEEP_STACK) is not os_error then OS.switch_fiber(^own, ^deep)
+
+    do_deep_work()
+}
+
+deep_fiber :: () #c {
+    do_deep_work()
+}
+
+// (Linux: $XDG_CONFIG_HOME/nephos, ~/.config's unless it's set; macOS:
+// ~/Library/Application Support/nephos)
+settings_folder :: (-> string) [absent] {
+    #if #program.os == .LINUX {
+        if config := `scratch System.environment("XDG_CONFIG_HOME") is not absent or os_error {
+            if String.starts_with(config, "/") then return "«config»/nephos"
+        }
+    }
+
+    if home := `scratch System.environment("HOME") is absent or os_error
+        fail: absent
+
+    under := #if #program.os == .MACOS { "Library/Application Support" } #else { ".config" }
+
+    return "«home»/«under»/nephos"
+}
+
+// (in nephos's cache, the user's alone: /tmp is everyone's to read)
+backups_folder :: (-> string) {
+    if cache := `scratch System.cache_folder() is absent
+        return "./nephos-backups"
+
+    return "«cache»/backups"
+}
+
+// (a link stays a link; one that's another user's, theirs; and one that's
+// read-only isn't written, as in place)
+replaceable_file :: (path: string -> name: string, permissions: u32) [absent] {
+    name = ""
+    permissions = 0
+    if found := OS.status(path, follow_links: false) is os_error
+        fail: absent
+
+    if found.mode & OS.S_IFMT != OS.S_IFREG or found.mode & OS.S_IWUSR == 0 or found.user != OS.user_id()
+        fail: absent
+
+    name = File.file_name(path)
+    permissions = found.mode & OS.S_PERMISSIONS
+}
+
+give_permissions :: (path: string, permissions: u32 -> bool) {
+    if OS.change_mode(path, i64'permissions) is os_error
+        return false
+
+    return true
+}
+
+Folder_Watch :: struct {
+    on: bool
+    changes: File.Folder_Watch
+}
+
+start_watching :: (watch: *Folder_Watch, folder: string) {
+    watch.on = false
+    if made := File.watch_folder(folder, everything: true) is absent or os_error
+        return
+
+    watch.changes = made
+    watch.on = true
+}
+
+watch_changed :: (watch: *Folder_Watch -> bool) {
+    if !watch.on then return false
+
+    if paths := `scratch watch.changes.changes() is gone {
+        stop_watching(watch)
+        return true
+    }
+
+    return paths.count > 0
+}
+
+// (looked at each time the window's loop turns: at least once a second)
+watch_event :: (watch: Folder_Watch -> event: Window.Event_Handle) [absent] {
+    event = -1
+    _ := watch.on
+    fail: absent
+}
+
+stop_watching :: (watch: *Folder_Watch) {
+    if watch.on then watch.changes.stop_watching()
+    watch.on = false
+}
+
+// (the window's own rectangle, without a frame, as nephos draws its own; a
+// maximized one's what it was before, if that's known)
+window_state_of :: (w: ^Window -> state: Window_State) [absent] {
+    state = ⦃w.position[0], w.position[1], w.position[0] + w.size[0], w.position[1] + w.size[1], false⦄
+    if w.is_maximized() {
+        if kept := `scratch read_settings_as("window.json", Window_State) is not absent then state = kept
+        state.maximized = true
+    }
+
+    if w.size[0] <= 0 or w.size[1] <= 0
+        fail: absent
+}
+
+place_window :: (w: ^Window, state: Window_State) {
+    if state.right <= state.left or state.bottom <= state.top
+        return
+
+    w.set_size(⦃state.right - state.left, state.bottom - state.top⦄)
+    w.set_position(⦃state.left, state.top⦄)
+    if state.maximized then w.flags.START_MAXIMIZED = true
+}

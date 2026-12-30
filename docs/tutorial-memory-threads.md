@@ -7,14 +7,15 @@ or manual `free` calls, and how it enforces thread boundaries at compile time:
 1. Growing arrays (`[..] T`) and stable views
 2. Scope-bound arenas (`arena()`) and runtime-sized places
 3. Temporary work with `scratch` and `with scratch.rewind()`
-4. Pools and generational handles (`Pool(T)`)
+4. Pools and generational handles (`Pool⟨T⟩`)
 5. Worker threads and `#any_thread` callbacks
-6. Zero-copy arena transfer over closing channels (`Channel(T, closes: true)`)
-7. Lock-free shared snapshots with `Published(T)`
+6. Zero-copy arena transfer over closing channels (`Channel⟨T, closes: true⟩`)
+7. Lock-free shared snapshots with `Published⟨T⟩`
 8. Putting it together: a parallel ledger analyzer
 
 Every `rain` block is a complete program (UTF-8, LF line endings) that runs
-with `bin/rain.exe -run file.rain` (or `./bin/rain-linux` on Linux).
+with `bin/rain.exe -run file.rain` (or `./bin/rain-linux` on Linux,
+`./bin/rain-macos` on macOS).
 
 ## 1. Growing arrays and stable views
 
@@ -51,8 +52,8 @@ main :: () {
   old variable cannot be mutated or moved again until reassigned. Take a view
   (`[] T` or `[] *T`) when you only want to share access.
 - By default, a growing array reserves its arena's `reserve_size` (64 MB in
-  `scratch` [4 MB on Web], 2 GB in other arenas [256 MB on Android, 32 MB on
-  Web]). Declare `*items: [..] i64 = ⟨max_count: 1000⟩` or allocate in an arena
+  `scratch` [32 MB on iOS, 4 MB on Web], 2 GB in other arenas [256 MB on
+  Android, 64 MB on iOS, 32 MB on Web]). Declare `*items: [..] i64 = ⦃max_count: 1000⦄` or allocate in an arena
   with a smaller `reserve_size` when making many small arrays.
 
 ## 2. Scope-bound arenas and runtime-sized places
@@ -151,7 +152,7 @@ main :: () {
 ## 4. Pools and generational handles
 
 When objects are created and destroyed individually (tasks, enemies, open
-sessions), a `Pool(T)` gives stable slots and lightweight **handles** that
+sessions), a `Pool⟨T⟩` gives stable slots and lightweight **handles** that
 detect use-after-remove safely:
 
 <!-- rain-example: program -->
@@ -164,9 +165,9 @@ Task :: struct {
 }
 
 main :: () {
-    *tasks: Pool(Task)
-    first := tasks.add(⟨name: "parse"⟩)
-    second := tasks.add(⟨name: "summarize"⟩)
+    *tasks: Pool⟨Task⟩
+    first := tasks.add(⦃name: "parse"⦄)
+    second := tasks.add(⦃name: "summarize"⦄)
 
     if *task: in tasks[first] is not stale {
         task.done = true
@@ -187,7 +188,7 @@ main :: () {
 }
 ```
 
-- Handles are plain values (`Handle(Task)`) carrying an index and a generation.
+- Handles are plain values (`Handle⟨Task⟩`) carrying an index and a generation.
 - Reusing a removed slot bumps its generation, so old handles stay `stale`.
 - While an `in tasks[handle]` reference is in scope, structural mutations that
   could invalidate it are prevented by the compiler.
@@ -238,7 +239,7 @@ Direct `thread(...)` arguments and return values carry plain data or static
 data (such as string literals), not references into another thread's arena.
 When a worker builds a collection or parsed document and needs to hand it to
 another thread, put it in a local arena and transfer **both** the arena and the
-root value through a `Channel(T, closes: true)`:
+root value through a `Channel⟨T, closes: true⟩`:
 
 <!-- rain-example: program -->
 ```rain
@@ -249,7 +250,7 @@ Batch :: struct {
     values: [] i64
 }
 
-queue: Channel(Batch, closes: true) = ⟨max_count: 4⟩
+queue: Channel⟨Batch, closes: true⟩ = ⦃max_count: 4⦄
 
 make_squares :: (start: i64, count: i64 -> [] i64) {
     *values: [count] i64 in #arena
@@ -266,7 +267,7 @@ produce :: () {
     for batch_id: 1 <= 3 {
         *parcel := arena()
         values := `parcel make_squares((batch_id - 1) * 4 + 1, 4)
-        if queue.send_waiting(parcel, ⟨id: batch_id, values: values⟩) is closed
+        if queue.send_waiting(parcel, ⦃id: batch_id, values: values⦄) is closed
             return
     }
 }
@@ -304,10 +305,10 @@ Run [docs/examples/channel-transfer.rain](examples/channel-transfer.rain):
   has closed; after it, `held` is the transferred arena and `batch` the value. At the end of each loop iteration, `held` goes out
   of scope and releases its arena automatically.
 
-## 7. Shared read-only snapshots with `Published(T)`
+## 7. Shared read-only snapshots with `Published⟨T⟩`
 
 When one thread periodically produces new state and many threads need to read
-the latest version without locking, use a global `Published(T)`:
+the latest version without locking, use a global `Published⟨T⟩`:
 
 <!-- rain-example: program -->
 ```rain
@@ -318,12 +319,12 @@ Config :: struct {
     label: string
 }
 
-current_config: Published(Config)
+current_config: Published⟨Config⟩
 
 publish_budget :: (budget: i64) {
     *next := arena()
     label := `next "budget-«budget»"
-    current_config.publish(next, ⟨budget: budget, label: label⟩)
+    current_config.publish(next, ⦃budget: budget, label: label⦄)
 }
 
 main :: () {
@@ -414,7 +415,7 @@ collect_entries :: (text: string -> [] Entry) [bad_input: i64] {
         if cents <= 0 or entries.count == MOST_ENTRIES
             fail: bad_input = index + 1
 
-        entries.add(⟨category: category, cents: cents⟩)
+        entries.add(⦃category: category, cents: cents⦄)
     }
 
     return entries[:]
@@ -469,7 +470,7 @@ rejects_bad_line :: () #test {
 }
 
 main :: () [failed: string] {
-    *workers: [2] Thread(-> Summary)[bad_input:i64]
+    *workers: [2] Thread⟨-> Summary⟩[bad_input:i64]
     workers[0] = thread(analyze("food, 1250\ntransit, 320\n"))
     workers[1] = thread(analyze("books, 2400\nfood, 680\n"))
 
@@ -501,7 +502,7 @@ Run it and its tests:
 
 Notice two subtle details here:
 
-- `*workers: [2] Thread(-> Summary)[bad_input:i64]` writes a thread handle's
+- `*workers: [2] Thread⟨-> Summary⟩[bad_input:i64]` writes a thread handle's
   explicit type — its result type after `->` and its fail states in `[...]` —
   so both workers can live in a fixed array and be joined via
   `for *worker, index: workers`.

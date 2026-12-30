@@ -57,9 +57,10 @@ bytes[0] = 42
 assert(bytes[0] == 42)
 ```
 
-Use a backtick to select the current arena for a block or expression (including
+Use a backtick to select the current arena for a block, an expression (including
 on a checking `if` call such as ``if data := `scratch File.read_file(path)``
-or on a multi-result declaration):
+or on a multi-result declaration) or an assignment
+(`` `global names[id] = "«first» «last»" ``):
 
 <!-- rain-example: body -->
 ```rain
@@ -271,10 +272,11 @@ Removal or clearing still changes which elements are present.
 An array reserves address space as it first grows, not that much
 committed memory. By default that's its arena's `reserve_size`: 64 MB in
 the scratch arena and 2 GB in other arenas (256 MB on Android, whose
-phones have less address space), unless the arena was made with one
+phones have less address space; 32 MB and 64 MB on iOS, whose have less
+still), unless the arena was made with one
 (`arena(reserve_size: bytes)`). An array can say how many elements it
-holds where it's declared, `*names: [..] string = ⟨max_count:
-100_000_000⟩`, and reserves room for that many. Adding past it is an
+holds where it's declared, `*names: [..] string = ⦃max_count:
+100_000_000⦄`, and reserves room for that many. Adding past it is an
 out-of-memory fault. So temporaries go in scratch, many small arrays
 that are kept go in an arena with a small `reserve_size`, and one that may
 outgrow 2 GB gives its `max_count`. `small_reserve` and `large_reserve` in
@@ -293,12 +295,12 @@ are readable but only Runtime may assign them.
 
 ## Pools and handles
 
-Use a `Pool(T)` for objects created and removed individually. Handles are
+Use a `Pool⟨T⟩` for objects created and removed individually. Handles are
 plain data that can be stored without retaining a reference to an object:
 
 <!-- rain-example: body -->
 ```rain
-*items: Pool(i64)
+*items: Pool⟨i64⟩
 handle := items.add(7)
 if *item: in items[handle] is not stale {
     item += 1
@@ -441,7 +443,7 @@ signature.
 
 ## Channels and published values
 
-A global `Channel(T)` is a bounded queue. `send` can fail with `full`;
+A global `Channel⟨T⟩` is a bounded queue. `send` can fail with `full`;
 `receive` can fail with `empty`. Plain data uses `channel.send(value)`.
 For data referring to arena storage, build it in a local arena and use
 `channel.send(job, value)` to transfer ownership together with the root value.
@@ -455,13 +457,13 @@ an explicit surrounding block when a short receive lifetime matters.
 
 `wait` receives as `receive` does, but sleeps while there's nothing to
 take, and `send_waiting` sends, sleeping while there's no room; each takes
-`timeout: ms` and then can fail with `timed_out`. A `Channel(T, closes:
-true)` can be closed with `channel.close()`: its calls then fail with `closed`
-(a receive or wait once what's left is taken). On a plain `Channel(T)`,
+`timeout: ms` and then can fail with `timed_out`. A `Channel⟨T, closes:
+true⟩` can be closed with `channel.close()`: its calls then fail with `closed`
+(a receive or wait once what's left is taken). On a plain `Channel⟨T⟩`,
 `wait()` can't fail, so it's a declaration, `job, value := channel.wait()`,
 whose arena is released as its block ends, as a receive's is.
 
-A global `Published(T)` holds a version that many threads read:
+A global `Published⟨T⟩` holds a version that many threads read:
 `world.publish(next, state)` transfers a local arena (plain data needs
 none: `score.publish(value)`), and
 `if state := world.read() is not empty { ... }` gets a read-only version.

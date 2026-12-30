@@ -1,0 +1,594 @@
+// Game_Services by Steam (the Steam module).
+
+#import Array
+#import Locale
+
+// What a call's waiting for, in turn: the leaderboard by its name, its
+// scores, then the names of the players in them that Steam hasn't got yet;
+// what's sold by its prices, then its names; and a purchase by Steam's taking
+// it, then the player's paying in the overlay.
+Step :: enum u8 {
+    FINDING
+    LOADING
+    NAMING
+    SAVING
+    PRICING
+    DESCRIBING
+    ORDERING
+    PAYING
+}
+
+Working :: struct {
+    step: Step
+    find: Steam.Call⟨Steam.Leaderboard_Find_Result⟩
+    download: Steam.Call⟨Steam.Leaderboard_Scores_Downloaded⟩
+    write: Steam.Call⟨Steam.Remote_Storage_File_Write_Async_Complete⟩
+    entries: [] Steam.Leaderboard_Entry // (in the slot's memory)
+    naming_since: Time.Instant
+    prices: Steam.Call⟨Steam.Inventory_Request_Prices_Result⟩
+    currency: String.Array_String⟨8⟩
+    order: Steam.Call⟨Steam.Inventory_Start_Purchase_Result⟩
+    order_id: u64
+    shelf: i64
+    times: i64 // the shelf's, as it was asked
+    closings: i64 // the overlay's, likewise
+}
+
+// How long the names are waited for: those that haven't come are "".
+NAMING_TIME :: 3 * Time.SECOND
+
+told_in: bool // `events` has said who's playing
+
+// Stats set and not yet stored (sent to Steam): an achievement's are at once,
+// a count's no oftener than STORE_EVERY, as Steam asks.
+STORE_EVERY :: 10 * Time.SECOND
+
+unstored: bool
+store_now: bool
+stored_at: Time.Instant
+
+service_start :: (args: [] string) [absent: string, restarting] {
+    if Steam.start() is {
+        case absent: fail: absent
+        case version_mismatch: fail: absent = version_mismatch
+        case failed: fail: absent = failed
+        case restarting: fail: restarting
+    }
+
+    told_in = false
+    unstored = false
+    store_now = false
+    stored_at = Time.instant()
+    uploads.clear()
+    looking = NO_RESULT
+    refused_order = 0
+    paid_order = 0
+    closings = 0
+}
+
+service_stop :: () {
+    if unstored then _ := Steam.user_stats().store_stats()
+
+    Steam.stop()
+}
+
+// (the player is whoever's signed in to Steam, online or not)
+service_sign_in :: () { }
+
+service_events :: #for (-> event: Native_Event) {
+    with scratch.rewind()
+
+    if !told_in {
+        told_in = true
+        id := Steam.user().get_steam_id()
+        name := `scratch Steam.friends().get_persona_name()
+        arrive(⦃"«id.value»", name⦄)
+    }
+
+    for e: Steam.events() {
+        if e is {
+            case game_overlay_activated:
+                tell_overlay(game_overlay_activated.active != 0)
+                if game_overlay_activated.active == 0 {
+                    closings += 1
+                    closed_at = Time.instant()
+                }
+            case micro_txn_authorization_response:
+                if micro_txn_authorization_response.authorized == 0 {
+                    refused_order = micro_txn_authorization_response.order_id
+                }
+                else {
+                    paid_order = micro_txn_authorization_response.order_id
+                    look_for_bought()
+                }
+            case inventory_result_ready:
+                if !is_ours(inventory_result_ready.handle) then look_soon()
+            case: _
+        }
+
+        yield e
+    }
+
+    if unstored and (store_now or Time.since(stored_at) > STORE_EVERY) {
+        // (one Steam won't take now is tried again later)
+        if Steam.user_stats().store_stats() then unstored = false
+        store_now = false
+        stored_at = Time.instant()
+    }
+
+    advance_upload()
+}
+
+////////////////////////////////
+// Achievements
+
+service_unlock :: (achievement: Achievement) {
+    stats := Steam.user_stats()
+    known, achieved := stats.get_achievement(id_of(achievement))
+    if !known or achieved
+        return
+
+    if stats.set_achievement(id_of(achievement)) {
+        unstored = true
+        store_now = true
+    }
+}
+
+service_progress :: (achievement: Achievement, steps: i64) {
+    if achievement.stat != "" {
+        stats := Steam.user_stats()
+        known, before := stats.get_stat_int32(achievement.stat)
+        now := in_i32(steps)
+        if known and now > before and stats.set_stat_int32(achievement.stat, now) then unstored = true
+    }
+
+    if steps >= achievement.steps then service_unlock(achievement)
+}
+
+service_show_achievements :: () { Steam.friends().activate_game_overlay("achievements") }
+
+// (the overlay has no dialog of one leaderboard: the game's page of them all)
+service_show_leaderboard :: (leaderboard: Leaderboard) {
+    with scratch.rewind()
+
+    app := Steam.utils().get_app_id()
+    Steam.friends().activate_game_overlay_to_web_page("https://steamcommunity.com/stats/«app»/leaderboards/", .DEFAULT)
+}
+
+statuses_now :: (-> list: [] Achievement_Status) {
+    stats := Steam.user_stats()
+    count := i64'stats.get_num_achievements()
+    *out: [count] Achievement_Status in #arena
+    for *a, i: out {
+        id := stats.get_achievement_name(u32'i)
+        _, achieved := stats.get_achievement(id)
+        hidden := `scratch stats.get_achievement_display_attribute(id, "hidden")
+        a = ⦃
+            id: id,
+            name: stats.get_achievement_display_attribute(id, "name"),
+            description: stats.get_achievement_display_attribute(id, "desc"),
+            unlocked: achieved,
+            hidden: hidden == "1" and !achieved,
+            percent: if achieved then 100.0 else 0.0,
+        ⦄
+    }
+
+    list = out
+}
+
+////////////////////////////////
+// Scores given, one at a time, as Steam allows
+
+Upload :: struct {
+    leaderboard: Leaderboard
+    score: i32
+    is_finding: bool
+    is_sending: bool
+    find: Steam.Call⟨Steam.Leaderboard_Find_Result⟩
+    send: Steam.Call⟨Steam.Leaderboard_Score_Uploaded⟩
+}
+
+uploads: [..] Upload
+
+MIN_I32 :: -2147483648
+MAX_I32 :: 2147483647
+
+in_i32 :: (n: i64 -> i32) {
+    assert(n >= MIN_I32 and n <= MAX_I32, "Steam's scores and stats are i32s: «n» isn't one")
+
+    return i32'Math.clamp(n, MIN_I32, MAX_I32)
+}
+
+service_submit :: (leaderboard: Leaderboard, score: i64) {
+    if uploads.count >= MAX_HELD then return
+
+    `global uploads.add(⦃leaderboard: leaderboard, score: in_i32(score)⦄)
+}
+
+// The oldest a step on: its leaderboard found, then the score sent there.
+advance_upload :: () {
+    if uploads.count == 0 then return
+
+    *over := false
+    *u := uploads[0]
+    if u.is_sending {
+        if _ := u.send.result() is { case pending: _; case io_failure: over = true } else { over = true }
+    }
+    else if u.is_finding {
+        if found := u.find.result() is {
+            case pending: _
+            case io_failure: over = true
+        }
+        else {
+            if found.leaderboard_found == 0 {
+                over = true
+            }
+            else {
+                u.is_sending = true
+                u.send = Steam.user_stats().upload_leaderboard_score(found.steam_leaderboard, .KEEP_BEST, u.score, ⟦⟧)
+            }
+        }
+    }
+    else {
+        u.is_finding = true
+        u.find = Steam.user_stats().find_leaderboard(id_of(u.leaderboard))
+    }
+
+    uploads[0] = u
+    if over {
+        for first: uploads {
+            remove first
+            break
+        }
+    }
+}
+
+////////////////////////////////
+// Calls
+
+service_begin :: (slot: *Slot) {
+    cloud := Steam.remote_storage()
+    if slot.request is {
+        case statuses: slot.give(.statuses(`slot.memory statuses_now()))
+        case reset:
+            if Steam.user_stats().reset_all_stats(true) and Steam.user_stats().store_stats() {
+                slot.give(.done)
+            }
+            else {
+                slot.refuse(.FAILED, "Steam didn't take the achievements back")
+            }
+        case entries:
+            if entries.span != .ALL_TIME {
+                slot.refuse(.UNAVAILABLE, "Steam's leaderboards are of all time")
+                return
+            }
+
+            slot.working.find = Steam.user_stats().find_leaderboard(id_of(entries.leaderboard))
+        case save:
+            slot.working.step = .SAVING
+            slot.working.write = cloud.file_write_async(save.name, save.contents)
+        case load:
+            if !cloud.file_exists(load) {
+                slot.refuse(.NOT_FOUND, `scratch "there's no saved game '«load»'")
+                return
+            }
+
+            size := i64'cloud.get_file_size(load)
+            *bytes: [size] u8 in slot.memory
+            got := i64'cloud.file_read(load, bytes)
+            if got != size {
+                slot.refuse(.FAILED, `scratch "Steam read «got» of the «size» bytes of '«load»'")
+                return
+            }
+
+            slot.give(.contents(bytes))
+        case files:
+            *out: [..] Saved_Game
+            for i: 0 < cloud.get_file_count() {
+                name, _ := `slot.memory cloud.get_file_name_and_size(i)
+                if is_save_name(name) then `slot.memory out.add(⦃name, Time.Timestamp'(cloud.get_file_timestamp(name) * i64'Time.SECOND)⦄)
+            }
+
+            slot.give(.files(out))
+        case delete_save:
+            if !cloud.file_exists(delete_save) { slot.refuse(.NOT_FOUND, `scratch "there's no saved game '«delete_save»'") }
+            else if cloud.file_delete(delete_save) { slot.give(.done) }
+            else { slot.refuse(.FAILED, `scratch "Steam didn't delete '«delete_save»'") }
+        case shop:
+            slot.working.step = .PRICING
+            slot.working.prices = Steam.inventory().request_prices()
+        case purchase: order(slot, purchase)
+        case nothing, restoring: unreachable "a call asks something"
+    }
+}
+
+NO_ANSWER :: "Steam didn't answer"
+
+service_advance :: (slot: *Slot) {
+    if slot.working.step is {
+        case .FINDING:
+            if found := slot.working.find.result() is {
+                case pending: _
+                case io_failure: slot.refuse(.NETWORK, NO_ANSWER)
+            }
+            else {
+                if found.leaderboard_found == 0 { slot.refuse(.NOT_FOUND, "Steam has no leaderboard of that name") }
+                else { load_entries(slot, found.steam_leaderboard) }
+            }
+        case .LOADING:
+            if came := slot.working.download.result() is {
+                case pending: _
+                case io_failure: slot.refuse(.NETWORK, NO_ANSWER)
+            }
+            else {
+                keep_entries(slot, came)
+            }
+        case .NAMING:
+            *waiting := false
+            for e: slot.working.entries {
+                if Steam.friends().request_user_information(e.steam_id_user, true) then waiting = true
+            }
+
+            if !waiting or Time.since(slot.working.naming_since) > NAMING_TIME then give_entries(slot)
+        case .SAVING:
+            if wrote := slot.working.write.result() is {
+                case pending: _
+                case io_failure: slot.refuse(.NETWORK, NO_ANSWER)
+            }
+            else {
+                if wrote.result == .OK { slot.give(.done) }
+                else { slot.refuse(failure_of(wrote.result)) }
+            }
+        case .PRICING:
+            if came := slot.working.prices.result() is {
+                case pending: _
+                case io_failure: slot.refuse(.NETWORK, NO_ANSWER)
+            }
+            else {
+                if came.result == .OK {
+                    slot.working.step = .DESCRIBING
+                    slot.working.currency.set(String.from_c(came.currency[:]))
+                    slot.working.naming_since = Time.instant()
+                }
+                else {
+                    slot.refuse(failure_of(came.result))
+                }
+            }
+        case .DESCRIBING:
+            list, has_names := `slot.memory offers_now(slot.working.currency.as_string())
+            if has_names or Time.since(slot.working.naming_since) > NAMING_TIME then slot.give(.shop(list))
+        case .ORDERING:
+            if came := slot.working.order.result() is {
+                case pending: _
+                case io_failure: slot.refuse(.NETWORK, NO_ANSWER)
+            }
+            else {
+                if came.result == .OK {
+                    slot.working.step = .PAYING
+                    slot.working.order_id = came.order_id
+                }
+                else {
+                    slot.refuse(failure_of(came.result))
+                }
+            }
+        case .PAYING:
+            if shelves[slot.working.shelf].times > slot.working.times {
+                slot.give(.done)
+            }
+            else if refused_order != 0 and refused_order == slot.working.order_id {
+                slot.refuse(.CANCELLED, "the player didn't pay")
+            }
+            else if closings > slot.working.closings and Time.since(closed_at) > PAYING_TIME {
+                if paid_order != 0 and paid_order == slot.working.order_id {
+                    slot.refuse(.PAYMENT_PENDING, "it's paid for, and Steam's yet to give it")
+                }
+                else {
+                    slot.refuse(.CANCELLED, "the overlay was closed, and nothing's been bought")
+                }
+            }
+    }
+}
+
+load_entries :: (slot: *Slot, board: Steam.Leaderboard) {
+    if slot.request is entries {
+        count := i32'entries.count
+        slot.working.step = .LOADING
+        slot.working.download = if entries.whose is {
+            case .BEST: Steam.user_stats().download_leaderboard_entries(board, .GLOBAL, 1, count)
+            case .AROUND_PLAYER: Steam.user_stats().download_leaderboard_entries(board, .GLOBAL_AROUND_USER, -(count / 2), count - count / 2 - 1)
+            case .FRIENDS: Steam.user_stats().download_leaderboard_entries(board, .FRIENDS, 0, 0)
+        }
+    }
+}
+
+// (copied at once: Steam lets go of them once they've been read)
+keep_entries :: (slot: *Slot, came: Steam.Leaderboard_Scores_Downloaded) {
+    if slot.request is entries {
+        *kept: [Math.min(i64'came.entry_count, entries.count)] Steam.Leaderboard_Entry in slot.memory
+        for *e, i: kept {
+            _, entry := Steam.user_stats().get_downloaded_leaderboard_entry(came.steam_leaderboard_entries, i32'i, ⟦⟧)
+            e = entry
+        }
+
+        slot.working.entries = kept
+        slot.working.step = .NAMING
+        slot.working.naming_since = Time.instant()
+    }
+}
+
+give_entries :: (slot: *Slot) {
+    list := slot.working.entries
+    among_friends := if slot.request is entries then entries.whose == .FRIENDS else false
+    *out: [list.count] Score in slot.memory
+    `slot.memory {
+        for e, i: list {
+            // (Steam's rank is among everyone: among friends it's worked out,
+            // the same for the same score)
+            *rank := i64'e.global_rank
+            if among_friends then rank = if i > 0 and out[i - 1].score == i64'e.score then out[i - 1].rank else i + 1
+            id := "«e.steam_id_user.value»"
+            out[i] = ⦃
+                rank: rank,
+                score: i64'e.score,
+                text: "«e.score»",
+                player: ⦃id, Steam.friends().get_friend_persona_name(e.steam_id_user)⦄,
+                mine: id == me.id,
+            ⦄
+        }
+    }
+
+    slot.give(.entries(out))
+}
+
+failure_of :: (r: Steam.Result -> Failure) #pure {
+    kind := if r is {
+        case .NO_CONNECTION, .TIMEOUT, .SERVICE_UNAVAILABLE, .CONNECT_FAILED, .IO_FAILURE: Failure_Kind.NETWORK
+        case .NOT_LOGGED_ON: Failure_Kind.NOT_SIGNED_IN
+        case .FILE_NOT_FOUND: Failure_Kind.NOT_FOUND
+        case .ACCESS_DENIED, .BANNED: Failure_Kind.RESTRICTED
+        case: Failure_Kind.FAILED
+    }
+
+    return ⦃kind, i64'r, "Steam's EResult says why"⦄
+}
+
+////////////////////////////////
+// Selling, by the Inventory Service: what's sold is an item with a price, and
+// what's bought an item in the player's inventory, by its instance's id. One
+// used up is consumed as it's finished.
+
+NO_RESULT : Steam.Inventory_Result : Steam.STEAM_INVENTORY_RESULT_INVALID
+
+// How long after the overlay's closed what was paid for in it is waited for:
+// Steam doesn't say that a player closed it without paying.
+PAYING_TIME :: 10 * Time.SECOND
+
+refused_order: u64
+paid_order: u64
+closings: i64
+closed_at: Time.Instant
+
+looking: Steam.Inventory_Result // the look under way
+
+Finishing :: struct {
+    is_asked: bool
+    handle: Steam.Inventory_Result
+}
+
+LOOKS_AT_ALL :: true
+
+service_can_look :: (-> bool) { return true }
+
+// (so that the names are there as they're asked for)
+service_sell :: () { _ := Steam.inventory().load_item_definitions() }
+
+// Whether a result is one of this file's, not of something bought or given.
+is_ours :: (handle: Steam.Inventory_Result -> bool) {
+    if handle == looking then return true
+
+    for *b: bought {
+        if b.finishing.is_asked and b.finishing.handle == handle
+            return true
+    }
+
+    return false
+}
+
+offers_now :: (currency: string -> list: [] Offer, has_names: bool) {
+    here := Locale.system()
+    *out: [..] Offer
+    has_names = true
+    for *s: shelves {
+        item := s.product.steam_item
+        if item == 0 then continue
+
+        known, price, _ := Steam.inventory().get_item_price(Steam.Item_Def'item)
+        if !known then continue
+
+        name := property_of(item, "name")
+        if name == "" then has_names = false
+
+        // (Steam's prices are in hundredths, of a currency that has none too)
+        out.add(⦃s.product, name, property_of(item, "description"), (`scratch here.money(f64'price / 100, currency)).copy()⦄)
+    }
+
+    list = out
+}
+
+property_of :: (item: i32, name: string -> string) {
+    *buffer: [2048] u8
+    known, _ := Steam.inventory().get_item_definition_property(Steam.Item_Def'item, name, buffer)
+    if !known then return ""
+
+    return String.from_c(buffer[:]).copy()
+}
+
+order :: (slot: *Slot, product: Product) {
+    if !Steam.utils().is_overlay_enabled() {
+        slot.refuse(.UNAVAILABLE, "Steam sells in its overlay, which is off")
+        return
+    }
+
+    if index := index_of(product.id) is not absent {
+        slot.working.step = .ORDERING
+        slot.working.shelf = index
+        slot.working.times = shelves[index].times
+        slot.working.closings = closings
+        slot.working.order = Steam.inventory().start_purchase(⟦Steam.Item_Def'product.steam_item⟧, ⟦1⟧)
+    }
+}
+
+service_look :: (asked: bool) {
+    taken, handle := Steam.inventory().get_all_items()
+    looking = if taken then handle else NO_RESULT
+}
+
+service_looked :: () [pending, failed: Failure] {
+    if looking == NO_RESULT then fail: failed = ⦃kind: .FAILED, message: "Steam didn't take the call"⦄
+
+    inventory := Steam.inventory()
+    status := inventory.get_result_status(looking)
+    if status == .PENDING then fail: pending
+
+    if status == .OK then keep_items(looking)
+    inventory.destroy_result(looking)
+    looking = NO_RESULT
+    if status != .OK then fail: failed = failure_of(status)
+}
+
+keep_items :: (handle: Steam.Inventory_Result) {
+    with scratch.rewind()
+
+    _, count := Steam.inventory().get_result_items(handle, ⟦⟧)
+    if count == 0 then return
+
+    *items: [count] Steam.Item_Details in scratch
+    _, _ := Steam.inventory().get_result_items(handle, items)
+    for item: items {
+        gone := (item.flags & u16'(i32'Steam.Item_Flags.REMOVED | i32'Steam.Item_Flags.CONSUMED)) != 0
+        if gone or item.quantity == 0
+            continue
+
+        for *s, i: shelves {
+            // (one consumed in part has the rest of it left)
+            if s.product.steam_item == i32'item.definition then _ := paid(i, "«item.item_id»", quantity: i64'item.quantity, is_left: true)
+        }
+    }
+}
+
+service_finish :: (b: *Bought) {
+    *id: u64 = 0
+    if b.token.as_string().parse_value(id) is bad then id = 0
+    b.finishing.is_asked, b.finishing.handle = Steam.inventory().consume_item(Steam.Item_Instance_ID'id, u32'b.quantity)
+}
+
+service_finished :: (b: *Bought) [pending, failed: Failure] {
+    if !b.finishing.is_asked then fail: failed = ⦃kind: .FAILED, message: "Steam didn't take the call"⦄
+
+    status := Steam.inventory().get_result_status(b.finishing.handle)
+    if status == .PENDING then fail: pending
+
+    Steam.inventory().destroy_result(b.finishing.handle)
+    b.finishing = ⦃⦄
+    if status != .OK then fail: failed = failure_of(status)
+}

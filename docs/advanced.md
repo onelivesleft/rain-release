@@ -79,7 +79,7 @@ the buffer. String's `append` and Console use this. Spreading a `#for`
 string result into such a parameter streams it without an intermediate
 array. Ordinary variadic string parameters receive each complete string.
 
-`#reference` on a struct or array parameter (`as_string :: (t: Array_String($N)
+`#reference` on a struct or array parameter (`as_string :: (t: Array_String⟨$N⟩
 #reference -> string)`) passes the caller's value by reference without copying
 so a returned view or reference can borrow directly from it.
 
@@ -90,7 +90,7 @@ so a returned view or reference can borrow directly from it.
 Entity :: struct { health: i64 = 100 }
 Person :: struct { name: string }
 Player :: struct Entity, Person { score: i64 }
-Holder :: struct (T: Type, N: i64 = 4) { items: [N] T }
+Holder :: struct⟨T: Type, N: i64 = 4⟩ { items: [N] T }
 
 heal :: (entity: *Entity) { entity.health += 5 }
 
@@ -98,7 +98,7 @@ main :: () {
     *player: Player
     heal(player)
     assert(player.health == 105)
-    storage: Holder(i64, N: 2) = ⟨⟩
+    storage: Holder⟨i64, N: 2⟩ = ⦃⦄
     assert(storage.items[0] == 0)
 }
 ```
@@ -120,7 +120,7 @@ or array.
 Struct parameters are compile-time constants and need no `$`. The same
 arguments identify the same type, whether positional or named. Read them
 as constant members (`storage.N`, `storage.T`). A bare parameterized struct
-name in a procedure parameter matches any instance, while `Holder($T, $N)`
+name in a procedure parameter matches any instance, while `Holder⟨$T, $N⟩`
 binds its parameters. In a variable declaration, omitted parameters must
 have defaults. Generic procedures can similarly take explicit `$T: Type`
 and constant-array/struct `$` arguments.
@@ -220,8 +220,8 @@ advance :: (counter: *Counter) {
 }
 ```
 
-Outside this type's module, `Counter⟨step: 2⟩` configures it, and `advance`
-changes its count. Replacing a whole value with `⟨⟩` is allowed; changing
+Outside this type's module, `Counter⦃step: 2⦄` configures it, and `advance`
+changes its count. Replacing a whole value with `⦃⦄` is allowed; changing
 its internal count directly is not. Sealed structs cannot be extended.
 Table, Pool, Arena, Channel, Published, and Alternating_Buffer use this rule.
 
@@ -305,8 +305,39 @@ distinct numeric type passes through its base type. `!=` and orderings can be
 derived from `==` and `<` or `>`; compound assignment uses the corresponding
 operation.
 
-`operator[] :: (grid: *Grid, index: Index -> ^Element)` makes indexing
-read or write the pointed-to element. `operator«» :: (value: Money,
+Three operators index a struct, and what's done with an element picks which:
+
+<!-- rain-example: program -->
+```rain
+Grid :: struct { cells: [16] i64 }
+
+// Reading: x := grid[3]
+operator[] :: (grid: Grid, index: i64 -> value: i64) {
+    return grid.cells[index]
+}
+
+// Changing: grid[3] = 7, grid[3] += 1, ^grid[3]
+operator[]* :: (grid: *Grid, index: i64 -> *value: i64) {
+    return grid.cells[index]
+}
+
+main :: () {
+    *grid: Grid
+    grid[3] = 7
+    grid[3] += 1
+    assert(grid[3] == 8)
+}
+```
+
+`operator[]` gives a value that can only be read. `operator[]*` gives the
+element's place (`*value: T`), in the container it's given. A container that
+adds what's missing also declares `operator[]=`, with the same signature, which
+assigning a whole element (`=`, `+=` and the like) then uses; without one,
+assigning uses `operator[]*`. The first two can have fail states, which the code
+using them names: `if x := ages["ann"] { ... } else if absent { ... }`, or `if
+*x: in ages["ann"] is not absent { x += 1 }` to change what's there.
+
+`operator«» :: (value: Money,
 options: Format -> string)` customizes direct interpolation (and can pass
 format options inside); it does not replace formatting of that value nested
 inside another struct.
@@ -337,7 +368,7 @@ show :: (record: Record) {
     }
 }
 
-main :: () { show(⟨name: "Ada"⟩) }
+main :: () { show(⦃name: "Ada"⦄) }
 ```
 
 `#unroll for` expands constant ranges, constant arrays, `#fields_of(T)`,
@@ -433,8 +464,8 @@ Raw_Bits :: struct #c {
 }
 
 main :: () {
-    r := Raw_Bits⟨bits: ⟨custom_index: 42, mask: 0xAB⟩⟩
-    echo("index=«r.bits.custom_index» raw=0x«r.raw, ⟨base: 16⟩»")
+    r := Raw_Bits⦃bits: ⦃custom_index: 42, mask: 0xAB⦄⦄
+    echo("index=«r.bits.custom_index» raw=0x«r.raw, ⦃base: 16⦄»")
 }
 ```
 
@@ -492,7 +523,7 @@ scale_four :: (v: Wide.f32x4, k: f32 -> Wide.f32x4) #cpu(.SSE4_2) {
 }
 
 main :: () {
-    v := Wide.f32x4⟨1, 2, 3, 4⟩
+    v := Wide.f32x4⦃1, 2, 3, 4⦄
     if #cpu(.SSE4_2) {
         out := scale_four(v, 2)
         echo("«out[0]», «out[3]»")
@@ -508,7 +539,7 @@ main :: () {
 Write graphics and compute shaders in ordinary 'rain procedures using the
 `Shader` module, declared in a `shader { ... }` block and compiled to target
 shader code at compile time (`.SPIRV`, `.HLSL_5_0`, `.GLSL_330`, `.GLSL_430`,
-`.MSL`, `.WGSL`, or `.CPU` for `Software_Pipeline`):
+`.GLSL_ES_300`, `.MSL`, `.WGSL`, or `.CPU` for `Software_Pipeline`):
 
 <!-- rain-example: declarations -->
 ```rain
@@ -521,12 +552,12 @@ Square_Params :: struct {
 
 Squares :: shader {
     compute: compute_squares
-    workgroup: ⟨8, 1, 1⟩
+    workgroup: ⦃8, 1, 1⦄
     targets: .GLSL_430, .HLSL_5_0, .SPIRV, .MSL
 }
 
 
-compute_squares :: (out: *Shader.Storage(u32), params: Shader.Uniforms(Square_Params)) {
+compute_squares :: (out: *Shader.Storage⟨u32⟩, params: Shader.Uniforms⟨Square_Params⟩) {
     i := Shader.global_id().x
     out[i32'i] = i * i * params.scale
 }
@@ -535,7 +566,7 @@ SQUARES_SPIRV :: Squares(.SPIRV)
 ```
 
 Graphics shaders pair `vertex:` and `fragment:` stages (`Shader.Clip_Position`,
-`Shader.Colour`, `Shader.Uniforms(T)`, `Shader.Push_Constants(T)`,
+`Shader.Colour`, `Shader.Uniforms⟨T⟩`, `Shader.Push_Constants⟨T⟩`,
 `Shader.Texture_2D`, `Shader.Sampler`). Inter-stage struct fields support
 `#flat`, `#no_perspective`, `#centroid`, and `#sample` interpolation
 qualifiers; `#exact` on a shader stage prevents float multiply-add contraction
@@ -568,7 +599,7 @@ Attach third-party licences or credits with `#notice` and a `Notice` constant
 #import Console
 
 SAMPLE_LICENSE :: #data "message.txt"
-SAMPLE_NOTICE :: Notice⟨name: "Sample", text: string'SAMPLE_LICENSE[:]⟩
+SAMPLE_NOTICE :: Notice⦃name: "Sample", text: string'SAMPLE_LICENSE[:]⦄
 EMBEDDED :: #data "message.txt" #notice SAMPLE_NOTICE
 
 main :: () {
@@ -614,7 +645,7 @@ This example targets Windows and links a system import library:
 <!-- rain-example: program -->
 ```rain
 Tray :: program {
-    rain: "0.0.1"
+    rain: "0.1.0"
     os: .WINDOWS
 }
 
@@ -646,7 +677,7 @@ main :: () {
   On Windows and Linux, Rain also copies dependencies it finds beside
   the library. Supply their notices explicitly. Run
   `rain -query:shipped program.rain` to inspect both libraries and notices.
-- `#libc`: marks a program (`My_Tool :: #libc program { rain: "0.0.1" }`) or
+- `#libc`: marks a program (`My_Tool :: #libc program { rain: "0.1.0" }`) or
   module (`Name :: #libc module { ... }`) allowed to use the C runtime (ucrt,
   msvcrt, glibc `libc`/`libm`).
 

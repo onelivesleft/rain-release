@@ -1,16 +1,19 @@
 # 'rain
 
 'rain is a statically typed systems language that compiles ahead of time to
-native x64 (Windows, Linux), arm64 (macOS, Android), and WebAssembly (`-os:web`)
-code. It is designed for AI agents to write: explicit types, checked failure
-handling, enforced canonical layout, and compiler diagnostics that explain the
-rule and suggest verified edits.
+native x64 (Windows, Linux), arm64 (macOS, iOS, Android), and WebAssembly
+(`-os:web`) code. It is designed for AI agents to write: explicit types, checked
+failure handling, enforced canonical layout, and compiler diagnostics that
+explain the rule and suggest verified edits.
 
 The language and compiler are under active development. Language rules,
 interfaces, and diagnostic formats may change.
 
 <!-- rain-example: program -->
 ```rain
+program { rain: "0.1.0" }
+
+
 #import Console
 
 main :: () {
@@ -18,14 +21,14 @@ main :: () {
 }
 ```
 
-Release version: 0.0.1
+Release version: 0.1.0
 
 ## Install and run
 
-This repository contains prebuilt release compiler binaries for Windows (x64)
-and Linux (x64). It has none for macOS yet, though both build programs for it
-(`-os:macos`). Clone or download it, keeping `bin/`, `modules/`, and `tools/` in
-their existing folders. No compiler build is needed. From this folder, run:
+This repository contains prebuilt release compiler binaries for Windows (x64),
+Linux (x64), and macOS (Apple Silicon arm64). Clone or download it, keeping
+`bin/`, `modules/`, and `tools/` in their existing folders. No compiler build
+is needed. From this folder, run:
 
 ```powershell
 # Windows
@@ -35,10 +38,19 @@ their existing folders. No compiler build is needed. From this folder, run:
 ```sh
 # Linux (x64, glibc 2.34 or newer)
 ./bin/rain-linux -run docs/examples/hello.rain
+
+# macOS (Apple Silicon)
+./bin/rain-macos -run docs/examples/hello.rain
 ```
 
-To put `'rain` on your PATH and build [nephos](nephos/README.md) (on Windows)
-automatically, run the included installer from this folder (`-dry-run` previews,
+On a Mac, `git clone` is the simplest way to get it. macOS marks what a browser
+downloads, and blocks the compiler from a ZIP downloaded in one, as Apple hasn't
+notarized it: in a terminal it seems to hang, with no message. If you trust the
+copy you have, take the mark off before running it, from inside this folder:
+`xattr -dr com.apple.quarantine .`
+
+To put `'rain` on your PATH and build [nephos](nephos/README.md) (on Windows
+and Linux) automatically, run the included installer from this folder (`-dry-run` previews,
 `-uninstall` undoes the PATH change):
 
 ```powershell
@@ -47,15 +59,18 @@ automatically, run the included installer from this folder (`-dry-run` previews,
 ```
 
 ```sh
-# Linux: ensures bin/rain-linux is executable and links ~/.local/bin/rain
+# Linux: builds bin/nephos and links ~/.local/bin/rain to bin/rain-linux
+# (-associate puts nephos in your desktop's programs, and opens .rain files with it)
 ./bin/rain-linux -run tools/install.rain
 ```
 
 On Linux, if `~/.local/bin/rain` points to a different installation, run
 its installer with `-uninstall` first. Other files and links are left alone.
 
-On Windows, the installer writes `bin/THIRD_PARTY_NOTICES.txt` alongside
-`bin/nephos.exe`. Keep them together when distributing the executable.
+On Windows, nephos is built to draw with Vulkan 1.3, or with Direct3D 11 where
+this computer's graphics haven't it (`-renderer:d3d11` or `-renderer:vulkan`
+chooses). On Linux it draws with OpenGL 3.3. The installer writes
+`bin/THIRD_PARTY_NOTICES.txt` alongside nephos. Keep them together when distributing the executable.
 The notices for the whole release are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Or add the `bin` folder to PATH yourself to run the compiler from other folders. On
@@ -114,12 +129,12 @@ from most impactful first:
   (`global`, `scratch`, `arena()`, `with scratch.rewind()`) make allocation
   lifetimes obvious to a human reader, while region analysis stops dangling
   views across calls and leak checks catch temporaries left in longer-lived
-  arenas. Growing arrays keep stable element addresses, and `Pool(T)` detects
+  arenas. Growing arrays keep stable element addresses, and `Pool⟨T⟩` detects
   stale handles.
 - **Compile-time thread safety.** Worker procedures are checked transitively
   against touching main-thread globals, `#any_thread` enforces callback safety,
-  `Channel(T)` transfers arena ownership zero-copy (with blocking `wait` and
-  closing channels), `Published(T)` provides lock-free shared snapshots, and
+  `Channel⟨T⟩` transfers arena ownership zero-copy (with blocking `wait` and
+  closing channels), `Published⟨T⟩` provides lock-free shared snapshots, and
   joining propagates worker fail states.
 - **Tests, property shrinking, coverage, and benchmarks beside the code.**
   `#test` procedures and companion `*.tests.rain` files live next to the code
@@ -143,14 +158,14 @@ from most impactful first:
 - **Declarative builds, compile-time reflection, and a broad standard library.**
   One `program { ... }` declaration replaces fragile build scripts (presets,
   `systems:`, icons, assets, notices, publish hooks, and cross-compilation for
-  Windows, Linux, macOS, Android, and Web). Reflection (`#fields_of`, `⌈ ⌋`
+  Windows, Linux, macOS, Android, and Web, with iOS built on a Mac). Reflection (`#fields_of`, `⌈ ⌋`
   notes, `#unroll`), module `interface` / `implements`, `#swizzles` math, and
   130+ queryable standard modules (`Arguments`, `Json`, `Csv`, `Xml`,
   `Data_Files`, `Regex`, `Network`, `Tls`, `Http`, `Mail`, `Secrets`, `Ssh`,
   `Peer`, `Storage`, `Window`, `Draw`, `Shader`, `Compute`, `UI`, `Audio`,
-  `Camera`, `Video`, `Speech`, `Steam`, `Epic`, `Renderer_3D`, `Physics`,
-  `Animation`, `WebGPU`, `Rain_Lang`) let agents write complete programs with
-  minimal boilerplate and external glue.
+  `Camera`, `Video`, `Speech`, `Steam`, `Epic`, `Google_Play`, `Renderer_3D`,
+  `Physics`, `Animation`, `WebGPU`, `Rain_Lang`) let agents write complete
+  programs with minimal boilerplate and external glue.
 
 The [language guide](docs/language.md), [memory guide](docs/memory.md), and
 [compiler guide](docs/tooling.md) explain the rules and their limits.
@@ -212,12 +227,17 @@ this release.
 | --- | --- |
 | `bin/rain.exe` | Optimized Windows x64 compiler |
 | `bin/rain-linux` | Optimized Linux x64 compiler |
+| `bin/rain-macos` | Optimized macOS arm64 compiler |
 | `modules/` | Runtime, standard library, and module tests |
 | `nephos/` | Source for [nephos](nephos/README.md), 'rain's native review-first IDE (built by `tools/install.rain` or `-publish nephos/nephos.rain`) |
-| `tools/install.rain` | User installer: builds `nephos` (Windows) and adds `'rain` to PATH |
+| `tools/install.rain` | User installer: builds `nephos` (Windows and Linux) and adds `'rain` to PATH |
 | `tools/rain-upgrade.rain` | Automatic version upgrader invoked by the compiler |
+| `tools/wasm/run.rain` | Runs web console programs and tests, invoked by the compiler |
+| `tools/wasm/play.rain` | Plays a web program (a `.wasm`) in a window, with no browser |
 | `tools/steam/`, `tools/epic/` | Copy each SDK's libraries, which you download yourself, into its module |
-| `tools/icons/`, `tools/katago/`, `tools/mail/` | Fetch icons and KataGo's networks, and set up Mail's sign-in |
+| `tools/google_play/` | Fetches Google's libraries for the `Google_Play` module, and makes what an app that uses it carries |
+| `tools/android/key.rain`, `tools/ios/signing.rain` | Make what a published Android app, or an iPhone or iPad app, is signed by |
+| `tools/icons/`, `tools/katago/`, `tools/mail/` | Find and fetch icons, fetch KataGo's networks, and set up Mail's sign-in |
 | `docs/` | Tutorials, reference guides, and checked examples |
 | `AGENTS.md` | Agent reference for creating, building, testing, and debugging 'rain projects |
 | `STYLE.md` | Enforced canonical coding style |
@@ -229,6 +249,7 @@ this release.
 | `VERSION` | Release version |
 | `CHANGELOG.md` | Changes in each released version |
 
-To run a module's tests, use `bin/rain.exe -test:Module` (or `./bin/rain-linux`),
-replacing `Module` with its name. Source files use UTF-8 and LF line endings.
+To run a module's tests, use `bin/rain.exe -test:Module` (or `./bin/rain-linux`
+/ `./bin/rain-macos`), replacing `Module` with its name. Source files use UTF-8
+and LF line endings.
 

@@ -1,0 +1,384 @@
+// A program made code, and its code run: each import's own small piece of code,
+// which calls the host's procedure for it; the way in, from this module; and
+// the way out, at a return or a trap.
+
+// Thread_State's fields, as the code reaches them.
+STATE_STACK_LIMIT :: 8
+STATE_LEFT_AT :: 16
+STATE_ENDING :: 24
+STATE_RESULT :: 32
+STATE_FLOAT_RESULT :: 40
+STATE_TABLE :: 48
+STATE_TABLE_COUNT :: 56
+STATE_ADDRESS_LIMIT :: 64
+STATE_LEAVE :: 96
+STATE_GLOBALS :: 128 + 8 * FRAMES_MOST
+
+// How much stack a program's thread has, and how much of it is its host's: its
+// own code stops, a trap, before that.
+STACK_SIZE :: 16 * 1024 * 1024
+HOSTS_STACK :: 4 * 1024 * 1024 // (a driver compiles shaders on it, Web_Host_Vulkan's)
+
+translate :: (program: Program, hosts: [] Host_Procedure -> made: Code) [bad_program: string, os_error: System_Error] {
+    *work := arena()
+    *t: Translator
+    t.program = program
+    *numbers: [program.signatures.count] i64 in work
+    for *n, k: numbers {
+        n = k + 1
+        for j: 0 < k {
+            if program.signatures[j].result == program.signatures[k].result and program.signatures[j].parameters == program.signatures[k].parameters {
+                n = j + 1
+                break j
+            }
+        }
+    }
+
+    t.signature_numbers = numbers
+    count := program.imports.count + program.procedures.count
+    *starts: [count] i64 in #arena
+    for i, k: program.imports {
+        if host := host_for(hosts, i) is absent
+            fail: bad_program = "it needs «i.module».«i.name», which this hasn't got"
+
+        starts[k] = t.out.count
+        `work call_host(t, host, program.signatures[i.signature])
+    }
+
+    *helpers: [Helper] i64
+    #unroll for h: #values_of(Helper) {
+        helpers[h] = t.out.count
+        `work call_host(t, HELPERS[h], ⦃⟦⟧, .I64⦄)
+    }
+
+    enter := t.out.count
+    leave := `work way_in(t)
+    first := t.out.count
+    for p, k: program.procedures {
+        index := program.imports.count + k
+        if `work translate_procedure(t, p) is bad_program
+            fail: bad_program = "in «procedure_name(program, index)»: «bad_program»"
+
+        starts[index] = t.from
+    }
+
+    for c: t.calls {
+        to := if c.target >= HELPER then helpers[Helper'(c.target - HELPER)] else starts[c.target]
+        put_four(t.out, c.at, to - (c.at + 4))
+    }
+
+    if base := make_code(t.out[:]) is os_error
+        fail: os_error
+
+    *table: [program.table_count] Table_Entry in #arena
+    for e: program.elements {
+        for p, k: e.procedures {
+            at := e.at + k
+            if at < 0 or at >= table.count or i64'p >= count
+                fail: bad_program = "its table is filled past its end"
+
+            index := i64'p
+            signature := if index < program.imports.count then program.imports[index].signature else program.procedures[index - program.imports.count].signature
+            table[at] = ⦃u64'base + u64'starts[index], u64'numbers[signature]⦄
+        }
+    }
+
+    watch_traps()
+
+    return ⦃program, base, t.out.count, starts, enter, leave, first, table⦄
+}
+
+host_for :: (hosts: [] Host_Procedure, i: Import -> Host) [absent] {
+    for h: hosts {
+        if h.name == i.name and h.module == i.module
+            return h.procedure
+    }
+
+    fail: absent
+}
+
+// Where a C procedure's first two arguments are. What the program's code keeps
+// its locals in across a call is what a procedure of Windows' C keeps: on Linux
+// some of those aren't kept, so a host's procedure is called with them put by.
+ON_WINDOWS :: #program.os == .WINDOWS
+FIRST_ARGUMENT :: #if ON_WINDOWS { RCX } #else { RDI }
+SECOND_ARGUMENT :: #if ON_WINDOWS { RDX } #else { RSI }
+HOST_FRAME :: #if ON_WINDOWS { 32 } #else { 176 }
+
+// The code that calls a host's procedure: its two arguments, the thread's state
+// and where the program's are.
+call_host :: (t: *Translator, host: Host, s: Signature) {
+    byte(t, 0x55)
+    emit(t, 0, 0x8B, RBP, register(RSP), wide: true)
+    arithmetic_constant(t, SUB, RSP, HOST_FRAME, wide: true)
+    if !ON_WINDOWS {
+        emit(t, 0, 0x89, RSI, offset_from(RBP, -8), wide: true)
+        emit(t, 0, 0x89, RDI, offset_from(RBP, -16), wide: true)
+        for r: 6 < 16 { vex(t, P_NONE, MAP_0F, 0x11, r, 0, offset_from(RBP, -16 - 16 * (r - 5))) }
+    }
+
+    move(t, FIRST_ARGUMENT, STATE)
+    emit(t, 0, 0x8D, SECOND_ARGUMENT, offset_from(RBP, 16), wide: true)
+    *held := host
+    move_constant(t, RAX, (^i64'^held)^)
+    emit(t, 0, 0xFF, 2, register(RAX))
+    if !ON_WINDOWS {
+        emit(t, 0, 0x8B, RSI, offset_from(RBP, -8), wide: true)
+        emit(t, 0, 0x8B, RDI, offset_from(RBP, -16), wide: true)
+        for r: 6 < 16 { vex(t, P_NONE, MAP_0F, 0x10, r, 0, offset_from(RBP, -16 - 16 * (r - 5))) }
+    }
+
+    emit(t, 0, 0x83, CMP, offset_from(STATE, STATE_ENDING), wide: true, after: 1)
+    byte(t, 0)
+
+    // (jne past what follows, to the way out)
+    byte(t, 0x75)
+    at := t.out.count
+    byte(t, 0)
+    if s.result == .I32 {
+        move_32(t, RAX, RAX)
+    }
+    else if is_float(s.result) {
+        vex(t, P_66, MAP_0F, 0x6E, 0, 0, register(RAX), wide: true)
+    }
+
+    byte(t, 0xC9)
+    byte(t, 0xC3)
+    t.out[at] = u8'(t.out.count - (at + 1))
+    emit(t, 0, 0xFF, 4, offset_from(STATE, STATE_LEAVE))
+}
+
+KEPT_REGISTERS :: [7] i64⟦RBX, RSI, RDI, R12, R13, R14, R15⟧
+
+// (state, code, arguments, how many): what the program's code expects set, its
+// arguments put where it finds them, and it called. Gives where it goes on
+// from, which a trap goes to too.
+way_in :: (t: *Translator -> leave: i64) {
+    byte(t, 0x55)
+    emit(t, 0, 0x8B, RBP, register(RSP), wide: true)
+    arithmetic_constant(t, SUB, RSP, 240, wide: true)
+    for r, k: KEPT_REGISTERS { emit(t, 0, 0x89, r, offset_from(RBP, -8 * (k + 1)), wide: true) }
+    for r: 6 < 16 { vex(t, P_NONE, MAP_0F, 0x11, r, 0, offset_from(RBP, -64 - 16 * (r - 5))) }
+    if !ON_WINDOWS {
+        move(t, R9, RCX)
+        move(t, R8, RDX)
+        move(t, RDX, RSI)
+        move(t, RCX, RDI)
+    }
+
+    move(t, STATE, RCX)
+    emit(t, 0, 0x8B, MEMORY, offset_from(STATE, 0), wide: true)
+    emit(t, 0, 0x89, RSP, offset_from(STATE, STATE_LEFT_AT), wide: true)
+    move(t, R10, RDX)
+
+    // (rounded up to 16 bytes)
+    move(t, RAX, R9)
+    arithmetic_constant(t, ADD, RAX, 1, wide: true)
+    arithmetic_constant(t, AND, RAX, -2, wide: true)
+    emit(t, 0, 0xC1, 4, register(RAX), wide: true, after: 1)
+    byte(t, 3)
+    arithmetic(t, SUB, RSP, register(RAX), wide: true)
+    move(t, RSI, R8)
+    move(t, RDI, RSP)
+    move(t, RCX, R9)
+
+    // rep movsq
+    byte(t, 0xF3)
+    byte(t, 0x48)
+    byte(t, 0xA5)
+    emit(t, 0, 0xFF, 2, register(R10))
+    emit(t, 0, 0x89, RAX, offset_from(STATE, STATE_RESULT), wide: true)
+    vex(t, P_F2, MAP_0F, 0x11, 0, 0, offset_from(STATE, STATE_FLOAT_RESULT))
+    leave = t.out.count
+    emit(t, 0, 0x8B, RSP, offset_from(STATE, STATE_LEFT_AT), wide: true)
+    emit(t, 0, 0x8D, RBP, offset_from(RSP, 240), wide: true)
+    for r: 6 < 16 { vex(t, P_NONE, MAP_0F, 0x10, r, 0, offset_from(RBP, -64 - 16 * (r - 5))) }
+    for r, k: KEPT_REGISTERS { emit(t, 0, 0x8B, r, offset_from(RBP, -8 * (k + 1)), wide: true) }
+    byte(t, 0xC9)
+    byte(t, 0xC3)
+}
+
+thread_state :: (code: ^Code, memory: ^Memory, user: ^void = null -> state: Thread_State) {
+    state = ⦃base: memory.base, table: code.table.data, table_count: u64'code.table.count, address_limit: ADDRESS_LIMIT, memory: memory, code: code, user: user, leave: u64'code.base + u64'code.leave⦄
+    for g, k: code.program.globals { state.globals[k][0] = g.bits }
+}
+
+free_code :: (made: Code) { release_memory(made.base, u64'made.size) }
+
+watching := false
+
+watch_traps :: () {
+    if watching then return
+
+    watching = true
+    hear_traps()
+}
+
+// What a thread's given: a call to make.
+Call :: struct {
+    state: ^Thread_State
+    entry: u64
+    arguments: ^u64
+    count: i64
+}
+
+Way_In :: #signature (state: ^Thread_State, entry: u64, arguments: ^u64, count: i64) #c #any_thread
+
+// The thread's own start, with what a stack this deep holds.
+make_call :: (call: ^Call) {
+    s := call.state
+    *here := u64'0
+    s.stack_limit = u64'^here - STACK_SIZE + HOSTS_STACK
+    s.ending = 0
+    s.trap = .NONE
+    s.frame_count = 0
+    running = s
+    *address := s.code.base ++ s.code.enter
+    enter := (^Way_In'^address)^
+    enter(s, call.entry, call.arguments, call.count)
+    running = null
+}
+
+// (a system's thread's procedures: `run_on_thread`'s, and `start_thread`'s)
+start_call :: (parameter: ^void -> u32) #c {
+    make_call(^Call'parameter)
+
+    return 0
+}
+
+// What a thread that's starting is told: it's copied before `taken` is set.
+Start :: struct {
+    procedure: Thread_Procedure
+    given: [GIVEN_MOST] u64
+    count: i64
+    taken: i64
+}
+
+start_thread :: (procedure: Thread_Procedure #kept, given: [] u64) [os_error: System_Error] #any_thread {
+    *start := Start⦃procedure: procedure, count: given.count⦄
+    for g, k: given { start.given[k] = g }
+    if leave_running(begin_thread, ^start) is os_error
+        fail: os_error
+
+    while Atomics.load(^start.taken) == 0 { wait_on_address(^start.taken, 0, -1) }
+}
+
+begin_thread :: (parameter: ^void -> u32) #c {
+    start := ^Start'parameter
+    told := start^
+    Atomics.store(^start.taken, 1)
+    wake_address(^start.taken, all: false)
+    *mine := arena()
+    `mine told.procedure(told.given[:told.count])
+
+    return 0
+}
+
+// The program whose code this thread is running, for its traps.
+running: ^Thread_State #thread_local
+
+// Whether a procedure takes as many bytes of arguments as it's given: it may
+// change its own, so one that took more would change what's past them, which is
+// this module's.
+takes_as_many :: (state: ^Thread_State, procedure: i64, arguments: [] u64 -> bool) {
+    return argument_bytes(signature_at(state.code.program, procedure)) == arguments.count * 8
+}
+
+run :: (state: ^Thread_State, procedure: i64, arguments: [] u64 -> ended: Ended) [os_error: System_Error] {
+    ended = ⦃.SIGNATURE, 0, ⟦⟧⦄
+    if !takes_as_many(state, procedure, arguments) then return
+
+    *call := Call⦃state, u64'state.code.base + u64'state.code.starts[procedure], arguments.data, arguments.count⦄
+    if run_on_thread(^call) is os_error
+        fail: os_error
+
+    return ended_of(state, procedure)
+}
+
+run_here :: (state: ^Thread_State, procedure: i64, arguments: [] u64 -> ended: Ended) #any_thread {
+    if !takes_as_many(state, procedure, arguments) then return ⦃.SIGNATURE, 0, ⟦⟧⦄
+
+    *call := Call⦃state, u64'state.code.base + u64'state.code.starts[procedure], arguments.data, arguments.count⦄
+    make_call(^call)
+
+    return ended_of(state, procedure)
+}
+
+ended_of :: (state: ^Thread_State, procedure: i64 -> Ended) {
+    signature := signature_at(state.code.program, procedure)
+    result := if is_float(signature.result) then state.float_result else state.result
+    *frames: [state.frame_count] i64 in #arena
+    for *f, k: frames { f = procedure_at(state.code, state.frames[k]) }
+
+    return ⦃state.trap, result, frames⦄
+}
+
+signature_at :: (program: Program, index: i64 -> Signature) {
+    imports := program.imports.count
+
+    return program.signatures[if index < imports then program.imports[index].signature else program.procedures[index - imports].signature]
+}
+
+// The procedure whose code this address is in.
+procedure_at :: (code: ^Code, address: u64 -> i64) {
+    offset := i64'(address - u64'code.base)
+    *low := 0
+    *high := code.starts.count
+    while high - low > 1 {
+        middle := (low + high) / 2
+        if code.starts[middle] <= offset then low = middle else high = middle
+    }
+
+    return low
+}
+
+in_code :: (code: ^Code, address: u64 -> bool) {
+    from := u64'code.base
+
+    return address >= from and address < from + u64'code.size
+}
+
+// A trap noted, with the procedures it was in: `at` the instruction, `frame`
+// its procedure's frame.
+note_trap :: (s: ^Thread_State, trap: Trap, at: u64, frame: u64) {
+    s.trap = trap
+    s.frame_count = 0
+    *address := at
+    *base := frame
+    first := u64's.code.base + u64's.code.first
+    while s.frame_count < FRAMES_MOST and in_code(s.code, address) {
+        if address >= first {
+            s.frames[s.frame_count] = address
+            s.frame_count += 1
+        }
+
+        // (the way in's own frame is the last)
+        if base >= s.left_at then break
+
+        address = (^u64'(^void'base) ++ 1)^
+        base = (^u64'(^void'base))^
+    }
+}
+
+// A host's procedure ending the program at a trap: its caller's frame is just
+// before its arguments.
+stop_at :: (thread: ^Thread_State, arguments: ^u64, trap: Trap) {
+    frame := u64'arguments - 16
+    note_trap(thread, trap, (^u64'(^void'frame) ++ 1)^, (^u64'(^void'frame))^)
+    thread.ending = 1
+}
+
+trap_text :: (trap: Trap -> string) {
+    return if trap is {
+        case .NONE: "nothing"
+        case .UNREACHABLE: "unreachable code was reached"
+        case .MEMORY: "an address outside its memory"
+        case .DIVIDE: "a division by 0, or one whose result is too big"
+        case .CONVERSION: "a float made a whole number it's too big for, or a NaN made one"
+        case .TABLE: "a call through a procedure that isn't there"
+        case .SIGNATURE: "a call through a procedure of another type"
+        case .STACK: "its calls went too deep"
+        case .UNALIGNED: "an atomic instruction at an address that isn't a multiple of its size"
+        case .ENDED: "it was ended"
+    }
+}

@@ -13,6 +13,11 @@ Explorer and its windows' icon. `icon.rain` embeds `nephos.ico`,
 `rain_published.ico`, and `rain_usage.ico` with `#data` so `--install` can
 write the file-type icons.
 
+It draws with Vulkan 1.3. For a computer whose graphics haven't that, build it
+to draw with Direct3D 11, `-set:Draw.RENDERER=.D3D11` after `-publish`:
+`bin/rain.exe -run tools/install.rain` looks at this computer's graphics and
+chooses (`-renderer:d3d11` or `-renderer:vulkan` says which).
+
 `nephos/nephos.exe --install` (or the palette's `Preferences: Install nephos,
 and Open .rain, .csv, .rain_published and .rain_usage Files With It`) copies
 it, and its `.pdb`, to `%USERPROFILE%/nephos/nephos.exe`, the copy the MCP
@@ -32,6 +37,35 @@ nephos isn't installed in AppData, and `--install` automatically escapes the
 MSIX package when launched from inside one so its registry writes reach the
 real user hive. A window the MCP server starts is started by `nephos --start`,
 which puts it outside the package, so it sees what a window you start sees.
+
+## Linux build
+
+On Linux, `rain preset=linux nephos/nephos.rain` makes a debug build,
+`nephos/nephos`, and `rain preset=linux_release -publish
+nephos/nephos.rain` (or `rain -run tools/install.rain`) the release build,
+`bin/nephos`; on Windows, `bin/rain.exe` builds either too. It draws with
+OpenGL 3.3, in an X11 window (XWayland's, under Wayland), so it needs the
+system's libGL. Its fonts are its own, those of the web build.
+
+`nephos --install` copies it to `~/.local/share/nephos/nephos`, which an
+agent's MCP server runs, and gives it a `.desktop` file, an icon and the kinds of
+file it opens: it's in the desktop's list of programs, and opens `.rain`,
+`.rain_published` and `.rain_usage` files; for `.csv` files, choose it in the
+file manager's Open With. There's no "Run 'rain" on a file's menu, but `nephos
+--run FILE.rain` runs one in a terminal.
+
+What Windows keeps in `%APPDATA%/nephos` (keys.json, style.json and the other
+settings) is in `~/.config/nephos` (`$XDG_CONFIG_HOME/nephos`), and backups are
+in nephos's cache folder, `~/.cache/Nephos/backups`. An agent's connection is
+a Unix socket, in `/run/user/UID/nephos` (or `/tmp/nephos-UID`), which this user
+alone can open. The checker is the `rain` in `bin/` in the project's folder or
+one it's in, else checks.json's `compiler_path`, else the PATH's `rain`, else
+`~/.local/bin/rain`. A picture's file is read by rain's own decoders, so not
+WebP, TIFF, AVIF or HEIC.
+
+There's a `macos` preset, which draws with Metal. It builds and is checked
+with the others, but hasn't been run on a Mac yet, and `--install` isn't written
+for one.
 
 ## Web build
 
@@ -93,12 +127,54 @@ place of what the last click put there; with Shift held it's added to it.
 A file's saved when you save it (Ctrl+S, or Ctrl+K S for every file), not
 by going to another: one with changes not saved has a ● by its name, and
 closing the window, or opening another folder, asks what to do with them.
-What's left unsaved is kept in `%TEMP%/nephos-backups`, as is a version of
+What's left unsaved is kept in `%TEMP%/nephos-backups` (Linux's
+`~/.cache/Nephos/backups`), as is a version of
 a file that something else wrote before you saved over it.
 
 A 'rain file that parses is laid out as it's saved, as rain would lay it out
 building it (STYLE.md's layout), in one step of undo; the Settings panel's
 "'rain laid out as it's saved" turns that off.
+
+It can be shown laid out as you like it: the Settings panel's Style rows (kept
+in style.json) set the indent, where braces go (or hide them), `else`, and the
+spaces inside brackets. Ready-Made Style goes between Standard, Compact, Airy,
+Python-like and your own, which is kept as you try the others; a row changed in
+one of them makes that yours. Jumps After an If puts each `return`, `break`, `continue` or
+`fail:` an `if` controls after its `then`, or on the next line, whatever the
+condition (Standard goes by that, as the file does). Its Line Up rows draw what's on lines
+together in columns: fields' types and constants' values, a procedure's
+assignments, fields' ids (`level: i64 #2`) and the comments after code, which
+are on to start with, and case bodies, which aren't. The spaces between are only drawn, so
+what's copied or saved has none of them. A line longer than Longest Line (120 to
+start with) is drawn over several rows, split where its structure is: parameters
+a row each (their types lined up with Line Up Declarations), other arguments as
+many to a row as fit, a condition after each `and` and `or`. It's still one line
+of the file, and of what's copied; Split Long Lines turns that off. Blank Lines
+in Code can be Fewer (none round a `return` or another jump, or after a block)
+or None, and Blanks Between is how many are shown between declarations, where
+either's over several lines, from none to four. Those left out are only hidden:
+the file keeps them, what's copied has them, and one the cursor's put on is
+shown. Blanks Round Long Cases, on to start with, draws a blank row between
+two `case`s (above the comment on the second) where either has its code below it
+and the file has no blank line, and none between two that are on one line each;
+Compact and Python-like go without.
+
+A switch's cases can be level with its `if`, and their bodies on rows of their
+own or lined up; an enum's members can have a row each, and a one-line block be
+opened out over rows. Short Blocks Joined does the other way: a block of one
+short line is drawn on its header's row, `if n > 1 { count += 1 }`, and Imports
+Folded draws three or more `#import`s or `#include`s together as the first and
+how many more. Put the cursor in either (or click what's drawn there) and it's
+lines again, as it is while there's a problem in it. A long number's digits can
+be grouped, a hex one's be small letters, a list's last comma left out, its
+short items packed several to a line, spaces put before `(` and `:` or taken
+from round `*`, `/` and `%`, and a section's heading drawn under a line across.
+
+A change shows in the open files at once, undo goes on working through it, and
+what's saved is still 'rain's own layout. "View: 'rain in My Style, or as Its
+File Is" in the palette goes between the two. Lines keep the file's own numbers:
+`12-13` is two of its lines shown on one, a line shown over several has its
+number on the first alone, and a blank line left out is a number left out.
 
 A `.csv` or `.tsv` file is a grid of cells. Its edit toggle (the pencil by its
 name, or Shift+Space) goes to its text and back, and it's edited in both;

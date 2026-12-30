@@ -1,0 +1,515 @@
+// Calls: of the shader's own procedures, of types (each makes a value of its
+// type), and of what WGSL has built in, as much of it as rain writes.
+
+GIVEN_MOST :: 8 // the most a built-in one is given
+
+evaluate_call :: (w: *Writer, n: i64 -> Value) {
+    node := w.nodes[n]
+    if k := w.function_names[node.text] is not absent
+        return call_function(w, n, w.functions[k])
+
+    if is_type_name(w, node.text) and node.text != "bitcast"
+        return make_value(w, n, resolve(w, node.a))
+
+    if node.text == "bitcast" {
+        to := resolve(w, w.nodes[node.a].first)
+        v := settled(w, evaluated(w, node.first))
+        if w.failed then return ⦃⦄
+
+        if to == v.type then return v
+
+        if scalar_of(w, to) == NONE_TYPE or scalar_of(w, v.type) == NONE_TYPE or lanes_of(w, to) != lanes_of(w, v.type)
+            return wrong(w, n, "«type_text(w, v.type)» hasn't the bits of «type_text(w, to)»")
+
+        return give(w, .BITCAST, to, ⟦v.id⟧)
+    }
+
+    if node.text == "arrayLength" {
+        list := evaluate(w, w.nodes[node.first].a)
+        if !list.list
+            return wrong(w, n, "arrayLength is of a storage buffer (&list)")
+
+        return list_length(w, list)
+    }
+
+    if node.text == "storageBarrier" or node.text == "workgroupBarrier" {
+        buffers := node.text == "storageBarrier"
+        if buffers then w.waits = true
+        write_barrier(w, if buffers then MEANS_BUFFERS else MEANS_WORKGROUP)
+
+        return ⦃⦄
+    }
+
+    *given: [GIVEN_MOST] Value
+    *count := 0
+    *a := node.first
+    while a != 0 {
+        if count == GIVEN_MOST
+            return wrong(w, n, "'«node.text»' isn't given this many values")
+
+        given[count] = evaluated(w, a)
+        count += 1
+        a = w.nodes[a].next
+    }
+
+    if w.failed then return ⦃⦄
+
+    if count == 0
+        return wrong(w, n, "'«node.text»' isn't called with nothing")
+
+    if node.text.starts_with("texture")
+        return call_texture(w, n, given[:count])
+
+    return call_math(w, n, given[:count])
+}
+
+is_type_name :: (w: *Writer, name: string -> bool) {
+    return takes_types(name) or w.struct_types.contains(name) or (if name is { case "bool", "i32", "u32", "f32": true; case: false })
+}
+
+call_function :: (w: *Writer, n: i64, f: Function -> Value) {
+    from := w.parts.count
+    copies_from := w.copies.count
+    w.parts.add(f.id)
+    *a := w.nodes[n].first
+    for type: f.parameters {
+        if a == 0
+            return wrong(w, n, "'«w.nodes[n].text»' is given too few values")
+
+        if kind_of(w, type) == .POINTER {
+            // (SPIR-V's pointer given is to a whole variable: a part of one is
+            // copied into one, and back after the call)
+            if w.nodes[a].kind != .UNARY or w.nodes[a].text != "&"
+                return wrong(w, a, "a pointer is given as &place in what's read here")
+
+            to := evaluate(w, w.nodes[a].a)
+            if w.failed then return ⦃⦄
+
+            if !to.place or to.type != w.types[type].element
+                return wrong(w, a, "there's a pointer to «type_text(w, to.type)» where one to «type_text(w, w.types[type].element)» should be")
+
+            if to.whole and to.space == .FUNCTION {
+                w.parts.add(to.id)
+            }
+            else {
+                held := new_variable(w, to.type)
+                store(w, held, loaded(w, to))
+                w.copies.add(⦃held, to⦄)
+                w.parts.add(held.id)
+            }
+        }
+        else {
+            v := wanted(w, a, evaluate(w, a), type)
+            w.parts.add(v.id)
+        }
+
+        a = w.nodes[a].next
+    }
+
+    if a != 0
+        return wrong(w, n, "'«w.nodes[n].text»' is given too many values")
+
+    made := give(w, .FUNCTION_CALL, f.result, w.parts[from:])
+    drop_parts(w, from)
+    while w.copies.count > copies_from {
+        copy_back := w.copies.pop()
+        store(w, copy_back.to, loaded(w, copy_back.from))
+    }
+
+    return made
+}
+
+// A type called: a value of it made from what it's given.
+make_value :: (w: *Writer, n: i64, type: i64 -> Value) {
+    if w.failed then return ⦃⦄
+
+    node := w.nodes[n]
+    if node.first == 0
+        return zero_of(w, type)
+
+    t := w.types[type]
+    alone := w.nodes[node.first].next == 0
+    if alone {
+        v := evaluated(w, node.first)
+        if v.type == type or w.failed
+            return v
+
+        // (converted; or a number for every lane)
+        from := scalar_of(w, v.type)
+        lanes := lanes_of(w, type)
+        if (is_scalar(w, type) or t.kind == .VECTOR) and from != NONE_TYPE and kind_of(w, v.type) != .MATRIX and (lanes_of(w, v.type) == lanes or lanes_of(w, v.type) == 1)
+            return if lanes_of(w, v.type) == lanes then converted(w, v, scalar_of(w, type)) else splat(w, converted(w, v, scalar_of(w, type)), lanes)
+
+        if t.kind == .VECTOR or is_scalar(w, type)
+            return wrong(w, n, "«type_text(w, type)» isn't made of «type_text(w, v.type)»")
+    }
+
+    from := w.parts.count
+    *constant := true
+    *count := 0
+    *a := node.first
+    rows := if t.kind == .MATRIX then w.types[t.element].count else 0
+    *column := w.parts.count // where the matrix's column being gathered starts
+    while a != 0 and !w.failed {
+        v := evaluated(w, a)
+        if t.kind is {
+            case .VECTOR:
+                if scalar_of(w, v.type) == NONE_TYPE or kind_of(w, v.type) == .MATRIX
+                    return wrong(w, a, "«type_text(w, type)» isn't made of «type_text(w, v.type)»")
+
+                lane := if is_untyped(v.type) then wanted(w, a, v, t.element) else v
+                if scalar_of(w, lane.type) != t.element
+                    return wrong(w, a, "«type_text(w, lane.type)» isn't «type_text(w, t.element)»")
+
+                // (a constant's parts are its lanes, one each)
+                if lanes_of(w, lane.type) > 1 then constant = false
+                w.parts.add(lane.id)
+                count += lanes_of(w, lane.type)
+                if !lane.constant then constant = false
+            case .MATRIX:
+                if v.type == t.element {
+                    w.parts.add(v.id)
+                    count += rows
+                    constant = false
+                }
+                else {
+                    lane := wanted(w, a, v, F32_TYPE)
+                    w.parts.add(lane.id)
+                    if !lane.constant then constant = false
+                    count += 1
+                    if w.parts.count - column == rows {
+                        made := composed(w, t.element, column, false)
+                        w.parts.add(made.id)
+                        constant = false
+                    }
+                }
+
+                if count % rows == 0 then column = w.parts.count
+            case .ARRAY, .STRUCT:
+                parts := if t.kind == .ARRAY then t.count else w.structs[t.count].fields.count
+                if count == parts
+                    return wrong(w, n, "«type_text(w, type)» is given too many values")
+
+                part := wanted(w, a, v, if t.kind == .ARRAY then t.element else w.structs[t.count].fields[count].type)
+                w.parts.add(part.id)
+                if !part.constant then constant = false
+                count += 1
+            case .NONE, .BOOL, .I32, .U32, .F32, .INTEGER, .NUMBER, .POINTER, .TEXTURE, .SAMPLER: return wrong(w, n, "«type_text(w, type)» is made of one value")
+        }
+
+        a = w.nodes[a].next
+    }
+
+    needed := if t.kind is {
+        case .MATRIX: t.count * rows
+        case .STRUCT: w.structs[t.count].fields.count
+        case .NONE, .BOOL, .I32, .U32, .F32, .INTEGER, .NUMBER, .VECTOR, .ARRAY, .POINTER, .TEXTURE, .SAMPLER: t.count
+    }
+
+    if !w.failed and count != needed
+        return wrong(w, n, "«type_text(w, type)» isn't made of «count» numbers or parts")
+
+    return composed(w, type, from, constant)
+}
+
+////////////////////////////////
+// Math
+
+// One of WGSL's that's an instruction of GLSL.std.450's: for floats, and for
+// signed and unsigned whole numbers where it takes those too.
+Math_Call :: struct {
+    name: string
+    count: i64
+    float: Extended
+    signed: Extended = .ROUND_EVEN // (none's: none of these rounds whole numbers)
+    unsigned: Extended = .ROUND_EVEN
+}
+
+MATH_CALLS :: [] Math_Call⟦
+    ⦃"sqrt", 1, .SQRT⦄,
+    ⦃"floor", 1, .FLOOR⦄,
+    ⦃"ceil", 1, .CEIL⦄,
+    ⦃"trunc", 1, .TRUNC⦄,
+    ⦃"round", 1, .ROUND_EVEN⦄,
+    ⦃"sin", 1, .SIN⦄,
+    ⦃"cos", 1, .COS⦄,
+    ⦃"tan", 1, .TAN⦄,
+    ⦃"asin", 1, .ASIN⦄,
+    ⦃"acos", 1, .ACOS⦄,
+    ⦃"atan", 1, .ATAN⦄,
+    ⦃"atan2", 2, .ATAN2⦄,
+    ⦃"exp", 1, .EXP⦄,
+    ⦃"log", 1, .LOG⦄,
+    ⦃"log2", 1, .LOG2⦄,
+    ⦃"pow", 2, .POW⦄,
+    ⦃"fract", 1, .FRACT⦄,
+    ⦃"length", 1, .LENGTH⦄,
+    ⦃"normalize", 1, .NORMALIZE⦄,
+    ⦃"cross", 2, .CROSS⦄,
+    ⦃"mix", 3, .MIX⦄,
+    ⦃"step", 2, .STEP⦄,
+    ⦃"smoothstep", 3, .SMOOTHSTEP⦄,
+    ⦃"abs", 1, .FLOAT_ABS, .SIGNED_ABS⦄,
+    ⦃"min", 2, .FLOAT_MIN, .SIGNED_MIN, .UNSIGNED_MIN⦄,
+    ⦃"max", 2, .FLOAT_MAX, .SIGNED_MAX, .UNSIGNED_MAX⦄,
+    ⦃"clamp", 3, .FLOAT_CLAMP, .SIGNED_CLAMP, .UNSIGNED_CLAMP⦄,
+⟧
+
+// What's given made alike: numbers with no type as the others' (or `least`,
+// where none has one: an f32's, say), and one for every lane where another is
+// a vector.
+make_alike :: (w: *Writer, n: i64, given: [] *Value, least: i64) {
+    *scalar := NONE_TYPE
+    *lanes := 1
+    for v: given {
+        if !is_untyped(v.type) and scalar == NONE_TYPE then scalar = scalar_of(w, v.type)
+        if v.type == NUMBER_TYPE and least == I32_TYPE and scalar == NONE_TYPE then scalar = F32_TYPE
+        if lanes_of(w, v.type) > lanes then lanes = lanes_of(w, v.type)
+    }
+
+    if scalar == NONE_TYPE then scalar = least
+    for *v: given {
+        if is_untyped(v.type) then v = wanted(w, n, v, scalar)
+        if scalar_of(w, v.type) != scalar or kind_of(w, v.type) == .MATRIX or (lanes_of(w, v.type) != lanes and lanes_of(w, v.type) != 1) {
+            _ := wrong(w, n, "'«w.nodes[n].text»' is given values that aren't alike")
+            return
+        }
+
+        if lanes_of(w, v.type) != lanes then v = splat(w, v, lanes)
+    }
+}
+
+call_math :: (w: *Writer, n: i64, given: [] *Value -> Value) {
+    name := w.nodes[n].text
+    if name is {
+        case "select":
+            if given.count != 3
+                return wrong(w, n, "select is given three values")
+
+            truth := given[2]
+            if scalar_of(w, truth.type) != BOOL_TYPE
+                return wrong(w, n, "select chooses by a bool, not «type_text(w, truth.type)»")
+
+            make_alike(w, n, given[:2], I32_TYPE)
+            if w.failed then return ⦃⦄
+
+            if truth.known
+                return if truth.whole_number != 0 then given[1] else given[0]
+
+            lanes := lanes_of(w, given[0].type)
+            by := if lanes_of(w, truth.type) == lanes then truth else splat(w, truth, lanes)
+
+            return give(w, .SELECT, given[0].type, ⟦by.id, given[1].id, given[0].id⟧)
+        case "any", "all":
+            if scalar_of(w, given[0].type) != BOOL_TYPE
+                return wrong(w, n, "'«name»' is given bools, not «type_text(w, given[0].type)»")
+
+            return if lanes_of(w, given[0].type) == 1 then given[0] else give(w, if name == "any" then .ANY else .ALL, BOOL_TYPE, ⟦given[0].id⟧)
+        case "transpose", "determinant":
+            t := w.types[given[0].type]
+            if t.kind != .MATRIX
+                return wrong(w, n, "'«name»' is given a matrix, not «type_text(w, given[0].type)»")
+
+            if name == "determinant"
+                return give_extended(w, .DETERMINANT, F32_TYPE, ⟦given[0].id⟧)
+
+            turned := type_of(w, ⦃.MATRIX, with_lanes(w, F32_TYPE, t.count), w.types[t.element].count⦄)
+
+            return give(w, .TRANSPOSE, turned, ⟦given[0].id⟧)
+        case "dot":
+            make_alike(w, n, given, F32_TYPE)
+            if !w.failed and (given.count != 2 or scalar_of(w, given[0].type) != F32_TYPE or lanes_of(w, given[0].type) == 1)
+                return wrong(w, n, "dot is given two vectors of f32 in what's read here")
+
+            return give(w, .DOT, F32_TYPE, ⟦given[0].id, given[1].id⟧)
+        case "dpdx", "dpdy", "fwidth":
+            make_alike(w, n, given, F32_TYPE)
+            if !w.failed and (given.count != 1 or scalar_of(w, given[0].type) != F32_TYPE)
+                return wrong(w, n, "'«name»' is given an f32, or a vector of them")
+
+            return give(w, if name is { case "dpdx": .CHANGE_ACROSS; case "dpdy": .CHANGE_DOWN; case: .CHANGE_WIDTH }, given[0].type, ⟦given[0].id⟧)
+        case: _
+    }
+
+    for call: MATH_CALLS {
+        if call.name != name then continue
+
+        if call.count != given.count
+            return wrong(w, n, "'«name»' is given «call.count» values, not «given.count»")
+
+        whole := call.signed != .ROUND_EVEN
+        make_alike(w, n, given, if whole then I32_TYPE else F32_TYPE)
+        if w.failed then return ⦃⦄
+
+        type := given[0].type
+        scalar := scalar_of(w, type)
+
+        // (a u32's abs is itself)
+        if name == "abs" and scalar == U32_TYPE
+            return given[0]
+
+        if scalar != F32_TYPE and !(whole and (scalar == I32_TYPE or scalar == U32_TYPE))
+            return wrong(w, n, "'«name»' isn't of «type_text(w, type)»")
+
+        what := if scalar is { case F32_TYPE: call.float; case I32_TYPE: call.signed; case: call.unsigned }
+        from := w.parts.count
+        for v: given { w.parts.add(v.id) }
+        made := give_extended(w, what, if name == "length" then F32_TYPE else type, w.parts[from:])
+        drop_parts(w, from)
+
+        return made
+    }
+
+    return wrong(w, n, "'«name»' isn't one of WGSL's that's read here")
+}
+
+////////////////////////////////
+// Textures
+
+call_texture :: (w: *Writer, n: i64, given: [] Value -> Value) {
+    name := w.nodes[n].text
+
+    // (a gather says which lane first, but of a depth texture, which has one)
+    *k := 0
+    *component := constant_id(w, I32_TYPE, 0)
+    if name == "textureGather" and is_scalar(w, given[0].type) {
+        component = settled(w, given[0]).id
+        k = 1
+    }
+
+    if k >= given.count or kind_of(w, given[k].type) != .TEXTURE
+        return wrong(w, n, "'«name»' is given a texture first")
+
+    texture := given[k]
+    t := w.types[texture.type]
+    shape := t.shape
+    rest := given[k + 1:]
+    if name is {
+        case "textureDimensions", "textureNumLayers", "textureNumLevels", "textureNumSamples":
+            need_capability(w, .TEXTURE_QUERY)
+            if name == "textureNumLevels"
+                return give(w, .IMAGE_LEVELS, U32_TYPE, ⟦texture.id⟧)
+
+            if name == "textureNumSamples"
+                return give(w, .IMAGE_SAMPLES, U32_TYPE, ⟦texture.id⟧)
+
+            // (its layers are the last of its size; a cube's sides are two
+            // numbers)
+            size := if shape.dim == 3 then 2 else shape.size
+            all := with_lanes(w, U32_TYPE, size + i64'shape.layered)
+            level := if rest.count > 0 then settled(w, rest[0]) else known_whole(w, I32_TYPE, 0)
+            whole := if shape.many then give(w, .IMAGE_SIZE, all, ⟦texture.id⟧) else give(w, .IMAGE_SIZE_OF_LEVEL, all, ⟦texture.id, level.id⟧)
+            if name == "textureNumLayers"
+                return extracted(w, whole, U32_TYPE, size)
+
+            return if shape.layered then give(w, .VECTOR_SHUFFLE, with_lanes(w, U32_TYPE, 2), ⟦whole.id, whole.id, 0, 1⟧) else whole
+        case "textureLoad":
+            if rest.count != 2 + i64'shape.layered
+                return wrong(w, n, "textureLoad is given a texture, a place in it and a level or a sample")
+
+            *at := settled(w, rest[0])
+            if lanes_of(w, at.type) != shape.size or scalar_of(w, at.type) == F32_TYPE
+                return wrong(w, n, "a place in this texture isn't «type_text(w, at.type)»")
+
+            if shape.layered {
+                scalar := scalar_of(w, at.type)
+                layer := converted(w, settled(w, rest[1]), scalar)
+                at = give(w, .COMPOSITE_CONSTRUCT, with_lanes(w, scalar, 3), ⟦at.id, layer.id⟧)
+            }
+
+            level := settled(w, rest[# - 1])
+            texel := give(w, .IMAGE_FETCH, with_lanes(w, t.element, 4), ⟦texture.id, at.id, if shape.many then WITH_SAMPLE else WITH_LEVEL, level.id⟧)
+
+            return if shape.depth then extracted(w, texel, F32_TYPE, 0) else texel
+        case: _
+    }
+
+    return sample_texture(w, n, texture, rest, component)
+}
+
+// A texture sampled: `rest` its sampler, the place, its layer, what the call's
+// own, and an offset.
+sample_texture :: (w: *Writer, n: i64, texture: Value, rest: [] Value, component: u32 -> Value) {
+    name := w.nodes[n].text
+    t := w.types[texture.type]
+    shape := t.shape
+    compares := name.contains("Compare")
+
+    // how many of the call's own it's given: a level, a reference, two rates of
+    // change
+    own := if name is {
+        case "textureSample", "textureGather": 0
+        case "textureSampleBias", "textureSampleLevel", "textureSampleCompare", "textureSampleCompareLevel", "textureGatherCompare": 1
+        case "textureSampleGrad": 2
+        case: return wrong(w, n, "'«name»' isn't one of WGSL's that's read here")
+    }
+
+    own_from := 2 + i64'shape.layered
+    if rest.count < own_from + own or rest.count > own_from + own + 1 or kind_of(w, rest[0].type) != .SAMPLER
+        return wrong(w, n, "'«name»' isn't given what it takes")
+
+    *at := settled(w, rest[1])
+    if lanes_of(w, at.type) != shape.size or scalar_of(w, at.type) != F32_TYPE
+        return wrong(w, n, "a place in this texture isn't «type_text(w, at.type)»")
+
+    if shape.layered {
+        layer := converted(w, settled(w, rest[2]), F32_TYPE)
+        at = give(w, .COMPOSITE_CONSTRUCT, with_lanes(w, F32_TYPE, shape.size + 1), ⟦at.id, layer.id⟧)
+    }
+
+    pair := declare(w, .TYPE_SAMPLED_IMAGE, ⟦type_id(w, texture.type)⟧)
+    sampled := instruct(w, .SAMPLED_IMAGE, pair, ⟦texture.id, rest[0].id⟧)
+
+    // the instruction's operands: what's always there, the bits of what else
+    // is, then each of those in the bits' order
+    from := w.parts.count
+    w.parts.append(⟦sampled, at.id⟧)
+    if name == "textureGather" then w.parts.add(component)
+    if compares then w.parts.add(converted(w, rest[own_from], F32_TYPE).id)
+    *with := u32'0
+    mask_at := w.parts.count
+    w.parts.add(0)
+    if name is {
+        case "textureSampleBias":
+            with = WITH_BIAS
+            w.parts.add(converted(w, rest[own_from], F32_TYPE).id)
+        case "textureSampleLevel":
+            with = WITH_LEVEL
+            w.parts.add(converted(w, rest[own_from], F32_TYPE).id)
+        case "textureSampleCompareLevel":
+            with = WITH_LEVEL
+            w.parts.add(constant_id(w, F32_TYPE, 0))
+        case "textureSampleGrad":
+            with = WITH_GRADIENT
+            w.parts.append(⟦rest[own_from].id, rest[own_from + 1].id⟧)
+        case: _
+    }
+
+    if rest.count > own_from + own {
+        offset := settled(w, rest[# - 1])
+        if !offset.constant
+            return wrong(w, n, "a texture's offset is a constant")
+
+        with |= WITH_OFFSET
+        w.parts.add(offset.id)
+        if name.starts_with("textureGather") then need_capability(w, .GATHER_OFFSET)
+    }
+
+    if with == 0 then drop_parts(w, mask_at) else w.parts[mask_at] = with
+    op := if name is {
+        case "textureSampleLevel", "textureSampleGrad": Op.SAMPLE_EXPLICIT
+        case "textureSampleCompare": .SAMPLE_COMPARE
+        case "textureSampleCompareLevel": .SAMPLE_COMPARE_EXPLICIT
+        case "textureGather": .IMAGE_GATHER
+        case "textureGatherCompare": .IMAGE_GATHER_COMPARE
+        case: .SAMPLE
+    }
+
+    // (one compared is a number; one sampled is four, but a depth texture's,
+    // which in WGSL is its first)
+    single := compares and op != .IMAGE_GATHER_COMPARE
+    texel := give(w, op, if single then F32_TYPE else with_lanes(w, t.element, 4), w.parts[from:])
+    drop_parts(w, from)
+
+    return if shape.depth and !compares and op != .IMAGE_GATHER then extracted(w, texel, F32_TYPE, 0) else texel
+}

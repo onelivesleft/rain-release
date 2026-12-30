@@ -95,7 +95,7 @@ for the language.
   key it goes with, and an enum's values reordered or one added between two
   can't move a value onto the wrong key unnoticed. (The compiler holds
   literals to this: by position is an error, and a closed enum's every key
-  is named, `CONTROL: ⟨⟩` for one that's its default; a `#partial` enum's
+  is named, `CONTROL: ⦃⦄` for one that's its default; a `#partial` enum's
   may be left out.)
 - **Fail states, not sentinels.** "Not found" is `[absent]`, not a -1 or
   a null the caller has to remember to check.
@@ -216,10 +216,10 @@ for the language.
   falls through an empty branch to a `return` after it:
   ```
   if entry := File.file_info(path) {
-      return ⟨true, entry.size, entry.modified⟩
+      return ⦃true, entry.size, entry.modified⦄
   }
   else if absent or os_error {
-      return ⟨⟩
+      return ⦃⦄
   }
   ```
   The checker sees that the chain names every way out, so no `return`
@@ -276,7 +276,8 @@ for the language.
   more besides, `if a == "--find" and more`, a ladder of tests of different
   things.)
 - **A declaration with one setting is one line:** `Spacewar :: program {
-  rain: "0.0.1" }`, not its braces on lines of their own.
+  rain: "0.1.0" }`, not its braces on lines of their own. A script needs no
+  name: `program { rain: "0.1.0" }`.
 - **A program's `rain:` comes first** in its declaration, before its other
   settings and its presets: the first thing it says is the rain it's
   written for. (The compiler holds code to this, and its fix moves the
@@ -333,6 +334,9 @@ for the language.
     call, no text with `«»`, no array sized as it runs), is an error whose
     fix moves the backtick onto the call. Another arena's block is let be,
     as what its blocks make may be meant to be kept there.)
+  - An assignment whose value (or key) is made in another arena takes the
+    backtick itself, `` `global names[id] = "«a» «b»" ``, not a block with
+    only it in, `` `global { names[id] = ... } ``.
   - **A loop's body is a scope of its own** (and each copy of an
     `#unroll`'s): what it makes each time round goes in scratch too, with
     `with scratch.rewind()` at the top of the body (a rewind costs
@@ -354,7 +358,7 @@ for the language.
     children) go in an arena of their own with a small `reserve_size`,
     `*lists := arena(reserve_size: 64 * 1024)`, grown with `` `lists ``.
     One array that needs more than 2 GB says how many it holds where it's
-    declared, `⟨max_count: n⟩`.
+    declared, `⦃max_count: n⦄`.
 - **Text is built in a `String.Builder`,** never in a `[..] u8`, which is
   bytes: `*out: String.Builder`, `out.add(...)` (interpolated text goes
   straight in), `out.add_byte(c)`, then `out.build_and_reset()`, the text
@@ -387,7 +391,7 @@ for the language.
   `utf16_from_utf8`).
 - **Two blank lines above and below a program, module or shader
   declaration**, on one line or many (a one-line `Spacewar :: program {
-  rain: "0.0.1" }` too), so it stands apart: from a file's preamble (the
+  rain: "0.1.0" }` too), so it stands apart: from a file's preamble (the
   comments at its top: what it is, a test's headers) and from what follows
   it. A shader's own comment sits on it, the two blank lines above that.
   None at a file's start or end. A shader declared on one line is the
@@ -414,12 +418,12 @@ for the language.
   (`text.split(",")`, `names.merge_sort()`), and with the module's name
   otherwise (`File.read_file(path)`, `System.run("git", "status")`).
 - **Alias a type that's cumbersome to write.** When a module's type is
-  written often enough to get in the way (`Math.Vector3(f32)`), name it once
+  written often enough to get in the way (`Math.Vector3⟨f32⟩`), name it once
   in the program's main file (a module's own, in a module), `Vector3 ::
-  #alias Math.Vector3(f32)`, and write that. The alias says where the type
+  #alias Math.Vector3⟨f32⟩`, and write that. The alias says where the type
   comes from; a module's names stay written with its name everywhere else.
 - **A compared literal doesn't name its type.** What it's compared with has
-  one, and the literal takes it: `p == ⟨1, 2⟩`, not `p == Pair⟨1, 2⟩`, and
+  one, and the literal takes it: `p == ⦃1, 2⦄`, not `p == Pair⦃1, 2⦄`, and
   `columns == ⟦⟧`, not `columns == [COUNT] i64⟦⟧`. Of two literals compared,
   one names it. (The compiler holds code to this for `==` and `!=`, and its
   fix takes the type off. It's let be where leaving it out would mean
@@ -440,7 +444,7 @@ for the language.
   `#libc` module may (`Raylib :: #libc module { ... }`, the one so far:
   raylib and GLFW are written on it); in any other it's an error. A
   program may too, but only by saying so on its declaration, `My_Tool ::
-  #libc program { rain: "0.0.1" }`.
+  #libc program { rain: "0.1.0" }`.
 - **A C library is bound as OS_Windows binds Win32.** Its declarations
   are private, in a file of their own, under the library's own names,
   types and parameter names, with its structs laid out as C has them, so
@@ -504,8 +508,9 @@ for the language.
 The layout is plain, and there's one of it: so code reads the same in any
 editor, with no highlighting, and a change touches only its own lines.
 What an editor can show better it shows as its user likes (nephos lines up
-columns, and wraps a long line), and the file stays as below. The compiler
-holds code to it: once a program checks with no other error, each stretch
+columns, splits a long line, joins a short block, adds or leaves out blank lines, and
+puts braces, cases and spaces where they're wanted), and the file stays as
+below. The compiler holds code to it: once a program checks with no other error, each stretch
 of a file's lines that isn't laid out so is laid out in the program's own
 files, and in any other an error, whose fix does it (`rain -canonical
 file.rain` prints the file laid out). With `-human`
@@ -542,13 +547,14 @@ writer's. Rain_Lang's `canonical` is the same layout, in 'rain.
   (`#"html` ... `html"#`, `#"json`, `#"glsl`, `#"http`), so an editor shows
   what's in it as that language; text in none is `#"text`. Never `END`.
 - **One space between tokens**, but none inside a bracket (`f(a, b)`,
-  `a[i]`, `⟨1, 2⟩`); before a `,`, a `;` or a declaration's `:` (`x:
+  `a[i]`, `⦃1, 2⦄`); before a `,`, a `;` or a declaration's `:` (`x:
   i64`, `name: value`); after a unary operator (`-x`, `!done`, `*count`,
   `^p`); either side of a member's `.` (`a.b`), a cast's `'` (`f32'x`) or
   a slice's `:` (`a[i:j]`); or before the bracket of a call, an index or a
   typed literal (`f(x)`, `a[i]`, `[] string⟦"a"⟧`). A procedure's
-  parameters, and a polymorphic struct's, follow a space (`f :: (x: i64)`,
-  `write :: #global (text: string)`, `Pair :: struct (T: Type)`), and a typed constant's colons are spaced as
+  parameters follow a space (`f :: (x: i64)`,
+  `write :: #global (text: string)`), a struct's don't (`Pair ::
+  struct⟨T: Type⟩`), and a typed constant's colons are spaced as
   `::` is (`WAIT_NS : i64 : 100`). A block on one line has a space inside
   each brace (`if c { a }`); an empty one is `{ }`.
 - **Nothing's lined up in columns:** one space before a trailing comment,
@@ -581,7 +587,7 @@ writer's. Rain_Lang's `canonical` is the same layout, in 'rain.
   f32'ring * step >= best`, `if a and b`) puts the jump on the next line,
   indented, with no `then`, so it stands out at the start of its line; so
   does a `return` of more than one name or value (`return false`, `return
-  found`, `return -1`, `return .NONE` and `return ⟨0, 0, 0, 0⟩`, a literal
+  found`, `return -1`, `return .NONE` and `return ⦃0, 0, 0, 0⦄`, a literal
   of them, follow `then`; `return Part.blank`, `return a + b` and `return
   if … then … else …` don't). An
   `else` with a jump in its block on its line starts its own line, so the

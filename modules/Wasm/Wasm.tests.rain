@@ -1,0 +1,557 @@
+// Small programs, put together here a byte at a time, each run and its answer
+// held to what rain itself makes of the same numbers. Each instruction is tried
+// with what it takes in each place that can be: a constant, a local in a
+// register, a local in the frame, a value just worked out.
+
+#import Bytes
+#import Console
+#import Intrinsics
+#import Math
+#import String
+
+I32 :: 0x7F
+I64 :: 0x7E
+F32 :: 0x7D
+F64 :: 0x7C
+V128 :: 0x7B
+NO_TYPE :: 0x40
+
+GET :: 0x20
+SET :: 0x21
+END :: 0x0B
+
+number_out :: (out: *[..] u8, n: i64) {
+    *left := u64''n
+    loop {
+        b := u8'(left & 0x7F)
+        left >>= 7
+        if left == 0 {
+            out.add(b)
+            return
+        }
+
+        out.add(b | 0x80)
+    }
+}
+
+signed_out :: (out: *[..] u8, n: i64) {
+    *left := n
+    loop {
+        b := u8'(left & 0x7F)
+        left >>= 7
+        if left == 0 and b & 0x40 == 0 or left == -1 and b & 0x40 != 0 {
+            out.add(b)
+            return
+        }
+
+        out.add(b | 0x80)
+    }
+}
+
+section :: (out: *[..] u8, id: u8, bytes: [] u8) {
+    out.add(id)
+    number_out(out, bytes.count)
+    out.append(bytes)
+}
+
+type_byte :: (type: Type -> u8) {
+    return if type is { case .I32: I32; case .I64: I64; case .F32: F32; case .F64: F64; case .V128: V128; case .NONE: NO_TYPE }
+}
+
+// One procedure in a program: what it takes, its locals beyond that, what it
+// gives, and its code.
+Made :: struct {
+    parameters: [] Type
+    result: Type
+    locals: [] Type
+    code: [] u8
+}
+
+// A program of these procedures, with a memory of a page that may grow to four,
+// a mutable global of each number type, and a table of its procedures.
+program_of :: (made: [] Made, wide: bool = false -> [] u8) {
+    *out: [..] u8
+    out.append(MAGIC[:])
+    *s: [..] u8 in scratch
+    number_out(s, made.count)
+    for m: made {
+        s.add(0x60)
+        number_out(s, m.parameters.count)
+        for p: m.parameters { s.add(type_byte(p)) }
+        if m.result == .NONE {
+            s.add(0)
+        }
+        else {
+            s.add(1)
+            s.add(type_byte(m.result))
+        }
+    }
+
+    section(out, 1, s[:])
+    s.clear()
+    number_out(s, made.count)
+    for k: 0 < made.count { number_out(s, k) }
+    section(out, 3, s[:])
+    section(out, 4, ⟦1, 0x70, 0, u8'(made.count + 1)⟧)
+    section(out, 5, ⟦1, if wide then 7 else 3, 1, 4⟧)
+    section(out, 6, ⟦2, I32, 1, 0x41, 5, END, I64, 1, 0x42, 7, END⟧)
+
+    // (the last place in the table is left empty)
+    s.clear()
+    s.append(⟦1, 0, 0x41, 0, END⟧)
+    number_out(s, made.count)
+    for k: 0 < made.count { number_out(s, k) }
+    section(out, 9, s[:])
+    s.clear()
+    number_out(s, made.count)
+    for m: made {
+        *body: [..] u8 in scratch
+        number_out(body, m.locals.count)
+        for l: m.locals {
+            body.add(1)
+            body.add(type_byte(l))
+        }
+
+        body.append(m.code)
+        body.add(END)
+        number_out(s, body.count)
+        s.append(body[:])
+    }
+
+    section(out, 10, s[:])
+
+    // (two pieces of data: one at 16, and one the program places)
+    s.clear()
+    s.append(⟦2, 0, if wide then 0x42 else 0x41, 16, END, 4, 1, 2, 3, 4, 1, 3, 9, 8, 7⟧)
+    section(out, 11, s[:])
+
+    return out[:]
+}
+
+// What a program's first procedure gives for these, and the memory as it left
+// it.
+Outcome :: struct {
+    trap: Trap
+    result: u64
+    memory: [64] u8
+    frames: [] i64
+}
+
+outcome_of :: (made: [] Made, arguments: [] u64, wide: bool = false -> outcome: Outcome) {
+    outcome = ⦃⦄
+    if program := `scratch read_program(program_of(made, wide)) is bad_program {
+        echo("read: «bad_program»")
+        assert(false)
+
+        return
+    }
+
+    if made_code := `scratch translate(program, ⟦⟧) is bad_program {
+        echo("translated: «bad_program»")
+        assert(false)
+
+        return
+    }
+    else if os_error {
+        echo("«os_error»")
+        assert(false)
+
+        return
+    }
+
+    if *memory := `scratch create_memory(program) is os_error {
+        echo("«os_error»")
+        assert(false)
+
+        return
+    }
+
+    *machine_code := made_code
+    *state := thread_state(^machine_code, ^memory)
+    if ended := run(^state, 0, arguments) is os_error {
+        echo("«os_error»")
+        assert(false)
+
+        return
+    }
+
+    outcome.trap = ended.trap
+    outcome.result = ended.result
+    outcome.frames = ended.frames
+    held := view_from(memory.base, 64)
+    for b, k: held { outcome.memory[k] = b }
+    free_memory(memory)
+    free_code(made_code)
+}
+
+////////////////////////////////
+// Each instruction, in each form
+
+Form :: enum { CONSTANTS; FRAME; REGISTERS; WORKED_OUT; MIXED }
+
+// One of an instruction's values pushed, in this form.
+push_value :: (out: *[..] u8, form: Form, k: i64, type: Type, bits: u64) {
+    constant := form == .CONSTANTS or form == .MIXED and k == 1
+    if constant and type != .V128 {
+        if type is {
+            case .I32:
+                out.add(0x41)
+                signed_out(out, i64'i32''bits)
+            case .I64:
+                out.add(0x42)
+                signed_out(out, i64''bits)
+            case .F32:
+                out.add(0x43)
+                Bytes.append_u32_le(out, u32''bits)
+            case .F64, .V128, .NONE:
+                out.add(0x44)
+                Bytes.append_u64_le(out, bits)
+        }
+
+        return
+    }
+
+    out.add(GET)
+    number_out(out, k)
+    if form != .WORKED_OUT then return
+
+    // (something done to it that changes nothing, so that it's in a register of
+    // its own)
+    if type is {
+        case .I32: out.append(⟦0x41, 0, 0x72⟧)
+        case .I64: out.append(⟦0x42, 0, 0x84⟧)
+        case .F32: out.append(⟦0xBC, 0xBE⟧)
+        case .F64: out.append(⟦0xBD, 0xBF⟧)
+        case .V128, .NONE: out.append(⟦GET, u8'k, 0xFD, 80⟧)
+    }
+}
+
+// The answer an instruction gives, the same in every form it can be given its
+// values in. `values` has 8 bytes for each, or 16 for a V128.
+answer :: (instruction: [] u8, types: [] Type, result: Type, values: [] u64 -> got: [2] u64) {
+    got = ⟦0, 0⟧
+    #unroll for form: #values_of(Form) {
+        `scratch {
+            *body: [..] u8
+
+            // (enough uses of each for a register of its own)
+            if form == .REGISTERS {
+                for k: 0 < types.count {
+                    for 1 <= 4 { body.append(⟦GET, u8'k, 0x1A⟧) }
+                }
+            }
+
+            if result == .V128 then body.append(⟦0x41, 0⟧)
+            *at := 0
+            for t, k: types {
+                push_value(body, form, k, t, values[at])
+                at += argument_size(t) / 8
+            }
+
+            body.append(instruction)
+            if result == .V128 then body.append(⟦0xFD, 11, 0, 0⟧)
+            o := outcome_of(⟦⦃types, if result == .V128 then .NONE else result, ⟦⟧, body[:]⦄⟧, values)
+            if o.trap != .NONE then echo("«instruction» «form»: «trap_text(o.trap)»")
+            assert(o.trap == .NONE)
+            *now: [2] u64
+            if result is {
+                case .V128: now = ⟦Bytes.load_u64_le(o.memory[:], 0), Bytes.load_u64_le(o.memory[:], 8)⟧
+                case .I32, .F32: now[0] = o.result & 0xFFFF_FFFF
+                case .I64, .F64, .NONE: now[0] = o.result
+            }
+
+            if form == .CONSTANTS then got = now
+            if now != got then echo("«instruction» «form» of «values»: «now», not «got»")
+            assert(now == got)
+        }
+    }
+}
+
+NUMBERS_32 :: [8] u32⟦0, 1, 7, 31, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x1234_5678⟧
+NUMBERS_64 :: [9] u64⟦0, 1, 7, 63, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF, 0x1234_5678_9ABC_DEF0, 0xFFFF_FFFF⟧
+
+two_32 :: (op: u8, expected: #signature (a: u32, b: u32 -> u32), by_zero: bool = true) {
+    for a: NUMBERS_32 {
+        for b: NUMBERS_32 {
+            if b == 0 and !by_zero
+                continue b
+
+            got := answer(⟦op⟧, ⟦.I32, .I32⟧, .I32, ⟦u64'a, u64'b⟧)
+            wanted := expected(a, b)
+            if got[0] != u64'wanted then echo("«op, ⦃base: 16⦄» of «a» «b»: «got[0]», not «wanted»")
+            assert(got[0] == u64'wanted)
+        }
+    }
+}
+
+two_64 :: (op: u8, expected: #signature (a: u64, b: u64 -> u64), by_zero: bool = true, result: Type = .I64) {
+    for a: NUMBERS_64 {
+        for b: NUMBERS_64 {
+            if b == 0 and !by_zero
+                continue b
+
+            got := answer(⟦op⟧, ⟦.I64, .I64⟧, result, ⟦a, b⟧)
+            wanted := expected(a, b)
+            if got[0] != wanted then echo("«op, ⦃base: 16⦄» of «a» «b»: «got[0]», not «wanted»")
+            assert(got[0] == wanted)
+        }
+    }
+}
+
+bit :: (b: bool -> u32) { return if b then 1 else 0 }
+
+arithmetic_of_32_bits :: () #test {
+    two_32(0x6A, (a, b) { u32''(u64'a + u64'b) })
+    two_32(0x6B, (a, b) { u32''(i64'a - i64'b) })
+    two_32(0x6C, (a, b) { u32''(u64'a * u64'b) })
+    two_32(0x6E, (a, b) { a / b }, by_zero: false)
+    two_32(0x70, (a, b) { a % b }, by_zero: false)
+    two_32(0x6F, (a, b) { u32''(i64'i32''a % i64'i32''b) }, by_zero: false)
+    two_32(0x71, (a, b) { a & b })
+    two_32(0x72, (a, b) { a | b })
+    two_32(0x73, (a, b) { a ~ b })
+}
+
+shifts_of_32_bits :: () #test {
+    two_32(0x74, (a, b) { a << (b & 31) })
+    two_32(0x75, (a, b) { u32''(i32''a >> i32'(b & 31)) })
+    two_32(0x76, (a, b) { a >> (b & 31) })
+    two_32(0x77, (a, b) { u32''((u64'a << 32 | u64'a) << u64'(b & 31) >> 32) })
+    two_32(0x78, (a, b) { u32''((u64'a << 32 | u64'a) >> u64'(b & 31)) })
+}
+
+comparisons_of_32_bits :: () #test {
+    two_32(0x46, (a, b) { bit(a == b) })
+    two_32(0x47, (a, b) { bit(a != b) })
+    two_32(0x48, (a, b) { bit(i32''a < i32''b) })
+    two_32(0x49, (a, b) { bit(a < b) })
+    two_32(0x4A, (a, b) { bit(i32''a > i32''b) })
+    two_32(0x4B, (a, b) { bit(a > b) })
+    two_32(0x4C, (a, b) { bit(i32''a <= i32''b) })
+    two_32(0x4D, (a, b) { bit(a <= b) })
+    two_32(0x4E, (a, b) { bit(i32''a >= i32''b) })
+    two_32(0x4F, (a, b) { bit(a >= b) })
+}
+
+arithmetic_of_64_bits :: () #test {
+    two_64(0x7C, (a, b) { u64''(u128'a + u128'b) })
+    two_64(0x7D, (a, b) { u64''(i128'a - i128'b) })
+    two_64(0x7E, (a, b) { u64''(u128'a * u128'b) })
+    two_64(0x80, (a, b) { a / b }, by_zero: false)
+    two_64(0x82, (a, b) { a % b }, by_zero: false)
+    two_64(0x81, (a, b) { u64''(i128'i64''a % i128'i64''b) }, by_zero: false)
+    two_64(0x83, (a, b) { a & b })
+    two_64(0x84, (a, b) { a | b })
+    two_64(0x85, (a, b) { a ~ b })
+    two_64(0x86, (a, b) { a << (b & 63) })
+    two_64(0x87, (a, b) { u64''(i64''a >> i64'(b & 63)) })
+    two_64(0x88, (a, b) { a >> (b & 63) })
+    two_64(0x89, (a, b) { u64''((u128'a << 64 | u128'a) << u128'(b & 63) >> 64) })
+    two_64(0x8A, (a, b) { u64''((u128'a << 64 | u128'a) >> u128'(b & 63)) })
+}
+
+comparisons_of_64_bits :: () #test {
+    two_64(0x51, (a, b) { u64'bit(a == b) }, result: .I32)
+    two_64(0x52, (a, b) { u64'bit(a != b) }, result: .I32)
+    two_64(0x53, (a, b) { u64'bit(i64''a < i64''b) }, result: .I32)
+    two_64(0x54, (a, b) { u64'bit(a < b) }, result: .I32)
+    two_64(0x55, (a, b) { u64'bit(i64''a > i64''b) }, result: .I32)
+    two_64(0x56, (a, b) { u64'bit(a > b) }, result: .I32)
+    two_64(0x57, (a, b) { u64'bit(i64''a <= i64''b) }, result: .I32)
+    two_64(0x58, (a, b) { u64'bit(a <= b) }, result: .I32)
+    two_64(0x59, (a, b) { u64'bit(i64''a >= i64''b) }, result: .I32)
+    two_64(0x5A, (a, b) { u64'bit(a >= b) }, result: .I32)
+}
+
+one_32 :: (op: u8, result: Type, expected: #signature (a: u32 -> u64)) {
+    for a: NUMBERS_32 { assert(answer(⟦op⟧, ⟦.I32⟧, result, ⟦u64'a⟧)[0] == expected(a)) }
+}
+
+one_64 :: (op: u8, result: Type, expected: #signature (a: u64 -> u64)) {
+    for a: NUMBERS_64 { assert(answer(⟦op⟧, ⟦.I64⟧, result, ⟦a⟧)[0] == expected(a)) }
+}
+
+whole_numbers_alone :: () #test {
+    one_32(0x45, .I32, (a) { u64'bit(a == 0) })
+    one_32(0x67, .I32, (a) { u64'Intrinsics.leading_zeros(a) })
+    one_32(0x68, .I32, (a) { u64'Intrinsics.trailing_zeros(a) })
+    one_32(0x69, .I32, (a) { u64'Intrinsics.count_ones(a) })
+    one_32(0xAC, .I64, (a) { u64''i64'i32''a })
+    one_32(0xAD, .I64, (a) { u64'a })
+    one_32(0xC0, .I32, (a) { u64'u32''i32'i8''a })
+    one_32(0xC1, .I32, (a) { u64'u32''i32'i16''a })
+    one_32(0xBE, .F32, (a) { u64'a })
+    one_64(0x50, .I32, (a) { u64'bit(a == 0) })
+    one_64(0x79, .I64, (a) { Intrinsics.leading_zeros(a) })
+    one_64(0x7A, .I64, (a) { Intrinsics.trailing_zeros(a) })
+    one_64(0x7B, .I64, (a) { Intrinsics.count_ones(a) })
+    one_64(0xA7, .I32, (a) { a & 0xFFFF_FFFF })
+    one_64(0xC2, .I64, (a) { u64''i64'i8''a })
+    one_64(0xC3, .I64, (a) { u64''i64'i16''a })
+    one_64(0xC4, .I64, (a) { u64''i64'i32''a })
+    one_64(0xBF, .F64, (a) { a })
+}
+
+bits_of_32 :: (x: f32 -> u64) {
+    *held := x
+
+    return u64'(^u32'^held)^
+}
+
+bits_of_64 :: (x: f64 -> u64) {
+    *held := x
+
+    return (^u64'^held)^
+}
+
+INFINITY :: f64'1e200 * 1e200
+NAN :: INFINITY - INFINITY
+FLOATS :: [13] f64⟦0, 1, 1.5, 2.5, 0.1, 1e10, 3e9, 1e19, 1e30, 0.49999999999999994, 2147483647, INFINITY, NAN⟧
+
+// Each of them, and its negative.
+float_at :: (k: i64 -> f64) { return if k < FLOATS.count then FLOATS[k] else -FLOATS[k - FLOATS.count] }
+
+same_64 :: (got: u64, x: f64 -> bool) {
+    *held := got
+    y := (^f64'^held)^
+
+    return if x != x then y != y else got == bits_of_64(x)
+}
+
+same_32 :: (got: u64, x: f32 -> bool) {
+    *held := u32'got
+    y := (^f32'^held)^
+
+    return if x != x then y != y else got == bits_of_32(x)
+}
+
+two_floats :: (op: i64, expected: #signature (a: f64, b: f64 -> f64), expected_32: #signature (a: f32, b: f32 -> f32)) {
+    for i: 0 < FLOATS.count * 2 {
+        for j: 0 < FLOATS.count * 2 {
+            a, b := float_at(i), float_at(j)
+            got := answer(⟦u8'(0x99 + op)⟧, ⟦.F64, .F64⟧, .F64, ⟦bits_of_64(a), bits_of_64(b)⟧)
+            if !same_64(got[0], expected(a, b)) then echo("«op» of «a» «b»: «got[0], ⦃base: 16⦄»")
+            assert(same_64(got[0], expected(a, b)))
+            c, d := f32'a, f32'b
+            got_32 := answer(⟦u8'(0x8B + op)⟧, ⟦.F32, .F32⟧, .F32, ⟦bits_of_32(c), bits_of_32(d)⟧)
+            assert(same_32(got_32[0], expected_32(c, d)))
+        }
+    }
+}
+
+lesser_of :: (a: $T, b: T -> T) {
+    if a != a then return a
+    if b != b then return b
+
+    if a == b
+        return if 1 / a < 0 then a else b
+
+    return if a < b then a else b
+}
+
+greater_of :: (a: $T, b: T -> T) {
+    if a != a then return a
+    if b != b then return b
+
+    if a == b
+        return if 1 / a < 0 then b else a
+
+    return if a > b then a else b
+}
+
+arithmetic_of_floats :: () #test {
+    two_floats(7, (a, b) { a + b }, (a, b) { a + b })
+    two_floats(8, (a, b) { a - b }, (a, b) { a - b })
+    two_floats(9, (a, b) { a * b }, (a, b) { a * b })
+    two_floats(10, (a, b) { a / b }, (a, b) { a / b })
+}
+
+least_and_greatest_floats :: () #test {
+    two_floats(11, (a, b) { lesser_of(a, b) }, (a, b) { lesser_of(a, b) })
+    two_floats(12, (a, b) { greater_of(a, b) }, (a, b) { greater_of(a, b) })
+}
+
+comparisons_of_floats :: () #test {
+    for i: 0 < FLOATS.count * 2 {
+        for j: 0 < FLOATS.count * 2 {
+            a, b := float_at(i), float_at(j)
+            c, d := f32'a, f32'b
+            wanted := [6] bool⟦a == b, a != b, a < b, a > b, a <= b, a >= b⟧
+            wanted_32 := [6] bool⟦c == d, c != d, c < d, c > d, c <= d, c >= d⟧
+            for op: 0 < 6 {
+                assert(answer(⟦u8'(0x61 + op)⟧, ⟦.F64, .F64⟧, .I32, ⟦bits_of_64(a), bits_of_64(b)⟧)[0] == u64'bit(wanted[op]))
+                assert(answer(⟦u8'(0x5B + op)⟧, ⟦.F32, .F32⟧, .I32, ⟦bits_of_32(c), bits_of_32(d)⟧)[0] == u64'bit(wanted_32[op]))
+            }
+        }
+    }
+}
+
+one_float :: (op: i64, expected: #signature (a: f64 -> f64), expected_32: #signature (a: f32 -> f32)) {
+    for i: 0 < FLOATS.count * 2 {
+        a := float_at(i)
+        c := f32'a
+        assert(same_64(answer(⟦u8'(0x99 + op)⟧, ⟦.F64⟧, .F64, ⟦bits_of_64(a)⟧)[0], expected(a)))
+        assert(same_32(answer(⟦u8'(0x8B + op)⟧, ⟦.F32⟧, .F32, ⟦bits_of_32(c)⟧)[0], expected_32(c)))
+    }
+}
+
+floats_alone :: () #test {
+    one_float(0, (a) { Math.abs(a) }, (a) { Math.abs(a) })
+    one_float(1, (a) { -a }, (a) { -a })
+    one_float(2, (a) { Intrinsics.ceil(a) }, (a) { Intrinsics.ceil(a) })
+    one_float(3, (a) { Intrinsics.floor(a) }, (a) { Intrinsics.floor(a) })
+    one_float(4, (a) { Intrinsics.trunc(a) }, (a) { Intrinsics.trunc(a) })
+    one_float(5, (a) { Intrinsics.round_even(a) }, (a) { Intrinsics.round_even(a) })
+    one_float(6, (a) { Intrinsics.sqrt(a) }, (a) { Intrinsics.sqrt(a) })
+}
+
+// A float made a whole number: the nearest there is, and 0 for a NaN.
+held_to :: (x: f64, low: i128, high: i128 -> i128) {
+    if x != x then return 0
+    if x <= -1e25 then return low
+    if x >= 1e25 then return high
+
+    n := i128'Intrinsics.trunc(x)
+
+    return if n < low then low else if n > high then high else n
+}
+
+floats_to_whole_numbers :: () #test {
+    lows := [4] i128⟦-0x8000_0000, 0, -0x8000_0000_0000_0000, 0⟧
+    highs := [4] i128⟦0x7FFF_FFFF, 0xFFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF⟧
+    for i: 0 < FLOATS.count * 2 {
+        a := float_at(i)
+        c := f32'a
+        for kind: 0 < 4 {
+            result: Type = if kind < 2 then .I32 else .I64
+            mask := if kind < 2 then u64'0xFFFF_FFFF else ~u64'0
+            from_32 := kind / 2 * 4 + kind % 2
+            assert(answer(⟦0xFC, u8'from_32⟧, ⟦.F32⟧, result, ⟦bits_of_32(c)⟧)[0] == u64''held_to(f64'c, lows[kind], highs[kind]) & mask)
+            got := answer(⟦0xFC, u8'(from_32 + 2)⟧, ⟦.F64⟧, result, ⟦bits_of_64(a)⟧)[0]
+            if got != u64''held_to(a, lows[kind], highs[kind]) & mask then echo("«kind» of «a»: «got»")
+            assert(got == u64''held_to(a, lows[kind], highs[kind]) & mask)
+        }
+    }
+}
+
+whole_numbers_to_floats :: () #test {
+    for a: NUMBERS_32 {
+        assert(answer(⟦0xB2⟧, ⟦.I32⟧, .F32, ⟦u64'a⟧)[0] == bits_of_32(f32'i32''a))
+        assert(answer(⟦0xB3⟧, ⟦.I32⟧, .F32, ⟦u64'a⟧)[0] == bits_of_32(f32'a))
+        assert(answer(⟦0xB7⟧, ⟦.I32⟧, .F64, ⟦u64'a⟧)[0] == bits_of_64(f64'i32''a))
+        assert(answer(⟦0xB8⟧, ⟦.I32⟧, .F64, ⟦u64'a⟧)[0] == bits_of_64(f64'a))
+    }
+
+    for a: NUMBERS_64 {
+        assert(answer(⟦0xB4⟧, ⟦.I64⟧, .F32, ⟦a⟧)[0] == bits_of_32(f32'i64''a))
+        assert(answer(⟦0xB5⟧, ⟦.I64⟧, .F32, ⟦a⟧)[0] == bits_of_32(f32'a))
+        assert(answer(⟦0xB9⟧, ⟦.I64⟧, .F64, ⟦a⟧)[0] == bits_of_64(f64'i64''a))
+        assert(answer(⟦0xBA⟧, ⟦.I64⟧, .F64, ⟦a⟧)[0] == bits_of_64(f64'a))
+    }
+
+    for i: 0 < FLOATS.count * 2 {
+        a := float_at(i)
+        assert(same_32(answer(⟦0xB6⟧, ⟦.F64⟧, .F32, ⟦bits_of_64(a)⟧)[0], f32'a))
+        assert(same_64(answer(⟦0xBB⟧, ⟦.F32⟧, .F64, ⟦bits_of_32(f32'a)⟧)[0], f64'f32'a))
+    }
+}

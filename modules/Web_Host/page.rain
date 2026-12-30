@@ -1,0 +1,921 @@
+// What a page gives a program (src/rain_web.c's page and its worker), for a
+// program that's played: its window's state and events, its frames, what it
+// asks of the page, its stored values, and what it fetches. The program's
+// threads write and read a Page here, and the player's one thread the other
+// side of it. Nothing here knows how a window's made, so a program can be
+// played by a test with none.
+
+ENOTCONN :: 107
+ECANCELED :: 125
+
+////////////////////////////////
+// The player's side
+
+start_program :: (bytes: [] u8, name: string, args: [] string, page: ^Page) [bad_program: string, os_error: System_Error] {
+    if File.create_folder(`scratch File.join_path(page.folder, FILES)) is os_error
+        fail: os_error
+
+    if File.create_folder(`scratch File.join_path(page.folder, STORED)) is os_error
+        fail: os_error
+
+    if begin_program(bytes, name, args, page) is bad_program { fail: bad_program }
+    else if os_error { fail: os_error }
+}
+
+program_ended :: (page: ^Page -> code: u32) [running] {
+    code = 0
+    if page.program == null or Atomics.load(^page.program.finished) != 2
+        fail: running
+
+    code = page.program.exit_code
+}
+
+said_wrong :: (page: ^Page -> string) {
+    *text: String.Array_String⟨ERRORS_KEPT⟩
+    with lock_word(^page.lock) { text = page.errors }
+
+    return String.copy(text.as_string())
+}
+
+tell :: (page: ^Page, event: Page_Event) {
+    written := Atomics.load(^page.events_written)
+    if written - Atomics.load(^page.events_read) >= EVENTS_KEPT
+        return
+
+    page.events[written % EVENTS_KEPT] = event
+    Atomics.store(^page.events_written, written + 1)
+    wake_address(^page.events_written, all: true)
+}
+
+set_window :: (page: ^Page, state: Page_Window) {
+    was := page.window
+    with lock_word(^page.lock) { page.window = state }
+    if state.width != was.width or state.height != was.height or state.scale_thousandths != was.scale_thousandths {
+        page.tell(⦃kind: .RESIZED, a: state.width, b: state.height, x: f32'state.scale_thousandths / 1000⦄)
+    }
+
+    if state.focused != was.focused then page.tell(⦃kind: .FOCUS, a: state.focused⦄)
+}
+
+set_gamepad :: (page: ^Page, index: i64, pad: Page_Gamepad) {
+    with lock_word(^page.lock) { page.gamepads[index] = pad }
+}
+
+take_rumble :: (page: ^Page, index: i64 -> rumble: Page_Rumble) [absent] {
+    rumble = ⦃⦄
+    with lock_word(^page.lock) {
+        rumble = page.rumbles[index]
+        page.rumbles[index] = ⦃⦄
+    }
+
+    if !rumble.asked then fail: absent
+}
+
+new_title :: (page: ^Page -> title: string) [absent] {
+    title = ""
+    *text: String.Array_String⟨TITLE_KEPT⟩
+    *changed := false
+    with lock_word(^page.lock) {
+        text = page.title
+        changed = page.title_changed
+        page.title_changed = false
+    }
+
+    if !changed then fail: absent
+
+    title = String.copy(text.as_string())
+}
+
+new_frame :: (page: ^Page -> width: i32, height: i32, pixels: [] u32) [absent] {
+    width, height, pixels = 0, 0, ⟦⟧
+    if Atomics.load(^page.frame_ready) == 0
+        fail: absent
+
+    width, height = page.frame_width, page.frame_height
+    pixels = view_from(page.frame, i64'width * i64'height)
+}
+
+frame_shown :: (page: ^Page) {
+    Atomics.store(^page.frame_ready, 0)
+    wake_address(^page.frame_ready, all: true)
+}
+
+next_ask :: (page: ^Page -> ask: ^Ask) [absent] {
+    ask = null
+    with lock_word(^page.lock) {
+        ask = page.first_ask
+        if ask != null {
+            page.first_ask = ask.next
+            if ask.next == null then page.last_ask = null
+        }
+    }
+
+    if ask == null then fail: absent
+}
+
+answer :: (ask: ^Ask, bytes: [] u8 = ⦃⦄, value: i64 = 0) {
+    ask.size = bytes.count
+    ask.value = value
+    if bytes.count <= ask.into.count {
+        copy_bytes(ask.into.data, bytes.data, u64'bytes.count)
+    }
+    else {
+        ask.kept = keep_answer(ask.page, bytes)
+    }
+
+    finish_ask(ask, 1)
+}
+
+refuse :: (ask: ^Ask, errno: i64) { finish_ask(ask, -errno) }
+
+// (what asked it goes on from here: nothing of it is read after)
+finish_ask :: (ask: ^Ask, status: i64) {
+    ask.status = status
+    done := ^ask.done
+    Atomics.store(done, 1)
+    wake_address(done, all: true)
+}
+
+read_sound :: (ring: ^i32, frames: i64, into: [] *f32 -> count: i64) #any_thread {
+    read := Atomics.load(ring)
+    ready := i64'Wide.sub_wrapping(u32''Atomics.load(ring ++ 1), u32''read)
+    count = if ready < into.count / 2 then ready else into.count / 2
+    samples := ^f32'(ring ++ 2)
+    for f: 0 < count {
+        at := ((i64'u32''read + f) & (frames - 1)) * 2
+        into[f * 2] = (samples ++ at)^
+        into[f * 2 + 1] = (samples ++ (at + 1))^
+    }
+
+    Atomics.store(ring, i32''Wide.add_wrapping(u32''read, u32'count))
+}
+
+////////////////////////////////
+// The program's side: asking, and answers
+
+lock_word :: #with (word: ^i64) {
+    while Atomics.compare_exchange(word, 0, 1) != 0 { wait_on_address(word, 1, 1) }
+    defer unlock_word(word)
+}
+
+unlock_word :: (word: ^i64) {
+    Atomics.store(word, 0)
+    wake_address(word, all: false)
+}
+
+// Something asked of the player, and waited for: its status, 1 or -errno.
+ask_player :: (page: ^Page, ask: ^Ask -> status: i64) {
+    ask.page = page
+    with lock_word(^page.lock) {
+        if page.last_ask == null then page.first_ask = ask else page.last_ask.next = ask
+        page.last_ask = ask
+    }
+
+    while Atomics.load(^ask.done) == 0 { wait_on_address(^ask.done, 0, -1) }
+
+    return ask.status
+}
+
+// An answer there wasn't room for, kept till it's asked for by its number (or
+// ANSWERS_KEPT more have been).
+keep_answer :: (page: ^Page, bytes: [] u8 -> id: i64) {
+    id = 0
+    with lock_word(^page.lock) {
+        page.answers_kept += 1
+        id = page.answers_kept
+        *slot := ^page.answers[id % ANSWERS_KEPT]
+        if slot.made then slot.memory.reset() else slot.memory = arena()
+        slot.made = true
+        slot.id = id
+        slot.bytes = `slot.memory copy_of(bytes)
+    }
+}
+
+copy_of :: (bytes: [] u8 -> [] u8) {
+    *made: [bytes.count] u8 in #arena
+    copy_bytes(made.data, bytes.data, u64'bytes.count)
+
+    return made
+}
+
+// (each thing asked by its number, OS_Web's Ask's)
+web_ask :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    page := program_of(thread).page
+    if page == null
+        return error_result(ENOSYS)
+
+    if a := `scratch text_given(thread, arguments, 1) is absent
+        return error_result(EFAULT)
+
+    if b := `scratch text_given(thread, arguments, 3) is absent
+        return error_result(EFAULT)
+
+    if into := bytes_given(thread, arguments, 5) is absent
+        return error_result(EFAULT)
+
+    if reply := Wasm.bytes_at(thread, number(arguments, 7), 12) is absent
+        return error_result(EFAULT)
+
+    *ask := Ask⦃text: a, bytes: [] u8'b, into: into⦄
+    if small(arguments, 0) is {
+        case 0:
+            return give_kept(page, i64'(`scratch first_word(a)), into)
+        case 1, 2, 3, 4, 18:
+            return stored_result(page, small(arguments, 0), a, b, into, reply)
+        case 5: ask.kind = .CLIPBOARD_TEXT
+        case 6: ask.kind = .SET_CLIPBOARD_TEXT
+        case 7: ask.kind = .CLIPBOARD_PNG
+        case 8: ask.kind = .SET_CLIPBOARD_PNG
+        case 9: ask.kind = .OPEN_LINK
+        case 16: ask.kind = .CHOOSE_FILE
+        case 17:
+            // (which of the program's files: the player's given where it is)
+            if there := `scratch files_path(page, a) is refused
+                return error_result(refused)
+
+            ask.kind = .DOWNLOAD_FILE
+            ask.text = there
+        case: return error_result(ENOSYS)
+    }
+
+    status := ask_player(page, ^ask)
+    if status < 0
+        return u64''status
+
+    if ask.kept != 0 then Bytes.store_u32_le(reply, 8, u32'ask.kept)
+
+    return u64'ask.size
+}
+
+// (the number a KEPT ask names, 4 bytes)
+first_word :: (text: string -> u32) { return Bytes.load_u32_le_or_zero([] u8'text, 0) }
+
+give_kept :: (page: ^Page, id: i64, into: [] *u8 -> u64) {
+    with lock_word(^page.lock) {
+        *slot := ^page.answers[id % ANSWERS_KEPT]
+        if id == 0 or slot.id != id
+            return error_result(ENOENT)
+
+        if slot.bytes.count > into.count
+            return error_result(EINVAL)
+
+        size := slot.bytes.count
+        copy_bytes(into.data, slot.bytes.data, u64'size)
+        slot.id = 0
+        slot.bytes = ⟦⟧
+        slot.memory.reset()
+
+        return u64'size
+    }
+}
+
+////////////////////////////////
+// Stored values: a page's localStorage, here a file each, named by its key
+
+FILES :: "files"
+STORED :: "stored"
+
+// A key as a file's name, which no two keys share, on a disk that takes A and
+// a as one too: what isn't a small letter, a digit, _ or - is as %41.
+stored_name :: (key: string -> string) {
+    *name: String.Builder
+    for c: key {
+        plain := (c >= "a" and c <= "z") or (c >= "0" and c <= "9") or c == "_" or c == "-"
+        if plain then name.add_byte(c) else name.add("%«c, ⦃base: 16, width: 2, pad: "0"⦄»")
+    }
+
+    return name.build_and_reset()
+}
+
+stored_result :: (page: ^Page, kind: i64, a: string, b: string, into: [] *u8, reply: [] *u8 -> u64) {
+    folder := `scratch File.join_path(page.folder, STORED)
+    name := `scratch stored_name(a)
+    path := `scratch File.join_path(folder, name)
+    if kind is {
+        case 1:
+            if value := `scratch File.read_file(path) is { case absent: return error_result(ENOENT); case os_error: return error_result(errno_of(os_error)) }
+
+            if value.count > into.count {
+                Bytes.store_u32_le(reply, 8, u32'keep_answer(page, [] u8'value))
+            }
+            else {
+                copy_bytes(into.data, value.data, u64'value.count)
+            }
+
+            return u64'value.count
+        case 2:
+            return error_result(store_value(page, path, b))
+        case 3:
+            if File.delete_file(path) is { case absent: return error_result(ENOENT); case os_error: return error_result(errno_of(os_error)) }
+
+            return 0
+        case: _
+    }
+
+    // (every one whose key starts with a: gone, or moved to one that starts
+    // with b, unless there's one that does already)
+    if held := `scratch File.files_in(folder) is { case absent: return 0; case os_error: return error_result(errno_of(os_error)) }
+
+    to := `scratch stored_name(b)
+    if kind == 18 {
+        for e: held { if e.name.starts_with(to) then return 0 }
+    }
+
+    for e: held {
+        if !e.name.starts_with(name) then continue
+
+        from := `scratch File.join_path(folder, e.name)
+        if kind == 4 {
+            if File.delete_file(from) is { case absent: _; case os_error: return error_result(errno_of(os_error)) }
+        }
+        else {
+            if File.rename_file(from, `scratch File.join_path(folder, "«to»«e.name[name.count:]»")) is { case absent: _; case os_error: return error_result(errno_of(os_error)) }
+        }
+    }
+
+    return 0
+}
+
+// (written whole beside it, then renamed over it, so one that's cut short is
+// the value before)
+store_value :: (page: ^Page, path: string, value: string -> errno: i64) {
+    with lock_word(^page.storing) {
+        half := `scratch File.join_path(page.folder, "half-stored")
+        if File.write_file(half, value) is { case absent: return ENOENT; case os_error: return errno_of(os_error) }
+
+        if File.rename_file(half, path) is { case absent: return ENOENT; case os_error: return errno_of(os_error) }
+    }
+
+    return 0
+}
+
+////////////////////////////////
+// Paths: a page's files are its own, from their root, /
+
+// A path's names from the root: . and empty ones left out, .. the one before
+// taken off.
+path_names :: (path: string -> names: [] string) {
+    parts := path.split("/")
+    *kept: [parts.count] string in #arena
+    *n := 0
+    for name: parts {
+        if name == ".." {
+            if n > 0 then n -= 1
+        }
+        else if name != "" and name != "." {
+            kept[n] = name
+            n += 1
+        }
+    }
+
+    return kept[:n]
+}
+
+// Whether a name is one file's in its folder on this system: Windows takes \
+// as /, : as a drive's or a stream's, drops a . or a space at its end (so ".. "
+// is the folder above), and has devices of its own in every folder (NUL).
+is_plain_name :: (name: string -> bool) {
+    for c: name { if c < 32 then return false }
+
+    #if #program.os == .WINDOWS {
+        for c: name {
+            if c == "\\" or c == ":" or c == "*" or c == "?" or c == "\"" or c == "<" or c == ">" or c == "|"
+                return false
+        }
+
+        last := name[# - 1]
+        if last == "." or last == " "
+            return false
+
+        *stem := name
+        if dot := name.first_index(".") is not absent then stem = name[:dot]
+        while stem.count > 0 and stem[# - 1] == " " { stem = stem[:# - 1] }
+        upper := `scratch String.to_upper(stem)
+        for device: DEVICES { if upper == device then return false }
+
+        if upper.count >= 4 and (upper.starts_with("COM") or upper.starts_with("LPT")) {
+            // (a digit, or one of the three raised ones Windows takes as it)
+            rest := upper[3:]
+            if rest.count == 1 and rest[0] >= "0" and rest[0] <= "9"
+                return false
+
+            if rest == "¹" or rest == "²" or rest == "³"
+                return false
+        }
+    }
+
+    return true
+}
+
+DEVICES :: [6] string⟦"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"⟧
+
+// Where a program's path is in a folder, or why it isn't: never outside it.
+path_in :: (folder: string, names: [] string -> path: string) [refused: i64] {
+    *whole: String.Builder
+    whole.add(folder)
+    for name: names {
+        if !is_plain_name(name) then fail: refused = EINVAL
+
+        whole.add("/«name»")
+    }
+
+    return whole.build_and_reset()
+}
+
+files_path :: (page: ^Page, path: string -> there: string) [refused: i64] {
+    if path == "" then fail: refused = ENOENT
+
+    if found := path_in(`scratch File.join_path(page.folder, FILES), `scratch path_names(path)) is refused
+        fail: refused
+
+    return found
+}
+
+// A path a program gave: as it is, or in its own folder where it's played.
+path_given :: (thread: ^Wasm.Thread_State, arguments: ^u64, k: i64 -> path: string) [refused: i64] {
+    if given := text_given(thread, arguments, k) is absent
+        fail: refused = EFAULT
+
+    page := program_of(thread).page
+    if page == null then return given
+
+    if there := files_path(page, given) is refused
+        fail: refused
+
+    return there
+}
+
+////////////////////////////////
+// The window
+
+web_window_open :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    page := program_of(thread).page
+    if page == null
+        return error_result(ENOSYS)
+
+    if title := `scratch text_given(thread, arguments, 0) is absent
+        return error_result(EFAULT)
+
+    *ask := Ask⦃kind: .OPEN_WINDOW, text: title⦄
+    status := ask_player(page, ^ask)
+
+    return if status < 0 then u64''status else 0
+}
+
+web_window_close :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page == null then return 0
+
+    *ask := Ask⦃kind: .CLOSE_WINDOW⦄
+    _ := ask_player(page, ^ask)
+
+    return 0
+}
+
+web_set_title :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    page := program_of(thread).page
+    if page == null then return 0
+
+    if title := `scratch text_given(thread, arguments, 0) is not absent {
+        with lock_word(^page.lock) {
+            page.title.set(title)
+            page.title_changed = true
+        }
+    }
+
+    return 0
+}
+
+web_set_cursor :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page != null then Atomics.store(^page.cursor, small(arguments, 0))
+
+    return 0
+}
+
+web_want_text :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page != null then Atomics.store(^page.wants_text, small(arguments, 0))
+
+    return 0
+}
+
+// (five i32s; zeros where there's no window)
+web_window_state :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    if found := Wasm.bytes_at(thread, number(arguments, 0), #size_of(Page_Window)) is absent
+        return 0
+
+    page := program_of(thread).page
+    *state: Page_Window
+    if page != null {
+        with lock_word(^page.lock) { state = page.window }
+    }
+
+    copy_bytes(found.data, ^u8'^state, #size_of(Page_Window))
+
+    return 0
+}
+
+web_events :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page == null then return 0
+
+    most := i64'number(arguments, 1)
+    if into := Wasm.bytes_at(thread, number(arguments, 0), u64'(most * #size_of(Page_Event))) is absent
+        return 0
+
+    *read := Atomics.load(^page.events_read)
+    written := Atomics.load(^page.events_written)
+    *n := 0
+    while read < written and n < most {
+        copy_bytes(into[n * #size_of(Page_Event):].data, ^u8'^page.events[read % EVENTS_KEPT], #size_of(Page_Event))
+        read += 1
+        n += 1
+    }
+
+    Atomics.store(^page.events_read, read)
+
+    return u64'n
+}
+
+web_wait_events :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    milliseconds := real(arguments, 0)
+    page := program_of(thread).page
+    if page == null {
+        // (events that never come)
+        while milliseconds < 0 { System.sleep(1000) }
+        System.sleep(i64'milliseconds)
+
+        return 0
+    }
+
+    read := Atomics.load(^page.events_read)
+    began := Time.instant()
+    while Atomics.load(^page.events_written) == read {
+        *left: i64 = -1
+        if milliseconds >= 0 {
+            left = i64'(milliseconds - Time.since(began).in_milliseconds())
+            if left <= 0 then break
+        }
+
+        wait_on_address(^page.events_written, read, left)
+    }
+
+    return if Atomics.load(^page.events_written) != read then 1 else 0
+}
+
+web_gamepads :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page == null then return 0
+
+    n := if number(arguments, 1) < GAMEPADS then number(arguments, 1) else GAMEPADS
+    if into := Wasm.bytes_at(thread, number(arguments, 0), n * #size_of(Page_Gamepad)) is absent
+        return 0
+
+    with lock_word(^page.lock) { copy_bytes(into.data, ^u8'^page.gamepads[0], n * #size_of(Page_Gamepad)) }
+
+    return n
+}
+
+web_gamepad_rumble :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    index := small(arguments, 0)
+    if page == null or index < 0 or index >= GAMEPADS
+        return 0
+
+    with lock_word(^page.lock) { page.rumbles[index] = ⦃asked: true, low: small_real(arguments, 1), high: small_real(arguments, 2), milliseconds: i32'small(arguments, 3)⦄ }
+
+    return 0
+}
+
+// (an f32's bits, the low half of its argument)
+small_real :: (arguments: ^u64, k: i64 -> f32) { return (^f32'(arguments ++ k))^ }
+
+// A frame, left where it is in the program's memory till the player has shown
+// it, which waits for the display: so a loop that presents goes at its rate.
+web_present :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    width, height := small(arguments, 1), small(arguments, 2)
+    if page == null or width <= 0 or height <= 0 or Atomics.load(^page.is_open) == 0
+        return 0
+
+    if pixels := Wasm.bytes_at(thread, number(arguments, 0), u64'(width * height * 4)) is absent
+        return 0
+
+    show_pixels(page, i32'width, i32'height, ^u32'pixels.data)
+
+    return 0
+}
+
+show_pixels :: (page: ^Page, width: i32, height: i32, pixels: ^u32) #any_thread {
+    with lock_word(^page.presenting) {
+        page.frame = pixels
+        page.frame_width = width
+        page.frame_height = height
+        Atomics.store(^page.frame_ready, 1)
+        while Atomics.load(^page.frame_ready) == 1 { wait_on_address(^page.frame_ready, 1, -1) }
+    }
+}
+
+////////////////////////////////
+// WebGPU: the page's, where its player gives it one
+
+// (which level's wanted, core's or compatibility's, is a browser's to mind:
+// a page's GPU here does what either has)
+web_gpu_start :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page == null
+        return error_result(ENOSYS)
+
+    *ask := Ask⦃kind: .START_GPU⦄
+    status := ask_player(page, ^ask)
+
+    return if status < 0 then u64''status else 0
+}
+
+web_gpu_send :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page == null or page.gpu.send == null
+        return 0
+
+    if commands := bytes_given(thread, arguments, 0) is absent
+        return 0
+
+    with scratch.rewind() {
+        send := page.gpu.send
+        send(page.gpu.state, commands, small(arguments, 2) != 0)
+    }
+
+    return 0
+}
+
+// (the most a side of what's read is, so its size fits an i64 many times over)
+MOST_SIDE :: 65536
+
+web_gpu_read :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    width, height := small(arguments, 3), small(arguments, 4)
+    if page == null or page.gpu.read == null
+        return error_result(ENOSYS)
+
+    if width <= 0 or height <= 0 or width > MOST_SIDE or height > MOST_SIDE
+        return error_result(EIO)
+
+    if into := Wasm.bytes_at(thread, number(arguments, 5), u64'(width * height * 4)) is absent
+        return error_result(EFAULT)
+
+    with scratch.rewind() {
+        read := page.gpu.read
+        if read(page.gpu.state, u32'number(arguments, 0), ⦃i32'small(arguments, 1), i32'small(arguments, 2)⦄, ⦃i32'width, i32'height⦄, into) is refused
+            return error_result(refused)
+    }
+
+    return 0
+}
+
+web_gpu_read_buffer :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page == null or page.gpu.read_buffer == null
+        return error_result(ENOSYS)
+
+    if into := Wasm.bytes_at(thread, number(arguments, 3), number(arguments, 2)) is absent
+        return error_result(EFAULT)
+
+    with scratch.rewind() {
+        read := page.gpu.read_buffer
+        if read(page.gpu.state, u32'number(arguments, 0), i64'number(arguments, 1), into) is refused
+            return error_result(refused)
+    }
+
+    return 0
+}
+
+say_wrong :: (page: ^Page, text: string) #any_thread {
+    if page.program == null then return
+
+    _ := write_file(page.program, 2, [] u8'(`scratch "«text»\n"))
+}
+
+program_bytes :: (page: ^Page, address: u64, size: u64 -> bytes: [] *u8) [absent] #any_thread {
+    if page.program == null then fail: absent
+
+    memory := ^page.program.memory
+    held := Atomics.load(^memory.size)
+    if address > held or size > held - address
+        fail: absent
+
+    bytes = view_from(memory.base ++ i64'address, i64'size)
+}
+
+tell_word :: (page: ^Page, address: u64, value: u32) #any_thread {
+    if address & 3 != 0
+        return
+
+    if word := program_bytes(page, address, 4) is absent
+        return
+
+    Atomics.store(^u32'word.data, value)
+    _ := Wasm.wake_waiting(^page.program.memory, address, 0xFFFF_FFFF)
+}
+
+// (2, not a browser's 1: OS_Web's in_player)
+web_in_page :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c { return if program_of(thread).page == null then 0 else 2 }
+
+////////////////////////////////
+// Sound
+
+// The program's ring: two words, the frames read and those written, then its
+// frames, stereo, a power of two of them.
+ring_given :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> ring: ^i32, frames: i64) [absent] {
+    ring = null
+    frames = i64'number(arguments, 1)
+    if frames == 0 or frames & (frames - 1) != 0 or number(arguments, 0) & 3 != 0
+        fail: absent
+
+    if found := Wasm.bytes_at(thread, number(arguments, 0), 8 + u64'frames * 8) is absent
+        fail: absent
+
+    ring = ^i32'found.data
+}
+
+web_audio_start :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page == null
+        return error_result(ENOSYS)
+
+    if ring, frames := ring_given(thread, arguments) is absent
+        return error_result(EFAULT)
+
+    *ask := Ask⦃kind: .START_SOUND, ring: ring, frames: frames⦄
+    status := ask_player(page, ^ask)
+
+    return if status < 0 then u64''status else u64'ask.value
+}
+
+web_audio_stop :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    page := program_of(thread).page
+    if page == null then return 0
+
+    *ask := Ask⦃kind: .STOP_SOUND⦄
+    _ := ask_player(page, ^ask)
+
+    return 0
+}
+
+// (none where its words are nonsense, as the program can write them)
+ring_room :: (ring: ^i32, frames: i64 -> i64) {
+    used := i64'Wide.sub_wrapping(u32''Atomics.load(ring ++ 1), u32''Atomics.load(ring))
+
+    return if used > frames then 0 else frames - used
+}
+
+web_audio_room :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    if ring, frames := ring_given(thread, arguments) is absent
+        return 0
+
+    return u64''ring_room(ring, frames)
+}
+
+web_audio_write :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    if ring, frames := ring_given(thread, arguments) is absent
+        return 0
+
+    count := i64'number(arguments, 3)
+    if given := Wasm.bytes_at(thread, number(arguments, 2), u64'(count * 8)) is absent
+        return 0
+
+    room := ring_room(ring, frames)
+    n := if count < room then count else room
+    written := u32''Atomics.load(ring ++ 1)
+    from, to := ^f32'given.data, ^f32'(ring ++ 2)
+    for f: 0 < n {
+        at := ((i64'written + f) & (frames - 1)) * 2
+        (to ++ at)^ = (from ++ (f * 2))^
+        (to ++ (at + 1))^ = (from ++ (f * 2 + 1))^
+    }
+
+    Atomics.store(ring ++ 1, i32''Wide.add_wrapping(written, u32'n))
+
+    return u64'n
+}
+
+////////////////////////////////
+// What it fetches
+
+// An answer a thread keeps till it's asked for it with room.
+Held :: struct {
+    memory: Arena
+    made: bool
+    is_held: bool
+    address: string
+    status: i32
+    bytes: [] u8
+}
+
+begin_held :: (held: ^Held) {
+    if held.made then held.memory.reset() else held.memory = arena()
+    held.made = true
+    held.is_held = false
+    held.address = ""
+    held.bytes = ⟦⟧
+}
+
+give_held :: (thread: ^Wasm.Thread_State, arguments: ^u64, k: i64, held: ^Held -> u64) {
+    result := give_bytes(thread, arguments, k, held.bytes)
+    if u64'held.bytes.count <= number(arguments, k + 1) then begin_held(held)
+
+    return result
+}
+
+// A file of the program's site: its assets, and nothing else that's beside it
+// (a program downloaded has the user's other downloads beside it).
+web_fetch :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    page := program_of(thread).page
+    if page == null
+        return error_result(ENOSYS)
+
+    if address := `scratch text_given(thread, arguments, 0) is absent
+        return error_result(EFAULT)
+
+    held := ^(^Web_Thread'thread.user).fetched
+    if !held.is_held or held.address != address {
+        begin_held(held)
+        if path := `scratch asset_path(page, address) is refused
+            return error_result(refused)
+
+        if contents := `held.memory File.read_file(path) is { case absent: return error_result(ENOENT); case os_error: return error_result(errno_of(os_error)) }
+
+        held.bytes = [] u8'contents
+        held.address = `held.memory String.copy(address)
+        held.is_held = true
+    }
+
+    return give_held(thread, arguments, 2, held)
+}
+
+asset_path :: (page: ^Page, address: string -> path: string) [refused: i64] {
+    *plain := address
+    if fragment := plain.first_index("#") is not absent then plain = plain[:fragment]
+    if query := plain.first_index("?") is not absent then plain = plain[:query]
+    names := `scratch path_names(`scratch String.percent_decoded(plain))
+    if page.assets == "" or names.count < 2 or names[0] != "assets"
+        fail: refused = ENOENT
+
+    if there := path_in(page.assets, names[1:]) is refused
+        fail: refused
+
+    return there
+}
+
+web_http :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    page := program_of(thread).page
+    if page == null or page.request == null
+        return error_result(ENOSYS)
+
+    if status := Wasm.bytes_at(thread, number(arguments, 10), 4) is absent
+        return error_result(EFAULT)
+
+    held := ^(^Web_Thread'thread.user).requested
+    if number(arguments, 11) == 0 {
+        begin_held(held)
+        if method := `scratch text_given(thread, arguments, 0) is absent
+            return error_result(EFAULT)
+
+        if address := `scratch text_given(thread, arguments, 2) is absent
+            return error_result(EFAULT)
+
+        if lines := `scratch text_given(thread, arguments, 4) is absent
+            return error_result(EFAULT)
+
+        if content := `scratch text_given(thread, arguments, 6) is absent
+            return error_result(EFAULT)
+
+        *headers: [..] string in scratch
+        for line: lines.split("\n") { if line != "" then headers.add(line) }
+
+        ask_out := page.request
+        if code, body := `held.memory ask_out(method, address, headers, [] u8'content) is refused
+            return error_result(refused)
+
+        held.status = code
+        held.bytes = body
+        held.is_held = true
+    }
+
+    if !held.is_held
+        return error_result(EINVAL)
+
+    Bytes.store_u32_le(status, 0, u32''held.status)
+
+    return give_held(thread, arguments, 8, held)
+}

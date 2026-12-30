@@ -1,0 +1,723 @@
+// Plays a program rain built for the web in a window of its own, with no
+// browser:
+//
+//     rain -run tools/wasm/play.rain game.wasm its arguments
+//
+// or, built, a .wasm dropped on it, or chosen where it's opened with none. What
+// it draws by WebGPU is drawn by Vulkan (1.3), the shaders its own.
+//
+// A program's files and stored values are its own, as a page's are: in
+// %LOCALAPPDATA%\Rain_Player\ (or ~/.local/share/rain-player/), a folder for
+// each .wasm by where it is. It reads assets/ beside it, or the folder
+// -assets:folder names before the .wasm (a build that isn't published). It
+// reads the clipboard only while its window has the keyboard, opens only links
+// to the web and to mail, and gives the user a file by asking where to save it.
+// What it asks of the network is asked as any program's is, not as a page's
+// (which its browser keeps to its own site, and to those that let it).
+Rain_Player :: program {
+    rain: "0.1.0"
+    systems: .WINDOWS | .LINUX
+    subsystem: .WINDOWS
+
+    debug {
+        mode: .DEBUG
+    }
+
+    release {
+        mode: .RELEASE
+        optimization: .SPEED
+    }
+}
+
+
+#import Audio
+#import Console
+#import Controller
+#import Draw
+#import File
+#import Hash
+#import Http
+#import Image_Files
+#import Math
+#import Storage
+#import String
+#import System
+#import Unicode
+#import Web_Host
+#import Web_Host_Vulkan
+#import Wide
+#import Window
+
+#if #program.os == .WINDOWS {
+    #import OS_Windows
+}
+
+BACKGROUND :: 0x262633
+FIRST_SIZE : Wide.i32x2 : ⦃960, 600⦄ // at 100%, till the user makes it another
+
+// What's refused, by Linux's numbers, as the program reads them.
+ENOENT :: 2
+EIO :: 5
+EACCES :: 13
+ENODEV :: 19
+EINVAL :: 22
+ENOSYS :: 38
+ECANCELED :: 125
+
+// What's being played: its page, its window with the last frame it showed, and
+// its sound.
+Player :: struct {
+    page: ^Web_Host.Page
+    name: string
+    key: string // what its folder and its window's size are kept by
+    w: ^Window
+    canvas: Draw.Canvas
+    image: Draw.Image
+    has_image: bool
+    stale: bool // the canvas isn't the image at the window's size yet
+    pixels: [..] u32 = ⦃max_count: 64 * 1024 * 1024⦄
+    is_sounding: bool
+    voice: Audio.Voice
+    gpu: Web_Host_Vulkan.Gpu
+    has_gpu: bool
+    lacks_gpu: bool // it asked for one, and there's none
+}
+
+// Its frames, till it ends, which gives its exit code, or the user closes its
+// window, which ends it as closing its page does.
+play :: (player: *Player -> code: u32) {
+    loop {
+        with scratch.rewind()
+
+        while turn_asks(player) { }
+        if ended := player.page.program_ended() is not running
+            return ended
+
+        if player.w == null {
+            // (a program that hasn't opened its window, or won't, or has closed
+            // it while another of its threads shows a frame, which goes by)
+            player.page.frame_shown()
+            System.sleep(2)
+            continue
+        }
+
+        _ := Window.update_windows()
+        if player.w.close_requested then return 0
+
+        tell_program(player)
+        show_frame(player)
+        Window.wait_for_next_frame()
+    }
+}
+
+// Where the programs' folders are.
+data_folder :: (-> folder: string) [absent] {
+    #if #program.os == .WINDOWS {
+        if found := System.cache_folder() is absent
+            fail: absent
+
+        return found
+    }
+    #else {
+        if data := `scratch System.environment("XDG_DATA_HOME") is not absent or os_error {
+            if data != ""
+                return File.join_path(data, "rain-player")
+        }
+
+        if home := `scratch System.environment("HOME") is absent or os_error
+            fail: absent
+
+        return File.join_path(home, ".local/share/rain-player")
+    }
+}
+
+// A program's own name, by where it is as a page's site is its own: its name,
+// what isn't a letter or a digit as _, and its path's hash.
+program_key :: (name: string, path: string -> string) {
+    *key: String.Builder
+    for c: name { key.add_byte(if String.is_letter(c) or String.is_digit(c) or c == "-" then c else "_"[0]) }
+    #if #program.os == .WINDOWS {
+        hashed := u64''Hash.meow([] u8'(`scratch String.to_lower(path)))
+    }
+    #else {
+        hashed := u64''Hash.meow([] u8'path)
+    }
+
+    key.add("-«hashed, ⦃base: 16, width: 16, pad: "0"⦄»")
+
+    return key.build_and_reset()
+}
+
+has_console :: (-> bool) {
+    #if #program.os == .WINDOWS {
+        if _ := OS_Windows.standard_handle(.ERROR) is absent or os_error
+            return false
+    }
+
+    return true
+}
+
+// The system's dialog, for a .wasm.
+choose_program :: (-> path: string) [cancelled, os_error: Window.Window_Error] {
+    path = ""
+    with w := Window.create_window("Rain Player", ⦃480, 160⦄, flags: .DEFAULT | .START_HIDDEN) {
+        if chosen := w.choose_file(⦃title: "Play a web program", filters: ⟦⦃"Web programs", "*.wasm"⦄⟧⦄) is cancelled { fail: cancelled }
+        else if os_error { fail: os_error }
+
+        path = chosen
+    }
+    else if os_error {
+        fail: os_error
+    }
+}
+
+let_go :: (player: *Player) {
+    if player.is_sounding then Audio.stop()
+    if player.w != null then close_window(player)
+    if player.has_gpu {
+        // (a thread of the program's may be at work on it yet)
+        for 1 <= GPU_WAITS {
+            if Web_Host_Vulkan.stop(^player.gpu) is not busy
+                break
+
+            player.page.frame_shown()
+            System.sleep(1)
+        }
+    }
+}
+
+// How many times the GPU's asked for, a millisecond apart, before what's left
+// is the system's to clear up.
+GPU_WAITS :: 5000
+
+////////////////////////////////
+// What it asks for
+
+// The next thing it asks for, done: whether there was one.
+turn_asks :: (player: *Player -> bool) {
+    if ask := player.page.next_ask() is absent
+        return false
+
+    if ask.kind is {
+        case .OPEN_WINDOW:
+            if open_window(player, ask.text) is os_error { ask.refuse(EIO) }
+            else { ask.answer() }
+        case .CLOSE_WINDOW:
+            if player.w != null then close_window(player)
+            ask.answer()
+        case .CLIPBOARD_TEXT, .CLIPBOARD_PNG:
+            // (only while it's what the user's at, as a browser has it)
+            if player.w == null or !player.w.has_focus {
+                ask.refuse(EACCES)
+            }
+            else {
+                give_clipboard(ask)
+            }
+        case .SET_CLIPBOARD_TEXT:
+            if Window.set_clipboard_text(ask.text) is os_error { ask.refuse(EACCES) }
+            else { ask.answer() }
+        case .SET_CLIPBOARD_PNG:
+            if size, pixels := `scratch Image_Files.decode_image(ask.bytes) {
+                if Window.set_clipboard_image(size, pixels) is os_error { ask.refuse(EACCES) }
+                else { ask.answer() }
+            }
+            else if bad_image {
+                ask.refuse(EINVAL)
+            }
+        case .OPEN_LINK:
+            if !is_web_link(ask.text) {
+                ask.refuse(EACCES)
+            }
+            else {
+                if System.open_link(ask.text) is { case unsupported: ask.refuse(ENOSYS); case os_error: ask.refuse(EIO) } else { ask.answer() }
+            }
+        case .CHOOSE_FILE:
+            if path := `scratch bring_file(player, ask.text) is refused { ask.refuse(refused) }
+            else { ask.answer(bytes: [] u8'path) }
+        case .DOWNLOAD_FILE:
+            if give_file(player, ask.text, string'ask.bytes) is refused { ask.refuse(refused) }
+            else { ask.answer() }
+        case .START_SOUND:
+            if start_sound(player, ask.ring, ask.frames) is refused { ask.refuse(refused) }
+            else { ask.answer(value: i64'Audio.mix_rate()) }
+        case .STOP_SOUND:
+            if player.is_sounding then player.voice.stop()
+            ask.answer()
+        case .START_GPU:
+            if Web_Host_Vulkan.start(^player.gpu, player.page) is unsupported or os_error {
+                player.lacks_gpu = true
+                ask.refuse(ENODEV)
+            }
+            else {
+                player.has_gpu = true
+                give_window(player)
+                ask.answer()
+            }
+    }
+
+    return true
+}
+
+give_clipboard :: (ask: ^Web_Host.Ask) {
+    if ask.kind == .CLIPBOARD_TEXT {
+        if text := `scratch Window.clipboard_text() { ask.answer(bytes: [] u8'text) }
+        else if absent { ask.refuse(ENOENT) }
+        else if os_error { ask.refuse(EIO) }
+
+        return
+    }
+
+    if size, pixels := `scratch Window.clipboard_image() { ask.answer(bytes: `scratch Image_Files.encode_png(size, pixels, alpha: true)) }
+    else if absent { ask.refuse(ENOENT) }
+    else if os_error { ask.refuse(EIO) }
+}
+
+// A link a program may open: a page's, or a mail's (another would start any
+// program of the user's that has registered its kind).
+is_web_link :: (address: string -> bool) {
+    lower := `scratch String.to_lower(address)
+
+    return lower.starts_with("https://") or lower.starts_with("http://") or lower.starts_with("mailto:")
+}
+
+web_links_alone_are_opened :: () #test {
+    assert(is_web_link("https://example.com") and is_web_link("HTTP://example.com") and is_web_link("mailto:ann@example.com"))
+    assert(!is_web_link("file:///C:/x.exe") and !is_web_link("ms-settings:") and !is_web_link("C:/x.exe") and !is_web_link(""))
+}
+
+// A file the user chooses, copied into the program's own, under /chosen/.
+bring_file :: (player: *Player, accept: string -> path: string) [refused: i64] {
+    if player.w == null then fail: refused = EACCES
+
+    patterns := `scratch patterns_of(accept)
+    if from := `scratch player.w.choose_file(⦃filters: if patterns == "" then ⟦⟧ else ⟦⦃"Files", patterns⦄⟧⦄) is cancelled { fail: refused = ECANCELED }
+    else if os_error { fail: refused = EIO }
+
+    folder := `scratch File.join_path(player.page.folder, "files/chosen")
+    if File.create_folder(folder) is os_error
+        fail: refused = EIO
+
+    if File.copy_file(from, `scratch File.join_path(folder, from.file_name())) is absent or os_error
+        fail: refused = EIO
+
+    return "/chosen/«from.file_name()»"
+}
+
+// An <input type=file>'s accept as a dialog's patterns: ".sgf,.txt" is
+// "*.sgf;*.txt". One that names a kind of file another way (image/png) is
+// any's.
+patterns_of :: (accept: string -> string) {
+    *patterns: String.Builder
+    for part: accept.split(",") {
+        kind := part.trim()
+        if kind == "" then continue
+        if !kind.starts_with(".") then return ""
+
+        if patterns.count > 0 then patterns.add(";")
+        patterns.add("*«kind»")
+    }
+
+    return patterns.build_and_reset()
+}
+
+a_pages_kinds_of_file_are_a_dialogs_patterns :: () #test {
+    assert(patterns_of(".sgf, .txt") == "*.sgf;*.txt")
+    assert(patterns_of("") == "" and patterns_of(".png,image/jpeg") == "")
+}
+
+// A file of the program's given to the user, who's asked where: one who says
+// nowhere is no failure (a page isn't told).
+give_file :: (player: *Player, from: string, name: string) [refused: i64] {
+    if player.w == null then fail: refused = EACCES
+    if !File.file_exists(from) then fail: refused = ENOENT
+
+    named := if name != "" then name.file_name() else from.file_name()
+    if to := `scratch player.w.choose_file(⦃save: true, file_name: named, default_extension: named.extension()⦄) is cancelled { return }
+    else if os_error { fail: refused = EIO }
+
+    if File.copy_file(from, to) is absent or os_error
+        fail: refused = EIO
+}
+
+// Whether a program may ask by this method: any a page may (never CONNECT or
+// TRACE), but HEAD, which Http can't. It has to be a word, as it's sent as
+// it's written: a line break in it would start a request of its own.
+may_ask_by :: (method: string -> bool) {
+    for b: [] u8'method {
+        if !String.is_letter(b) and b != "-"
+            return false
+    }
+
+    return if (`scratch method.to_upper()) is { case "", "HEAD", "CONNECT", "TRACE", "TRACK": false; case: true }
+}
+
+a_program_asks_by_any_method_a_page_can :: () #test {
+    for method: [] string⟦"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "M-SEARCH"⟧ { assert(may_ask_by(method), method) }
+    for method: [] string⟦"", "HEAD", "connect", "TRACE", "GET / HTTP/1.1\r\nX:", "PUT "⟧ { assert(!may_ask_by(method), method) }
+}
+
+// A request of the network's, on the thread of the program's that asks it.
+ask_network :: (method: string, address: string, headers: [] string, content: [] u8 -> status: i32, body: [] u8) [refused: i64] {
+    status, body = 0, ⟦⟧
+    if !may_ask_by(method) then fail: refused = ENOSYS
+
+    if got, came := Http.make_request(method, address, headers: headers, content: content, agent: "Rain_Player") is { case bad_url: fail: refused = ENOENT; case unsupported: fail: refused = ENOSYS; case os_error: fail: refused = EIO }
+
+    status, body = got, came
+}
+
+////////////////////////////////
+// Its window
+
+open_window :: (player: *Player, title: string) [os_error: Window.Window_Error] {
+    size := Storage.get(player.key, FIRST_SIZE)
+    if made := Window.create_window(if title != "" then title else player.name, size, flags: .DEFAULT | .TOUCHES, background: BACKGROUND) is os_error
+        fail: os_error
+
+    if !Storage.has(player.key) and made.scale > 1 then made.set_size(⦃i32'(f32'size.x * made.scale), i32'(f32'size.y * made.scale)⦄)
+
+    player.w = made
+    if canvas := `global Draw.create_canvas(made.size, made.handle) is os_error {
+        made.destroy()
+        player.w = null
+        fail: os_error
+    }
+
+    player.canvas = canvas
+    player.stale = false
+    give_window(player)
+    say_window(player)
+    player.page.is_open = 1
+}
+
+// The window given the GPU, once there are both. (Where it can't show on it,
+// its frames come as Draw's software renderer's do.)
+give_window :: (player: *Player) {
+    if player.w == null or !player.has_gpu
+        return
+
+    if Web_Host_Vulkan.open_window(^player.gpu, player.w.handle) is { case unsupported, os_error: _ }
+}
+
+// (its size kept, for the next time it's played)
+close_window :: (player: *Player) {
+    player.page.is_open = 0
+    if !player.w.is_maximized() and player.w.size.x > 0 {
+        if Storage.set(player.key, player.w.size) is { case os_error: _ }
+    }
+
+    if player.has_gpu {
+        // (a thread showing a frame may be waiting for the window's messages)
+        for 1 <= GPU_WAITS {
+            if Web_Host_Vulkan.close_window(^player.gpu) is not busy
+                break
+
+            _ := Window.update_windows()
+            player.page.frame_shown()
+            System.sleep(1)
+        }
+    }
+
+    if player.has_image then player.image.destroy()
+    player.has_image = false
+    player.canvas.destroy()
+    player.w.destroy()
+    player.w = null
+}
+
+say_window :: (player: *Player) {
+    w := player.w
+    player.page.set_window(⦃w.size.x, w.size.y, i32'(w.scale * 1000), if w.has_focus then 1 else 0, if Window.keyboard_attached() then 1 else 0⦄)
+}
+
+// What's happened to the window since the last turn, told the program, and what
+// it's said of it.
+tell_program :: (player: *Player) {
+    w := player.w
+    say_window(player)
+    for e: w.events {
+        if told := page_event(e) is not absent then player.page.tell(told)
+    }
+
+    if title := `scratch player.page.new_title() is not absent then w.set_title(title)
+    w.text_input = player.page.wants_text != 0
+    cursor := player.page.cursor
+    if cursor >= 0 and cursor <= i64'Window.Cursor.HIDDEN then w.cursor = Window.Cursor''u8'cursor
+
+    Controller.update()
+    for i: 0 < Controller.MAX_CONTROLLERS {
+        player.page.set_gamepad(i, page_gamepad(Controller.pad(i)))
+        if rumble := player.page.take_rumble(i) is not absent then Controller.rumble(i, rumble.low, rumble.high, rumble.milliseconds)
+    }
+}
+
+// How far a precision touchpad's fingers move is in millimetres, and a page's
+// wheel in notches of 100 CSS pixels, each a 96th of an inch.
+NOTCHES_A_MILLIMETRE :: 96 / 25.4 / 100
+
+// An event of the window's as a page's: absent for one a page isn't told of
+// (its size and focus are say_window's).
+page_event :: (e: Window.Event -> told: Web_Host.Page_Event) [absent] {
+    told = ⦃⦄
+
+    mouse :: (kind: Web_Host.Event_Kind, m: Window.Mouse_Event -> Web_Host.Page_Event) {
+        return ⦃kind: kind, a: i32'u8'm.button, x: f32'm.position.x, y: f32'm.position.y⦄
+    }
+
+    key :: (kind: Web_Host.Event_Kind, k: Window.Key_Event -> Web_Host.Page_Event) {
+        return ⦃kind: kind, a: i32'u8'k.key, b: if k.repeat then 1 else 0, c: i32'k.label⦄
+    }
+
+    touch :: (kind: Web_Host.Event_Kind, t: Window.Touch -> Web_Host.Page_Event) {
+        return ⦃kind: kind, a: i32''t.id, b: if t.pen then 1 else 0, x: t.position.x, y: t.position.y⦄
+    }
+
+    if e is {
+        case key_down: told = key(.KEY_DOWN, key_down)
+        case key_up: told = key(.KEY_UP, key_up)
+        case text:
+            // (one character)
+            if text == "" then fail: absent
+
+            point, _ := Unicode.decode_utf8(text, 0)
+            told = ⦃kind: .TEXT, a: i32'point⦄
+        case mouse_move: told = mouse(.MOUSE_MOVE, mouse_move)
+        case mouse_down: told = mouse(.MOUSE_DOWN, mouse_down)
+        case mouse_up: told = mouse(.MOUSE_UP, mouse_up)
+        case mouse_left: told = ⦃kind: .MOUSE_LEFT⦄
+        case wheel: told = ⦃kind: .WHEEL, y: wheel⦄
+        case wheel_sideways: told = ⦃kind: .WHEEL, x: wheel_sideways⦄
+        case pan: told = ⦃kind: .WHEEL, x: -pan.x * NOTCHES_A_MILLIMETRE, y: pan.y * NOTCHES_A_MILLIMETRE⦄
+        case touch_down: told = touch(.TOUCH_DOWN, touch_down)
+        case touch_move: told = touch(.TOUCH_MOVE, touch_move)
+        case touch_up: told = touch(.TOUCH_UP, touch_up)
+        case: fail: absent
+    }
+}
+
+page_gamepad :: (pad: Controller.Pad -> Web_Host.Page_Gamepad) {
+    if !pad.connected then return ⦃⦄
+
+    *buttons: u32 = 0
+    for b, k: pad.buttons { if b.HELD then buttons |= u32'1 << u32'k }
+
+    return ⦃connected: 1, kind: i32'u8'pad.kind, buttons: buttons, axes: pad.axes⦄
+}
+
+a_windows_events_are_a_pages :: () #test {
+    if e := page_event(.key_down(⦃.A, 97, ⦃⦄, true⦄)) is not absent then assert(e == ⦃kind: .KEY_DOWN, a: 4, b: 1, c: 97⦄)
+    if m := page_event(.mouse_down(⦃.RIGHT, ⦃3, 4⦄, ⦃⦄⦄)) is not absent then assert(m == ⦃kind: .MOUSE_DOWN, a: 1, x: 3, y: 4⦄)
+    if t := page_event(.text("é")) is not absent then assert(t == ⦃kind: .TEXT, a: 0xE9⦄)
+    if _ := page_event(.close) is not absent then assert(false, "a page isn't told its window's closing")
+}
+
+// The frame it's waiting to have shown, or the last again where the window's
+// another size: stretched to it, as a page's canvas is, till the program draws
+// one that fits.
+show_frame :: (player: *Player) {
+    w := player.w
+    if player.has_gpu and Web_Host_Vulkan.has_shown(^player.gpu) {
+        // (the window's the GPU's to draw on)
+        player.page.frame_shown()
+
+        return
+    }
+
+    if w.size.x <= 0 or w.size.y <= 0 {
+        // (minimized: its frames go by)
+        player.page.frame_shown()
+
+        return
+    }
+
+    if player.canvas.size != w.size {
+        if player.canvas.resize(w.size) is { case os_error: return }
+
+        player.stale = true
+    }
+
+    if width, height, from := player.page.new_frame() is not absent {
+        take_frame(player, ⦃width, height⦄, from)
+        player.page.frame_shown()
+        player.stale = true
+    }
+
+    if !player.stale then return
+
+    player.stale = false
+    if !player.has_image {
+        player.canvas.clear(Draw.rgb(BACKGROUND))
+    }
+    else if player.image.size == w.size {
+        player.canvas.draw_image(player.image, ⦃0, 0⦄)
+    }
+    else {
+        player.canvas.draw_image(player.image, ⦃0, 0⦄, ⦃f32'w.size.x, f32'w.size.y⦄, 0)
+    }
+
+    player.canvas.present(w.handle)
+}
+
+// (each pixel made opaque, as an image's alpha is read)
+take_frame :: (player: *Player, size: Wide.i32x2, from: [] u32) {
+    if player.pixels.count != from.count {
+        player.pixels.clear()
+        `global player.pixels.append(from)
+    }
+
+    for *p, k: player.pixels { p = from[k] | 0xFF00_0000 }
+    if player.has_image and player.image.size == size {
+        if player.image.update_image(player.pixels) is { case bad_image: _ }
+
+        return
+    }
+
+    if player.has_image then player.image.destroy()
+    player.has_image = false
+    if image := `global Draw.image_from_pixels(size, player.pixels) is not bad_image {
+        player.image = image
+        player.has_image = true
+    }
+}
+
+////////////////////////////////
+// Its sound: the ring it keeps filled, played as one of Audio's voices
+
+Ring_State :: struct {
+    ring: u64 // (its address: the program's memory outlasts Audio)
+    frames: i64
+    rate: i32 // what the program was told it's played at
+    at: f64 // where between `last` and `next`, once the device's rate is another
+    last: [2] f32
+    next: [2] f32
+}
+
+start_sound :: (player: *Player, ring: ^i32, frames: i64) [refused: i64] {
+    if !player.is_sounding {
+        if Audio.start() is { case unsupported: fail: refused = ENOSYS; case os_error: fail: refused = EIO }
+
+        player.is_sounding = true
+    }
+    else {
+        player.voice.stop()
+    }
+
+    *state := [1] Ring_State⟦⦃ring: u64'ring, frames: frames, rate: Audio.mix_rate()⦄⟧
+    player.voice = Audio.generate(play_ring, [] u8''state, stereo: true)
+}
+
+play_ring :: (bytes: [] *u8, _: Audio.Controls, rate: i32, _: f32, into: [] *f32) {
+    states := [] *Ring_State''bytes
+    *state := ^states[0]
+    ring := ^i32'(^void'state.ring)
+    if rate == state.rate {
+        count := Web_Host.read_sound(ring, state.frames, into)
+        for *s: into[count * 2:] { s = 0 }
+
+        return
+    }
+
+    step := f64'state.rate / f64'rate
+    for f: 0 < into.count / 2 {
+        while state.at >= 1 {
+            state.last = state.next
+            state.next = ⟦0, 0⟧
+            _ := Web_Host.read_sound(ring, state.frames, state.next[:])
+            state.at -= 1
+        }
+
+        t := f32'state.at
+        into[f * 2] = Math.mix(state.last[0], state.next[0], t)
+        into[f * 2 + 1] = Math.mix(state.last[1], state.next[1], t)
+        state.at += step
+    }
+}
+
+a_programs_ring_is_played :: () #test {
+    *ring: [2 + 16 * 2] i32
+    samples := [] *f32''ring[2:]
+    for f: 0 < 8 {
+        samples[f * 2] = f32'f / 10
+        samples[f * 2 + 1] = -f32'f / 10
+    }
+
+    ring[1] = 8
+    *state := [1] Ring_State⟦⦃ring: u64'^ring[0], frames: 16, rate: 100⦄⟧
+    *out: [12] f32
+    play_ring([] *u8''state, ⦃⦄, 100, 1, out)
+    assert(ring[0] == 6 and out[2] == 0.1 and out[3] == -0.1 and out[10] == 0.5, "«out»")
+
+    // (all it had, then silence)
+    play_ring([] *u8''state, ⦃⦄, 100, 1, out)
+    assert(ring[0] == 8 and out[2] == 0.7 and out[4] == 0, "«out»")
+}
+
+a_ring_at_another_rate_keeps_its_pitch :: () #test {
+    *ring: [2 + 16 * 2] i32
+    samples := [] *f32''ring[2:]
+    for f: 0 < 16 { samples[f * 2] = f32'f }
+    ring[1] = 16
+    *state := [1] Ring_State⟦⦃ring: u64'^ring[0], frames: 16, rate: 100⦄⟧
+    *out: [32] f32
+    play_ring([] *u8''state, ⦃⦄, 200, 1, out)
+
+    // (half as quick through it, each other one between two)
+    assert(Math.abs(out[20] - out[16] - 1) < 0.001 and Math.abs(out[18] - out[16] - 0.5) < 0.001, "«out»")
+}
+
+main :: (args: [] string) [failed: string, ended: Exit_Reason] {
+    #if #program.os == .WINDOWS { _ := OS_Windows.attach_parent_console() }
+    *given := args[1:]
+    if given.count > 0 and given[0] == "-path" {
+        echo(args[0])
+        return
+    }
+
+    *assets := ""
+    if given.count > 0 and given[0].starts_with("-assets:") {
+        assets = given[0]["-assets:".count:]
+        given = given[1:]
+    }
+
+    *wasm := ""
+    if given.count > 0 {
+        wasm = given[0]
+        given = given[1:]
+    }
+    else {
+        if chosen := choose_program() is cancelled { return }
+        else if os_error { fail: failed = "there's nothing to choose a .wasm with («os_error»): give it one" }
+
+        wasm = chosen
+    }
+
+    if wasm.extension() == "js" then wasm = "«wasm.without_extension()».wasm"
+    if whole := File.full_path(wasm) is os_error
+        fail: failed = "«wasm» isn't a path: «os_error»"
+
+    if bytes := File.read_file(whole) is absent { fail: failed = "there's no «whole»" }
+    else if os_error { fail: failed = "«whole» can't be read: «os_error»" }
+
+    *page: Web_Host.Page in global
+    *player: Player in global
+    player.page = ^page
+    player.name = whole.file_name().without_extension()
+    player.key = program_key(player.name, whole)
+    if home := data_folder() is absent
+        fail: failed = "there's no folder to keep the program's files in: set LOCALAPPDATA (or HOME)"
+
+    page.folder = File.join_path(home, player.key)
+    page.assets = if assets != "" then assets else File.join_path(whole.folder_of(), "assets")
+    page.request = ask_network
+    if Web_Host.start_program([] u8'bytes, player.name, given, ^page) is bad_program { fail: failed = "«whole» can't be played: «bad_program»" }
+    else if os_error { fail: failed = "«whole» can't be played: «os_error»" }
+
+    code := play(player)
+    let_go(player)
+    if code == 0 then return
+
+    if player.lacks_gpu then fail: ended = ⦃code, "«player.name» draws by WebGPU, which here needs Vulkan 1.3, and this computer's graphics driver hasn't it"⦄
+
+    // (what it said is on the console already, where there's one)
+    fail: ended = ⦃code, if has_console() then "" else player.page.said_wrong()⦄
+}

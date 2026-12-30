@@ -5,7 +5,10 @@
 // which nephos --install puts there: install.rain), which answers MCP on its
 // standard input and output and passes each tool call on to the nephos window
 // open on the agent's folder (or a folder it's in, else the only window open),
-// over a named pipe the window listens on, a line of JSON each way. The tools:
+// over a named pipe (elsewhere than Windows, a Unix socket) the window listens
+// on, a line of JSON each way. The system's part of that, and of starting
+// nephos and a terminal, is system_windows.rain's or system_posix.rain's. The
+// tools:
 // say (text in the console, as the agent's), next_message (waits for what the
 // user sends with Enter, capsules expanded), show (a file opened at a place,
 // for the user to see: in its project's window, the repository it's in, started
@@ -40,23 +43,21 @@ Link_State :: enum u8 {
 
 Agent_Link :: struct {
     state: Link_State
-    pipe: OS_Windows.File_Handle
-    event: OS_Windows.Event_Handle
-    overlapped: OS_Windows.Overlapped
+    system: Link_System // its pipe, as the system has it
     buffer: [4096] u8
     request: [REQUEST_BYTES] u8
     request_count: i64
     held_until: f64 // (HOLDING: when it's answered with no message)
-    waiter: String.Array_String(128) // (HOLDING: whose wait it is, as its stub names it, to cancel it by)
-    write: OS_Windows.Overlapped // a line's being written: here, not in `write_link`, as Windows may finish with it just after that gives up
+    waiter: String.Array_String⟨128⟩ // (HOLDING: whose wait it is, as its stub names it, to cancel it by)
 }
 
 Agent_Server :: struct {
     name: string // the pipe's
+    prepared: bool // what its links need is made
     running: bool // listening (not if another nephos has this folder's pipe)
     used: bool // an agent's called a tool: what the user sends is its
     channel: bool // a channel's watched this window: the Agent panel's a console only while one does (`agent_connected`)
-    write_event: OS_Windows.Event_Handle
+    system: Server_System
     links: [AGENT_LINKS] Agent_Link
     messages: [..] string // sent by the user, not yet taken by next_message
 }
@@ -86,33 +87,18 @@ Link_Answer :: struct {
     error: bool
 }
 
-// The pipe for a project's folder: \\.\pipe\nephos-<a hash of its path>
-// (in the current arena).
-agent_pipe_name :: (folder: string -> string) {
-    *hash: u64 = 0
-    `scratch {
-        normal := String.to_lower(String.trim_end(String.replace(folder, "\\", "/"), "/"))
-        hash = u64''Hash.meow(normal)
-    }
-
-    return String.copy(#"\\.\pipe\nephos-«hash, ⟨base: 16⟩»"#)
-}
-
 // Listening begun on the folder's pipe (not, if another nephos has it).
 start_agent_server :: (server: *Agent_Server, folder: string) {
     server.name = `global agent_pipe_name(folder)
-    if made_write := OS_Windows.create_event() is os_error
-        return
+    server.prepared = prepare_links(server)
+    server.running = server.prepared and listen(server, true)
+}
 
-    server.write_event = made_write
-    for *link: server.links {
-        if made_event := OS_Windows.create_event() is os_error
-            return
-
-        link.event = made_event
-    }
-
-    server.running = listen(server, true)
+// The window's closing: its clients' links closed, and its pipe with them.
+stop_agent_server :: (server: *Agent_Server) {
+    for link, i: server.links { if link.state != .FREE then close_link(server, i) }
+    stop_listening(server)
+    server.running = false
 }
 
 // Another folder opened in the window: listening moved to its pipe, the old
@@ -122,11 +108,11 @@ move_agent_server :: (server: *Agent_Server, folder: string) {
     if server.name == `scratch agent_pipe_name(folder)
         return
 
-    for link, i: server.links { if link.state != .FREE then close_link(server, i) }
+    stop_agent_server(server)
     server.name = `global agent_pipe_name(folder)
     server.used = false
     server.channel = false
-    server.running = server.links[# - 1].event != null and listen(server, true)
+    server.running = server.prepared and listen(server, true)
 }
 
 // A free link made the listener: false if the pipe's another's.
@@ -135,41 +121,28 @@ listen :: (server: *Agent_Server, first: bool -> bool) {
     for link, i: server.links { if link.state == .FREE and free < 0 then free = i }
     if free < 0 then return true
 
-    if made := OS_Windows.create_named_pipe(server.name, 65536, first) is taken or os_error
+    if connected := open_link(server, free, first) is refused
         return false
 
-    server.links[free].pipe = made
     server.links[free].state = .LISTENING
     server.links[free].request_count = 0
-    server.links[free].overlapped = ⟨⟩
-    server.links[free].overlapped.event = server.links[free].event
-    OS_Windows.reset_event(server.links[free].event)
-    if connected := OS_Windows.connect_named_pipe(server.links[free].pipe, ^server.links[free].overlapped) {
-        if connected {
-            // (a client came before the wait began)
-            server.links[free].state = .READING
-            start_link_read(server, free)
+    if connected {
+        // (a client came before the wait began)
+        server.links[free].state = .READING
+        start_link_read(server, free)
 
-            return listen(server, false)
-        }
-    }
-    else if os_error {
-        close_link(server, free)
+        return listen(server, false)
     }
 
     return true
 }
 
 start_link_read :: (server: *Agent_Server, i: i64) {
-    server.links[i].overlapped = ⟨⟩
-    server.links[i].overlapped.event = server.links[i].event
-    if OS_Windows.read_file_overlapped(server.links[i].pipe, server.links[i].buffer[:], ^server.links[i].overlapped) is os_error {
-        close_link(server, i)
-    }
+    if !begin_read(server, i) then close_link(server, i)
 }
 
 close_link :: (server: *Agent_Server, i: i64) {
-    OS_Windows.close_handle(server.links[i].pipe)
+    shut_link(server, i)
     server.links[i].state = .FREE
     server.links[i].request_count = 0
 }
@@ -177,7 +150,7 @@ close_link :: (server: *Agent_Server, i: i64) {
 // What's come over the pipe: each tool call whose line is whole (in the
 // current arena), its link waiting for its answer.
 step_agent_server :: (server: *Agent_Server -> requests: [..] Agent_Request) {
-    requests = ⟨⟩
+    requests = ⦃⦄
     if !server.running then return
 
     for i: 0 < AGENT_LINKS {
@@ -185,16 +158,13 @@ step_agent_server :: (server: *Agent_Server -> requests: [..] Agent_Request) {
         if state == .FREE or state == .ANSWERING
             continue
 
-        *n: i64 = 0
-        if got := OS_Windows.overlapped_result(server.links[i].pipe, ^server.links[i].overlapped, false) is incomplete {
+        if n := link_result(server, i) is incomplete {
             continue
         }
-        else if os_error {
+        else if gone {
             close_link(server, i)
             continue
         }
-
-        n = got
 
         if state is {
             case .LISTENING:
@@ -233,7 +203,7 @@ step_agent_server :: (server: *Agent_Server -> requests: [..] Agent_Request) {
 
 // A request's line read (in the current arena).
 read_request :: (line: string, link: i64 -> Agent_Request) {
-    *r: Agent_Request = ⟨link: link, line: 1, column: 1, timeout: 300, count: 20⟩
+    *r: Agent_Request = ⦃link: link, line: 1, column: 1, timeout: 300, count: 20⦄
     if value := `scratch Json.parse_json(line) is not bad_json {
         r.tool = json_text(value, "tool")
         if arguments := value.member("arguments") is not absent {
@@ -292,7 +262,7 @@ answer_link :: (server: *Agent_Server, i: i64, text: string, error: bool) {
     with scratch.rewind()
 
     was := server.links[i].state
-    answer: Link_Answer = ⟨text, error⟩
+    answer: Link_Answer = ⦃text, error⦄
     if !write_link(server, i, `scratch "«Json.to_json(answer)»\n")
         return
 
@@ -310,28 +280,11 @@ WRITE_WAIT : u32 : 1000
 // A line written to a link's client, waited for: whether it was (if not, or
 // it isn't read in time, the link's closed).
 write_link :: (server: *Agent_Server, i: i64, line: string -> bool) {
-    *written: i64 = 0
-    until := Time.since_launch().in_seconds() + f64'WRITE_WAIT / 1000
-    while written < line.count {
-        server.links[i].write = ⟨⟩
-        server.links[i].write.event = server.write_event
-        if OS_Windows.write_file_overlapped(server.links[i].pipe, [] u8'(line[written:]), ^server.links[i].write) is os_error {
-            close_link(server, i)
-            return false
-        }
+    if write_to_link(server, i, line) then return true
 
-        left := Math.max((until - Time.since_launch().in_seconds()) * 1000, 0)
-        events := [1] OS_Windows.Event_Handle⟦server.write_event⟧
-        if _ := OS_Windows.wait_for_multiple_objects(events, u32'i64'left) is { case timed_out, os_error: _ }
-        if n := OS_Windows.overlapped_result(server.links[i].pipe, ^server.links[i].write, false) is incomplete or os_error {
-            close_link(server, i)
-            return false
-        }
+    close_link(server, i)
 
-        written += n
-    }
-
-    return true
+    return false
 }
 
 // What a channel's watch is given for each message the user sends: the
@@ -356,7 +309,7 @@ watch_link :: (server: *Agent_Server, i: i64) {
 send_to_watchers :: (server: *Agent_Server, message: string, file: string, line: i64 -> bool) {
     with scratch.rewind()
 
-    event: Watch_Event = ⟨message, file, line⟩
+    event: Watch_Event = ⦃message, file, line⦄
     text := `scratch "«Json.to_json(event)»\n"
     *taken := false
     for i: 0 < AGENT_LINKS {
@@ -449,21 +402,21 @@ agent_listening :: (server: Agent_Server -> bool) {
 // The events a wait should wake for: each link's that's waiting on the pipe
 // (in the current arena).
 agent_events :: (server: Agent_Server -> events: [..] Window.Event_Handle) {
-    events = ⟨⟩
+    events = ⦃⦄
     if !server.running then return
 
-    for link: server.links {
+    for link, i: server.links {
         if link.state == .FREE or link.state == .ANSWERING
             continue
 
-        events.add(link.event)
+        events.add(link_event(server, i))
     }
 }
 
 ////////////////////////////////
 // The stub: nephos --mcp
 
-AGENT_INSTRUCTIONS :: "nephos is the user's IDE, and its Agent panel is a console for talking to you. When the user asks you to open a file, open it with show: it opens the file's project (the repository it's in) in nephos, starting nephos if it isn't open. When they ask how something works and the answer runs through several procedures, show it with show_boxes: pieces of the code in boxes, joined by lines. Call next_message to take what the user's said in the Agent panel (code they clicked comes as its file:line:column and the code, in a block); answer with say, doing the work as you would otherwise. transcript gives what's been said in the panel lately, theirs and yours (all of it is also written to a file a day, messages/<date>.md beside nephos.exe, which your own file tools may not see: the Claude app redirects AppData, so use transcript); what the user sends starts with which nephos it's from (its process's ID). When the user asks for nephos's colours changed (a keyword's, strings', a background's), use theme: with no arguments it lists the rules, and given a scope and a colour it sets one, seen at once."
+AGENT_INSTRUCTIONS :: "nephos is the user's IDE, and its Agent panel is a console for talking to you. When the user asks you to open a file, open it with show: it opens the file's project (the repository it's in) in nephos, starting nephos if it isn't open. When they ask how something works and the answer runs through several procedures, show it with show_boxes: pieces of the code in boxes, joined by lines. Call next_message to take what the user's said in the Agent panel (code they clicked comes as its file:line:column and the code, in a block); answer with say, doing the work as you would otherwise. transcript gives what's been said in the panel lately, theirs and yours (all of it is also written to a file a day, messages/<date>.md beside nephos's program, which your own file tools may not see, so use transcript); what the user sends starts with which nephos it's from (its process's ID). When the user asks for nephos's colours changed (a keyword's, strings', a background's), use theme: with no arguments it lists the rules, and given a scope and a colour it sets one, seen at once."
 
 // The instructions as a channel (`--channel`): the user's messages come as
 // its events.
@@ -526,8 +479,8 @@ stub_watching: bool
 // The next_messages asked for last, each on a thread of its own: its
 // request's id, and the folder whose window it went to, to cancel it there.
 Stub_Wait :: struct {
-    id: String.Array_String(96)
-    folder: String.Array_String(1024)
+    id: String.Array_String⟨96⟩
+    folder: String.Array_String⟨1024⟩
 }
 
 stub_waits: [8] Stub_Wait
@@ -537,16 +490,12 @@ stub_waited: i64 // how many there have been
 // `channel`).
 run_agent_stub :: (folder: string, channel := false) {
     stub_channel = channel
-    *input: OS_Windows.File_Handle = null
-    *output: OS_Windows.File_Handle = null
-    if found_input := OS_Windows.standard_handle(.INPUT) is absent or os_error
+    if input := standard_input() is absent
         return
 
-    input = found_input
-    if found_output := OS_Windows.standard_handle(.OUTPUT) is absent or os_error
+    if output := standard_output() is absent
         return
 
-    output = found_output
     for line: lines_read(input) {
         trimmed := String.trim(line)
         if trimmed.count > 0 then stub_message(trimmed, output, folder)
@@ -555,13 +504,13 @@ run_agent_stub :: (folder: string, channel := false) {
 
 // Each line that comes from a pipe or a file, whole, till it ends (a last one
 // with no newline left out): a view good till the next.
-lines_read :: #for (input: OS_Windows.File_Handle -> line: string) {
+lines_read :: #for (input: Pipe_Handle -> line: string) {
     *pending: [..] u8
     *pending_place := arena()
     *buffer: [4096] u8
     *open := true
     while open {
-        n := if got := OS_Windows.read_file(input, buffer) is not os_error then got else 0
+        n := read_pipe(input, buffer)
         open = n > 0
         `pending_place pending.append(buffer[:n])
         *from: i64 = 0
@@ -581,7 +530,7 @@ lines_read :: #for (input: OS_Windows.File_Handle -> line: string) {
 }
 
 // A message from the agent answered (a notification needs none).
-stub_message :: (line: string, output: OS_Windows.File_Handle, folder: string) {
+stub_message :: (line: string, output: Pipe_Handle, folder: string) {
     with scratch.rewind()
 
     `scratch {
@@ -593,7 +542,7 @@ stub_message :: (line: string, output: OS_Windows.File_Handle, folder: string) {
             if method == "notifications/initialized" {
                 if stub_channel and !stub_watching {
                     stub_watching = true
-                    *watched: String.Array_String(1024)
+                    *watched: String.Array_String⟨1024⟩
                     watched.set(folder)
                     _ := thread(watch_window(watched))
                 }
@@ -654,7 +603,7 @@ stub_message :: (line: string, output: OS_Windows.File_Handle, folder: string) {
                             path := path_from(folder, given.path)
                             target = project_folder_of(path)
                             if !start_window(target) then refused = "nephos couldn't be started on «target»."
-                            shown: Show_Arguments = ⟨path, given.line, given.column, given.end_line, given.end_column⟩
+                            shown: Show_Arguments = ⦃path, given.line, given.column, given.end_line, given.end_column⦄
                             passed = Json.to_json(shown)
                             if stub_project != target then stub_project = `global String.copy(target)
                         }
@@ -669,10 +618,10 @@ stub_message :: (line: string, output: OS_Windows.File_Handle, folder: string) {
                             }
                             else {
                                 *boxes: [given.boxes.count] Box_Given in scratch
-                                for b, k: given.boxes { boxes[k] = ⟨b.name, path_from(folder, b.path), b.note, b.lines⟩ }
+                                for b, k: given.boxes { boxes[k] = ⦃b.name, path_from(folder, b.path), b.note, b.lines⦄ }
                                 target = project_folder_of(boxes[0].path)
                                 if !start_window(target) then refused = "nephos couldn't be started on «target»."
-                                whole: Boxes_Given = ⟨given.title, boxes⟩
+                                whole: Boxes_Given = ⦃given.title, boxes⦄
                                 passed = Json.to_json(whole)
                                 if stub_project != target then stub_project = `global String.copy(target)
                             }
@@ -689,7 +638,7 @@ stub_message :: (line: string, output: OS_Windows.File_Handle, folder: string) {
                     // is heard)
                     if name == "next_message" and id.count <= 96 and target.count <= 1024 {
                         seconds: i64 = if given := Json.parse_json(arguments) is bad_json then 300 else json_number(given, "timeout_seconds", 300)
-                        *wait: Stub_Wait = ⟨⟩
+                        *wait: Stub_Wait = ⦃⦄
                         wait.id.set(id)
                         wait.folder.set(target)
                         stub_waits[stub_waited % stub_waits.count] = wait
@@ -725,7 +674,7 @@ path_from :: (folder: string, given: string -> string) {
 
 // A wait as its window knows it: the stub's process and the request's id.
 waiter_of :: (wait: Stub_Wait -> string) {
-    return "«OS_Windows.current_process_id()» «wait.id.as_string()»"
+    return "«process_id()» «wait.id.as_string()»"
 }
 
 // A next_message's thread: the user's next message waited for, and the agent
@@ -738,7 +687,7 @@ wait_for_message :: (output: u64, wait: Stub_Wait, seconds: i64) {
         if failed and text == WAIT_CANCELLED
             return
 
-        write_line(OS_Windows.File_Handle'output, #"{"jsonrpc":"2.0","id":«wait.id.as_string()»,"result":{"content":[{"type":"text","text":«Json.to_json(text)»}],"isError":«failed»}}"#)
+        write_line(Pipe_Handle'output, #"{"jsonrpc":"2.0","id":«wait.id.as_string()»,"result":{"content":[{"type":"text","text":«Json.to_json(text)»}],"isError":«failed»}}"#)
     }
 }
 
@@ -754,17 +703,15 @@ cancel_in_window :: (wait: Stub_Wait) {
 // folder it's in, else the only window open) passed on to the agent as a
 // channel event as it's sent; the window looked for again a second after it
 // closes, or while there's none.
-watch_window :: (watched: String.Array_String(1024)) {
+watch_window :: (watched: String.Array_String⟨1024⟩) {
     folder := watched.as_string()
-    *output: OS_Windows.File_Handle = null
-    if found := OS_Windows.standard_handle(.OUTPUT) is absent or os_error
+    if output := standard_output() is absent
         return
 
-    output = found
     loop {
         with scratch.rewind()
 
-        *pipe: OS_Windows.File_Handle = null
+        *pipe := NO_PIPE
         if opened := window_pipe_for(folder) {
             pipe = opened
         }
@@ -775,9 +722,9 @@ watch_window :: (watched: String.Array_String(1024)) {
             }
         }
 
-        if pipe != null {
+        if pipe != NO_PIPE {
             pass_events(pipe, output)
-            OS_Windows.close_handle(pipe)
+            close_pipe(pipe)
         }
 
         System.sleep(1000)
@@ -786,8 +733,8 @@ watch_window :: (watched: String.Array_String(1024)) {
 
 // A window's watch asked for, then each event it writes passed on to the
 // agent, until it closes.
-pass_events :: (pipe: OS_Windows.File_Handle, output: OS_Windows.File_Handle) {
-    if _ := OS_Windows.write_file(pipe, [] u8'(#"{"tool":"watch","arguments":{}}"# + "\n")) is os_error
+pass_events :: (pipe: Pipe_Handle, output: Pipe_Handle) {
+    if !write_pipe(pipe, #"{"tool":"watch","arguments":{}}"# + "\n")
         return
 
     for line: lines_read(pipe) { pass_event(line, output) }
@@ -795,7 +742,7 @@ pass_events :: (pipe: OS_Windows.File_Handle, output: OS_Windows.File_Handle) {
 
 // A window's event (a `Watch_Event`'s line) written to the agent as a
 // channel event: the message, with the file and line the user's at.
-pass_event :: (line: string, output: OS_Windows.File_Handle) {
+pass_event :: (line: string, output: Pipe_Handle) {
     with scratch.rewind()
 
     if event := `scratch line.parse_json(Watch_Event) is not bad_json or mismatch {
@@ -804,10 +751,10 @@ pass_event :: (line: string, output: OS_Windows.File_Handle) {
     }
 }
 
-// A line written whole, in one write (so the watching thread's lines and the
-// answers never mix).
-write_line :: (output: OS_Windows.File_Handle, line: string) {
-    if _ := OS_Windows.write_file(output, [] u8'`scratch "«line»\n") is { case os_error: _ }
+// A line written whole (so the watching thread's lines and the answers never
+// mix).
+write_line :: (output: Pipe_Handle, line: string) {
+    write_output(output, `scratch "«line»\n")
 }
 
 // The project a file's in: the folder of the repository it's in (the
@@ -826,28 +773,13 @@ project_folder_of :: (path: string -> string) {
 
 // A nephos window open on the project, started (on its own, outliving this
 // stub) if there's none, waited for until it's listening: whether it is.
-//
-// It's started by `nephos --start`, a process of its own that starts it
-// and ends, given the desktop app policy that puts what it starts outside a
-// packaged app's environment: so a window an agent's app starts (the Claude
-// app is an MSIX package, which redirects what its processes write to
-// AppData and HKCU to a copy of its own) sees the files and settings a
-// window the user starts sees.
 start_window :: (project: string -> bool) {
     with scratch.rewind()
 
     name := `scratch agent_pipe_name(project)
     if window_listening(name) then return true
 
-    *exe := ""
-    if found := `scratch nephos_exe() is os_error
-        return false
-
-    exe = found
-    if !launch(`scratch "\"«exe»\" --start \"«project»\"", true) {
-        if !launch(`scratch "\"«exe»\" \"«project»\"", false)
-            return false
-    }
+    if !start_nephos_on(project) then return false
 
     for 1 <= 100 {
         if window_listening(name) then return true
@@ -858,77 +790,15 @@ start_window :: (project: string -> bool) {
     return false
 }
 
-// nephos.exe in this program's folder, not this program's own exe: one
+// nephos in this program's folder, not this program's own file: one
 // updated while a stub runs, the stub moved aside, starts as the update (in
 // the current arena).
-nephos_exe :: (-> path: string) [os_error: OS_Windows.Windows_Error] {
+nephos_exe :: (-> path: string) [absent] {
     path = ""
-    *beside := ""
-    if found := `scratch OS_Windows.module_file_name() is os_error
-        fail: os_error
+    if found := `scratch own_path() is absent
+        fail: absent
 
-    beside = "«File.folder_of(String.replace(found, "\\", "/"))»/nephos.exe"
-    path = String.copy(beside)
-}
-
-// A command line started as a process of its own, with no console (or one of
-// its own, `console`), in a folder ("": this process's), with an environment
-// (none: this process's), outside this one's job where that's allowed (and,
-// `children_outside_package`, what it starts outside a package's
-// environment): whether it started.
-launch :: (command: string, children_outside_package: bool, console := false, folder := "", environment: [] string = ⟨⟩ -> bool) {
-    own := if console then OS_Windows.Process_Creation.CREATE_NEW_CONSOLE else .DETACHED_PROCESS
-
-    // (the second, for a job that doesn't allow breaking away)
-    for flags: [] OS_Windows.Process_Creation⟦own | .CREATE_BREAKAWAY_FROM_JOB, own⟧ {
-        if process, first_thread := OS_Windows.create_process(command, null, null, null, folder: folder, flags: flags, environment: environment, children_outside_package: children_outside_package) is not absent or os_error {
-            OS_Windows.close_handle(process)
-            OS_Windows.close_handle(first_thread)
-
-            return true
-        }
-    }
-
-    return false
-}
-
-// nephos --start folder: a window started on it, by this process, which
-// then ends (`start_window`'s first step).
-start_from_stub :: (folder: string) [failed: string] {
-    *exe := ""
-    if found := `scratch nephos_exe() is os_error
-        fail: failed = "nephos.exe wasn't found"
-
-    exe = found
-    if !launch(`scratch "\"«exe»\" \"«folder»\"", false)
-        fail: failed = "nephos couldn't be started on «folder»."
-}
-
-// Restart's new window: the nephos.exe beside this one started on the
-// folder, showing a file (none: "") at a line, once this process has ended
-// (--after: till then this one holds the project's pipe, and a window
-// started on it would hand its file to this one and end).
-restart_window :: (folder: string, file: string, line: i64) [failed: string] {
-    with scratch.rewind()
-
-    *exe := ""
-    if found := `scratch nephos_exe() is os_error
-        fail: failed = "nephos.exe wasn't found"
-
-    exe = found
-    windows_exe := `scratch String.replace(exe, "/", "\\")
-    shown := if file.count > 0 then `scratch " --open \"«file»\" --line «line»" else ""
-    command := `scratch "\"«windows_exe»\" --after «OS_Windows.current_process_id()»«shown» \"«folder»\""
-    if !launch(command, false) then fail: failed = "nephos couldn't be started again"
-}
-
-// --after: this process waits for the one restarting it to end (10 seconds
-// at most).
-wait_for_restart :: (id: u32) {
-    if process := OS_Windows.open_process(id, .SYNCHRONIZE) is not os_error {
-        if _ := OS_Windows.wait_for_single_object(process, 10_000) is { case os_error: _ }
-        OS_Windows.close_handle(process)
-    }
+    path = "«File.folder_of(found)»/«NEPHOS_PROGRAM»"
 }
 
 // A path given on the command line, whole, with forward slashes: from the
@@ -956,8 +826,8 @@ shown_in_window :: (project: string, full: string -> bool) {
     if !window_listening(`scratch agent_pipe_name(project))
         return false
 
-    if OS_Windows.allow_set_foreground_window() is { case os_error: _ }
-    shown: Show_Arguments = ⟨path: full⟩
+    let_others_to_front()
+    shown: Show_Arguments = ⦃path: full⦄
     *refused := true
     `scratch {
         _, failed := call_window(project, "show", Json.to_json(shown))
@@ -967,22 +837,12 @@ shown_in_window :: (project: string, full: string -> bool) {
     return !refused
 }
 
-// Whether a window's listening on the pipe (busy or not), without taking it.
-window_listening :: (name: string -> bool) {
-    if OS_Windows.wait_named_pipe(name, 1) is {
-        case absent: return false
-        case timed_out, os_error: _
-    }
-
-    return true
-}
-
 // A tool call passed on to the window open on the folder (or one it's in),
 // else the only window open, and its answer (in the current arena).
 call_window :: (folder: string, tool: string, arguments: string -> text: string, failed: bool) {
     text = ""
     failed = true
-    *pipe: OS_Windows.File_Handle = null
+    *pipe := NO_PIPE
     if opened := window_pipe_for(folder) {
         pipe = opened
     }
@@ -993,7 +853,7 @@ call_window :: (folder: string, tool: string, arguments: string -> text: string,
             if only := open_window_pipe(names[0]) is not absent then pipe = only
         }
 
-        if pipe == null {
+        if pipe == NO_PIPE {
             *b: String.Builder
             b.add("nephos isn't open on «folder» (or a folder it's in)")
             if names.count > 1 {
@@ -1006,7 +866,7 @@ call_window :: (folder: string, tool: string, arguments: string -> text: string,
                             if !refused then on = said
                         }
 
-                        OS_Windows.close_handle(other)
+                        close_pipe(other)
                     }
 
                     separator := if k == 0 then " " else ", "
@@ -1021,13 +881,13 @@ call_window :: (folder: string, tool: string, arguments: string -> text: string,
         }
     }
 
-    defer OS_Windows.close_handle(pipe)
+    defer close_pipe(pipe)
     text, failed = ask_window(pipe, tool, arguments)
 }
 
 // The pipe of the window open on the folder, or the nearest folder it's in.
-window_pipe_for :: (folder: string -> pipe: OS_Windows.File_Handle) [absent] {
-    pipe = null
+window_pipe_for :: (folder: string -> pipe: Pipe_Handle) [absent] {
+    pipe = NO_PIPE
     for at: folders_up(`scratch String.replace(folder, "\\", "/")) {
         if opened := open_window_pipe(`scratch agent_pipe_name(at)) is not absent
             return opened
@@ -1036,39 +896,13 @@ window_pipe_for :: (folder: string -> pipe: OS_Windows.File_Handle) [absent] {
     fail: absent
 }
 
-// Every nephos window's pipe, each once (in the current arena).
-window_pipe_names :: (-> names: [..] string) {
-    names = ⟨⟩
-    *find: OS_Windows.Find_Handle = null
-    *first := ""
-    if handle, found := `scratch OS_Windows.find_first_file(#"\\.\pipe\*"#) is absent or os_error
-        return
-
-    find = handle
-    first = found.name
-
-    defer OS_Windows.find_close(find)
-    *name := first
-    loop {
-        if String.starts_with(name, "nephos-") {
-            full := `scratch "\\\\.\\pipe\\«name»"
-            if !names.contains(full) then names.add(String.copy(full))
-        }
-
-        if next := `scratch OS_Windows.find_next_file(find) is out_of_files or os_error
-            break
-
-        name = next.name
-    }
-}
-
 // A tool call sent over a window's pipe, and its answer (in the current
 // arena).
-ask_window :: (pipe: OS_Windows.File_Handle, tool: string, arguments: string -> text: string, failed: bool) {
+ask_window :: (pipe: Pipe_Handle, tool: string, arguments: string -> text: string, failed: bool) {
     text = ""
     failed = true
     request := `scratch "{\"tool\":«Json.to_json(tool)»,\"arguments\":«arguments»}\n"
-    if _ := OS_Windows.write_file(pipe, [] u8'request) is os_error {
+    if !write_pipe(pipe, request) {
         text = "nephos closed the pipe."
         return
     }
@@ -1078,11 +912,7 @@ ask_window :: (pipe: OS_Windows.File_Handle, tool: string, arguments: string -> 
     *buffer: [4096] u8
     *whole := false
     while !whole {
-        *n: i64 = 0
-        if got := OS_Windows.read_file(pipe, buffer) is os_error
-            break
-
-        n = got
+        n := read_pipe(pipe, buffer)
         if n == 0 then break
 
         `scratch answer.append(buffer[:n])
@@ -1101,27 +931,4 @@ ask_window :: (pipe: OS_Windows.File_Handle, tool: string, arguments: string -> 
     }
 
     text = String.copy(said)
-}
-
-// The window's pipe, opened for a plain read and write (absent: none's
-// listening, or every instance stays busy).
-open_window_pipe :: (name: string -> pipe: OS_Windows.File_Handle) [absent] {
-    pipe = null
-    for attempt: 0 < 2 {
-        if opened := OS_Windows.create_file(name, .READ | .WRITE, ⟨⟩, .OPEN_EXISTING) {
-            return opened
-        }
-        else if absent {
-            fail: absent
-        }
-        else if os_error {
-            if os_error != .PIPE_BUSY or attempt > 0
-                fail: absent
-
-            if OS_Windows.wait_named_pipe(name, 2000) is absent or timed_out or os_error
-                fail: absent
-        }
-    }
-
-    fail: absent
 }

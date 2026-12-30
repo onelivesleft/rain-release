@@ -1,0 +1,462 @@
+// Web_Host_Vulkan: WebGPU for a web program that's played with no browser
+// (Web_Host's start_program), through Vulkan 1.3. What a browser's page does
+// with the commands the program sends (OS_Web's gpu_send, src/rain_web.c's
+// gpu_run), this does with a Vulkan device: Draw's WebGPU renderer, Compute's
+// and the module WebGPU all send them. The shaders are the program's own WGSL,
+// read by the module WGSL.
+//
+//     *gpu: Web_Host_Vulkan.Gpu in global
+//     ...
+//     case .START_GPU:
+//         if Web_Host_Vulkan.start(^gpu, page) is unsupported or os_error { ask.refuse(19) }
+//         else { ask.answer() }
+//
+// A frame it shows goes to the window `open_window` gave it, by a swap chain;
+// with none, it's a frame of the page's (Web_Host's new_frame), its pixels read
+// back, as a test wants it.
+//
+// The commands are done on the program's own thread that sends them, one thread
+// at a time, but for a shader the program doesn't wait for, compiled on a
+// thread of its own. A program isn't trusted: what a browser would refuse (a
+// draw past its buffer's end, a texture that isn't there) is said on its
+// standard error and not done, and what a shader reads is kept inside what it's
+// given.
+Web_Host_Vulkan :: module {
+    // The device made, and the page told of it: `unsupported` where there's no
+    // Vulkan 1.3. Started again, it's as it is. The player's thread's, as the
+    // rest are.
+    start :: (gpu: ^Gpu, page: ^Web_Host.Page) [unsupported, os_error: Vulkan.Result]
+
+    // Where frames are shown from now on: `unsupported` where the device can't
+    // show on it (its frames are then the page's).
+    open_window :: (gpu: ^Gpu, window: Vulkan.Window_Handle) [unsupported, os_error: Vulkan.Result]
+
+    // Whether it has shown a frame on that window, which is then its own to
+    // draw on: nothing else should.
+    has_shown :: (gpu: ^Gpu -> bool)
+
+    // The window let go, before it's destroyed; and everything it made
+    // destroyed, once the program has ended. `busy`, and nothing done, while a
+    // thread of the program's is at work: answer the window's messages, which a
+    // driver may be waiting for, and ask again.
+    close_window :: (gpu: ^Gpu) [busy]
+    stop :: (gpu: ^Gpu) [busy]
+
+    // A page's GPU: all of it the module's own.
+    Gpu :: struct #sealed {
+        page: ^Web_Host.Page
+        lock: i64 // 1 while a thread works on it
+        started: bool
+        lost: bool // a call of Vulkan's has failed: nothing more is done
+        said: i64 // how many things wrong have been said
+        vk: Vulkan.Headless
+        memory: Arena // what its tables are in
+        textures: Table⟨u32, Texture⟩
+        buffers: Table⟨u32, Storage_Buffer⟩
+        samplers: Table⟨u32, Vulkan.Sampler⟩
+        pipelines: Table⟨u32, Pipeline⟩
+        kernels: Table⟨u32, Pipeline⟩
+        nearest: Vulkan.Sampler
+        linear: Vulkan.Sampler
+        compiling: i64 // how many threads are compiling a shader
+
+        // What's being recorded: the pass that's begun, and which of the
+        // dispatches since the last barrier a buffer was last read or written
+        // in.
+        pass: Pass
+        epoch: i64
+
+        // What draws read that lasts no longer than they do.
+        blocks: [..] Block
+        block: i64 = -1
+        data: [3] Place // the vertices, edges and cells sent (Draw's)
+        set_pools: [..] Set_Pool
+        set_pool: i64 = -1
+
+        // What's let go, till nothing submitted uses it.
+        retired: [..] Retired
+
+        clock: Clock
+        screen: Screen
+        shown: i64 // 1 once a frame's been shown on the window
+        picture: [..] u32 = ⦃max_count: 64 * 1024 * 1024⦄ // a frame that's the page's to show
+        picture_size: Wide.i32x2 // (0 by 0: there's none)
+    }
+
+    Texture :: struct {
+        image: Vulkan.Image
+        memory: Vulkan.Device_Memory
+        view: Vulkan.Image_View
+        width: u32
+        height: u32
+        layers: u32
+        levels: u32
+        format: Vulkan.Format
+        texel: i64 // a texel's bytes
+        is_depth: bool
+        drawn_into: bool
+    }
+
+    Storage_Buffer :: struct {
+        gpu: Vulkan.Bound_Buffer
+        size: i64
+        read_in: i64 // the epoch it was last read in, and written in
+        written_in: i64
+    }
+
+    // What a binding of a shader's takes (Draw_WebGPU's Draw_Binding).
+    Bound_Kind :: enum u32 {
+        UNIFORMS
+        TEXTURE
+        SAMPLER
+        COMPARISON_SAMPLER
+        STORAGE
+    }
+
+    Layout_Binding :: struct {
+        binding: u32
+        kind: Bound_Kind
+        is_array: bool // a texture's: of layers
+        written: bool
+        loaded: bool // a texture that's never sampled
+    }
+
+    // A drawing pipeline, or a kernel's.
+    Pipeline :: struct {
+        pipeline: Vulkan.Pipeline
+        layout: Vulkan.Pipeline_Layout
+        set_layout: Vulkan.Descriptor_Set_Layout
+        bindings: [Shader.MAX_BINDINGS] Layout_Binding
+        binding_count: i64
+        stride: i64
+        colour: Vulkan.Format // what it draws into (.UNDEFINED: none)
+        depth: Vulkan.Format
+    }
+
+    // The pass being recorded: its textures (0 for none), and whether it's one
+    // the program began, or one of Draw's draws into a canvas.
+    Pass :: struct {
+        is_open: bool
+        given: bool
+        colour: u32
+        depth: u32
+        width: u32
+        height: u32
+    }
+
+    // Memory the CPU writes and the GPU reads, taken a place at a time.
+    Block :: struct {
+        gpu: Vulkan.Bound_Buffer
+        mapped: [] *u8
+        used: i64
+        after: u64 // the last submission that reads it
+    }
+
+    Place :: struct {
+        buffer: Vulkan.Buffer
+        block: i64
+        offset: i64
+        size: i64
+    }
+
+    Set_Pool :: struct {
+        pool: Vulkan.Descriptor_Pool
+        after: u64
+    }
+
+    // What's let go, and the last submission that uses it.
+    Retired :: struct {
+        after: u64
+        texture: Texture
+        buffer: Vulkan.Bound_Buffer
+    }
+
+    // The GPU's times (Draw's gpu_frame): the frames whose marks are written,
+    // each its own part of the queries.
+    TIMED_FRAMES :: 8
+    MARKS_MOST :: 2048
+
+    Clock :: struct {
+        queries: Vulkan.Query_Pool // null: the device can't time
+        tick: f64 // a timestamp's, in nanoseconds
+        mask: u64
+        place: i64 // the frame being marked
+        begun: bool
+        full: bool // it's more marks than there's room for, or none can be timed
+        marked: [MARKS_MOST] bool
+        waiting: [TIMED_FRAMES] Timed_Frame
+    }
+
+    Timed_Frame :: struct {
+        busy: bool
+        after: u64
+        count: i64
+        number: u32
+        into: u64 // where in the program's memory its times go
+        ready: u64 // and the word it's told by
+    }
+
+    // The window's surface and swap chain.
+    IMAGES_MOST :: 8
+
+    Screen :: struct {
+        surface: Vulkan.Surface_KHR
+        format: Vulkan.Surface_Format_KHR
+        chain: Vulkan.Swapchain_KHR
+        extent: Vulkan.Extent_2D
+        images: [IMAGES_MOST] Vulkan.Image
+        image_count: u32
+        presented: [IMAGES_MOST] Vulkan.Semaphore
+        last_present: u64
+        pool: Vulkan.Command_Pool
+        commands: [Vulkan.SUBMISSION_SLOTS] Vulkan.Command_Buffer
+        acquired: [Vulkan.SUBMISSION_SLOTS] Vulkan.Semaphore
+    }
+
+    #import Shader
+    #import Table
+    #import Vulkan
+    #import Web_Host
+    #import Wide
+}
+
+
+#import Array
+#import Atomics
+#import Bytes
+#import Math
+#import String
+#import System
+#import WGSL
+#import Wasm
+
+#include "commands.rain"
+#include "pipelines.rain"
+#include "resources.rain"
+#include "screen.rain"
+
+EIO :: 5
+
+// How many things wrong are said, as a program that's wrong is each frame.
+SAID_MOST :: 40
+
+////////////////////////////////
+// The player's side
+
+start :: (gpu: ^Gpu, page: ^Web_Host.Page) [unsupported, os_error: Vulkan.Result] {
+    with locked(gpu) {
+        if !gpu.started {
+            gpu.memory = arena()
+            if open_device(gpu^) is unsupported {
+                fail: unsupported
+            }
+            else if vk_error {
+                close_device(gpu^)
+                fail: os_error = vk_error
+            }
+
+            gpu.started = true
+        }
+
+        gpu.page = page
+    }
+
+    page.gpu = ⦃state: ^void'gpu, send: send, read: read, read_buffer: read_buffer⦄
+}
+
+open_window :: (gpu: ^Gpu, window: Vulkan.Window_Handle) [unsupported, os_error: Vulkan.Result] {
+    with locked(gpu) {
+        if !gpu.started or !gpu.vk.has_windows or gpu.screen.surface != null
+            fail: unsupported
+
+        if make_screen(gpu^, window) is unsupported { fail: unsupported }
+        else if vk_error { fail: os_error = vk_error }
+    }
+}
+
+has_shown :: (gpu: ^Gpu -> bool) { return Atomics.load(^gpu.shown) != 0 }
+
+close_window :: (gpu: ^Gpu) [busy] {
+    if Atomics.compare_exchange(^gpu.lock, 0, 1) != 0
+        fail: busy
+
+    defer unlock(gpu)
+    if gpu.started then destroy_screen(gpu^)
+}
+
+stop :: (gpu: ^Gpu) [busy] {
+    if Atomics.compare_exchange(^gpu.lock, 0, 1) != 0
+        fail: busy
+
+    defer unlock(gpu)
+    if gpu.compiling > 0 then fail: busy
+
+    if gpu.started then close_device(gpu^)
+    gpu.started = false
+}
+
+locked :: #with (gpu: ^Gpu) {
+    while Atomics.compare_exchange(^gpu.lock, 0, 1) != 0 { wait_on_address(^gpu.lock, 1, 1) }
+    defer unlock(gpu)
+}
+
+unlock :: (gpu: ^Gpu) {
+    Atomics.store(^gpu.lock, 0)
+    wake_address(^gpu.lock, all: false)
+}
+
+////////////////////////////////
+// The program's side
+
+send :: (state: ^void, commands: [] u8, shows: bool) {
+    gpu := ^Gpu'state
+    *size := Wide.i32x2⦃0, 0⦄
+    with locked(gpu) {
+        if !gpu.started or gpu.lost
+            return
+
+        gpu.picture_size = ⦃0, 0⦄
+        if run_commands(gpu^, commands) is vk_error then lose(gpu^, vk_error)
+        size = gpu.picture_size
+    }
+
+    // (shown once it's let go: whoever shows it may want the GPU first)
+    if size.x > 0 then Web_Host.show_pixels(gpu.page, size.x, size.y, gpu.picture[:].data)
+    else if shows and !has_shown(gpu) then System.sleep(1)
+}
+
+read :: (state: ^void, texture: u32, at: Wide.i32x2, size: Wide.i32x2, into: [] *u8) [refused: i64] {
+    gpu := ^Gpu'state
+    with locked(gpu) {
+        if !gpu.started or gpu.lost
+            fail: refused = EIO
+
+        if t := gpu.textures[texture] is absent then fail: refused = EIO
+
+        // (four bytes a texel, as a browser reads one)
+        if t.texel != 4 or t.is_depth or at.x < 0 or at.y < 0 or i64'at.x + i64'size.x > i64't.width or i64'at.y + i64'size.y > i64't.height
+            fail: refused = EIO
+
+        if read_texture(gpu^, t, at, size, into) is vk_error {
+            lose(gpu^, vk_error)
+            fail: refused = EIO
+        }
+    }
+}
+
+read_buffer :: (state: ^void, buffer: u32, offset: i64, into: [] *u8) [refused: i64] {
+    gpu := ^Gpu'state
+    with locked(gpu) {
+        if !gpu.started or gpu.lost
+            fail: refused = EIO
+
+        if b := gpu.buffers[buffer] is absent then fail: refused = EIO
+
+        if offset & 3 != 0 or into.count & 3 != 0 or offset + into.count > b.size
+            fail: refused = EIO
+
+        end_pass(gpu^)
+        if gpu.vk.download(b.gpu.buffer, offset, into) is vk_error {
+            lose(gpu^, vk_error)
+            fail: refused = EIO
+        }
+    }
+}
+
+// What's wrong with what the program sent, said (as a browser says it on its
+// console), and that left undone.
+refuse :: (gpu: *Gpu, why: string) {
+    gpu.said += 1
+    if gpu.said > SAID_MOST then return
+
+    more := if gpu.said == SAID_MOST then " (and no more of these are said)" else ""
+    Web_Host.say_wrong(gpu.page, `scratch "WebGPU: «why»«more»")
+}
+
+lose :: (gpu: *Gpu, why: Vulkan.Result) {
+    gpu.lost = true
+    Web_Host.say_wrong(gpu.page, `scratch "WebGPU: the GPU's lost (Vulkan: «why»): nothing more is drawn")
+}
+
+////////////////////////////////
+// The device
+
+open_device :: (gpu: *Gpu) [unsupported, vk_error: Vulkan.Result] {
+    // (what a shader reads kept inside what it's given, as WebGPU has it)
+    *enabled: Vulkan.Physical_Device_Features2
+    *vulkan13: Vulkan.Physical_Device_Vulkan13_Features
+
+    choose :: (physical: Vulkan.Physical_Device, api: Vulkan.Instance_Dispatch -> request: Vulkan.Device_Request) [refused] {
+        *vulkan13_had: Vulkan.Physical_Device_Vulkan13_Features
+        *had: Vulkan.Physical_Device_Features2 = ⦃next: ^vulkan13_had⦄
+        api.get_physical_device_features2(physical, had)
+        if !vulkan13_had.dynamic_rendering or !vulkan13_had.synchronization2 or !vulkan13_had.shader_demote_to_helper_invocation or !had.features.robust_buffer_access
+            fail: refused
+
+        vulkan13 = ⦃
+            robust_image_access: vulkan13_had.robust_image_access,
+            shader_demote_to_helper_invocation: Vulkan.TRUE,
+            synchronization2: Vulkan.TRUE,
+            dynamic_rendering: Vulkan.TRUE,
+        ⦄
+        enabled = ⦃
+            next: ^vulkan13,
+            features: ⦃
+                robust_buffer_access: Vulkan.TRUE,
+                sampler_anisotropy: had.features.sampler_anisotropy,
+                fragment_stores_and_atomics: had.features.fragment_stores_and_atomics,
+            ⦄,
+        ⦄
+        request = ⦃features: ^void'^enabled⦄
+    }
+
+    if made := Vulkan.create_headless(choose, graphics: true, windows: true) is unsupported { fail: unsupported }
+    else if vk_error { fail: vk_error }
+
+    gpu.vk = made
+    api := gpu.vk.api
+    for linear: [2] bool⟦false, true⟧ {
+        filter: Vulkan.Filter = if linear then .LINEAR else .NEAREST
+        if sampler := api.create_sampler(⦃mag_filter: filter, min_filter: filter, mipmap_mode: .NEAREST, address_mode_u: .CLAMP_TO_EDGE, address_mode_v: .CLAMP_TO_EDGE, address_mode_w: .CLAMP_TO_EDGE, max_lod: 32⦄) is vk_error
+            fail: vk_error
+
+        if linear then gpu.linear = sampler else gpu.nearest = sampler
+    }
+
+    bits := gpu.vk.timestamp_bits
+    tick := f64'gpu.vk.properties.limits.timestamp_period
+    if bits > 0 and tick > 0 {
+        if queries := api.create_query_pool(⦃query_type: .TIMESTAMP, query_count: TIMED_FRAMES * MARKS_MOST⦄) is vk_error
+            fail: vk_error
+
+        gpu.clock.queries = queries
+        gpu.clock.tick = tick
+        gpu.clock.mask = if bits >= 64 then ~u64'0 else (u64'1 << u64'bits) - 1
+    }
+}
+
+close_device :: (gpu: *Gpu) {
+    api := gpu.vk.api
+    if gpu.vk.device != null {
+        if api.device_wait_idle() is { case vk_error: _ }
+        gpu.vk.discard()
+        destroy_screen(gpu)
+        for *t: gpu.textures { destroy_texture(api, t) }
+        for *b: gpu.buffers { api.destroy_bound_buffer(b.gpu) }
+        for s: gpu.samplers { api.destroy_sampler(s) }
+        for *p: gpu.pipelines { destroy_pipeline(api, p) }
+        for *k: gpu.kernels { destroy_pipeline(api, k) }
+        for *r: gpu.retired {
+            destroy_texture(api, r.texture)
+            api.destroy_bound_buffer(r.buffer)
+        }
+
+        for *b: gpu.blocks { api.destroy_bound_buffer(b.gpu) }
+        for s: gpu.set_pools { api.destroy_descriptor_pool(s.pool) }
+        if gpu.nearest != null then api.destroy_sampler(gpu.nearest)
+        if gpu.linear != null then api.destroy_sampler(gpu.linear)
+        if gpu.clock.queries != null then api.destroy_query_pool(gpu.clock.queries)
+    }
+
+    gpu.vk.destroy()
+}

@@ -5,7 +5,7 @@
 ## Everyday commands
 
 Run these from the repository root. Replace `program.rain` with your entry
-file. `bin/rain.exe` (`bin/rain-linux` on Linux) without arguments prints the
+file. `bin/rain.exe` (`bin/rain-linux` on Linux, `bin/rain-macos` on macOS) without arguments prints the
 complete command-line help.
 
 | Command arguments | Purpose |
@@ -17,12 +17,13 @@ complete command-line help.
 | `-clean [program.rain]` | Delete all build cache folders, or one program's |
 | `-release program.rain` | Build the first release preset into the build cache (with debug info; omits asserts, overflow/narrowing unchecked) |
 | `-publish program.rain` | Build and package the release preset into `output_folder` with notices, shipped libs, assets, and version manifest |
+| `-os:ios -device program.rain` | Build an iOS app for an iPhone or iPad, not the Simulator, signed by your certificate and the app's provisioning profile (`tools/ios/signing.rain` has Xcode make them); with `-run`, install and run it on the one connected (`-device:"name"` for one of several) |
 | `-bump:patch program.rain` | Bump the program declaration's `version:` (`patch`, `minor`, or `major`) |
-| `-run tools/rain-upgrade.rain program.rain` | Bring a program written for an older rain (its declaration's `rain:`) up to this one, version by version; building or checking it does so by itself |
+| `-run tools/rain-upgrade.rain program.rain` | Bring a program written for an older rain (its declaration's `rain:`) up to this one, with the files and modules of its own, and its usage record; building or checking it does so by itself. One with no declaration is taken as written for 0.0.1, and given one, `program { rain: "0.1.0" }` |
 | `preset=demo program.rain` | Build that preset (`mode=release`, `os=linux` and other settings pick too) |
 | `-pdb` / `-rdi program.rain` | Keep `.pdb` or raddbg `.rdi` debug info (including in `-publish` or `-test`) |
 | `-optimization:speed program.rain` | Compile through optimizing LLVM clang |
-| `-os:linux program.rain` | Target another OS: `windows`, `linux`, `macos`, `android`, `web` |
+| `-os:linux program.rain` | Target another OS: `windows`, `linux`, `macos`, `ios`, `android`, `web` |
 | `-subsystem:windows program.rain` | Override `subsystem:` (`.WINDOWS` with no console, or `.CONSOLE`) |
 | `-cpu:avx2,bmi2 program.rain` | Require extra CPU features (checked at startup) |
 | `-modules:path program.rain` | Add a module search directory |
@@ -33,7 +34,7 @@ complete command-line help.
 | `-human program.rain` | Relax unused-local, unreachable, and `STYLE.md` layout errors to warnings while writing by hand |
 | `-fixes:given program.rain` | Report `STYLE.md` errors with fixes instead of rewriting the program's files in place (`RAIN_FIXES=given` does the same) |
 | `-canonical program.rain` | Print the file in `STYLE.md`'s canonical layout without building |
-| `-rewrite:array_literals` / `-rewrite:for_bindings` | Rewrite legacy `⟨...⟩` array literals to `⟦...⟧` or `for _:` / `for n` loops to `for 1 <= n` in place without building |
+| `-rewrite:array_literals` / `-rewrite:for_bindings` | Rewrite legacy `⦃...⦄` array literals to `⟦...⟧` or `for _:` / `for n` loops to `for 1 <= n` in place without building |
 | `-debug:program.rain` | Run under rain's Windows debugger (`-at:`, `-when:`, `-show:`, `-changes:`, `-picture:`, `-times:`, `-only:`); `-debug_server` starts the MCP debug server |
 | `-capture:program.rain` | Capture a frame's draws, pixel history, shader trace, or graphics API calls (`-frame:`, `-pixel:`, `-shader`, `-api`) |
 | `-usage:program.rain` | Summarize peak arena/array memory usage recorded by debug runs (`NAME.rain_usage`) |
@@ -118,8 +119,8 @@ For games using the `Record` module, `-replay:` replays a `.rrec` recording:
 
 ### CPU and frame profiling
 
-`-profile` builds and runs a program on **Windows, Linux, and macOS**,
-sampling every thread without instrumentation. It reports each procedure's own
+`-profile` builds and runs a program on **Windows, Linux, macOS, and iOS** (in
+the Simulator), sampling every thread without instrumentation. It reports each procedure's own
 time and inclusive time, hot source lines, and common call paths:
 
 ```powershell
@@ -127,11 +128,15 @@ time and inclusive time, hot source lines, and common call paths:
 .\bin\rain.exe -profile:wall program.rain args
 .\bin\rain.exe -profile:json program.rain args
 .\bin\rain.exe -profile -release program.rain args
+rain -profile -os:ios -seconds:20 program.rain
 .\bin\rain.exe -test:program.rain -profile
 .\bin\rain.exe -profile -focus:update_world program.rain
 .\bin\rain.exe -profile -time:update_world,draw_scene -budget:16.6 -frame:slowest program.rain
 .\bin\rain.exe -report:program.rain -focus:update_world -frame:slowest
 ```
+
+An iOS app ends, and is reported, as it's left; `-seconds:n` ends a macOS or iOS
+program's run after that long, and Ctrl+C ends it now.
 
 The default profile counts CPU work; `:wall` includes waits, `:memory` tracks
 allocations by call site, and `:json` emits JSON (options combine as
@@ -342,7 +347,8 @@ file/folder).
 | `-optimization:speed` | Run tests through LLVM |
 | `-os:linux` | Build Linux tests and run through WSL |
 | `-os:android` | Build Android tests and run on a connected device or emulator (`RAIN_ANDROID_EMULATOR` selects/starts an AVD) |
-| `-in_browser` | With `-test:file.rain -os:web`, run tests in a headless browser (`RAIN_BROWSER` selects the executable) instead of Node |
+| `RAIN_BROWSER=player` | In the environment, with `-run -os:web`: a windowed program plays in a window of rain's own player (`tools/wasm/play.rain`), not in the browser (Windows and Linux; its WebGPU drawn by Vulkan 1.3) |
+| `-in_browser` | With `-test:file.rain -os:web`, run tests in a headless browser (`RAIN_BROWSER` selects the executable) instead of by rain's own runner |
 | `-update` | With a folder, rewrite `// output:` and `// expect:` from actual runs |
 
 Use `-update` only after confirming the new behavior is intended.

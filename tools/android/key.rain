@@ -1,0 +1,395 @@
+// android/key: an Android app's own signing key (1712), which rain -publish
+// signs it by. A phone takes an update only by the key it has the app by, so
+// every computer the app's published from needs the same one:
+//
+//     rain -run tools/android/key.rain make com.example.game
+//
+// makes it, once, in ~/.rain/android/com.example.game.keystore: copy that file
+// to the same place on each other computer, and keep a copy somewhere safe, as
+// without it no phone with the app can be given an update. Keep it secret
+// (never in a repository others read): whoever has it can make what a phone
+// takes as the app's update. It has no password of its own.
+//
+// An app already published by other keys (a debug key: ~/.android's
+// debug.keystore, which each computer makes for itself) gives them, the oldest
+// first:
+//
+//     rain -run tools/android/key.rain make com.example.game -before:first/debug.keystore -before:second/debug.keystore
+//
+// and rain signs it so that phones with it by any of them take its updates,
+// keeping their data. (Their keys are copied into the new key's file, which is
+// all that's needed after.)
+//
+//     rain -run tools/android/key.rain show com.example.game
+//     rain -run tools/android/key.rain show Game.apk
+//
+// says which keys an app's file has, or which an APK is signed by.
+//
+// A key goes from one computer to another sealed, so that none but the one
+// it's for can open it, by any way there is (an email, a chat). The one it's
+// for says its code:
+//
+//     rain -run tools/android/key.rain receive
+//
+// the one that has it seals it, an app's key or this computer's debug key
+// (debug), and emails it, where sending mail is set up (rain -run
+// tools/mail/setup.rain), or else puts the text on the clipboard and opens a
+// message to send it in:
+//
+//     rain -run tools/android/key.rain send debug CODE -email:me@example.com
+//
+// and the first, with that text copied, puts the key in its place (a debug
+// key, which isn't its own, at ~/.android/received.keystore):
+//
+//     rain -run tools/android/key.rain open
+
+
+program { rain: "0.1.0" }
+
+
+#import Arguments
+#import Base64
+#import Console
+#import Cryptography
+#import File
+#import Mail
+#import Random
+#import String
+#import System
+#import Window
+
+#include "sdk.rain"
+#include "seal.rain"
+
+Make :: struct {
+    identifier: string ⌈positional, required, help: "the app's identifier, as its program's declaration has it"⌋
+    before: [] string ⌈help: "the debug.keystore of a key it was published by before (again for another, the oldest first)"⌋
+}
+
+Show :: struct {
+    what: string ⌈positional, required, help: "an app's identifier, or an APK"⌋
+}
+
+Send :: struct {
+    what: string ⌈positional, required, help: "an app's identifier, or debug: this computer's debug key"⌋
+    to: string ⌈positional, required, help: "the code of the computer it's for (its `receive` says it)"⌋
+    email: string = "" ⌈help: "who to email it to"⌋
+}
+
+Receive :: struct { }
+
+Open :: struct {
+    file: string = "" ⌈positional, help: "a file with the text: what's on the clipboard unless given"⌋
+}
+
+Command :: union {
+    make: Make ⌈help: "make an app's signing key"⌋
+    show: Show ⌈help: "say which keys an app's file has, or which an APK is signed by"⌋
+    say_code: Receive ⌈flag: "receive", help: "say this computer's code, which a key's sent to it by"⌋
+    send_sealed: Send ⌈flag: "send", help: "seal a key for another computer"⌋
+    open: Open ⌈help: "put a key sent to this computer in its place"⌋
+}
+
+// (a keystore must have a password: the debug key's, so it's no secret, and
+// rain's, rain_android.c's RAIN_ANDROID_KEY_PASS)
+PASSWORD :: "android"
+
+// A file in the user's folder.
+home_path :: (file: string -> path: string) {
+    home := if #program.os is { case .WINDOWS: "USERPROFILE"; case .LINUX, .MACOS, .ANDROID, .WEB, .IOS: "HOME" }
+    path = ""
+    if folder := `scratch System.environment(home) is not absent or os_error then path = "«folder.replace("\\", "/")»/«file»"
+}
+
+// Where rain looks for an app's key, and Android's tools for the debug key.
+key_path :: (identifier: string -> string) { return home_path(`scratch ".rain/android/«identifier».keystore") }
+
+DEBUG_KEY :: ".android/debug.keystore"
+RECEIVED_KEY :: ".android/received.keystore"
+
+// An identifier as Android takes one: two names or more between dots, each a
+// letter, then letters, digits and _.
+is_identifier :: (text: string -> bool) #pure {
+    *names := 0
+    *at_start := true
+    for c: [] u8'text {
+        if c == "." {
+            if at_start then return false
+
+            at_start = true
+            continue
+        }
+
+        letter := (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+        if at_start {
+            if !letter then return false
+
+            names += 1
+            at_start = false
+        }
+        else if !letter and !(c >= "0" and c <= "9") and c != "_" {
+            return false
+        }
+    }
+
+    return names >= 2 and !at_start
+}
+
+takes_identifiers :: () #test {
+    assert(is_identifier("com.raza.tracker") and is_identifier("a.b_2"))
+    assert(!is_identifier("game") and !is_identifier("com..game") and !is_identifier("com.2game") and !is_identifier("com.game.") and !is_identifier("../a.b"))
+}
+
+// The key's file made: the earlier keys, then the new one.
+make_keystore :: (keytool: string, path: string, identifier: string, before: [] string) [failed: string] {
+    for old, i: before {
+        if !File.file_exists(old) then fail: failed = "there's no «old»"
+
+        alias := "before_«i + 1»"
+        if _ := `scratch run(keytool, "-importkeystore", "-noprompt", "-srckeystore", old, "-srcstorepass", PASSWORD, "-srcalias", "androiddebugkey", "-srckeypass", PASSWORD, "-destkeystore", path, "-deststoretype", "PKCS12", "-deststorepass", PASSWORD, "-destalias", alias, "-destkeypass", PASSWORD) is failed
+            fail: failed = "can't take the key of «old» (it takes debug.keystore files): «failed»"
+    }
+
+    // (10,000 days: Google Play wants one that lasts past 2033)
+    if _ := `scratch run(keytool, "-genkeypair", "-keystore", path, "-storetype", "PKCS12", "-storepass", PASSWORD, "-alias", "release", "-keypass", PASSWORD, "-keyalg", "RSA", "-keysize", "4096", "-validity", "10000", "-dname", "CN=«identifier»") is failed
+        fail: failed
+}
+
+make_app_key :: (keytool: string, given: Make) [failed: string] {
+    if !is_identifier(given.identifier) then fail: failed = "'«given.identifier»' isn't an app's identifier: it's reverse-DNS, as com.example.game"
+
+    path := key_path(given.identifier)
+    if File.file_exists(path) {
+        fail: failed = "«given.identifier» has a key already, «path»: an app keeps its key, as phones take updates only by it (move the file away to make another)"
+    }
+
+    if File.create_folder(File.folder_of(path)) is os_error
+        fail: failed = "can't make «File.folder_of(path)»"
+
+    // (made beside it, then put in its place whole)
+    making := "«path».making"
+    if File.delete_file(making) is { case absent, os_error: _ }
+    if make_keystore(keytool, making, given.identifier, given.before) is failed {
+        if File.delete_file(making) is { case absent, os_error: _ }
+        fail: failed
+    }
+
+    if File.rename_file(making, path) is absent or os_error
+        fail: failed = "can't make «path»"
+
+    after := if given.before.count > 0 then ", after the «given.before.count» it was published by before" else ""
+    echo("made «given.identifier»'s key«after»: «path»")
+    echo("Copy that file to the same place on each computer the app's published from, keep a copy somewhere safe (without it, no phone with the app can be updated), and keep it secret.")
+}
+
+// Each key of an app's file, or an APK's, by its certificate's SHA-256.
+show_keys :: (keytool: string, what: string) [failed: string] {
+    if what.ends_with(".apk") {
+        if !File.file_exists(what) then fail: failed = "there's no «what»"
+
+        build_tools := `scratch newest(File.join_path(find_sdk(), "build-tools"), "lib/apksigner.jar")
+        if build_tools == "" then fail: failed = "there's no Android SDK with build-tools (apksigner)"
+
+        java := "«File.folder_of(keytool)»/java«EXE»"
+        if said := run(java, "-jar", "«build_tools»/lib/apksigner.jar", "verify", "--print-certs", what) is failed
+            fail: failed
+
+        lines := `scratch said.split("\n")
+        for line: lines { if line.contains("certificate DN") or line.contains("certificate SHA-256") then echo(line.trim()) }
+
+        return
+    }
+
+    path := key_path(what)
+    if !File.file_exists(path) then fail: failed = "this computer has no key for «what»: «path» isn't there"
+
+    if show_keystore(keytool, path) is failed
+        fail: failed
+}
+
+show_keystore :: (keytool: string, path: string) [failed: string] {
+    if listed := run(keytool, "-list", "-keystore", path, "-storepass", PASSWORD) is failed
+        fail: failed
+
+    echo(path)
+    lines := `scratch listed.split("\n")
+    for line: lines { if line.contains("PrivateKeyEntry") or line.contains("SHA-256") then echo(line.trim()) }
+}
+
+// This computer's secret, which keys are sealed for, made the first time.
+receiving_secret :: (-> secret: Bytes32) [failed: string] {
+    path := home_path(".rain/android/receive.key")
+    if kept := `scratch File.read_file(path) {
+        if kept.count != 32 then fail: failed = "«path» isn't a key (delete it to make another)"
+
+        secret = bytes32_of([] u8'kept)
+    }
+    else if absent {
+        *made: Bytes32
+        if Random.secure_bytes(made) is os_error
+            fail: failed = "the system gave no random bytes: «os_error»"
+
+        if File.create_folder(File.folder_of(path)) is os_error
+            fail: failed = "can't make «File.folder_of(path)»"
+
+        if File.write_file(path, string'made[:]) is absent or os_error
+            fail: failed = "can't write «path»"
+
+        secret = made
+    }
+    else if os_error {
+        fail: failed = "can't read «path»: «os_error»"
+    }
+}
+
+// The clipboard given text, by the system's own program for it: whether it
+// was.
+copy_text :: (text: string -> bool) {
+    program := if #program.os is { case .WINDOWS: "clip"; case .MACOS: "pbcopy"; case .LINUX, .ANDROID, .WEB, .IOS: "" }
+    if program == "" then return false
+
+    if code, _, _, _, _ := `scratch System.run_with(⦃input: text⦄, program) is absent or os_error
+        return false
+
+    return code == 0
+}
+
+// The sealed text emailed from the user's own sign-in: whether it was (not,
+// where there's none, or it wouldn't go, which is said).
+email_key :: (what: string, text: string, to: string -> bool) {
+    with scratch.rewind()
+
+    words := `scratch "The key '«what»', sealed for the computer whose code it was sent to. There, copy all of the text below and run: rain -run tools/android/key.rain open\n\n«text»\n"
+    if Mail.send(⦃to: ⟦to⟧, subject: `scratch "A key sent by rain: «what»", text: words⦄) is {
+        case signed_out: return false
+        case bad_message:
+            echo("It can't be emailed: «bad_message»")
+
+            return false
+        case sign_in_ended:
+            echo("It can't be emailed, as the sign-in has ended («sign_in_ended»): rain -run tools/mail/setup.rain")
+
+            return false
+        case refused:
+            echo("It can't be emailed: «refused»")
+
+            return false
+        case failed:
+            echo("It can't be emailed: «failed»")
+
+            return false
+    }
+
+    return true
+}
+
+send_key :: (given: Send) [failed: string] {
+    path := if given.what == "debug" then home_path(DEBUG_KEY) else key_path(given.what)
+    if key := `scratch File.read_file(path) is absent { fail: failed = "this computer hasn't that key: «path» isn't there" }
+    else if os_error { fail: failed = "can't read «path»: «os_error»" }
+
+    if code := `scratch Base64.base64_decode(given.to) is invalid
+        fail: failed = "'«given.to»' isn't a computer's code (what `receive` says on it)"
+
+    if code.count != 32 then fail: failed = "'«given.to»' isn't a computer's code (what `receive` says on it)"
+
+    *once: Bytes32
+    if Random.secure_bytes(once) is os_error
+        fail: failed = "the system gave no random bytes: «os_error»"
+
+    text := `scratch seal(given.what, [] u8'key, bytes32_of(code), once)
+    echo("found «path», and sealed it:\n\n«text»")
+    if given.email != "" and email_key(given.what, text, given.email) {
+        echo("Sent to «given.email». Only the computer whose code that is can open it.")
+
+        return
+    }
+
+    copied := copy_text(text)
+    echo(if copied then "That text is on the clipboard." else "Copy that text.")
+    if given.email != "" {
+        // (the text is too long for the address a message is opened by)
+        message := "mailto:«given.email»?subject=A%20key%20sent%20by%20rain&body=Paste%20here%2C%20in%20place%20of%20this%20line%3A"
+        if Window.open_link(message) { echo("A message to «given.email» should have opened: paste it there (Control+V) and send it.") }
+        else if unsupported or os_error { echo("Paste it in a message to «given.email», and send it.") }
+        echo("(To have it sent for you next time: rain -run tools/mail/setup.rain)")
+    }
+
+    echo("It's safe to send by any way: only the computer whose code that is can open it.")
+}
+
+open_key :: (keytool: string, file: string) [failed: string] {
+    *text := ""
+    if file != "" {
+        if read := `scratch File.read_file(file) is absent or os_error
+            fail: failed = "can't read «file»"
+
+        text = read
+    }
+    else {
+        if copied := `scratch Window.clipboard_text() is absent or os_error
+            fail: failed = "there's no text on the clipboard: copy the sent key's first (or give a file that has it)"
+
+        text = copied
+    }
+
+    if secret := receiving_secret() is failed
+        fail: failed
+
+    if name, bytes := unseal(text, secret) is wrong
+        fail: failed = wrong
+
+    if name != "debug" and !is_identifier(name)
+        fail: failed = "it's named '«name»', which is no app's identifier"
+
+    path := if name == "debug" then home_path(RECEIVED_KEY) else key_path(name)
+    if File.file_exists(path) then fail: failed = "«path» is there already: move it away first, if it's to be replaced"
+
+    if File.create_folder(File.folder_of(path)) is os_error
+        fail: failed = "can't make «File.folder_of(path)»"
+
+    if File.write_file(path, string'bytes) is absent or os_error
+        fail: failed = "can't write «path»"
+
+    if show_keystore(keytool, path) is failed
+        fail: failed
+}
+
+// Java's tool for keys, which only making one and saying what's in one need.
+find_keytool :: (-> keytool: string) [failed: string] {
+    jdk := `scratch find_jdk("keytool")
+    if jdk == "" then fail: failed = "there's no JDK's keytool: set JAVA_HOME to a JDK, or install Android Studio (its jbr)"
+
+    keytool = "«jdk»/bin/keytool«EXE»"
+}
+
+main :: (args: [] string) [failed: string] {
+    if command := args.parse(Command) is help { write(help); return }
+    else if bad_arguments { fail: failed = bad_arguments }
+
+    // (A key's sent, and this computer's code said, on one with no JDK.)
+    *keytool := ""
+    if command is {
+        case make, show, open:
+            if found := find_keytool() is failed
+                fail: failed
+
+            keytool = found
+        case say_code, send_sealed: _
+    }
+
+    if command is {
+        case say_code:
+            if secret := receiving_secret() is failed
+                fail: failed
+
+            code := Base64.base64_encode(Cryptography.x25519_base(secret))
+            echo("This computer's code (it's no secret): «code»")
+            echo("On the one with the key: rain -run tools/android/key.rain send debug «code»")
+            echo("(or an app's identifier in place of debug, and -email:you@example.com after it)")
+        case send_sealed: if send_key(send_sealed) is failed { fail: failed }
+        case open: if open_key(keytool, open.file) is failed { fail: failed }
+        case make: if make_app_key(keytool, make) is failed { fail: failed }
+        case show: if show_keys(keytool, show.what) is failed { fail: failed }
+    }
+}

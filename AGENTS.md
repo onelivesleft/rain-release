@@ -17,12 +17,10 @@ locates its standard library in `../modules` and its upgrader in
 | --- | --- |
 | Windows (x64) | `bin/rain.exe` |
 | Linux (x64, glibc 2.34 or newer) | `bin/rain-linux` |
+| macOS (Apple Silicon arm64) | `bin/rain-macos` |
 
-This release has no macOS compiler, but both build programs for macOS
-(`-os:macos`).
-
-In the commands below, `rain` means your platform's binary (`bin/rain.exe` or
-`./bin/rain-linux`). Run `rain` with no arguments for
+In the commands below, `rain` means your platform's binary (`bin/rain.exe`,
+`./bin/rain-linux`, or `./bin/rain-macos`). Run `rain` with no arguments for
 complete command-line help.
 
 Run `rain -run tools/install.rain` from this folder to put `rain` on your user
@@ -31,6 +29,10 @@ its bundled source in `nephos/`. Pass `-dry-run` to preview or `-uninstall` to
 undo.
 
 ## Creating a project
+
+Starting a project, follow [docs/new-project.md](docs/new-project.md): it has you
+read the list of every module, then the interfaces of those that might serve,
+before writing any code. This section is what a project's files hold.
 
 Every `.rain` file must be **UTF-8 with LF line endings** (CR is a compile
 error).
@@ -54,7 +56,7 @@ before it; `#import`s and `#include`s go after it):
 <!-- rain-example: program -->
 ```rain
 My_App :: program {
-    rain: "0.0.1"
+    rain: "0.1.0"
     version: "0.1.0"
     output_folder: "../bin/"
     assets: "../assets/"
@@ -93,16 +95,20 @@ Its paths (`output_folder:`, `assets:`, `icon:`) start from the folder
 `main.rain` is in. Run it with `rain -run src/main.rain -name:Ann`.
 
 Key rules for `program` declarations:
-- `rain: "0.0.1"` is required first. It records the 'rain version the program
+- `rain: "0.1.0"` is required first. It records the 'rain version the program
   targets; future compilers automatically run `tools/rain-upgrade.rain` to
-  bring older programs forward.
+  bring older programs forward (their included files and own modules too).
+  One with no declaration is taken as written for 0.0.1: it's upgraded if it
+  is, and given the line that says so.
+- A script needs no more than `program { rain: "0.1.0" }`: a declaration with
+  no name, whose program takes its file's. Publishing one needs a name.
 - Keep `debug` first with default `.NONE` optimization for fast native rebuilds
   on Windows and Linux; put `optimization: .SPEED` (LLVM) in `release`.
-- Without a `program` declaration, a file gets implicit `debug` and `release`
-  presets.
+- A declaration with no presets has `debug` and `release`.
 - Use `subsystem: .WINDOWS` for GUI apps without a console, `systems: .WINDOWS
   | .LINUX` to declare supported targets, `icon: "app.ico"` for app icons,
-  `identifier: "com.example.app"` for macOS/Linux/Android packaging,
+  `identifier: "com.example.app"` for macOS/iOS/Linux/Android
+  packaging,
   `before_publish:` / `after_publish:` for helper `.rain` hooks (passed
   `-preset:`, `-os:`, `-mode:`, `-output_folder:`, `-build_folder:`,
   `-executable:`, `-version:`), and capitalised names (e.g. `DEMO: true` or
@@ -124,7 +130,7 @@ Do not guess module APIs or read entire module implementations when you only
 need signatures. Ask the compiler directly:
 
 ```sh
-rain -query:modules                 # list all 130+ modules with one-line summaries
+rain -query:modules                 # list every module, a line each: read it all when starting a project
 rain -query:modules png             # search modules by keyword (json, csv, zip, http, ...)
 rain -query:module String           # print String's complete public interface
 rain -query:module String.split     # print one declaration's interface
@@ -132,15 +138,8 @@ rain -query:module Draw main.rain   # show Draw's interface as main.rain imports
 rain -query:directives              # list every # directive and where it goes
 ```
 
-Common modules: `Console`, `Arguments`, `String`, `Array`, `Table`, `File`,
-`System`, `Time`, `Math`, `Statistics`, `Random`, `Unicode`, `Regex`, `Json`,
-`Csv`, `Xml`, `Data_Files`, `GLTF`, `Deflate`, `Zip`, `Base64`, `Bytes`,
-`Cryptography`, `Network`, `Tls`, `Http`, `Mail`, `Secrets`, `Ssh`, `Peer`,
-`Storage`, `Locale`, `Translation`, `Window`, `Draw`, `UI`, `Audio`,
-`Audio_Files`, `Image_Files`, `Image_Analysis`, `Atlas`, `Distance_Field`,
-`Font_Files`, `Text_Shape`, `SVG`, `Shader`, `Compute`, `Vulkan`, `D3D11`,
-`GL`, `Metal`, `WebGPU`, `Mesh`, `Renderer_3D`, `Reflection_Probes`, `Physics`,
-`Animation`, `Entities`, `Record`, `Rain_Lang`.
+[docs/modules.md](docs/modules.md) has them by subject, with how the everyday
+ones are used.
 
 A few modules need something fetched first. Run each tool from this release's
 folder:
@@ -148,9 +147,22 @@ folder:
 - `Steam` and `Epic`: download the vendor's SDK yourself (its licence doesn't
   let it be included) into the folder the tool's first lines name, then run
   `rain -run tools/steam/steam.rain` or `rain -run tools/epic/epic.rain`.
-- `Icons`: `rain -run tools/icons/icons.rain update src/main.rain`.
+- `Google_Play`: `rain -run tools/google_play/google_play.rain` fetches
+  Google's libraries (doing so is agreeing to their licences, which
+  `tools/google_play/libraries.json` lists) and makes what an app that uses the
+  module carries. It needs the Android SDK and a JDK (Android Studio has both).
+- `Icons`: `rain -run tools/icons/icons.rain update src/main.rain` (and `find
+  go back` in place of `update` finds an icon by what it means or shows).
 - `KataGo`'s networks: `rain -run tools/katago/katago.rain strongest`.
 - `Mail`'s sign-in, the user's to do, once: `rain -run tools/mail/setup.rain`.
+
+So does an app that's signed:
+
+- An Android app that's published: `rain -run tools/android/key.rain make
+  com.example.app` makes its key, once, for the user to back up and keep secret.
+- An iPhone or iPad app for a device, on a Mac: `rain -run
+  tools/ios/signing.rain make com.example.app` has Xcode make its certificate and
+  profile, on the user's Apple account.
 
 ## Building, running, and publishing
 
@@ -171,14 +183,17 @@ rain -query:build_folder src/main.rain
 - **LLVM targets:** `-optimization:speed`, `-os:macos`, `-os:android` (Android
   NDK), and `-os:web` (WebAssembly + `wasm-ld`) compile through clang (on PATH,
   `C:\LLVM\bin\clang.exe`, or `RAIN_CLANG`).
+- **iOS (`-os:ios`):** on a Mac with Xcode alone. An app is for the Simulator,
+  where `-run` starts it, or with `-device` for an iPhone or iPad; `-publish`
+  writes an `.ipa`.
 - **Cross-compiling & overrides:** `-os:windows` works from Linux/macOS with no
   Windows SDK (ucrt included); `-os:linux` works from Windows (run via WSL);
   `-os:macos` works from Windows/Linux with no Mac. `-subsystem:windows`,
   `-cpu:avx2,bmi2`, `-faults:...`, and `-set:NAME=value` override preset
   settings from the command line.
 - **Third-party notices (`#notice`):** attach `#notice MY_NOTICE` (where
-  `MY_TEXT :: #data "LICENSE.txt"` and `MY_NOTICE :: Notice⟨name: "Lib", text:
-  string'MY_TEXT[:]⟩`) after `#data`, `#static_library`, `#shared_library`,
+  `MY_TEXT :: #data "LICENSE.txt"` and `MY_NOTICE :: Notice⦃name: "Lib", text:
+  string'MY_TEXT[:]⦄`) after `#data`, `#static_library`, `#shared_library`,
   declarations, or `module #notice X { ... }`. Only reachable notices are
   carried and deduplicated: read them at runtime via `#program.notices`,
   inspect with `-query:notices src/main.rain` (and `-query:shipped` for
@@ -315,8 +330,9 @@ rain -replay:recording.rrec -frame:120 -snapshot:frame120.png
   unchecked cast (including byte views `[] u8''val` / `string''val`).
 - **Strings & delimiters:** `«expr»` interpolation (accepts `Format` options
   after a comma: `base`, `width`, `pad`, `align`, `precision`, `float`, `sign`,
-  `upper`, `prefix`, `group`, `quoted`, `lines`, `depth`), `⟨a: 1, b: 2⟩`
-  struct literals, `⟦1, 2, 3⟧` array/view literals, `⌈note⌋` field notes, and
+  `upper`, `prefix`, `group`, `quoted`, `lines`, `depth`), `⦃a: 1, b: 2⦄`
+  struct literals, `⟦1, 2, 3⟧` array/view literals, `Table⟨string, i64⟩` a
+  type's parameters (`struct⟨T: Type⟩ { ... }`), `⌈note⌋` field notes, and
   `#crlf #"END ... END"#` for CRLF here-strings.
 - **Control flow as values:** `if cond then a else b`, switches (`if x is { ...
   }`), and `{ ... }` blocks produce values anywhere. Switches on closed enums
@@ -325,8 +341,8 @@ rain -replay:recording.rrec -frame:120 -snapshot:frame120.png
 - **Fail states vs. faults:** Expected errors are declared in signatures
   `[absent, bad_input: string]` and must be handled at every call (`if v := f()
   { ... } else if absent { ... }`). `main` fail details set the exit status
-  (string prints to stderr, integer sets exit code, `Exit_Reason⟨code,
-  message⟩` sets both). Programming bugs (bounds, overflow, divide-by-zero,
+  (string prints to stderr, integer sets exit code, `Exit_Reason⦃code,
+  message⦄` sets both). Programming bugs (bounds, overflow, divide-by-zero,
   failed `assert`) are faults, configured via `faults:`.
 - **Arenas & collections:** Allocations go into `global`, `scratch`, or a local
   single-owner `Arena` (`a := arena()` / `arena(size: bytes)`). Use `` `scratch ``
@@ -340,8 +356,8 @@ rain -replay:recording.rrec -frame:120 -snapshot:frame120.png
 - **Threads:** `t := thread(work(n))` starts one and `t.join()` gives its
   result; `with thread_group(workers)` (`Thread_Group`) runs scoped parallel
   tasks over borrowed views with overlap checking; workers are checked not to
-  touch the main thread's globals; `Channel(T)` transfers local arenas
-  zero-copy; `Published(T)` provides lock-free read snapshots (reclaimed on
+  touch the main thread's globals; `Channel⟨T⟩` transfers local arenas
+  zero-copy; `Published⟨T⟩` provides lock-free read snapshots (reclaimed on
   `scratch.reset()` or end of `with scratch.rewind()`).
 - **Narrowed enums & unions:** `Subset :: enum Parent { A; B }` and `Subset ::
   union Parent { a; b }` restrict variants statically; narrow with `if sub :=
@@ -357,9 +373,9 @@ rain -replay:recording.rrec -frame:120 -snapshot:frame120.png
   intrinsics; `#cpu(.AVX2)` on procedures pairs with runtime `if #cpu(.AVX2)`
   checks and `#if #cpu(...)`.
 - **GPU shaders in 'rain:** declare `Name :: shader { vertex: ...; fragment:
-  ... }` or `{ compute: ...; workgroup: ⟨8, 1, 1⟩ }` using `Shader`, compile at
+  ... }` or `{ compute: ...; workgroup: ⦃8, 1, 1⦄ }` using `Shader`, compile at
   compile time via `Name(.SPIRV)` / `.HLSL_5_0` / `.GLSL_330` / `.GLSL_430` /
-  `.MSL` / `.WGSL` / `.CPU`, and use `#flat`, `#no_perspective`, `#centroid`,
+  `.GLSL_ES_300` / `.MSL` / `.WGSL` / `.CPU`, and use `#flat`, `#no_perspective`, `#centroid`,
   `#sample`, and `#exact` as needed.
 - **Reflection & contracts:** `#type_of`, `#type_kind`, `#is_constant`,
   `#size_of`, `#fields_of`, `#values_of`, `#variants_of`, `#unroll for`,

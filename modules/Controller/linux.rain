@@ -1,0 +1,302 @@
+// Controller on Linux: evdev (/dev/input/event*) via OS_Linux syscalls
+// alone (no glibc or external libraries needed).
+
+#import OS_Linux
+
+EV_SYN : u16 : 0x00
+EV_KEY : u16 : 0x01
+EV_ABS : u16 : 0x03
+
+SYN_REPORT : u16 : 0 // the end of what changed at once
+SYN_DROPPED : u16 : 3 // events were lost: what's kept for a program that doesn't read is only so many
+
+Input_Event :: struct #c {
+    sec: i64
+    usec: i64
+    type: u16
+    code: u16
+    value: i32
+}
+
+Input_Id :: struct #c {
+    bustype: u16
+    vendor: u16
+    product: u16
+    version: u16
+}
+
+Input_Absinfo :: struct #c {
+    value: i32
+    minimum: i32
+    maximum: i32
+    fuzz: i32
+    flat: i32
+    resolution: i32
+}
+
+// Linux ioctl request numbers for evdev.
+EVIOCGID : i64 : 0x8008_4502
+EVIOCGNAME_64 : i64 : 0x8040_4506
+EVIOCGKEY_96 : i64 : 0x8060_4518
+EVIOCGBIT_KEY_96 : i64 : 0x8060_4521
+EVIOCGABS_BASE : i64 : 0x8018_4540
+
+ABS_X : u16 : 0x00
+ABS_Y : u16 : 0x01
+ABS_Z : u16 : 0x02
+ABS_RX : u16 : 0x03
+ABS_RY : u16 : 0x04
+ABS_RZ : u16 : 0x05
+ABS_HAT0X : u16 : 0x10
+ABS_HAT0Y : u16 : 0x11
+PAD_AXES :: [8] u16⟦ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y⟧
+
+BTN_NORTH : u16 : 0x133 // BTN_X too
+BTN_WEST : u16 : 0x134 // BTN_Y too
+
+Linux_Pad :: struct {
+    fd: i64 = -1
+    event_num: i64 = -1
+    raw: Raw_Pad
+    abs_min: [64] i32
+    abs_max: [64] i32
+    lost: bool // events were dropped: those till the next SYN_REPORT say nothing
+}
+
+linux_pads: [MAX_CONTROLLERS] Linux_Pad
+linux_scan_tick: i64
+
+has_bit :: (bits: [] u8, bit: i64 -> bool) {
+    byte := bit / 8
+    if byte < 0 or byte >= bits.count
+        return false
+
+    return (bits[byte] & (u8'1 << u8'(bit % 8))) != 0
+}
+
+is_event_open :: (num: i64 -> bool) {
+    for p: linux_pads {
+        if p.fd >= 0 and p.event_num == num
+            return true
+    }
+
+    return false
+}
+
+norm_abs :: (p: Linux_Pad #reference, code: u16, value: i32, centered: bool -> f32) {
+    idx := i64'code
+    if idx < 0 or idx >= p.abs_min.count
+        return 0
+
+    lo := p.abs_min[idx]
+    hi := p.abs_max[idx]
+    if hi <= lo then return 0
+
+    t := f32'(value - lo) / f32'(hi - lo)
+    if centered
+        return Math.clamp(t * 2 - 1, -1, 1)
+
+    return Math.clamp(t, 0, 1)
+}
+
+// The Button of an evdev code, or -1. The drivers of Sony's and Nintendo's pads
+// send a face button's by its place, as the names say; the Xbox driver sends
+// the one with X on it, on the left, as BTN_X, which is BTN_NORTH's number (and
+// Y as BTN_WEST's), as other makers' pads do after it.
+evdev_button_bit :: (kind: Kind, code: u16 -> i32) {
+    by_place := kind == .PLAYSTATION or kind == .NINTENDO
+    if code is {
+        case 0x130: return i32'Button.SOUTH // BTN_SOUTH / BTN_A
+        case 0x131: return i32'Button.EAST // BTN_EAST / BTN_B
+        case BTN_NORTH: return if by_place then i32'Button.NORTH else i32'Button.WEST
+        case BTN_WEST: return if by_place then i32'Button.WEST else i32'Button.NORTH
+        case 0x136: return i32'Button.LEFT_SHOULDER // BTN_TL
+        case 0x137: return i32'Button.RIGHT_SHOULDER // BTN_TR
+        case 0x138: return i32'Button.LEFT_TRIGGER // BTN_TL2
+        case 0x139: return i32'Button.RIGHT_TRIGGER // BTN_TR2
+        case 0x13A: return i32'Button.BACK // BTN_SELECT
+        case 0x13B: return i32'Button.START // BTN_START
+        case 0x13C: return i32'Button.GUIDE // BTN_MODE
+        case 0x13D: return i32'Button.LEFT_STICK // BTN_THUMBL
+        case 0x13E: return i32'Button.RIGHT_STICK // BTN_THUMBR
+        case 0x220: return i32'Button.DPAD_UP // BTN_DPAD_UP
+        case 0x221: return i32'Button.DPAD_DOWN // BTN_DPAD_DOWN
+        case 0x222: return i32'Button.DPAD_LEFT // BTN_DPAD_LEFT
+        case 0x223: return i32'Button.DPAD_RIGHT // BTN_DPAD_RIGHT
+        case: return -1
+    }
+}
+
+try_open_event :: (slot: i64, num: i64) {
+    with scratch.rewind()
+
+    path := `scratch "/dev/input/event«num»"
+    if fd := OS_Linux.open(path, OS_Linux.O_RDONLY | OS_Linux.O_NONBLOCK) is not os_error {
+        *key_bits: [96] u8
+        if OS_Linux.io_control(fd, EVIOCGBIT_KEY_96, ^key_bits[0]) is os_error {
+            OS_Linux.close(fd)
+            return
+        }
+
+        // Gamepads advertise BTN_SOUTH (0x130) or BTN_GAMEPAD.
+        if !has_bit(key_bits[:], 0x130) {
+            OS_Linux.close(fd)
+            return
+        }
+
+        *id: Input_Id
+        if OS_Linux.io_control(fd, EVIOCGID, ^id) is { case os_error: _ }
+        *name_buf: [64] u8
+        if OS_Linux.io_control(fd, EVIOCGNAME_64, ^name_buf[0]) is { case os_error: _ }
+        name_text := String.from_c(^name_buf[0])
+
+        *lp := ^linux_pads[slot]
+        lp^ = ⦃fd: fd, event_num: num⦄
+        lp.raw.connected = true
+        lp.raw.kind = detect_kind(name_text, id.vendor)
+        lp.raw.name_count = copy_name(lp.raw.name[:], name_text)
+
+        for code: PAD_AXES {
+            *info: Input_Absinfo
+            if OS_Linux.io_control(fd, EVIOCGABS_BASE + i64'code, ^info) is not os_error {
+                lp.abs_min[code] = info.minimum
+                lp.abs_max[code] = info.maximum
+            }
+        }
+    }
+}
+
+scan_linux_pads :: () {
+    for num: 0 < 32 {
+        if is_event_open(num) then continue
+
+        *free_slot: i64 = -1
+        for p, i: linux_pads {
+            if p.fd < 0 {
+                free_slot = i
+                break p
+            }
+        }
+
+        if free_slot < 0 then return
+
+        try_open_event(free_slot, num)
+    }
+}
+
+set_pad_button :: (lp: *Linux_Pad, code: u16, down: bool) {
+    bit := evdev_button_bit(lp.raw.kind, code)
+    if bit < 0 then return
+
+    mask := u32'1 << u32'bit
+    if down then lp.raw.buttons_mask |= mask else lp.raw.buttons_mask &= ~mask
+}
+
+// Two of the d-pad's buttons, by a hat's axis: the first at -1, the other at 1.
+set_pad_hat :: (lp: *Linux_Pad, value: i32, first: Button, other: Button) {
+    one, two := u32'1 << u32'first, u32'1 << u32'other
+    lp.raw.buttons_mask &= ~(one | two)
+    if value < 0 then lp.raw.buttons_mask |= one
+    if value > 0 then lp.raw.buttons_mask |= two
+}
+
+set_pad_axis :: (lp: *Linux_Pad, code: u16, value: i32) {
+    if code is {
+        case ABS_X: lp.raw.axes[i64'Axis.LEFT_X] = norm_abs(lp, ABS_X, value, true)
+        case ABS_Y: lp.raw.axes[i64'Axis.LEFT_Y] = -norm_abs(lp, ABS_Y, value, true)
+        case ABS_RX: lp.raw.axes[i64'Axis.RIGHT_X] = norm_abs(lp, ABS_RX, value, true)
+        case ABS_RY: lp.raw.axes[i64'Axis.RIGHT_Y] = -norm_abs(lp, ABS_RY, value, true)
+        case ABS_Z: lp.raw.axes[i64'Axis.LEFT_TRIGGER] = norm_abs(lp, ABS_Z, value, false)
+        case ABS_RZ: lp.raw.axes[i64'Axis.RIGHT_TRIGGER] = norm_abs(lp, ABS_RZ, value, false)
+        case ABS_HAT0X: set_pad_hat(lp, value, .DPAD_LEFT, .DPAD_RIGHT)
+        case ABS_HAT0Y: set_pad_hat(lp, value, .DPAD_UP, .DPAD_DOWN)
+        case: _
+    }
+}
+
+// The buttons down, of a bit for each code, in place of those that were.
+set_pad_buttons :: (lp: *Linux_Pad, key_bits: [] u8) {
+    lp.raw.buttons_mask = 0
+    for code: 0 < key_bits.count * 8 {
+        if has_bit(key_bits, code) then set_pad_button(lp, u16'code, true)
+    }
+}
+
+// The pad as it is now, asked of the kernel: after events were lost, a button's
+// release may have been one of them. (One that can't be asked has none down.)
+reread_linux_pad :: (lp: *Linux_Pad) {
+    *key_bits: [96] u8
+    if OS_Linux.io_control(lp.fd, EVIOCGKEY_96, ^key_bits[0]) is { case os_error: _ }
+    set_pad_buttons(lp, key_bits[:])
+    for code: PAD_AXES {
+        // (one it hasn't is asked for with no error, and is 0: a hat's would
+        // clear the d-pad's buttons)
+        if lp.abs_max[code] <= lp.abs_min[code] then continue code
+
+        *info: Input_Absinfo
+        if OS_Linux.io_control(lp.fd, EVIOCGABS_BASE + i64'code, ^info) is not os_error then set_pad_axis(lp, code, info.value)
+    }
+}
+
+drain_linux_pad :: (lp: *Linux_Pad) {
+    *events: [32] Input_Event
+    loop {
+        if got := OS_Linux.read(lp.fd, [] *u8''events) is os_error {
+            if os_error == .EAGAIN then break
+
+            OS_Linux.close(lp.fd)
+            lp = ⦃⦄
+            break
+        }
+
+        if got <= 0 then break
+
+        count := got / #size_of(Input_Event)
+        for i: 0 < count {
+            ev := events[i]
+            if ev.type == EV_SYN and ev.code == SYN_DROPPED {
+                lp.lost = true
+            }
+            else if lp.lost {
+                if ev.type != EV_SYN or ev.code != SYN_REPORT
+                    continue i
+
+                // (what's left of those read came before what it's asked now)
+                lp.lost = false
+                reread_linux_pad(lp)
+                break i
+            }
+            else if ev.type == EV_KEY {
+                set_pad_button(lp, ev.code, ev.value != 0)
+            }
+            else if ev.type == EV_ABS {
+                set_pad_axis(lp, ev.code, ev.value)
+            }
+        }
+    }
+}
+
+platform_poll :: (out: [] *Raw_Pad) {
+    if linux_scan_tick % 60 == 0 then scan_linux_pads()
+    linux_scan_tick += 1
+    for *raw, i: out {
+        if linux_pads[i].fd >= 0 then drain_linux_pad(linux_pads[i])
+        raw = linux_pads[i].raw
+    }
+}
+
+platform_haptics :: (index: i64, h: Haptics) {
+    _ := index
+    _ := h
+}
+
+platform_trigger_force :: (index: i64, side: Trigger_Side, effect: Trigger_Effect) {
+    _ := index
+    _ := side
+    _ := effect
+}
+
+platform_light :: (index: i64, light: Light) {
+    _ := index
+    _ := light
+}

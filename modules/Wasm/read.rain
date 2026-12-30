@@ -1,0 +1,351 @@
+// A `.wasm` file read: its sections, each a list of what the program has.
+
+// The file's bytes as they're read, from `at`: a take past the end gives 0 and
+// sets `overran`, checked once after what's read together.
+Reader :: struct {
+    bytes: [] u8
+    at: i64
+    overran: bool
+}
+
+take_byte :: (r: *Reader -> u8) #pure {
+    if r.at >= r.bytes.count {
+        r.overran = true
+
+        return 0
+    }
+
+    b := r.bytes[r.at]
+    r.at += 1
+
+    return b
+}
+
+// A number as WebAssembly writes them (LEB128): 7 bits a byte, the lowest
+// first, the top bit set on all but the last. One of 32 bits, or 64.
+take_number :: (r: *Reader -> u64) #pure {
+    *value := u64'0
+    *place := u64'0
+    loop {
+        b := take_byte(r)
+        if place < 64 then value |= u64'(b & 0x7F) << place
+        place += 7
+        if b < 0x80 then break
+    }
+
+    return value
+}
+
+// A signed one: its last byte's bit 6 is its sign.
+take_signed :: (r: *Reader -> i64) #pure {
+    *value := u64'0
+    *place := u64'0
+    loop {
+        b := take_byte(r)
+        if place < 64 then value |= u64'(b & 0x7F) << place
+        place += 7
+        if b >= 0x80 then continue
+
+        if b & 0x40 != 0 and place < 64 then value |= ~u64'0 << place
+        break
+    }
+
+    return i64''value
+}
+
+take_count :: (r: *Reader -> i64) #pure { return i64'(take_number(r) & 0xFFFF_FFFF) }
+
+take_view :: (r: *Reader, count: i64 -> [] u8) #pure {
+    if count < 0 or count > r.bytes.count - r.at {
+        r.overran = true
+        r.at = r.bytes.count
+
+        return ⟦⟧
+    }
+
+    from := r.at
+    r.at += count
+
+    return r.bytes[from:from + count]
+}
+
+take_name :: (r: *Reader -> string) #pure { return string'take_view(r, take_count(r)) }
+
+take_type :: (r: *Reader -> Type) [bad_program: string] {
+    b := take_byte(r)
+
+    return if b is {
+        case 0x7F: .I32
+        case 0x7E: .I64
+        case 0x7D: .F32
+        case 0x7C: .F64
+        case 0x7B: .V128
+        case: fail: bad_program = "it uses a type this can't run (0x«b, ⦃base: 16⦄»)"
+    }
+}
+
+// A constant expression: what a global starts as, or where data goes. The
+// globals before it may be named.
+take_constant :: (r: *Reader, globals: [] Global -> u64) [bad_program: string] {
+    *held: [8] u64
+    *count := 0
+    loop {
+        op := take_byte(r)
+        if op == 0x0B or r.overran
+            break
+
+        if op is {
+            case 0x41, 0x42:
+                if count == held.count then fail: bad_program = "a constant is too long"
+
+                v := take_signed(r)
+                held[count] = if op == 0x41 then u64'u32''v else u64''v
+                count += 1
+            case 0x43, 0x44:
+                if count == held.count then fail: bad_program = "a constant is too long"
+
+                bytes := take_view(r, if op == 0x43 then 4 else 8)
+                *bits := u64'0
+                for b, i: bytes { bits |= u64'b << u64'(i * 8) }
+                held[count] = bits
+                count += 1
+            case 0x23:
+                index := take_count(r)
+                if index >= globals.count or count == held.count
+                    fail: bad_program = "a constant names a global that isn't there"
+
+                held[count] = globals[index].bits
+                count += 1
+            case 0x6A, 0x6B, 0x7C, 0x7D:
+                if count < 2 then fail: bad_program = "a constant adds what isn't there"
+
+                a, b := held[count - 2], held[count - 1]
+                sum := if op == 0x6A or op == 0x7C then u64''(u128'a + u128'b) else u64''(i128'a - i128'b)
+                held[count - 2] = if op < 0x70 then sum & 0xFFFF_FFFF else sum
+                count -= 1
+            case: fail: bad_program = "a constant has an instruction this can't run (0x«op, ⦃base: 16⦄»)"
+        }
+    }
+
+    if count != 1 then fail: bad_program = "a constant gives no value"
+
+    return held[0]
+}
+
+find_export :: (program: Program, name: string, kind: Export_Kind -> index: i64) [absent] {
+    for e: program.exports {
+        if e.kind == kind and e.name == name
+            return e.index
+    }
+
+    fail: absent
+}
+
+procedure_name :: (program: Program, index: i64 -> string) {
+    if index < program.imports.count then return "«program.imports[index].module».«program.imports[index].name»"
+
+    name := program.procedures[index - program.imports.count].name
+    if name.count > 0 then return name
+
+    return "procedure «index»"
+}
+
+MAGIC :: [8] u8⟦0, 0x61, 0x73, 0x6D, 1, 0, 0, 0⟧
+
+read_program :: (bytes: [] u8 -> program: Program) [bad_program: string] {
+    program = ⦃⦄
+    if bytes.count < 8 or bytes[:8] != MAGIC[:]
+        fail: bad_program = "it isn't a .wasm file"
+
+    *signatures: [..] Signature
+    *imports: [..] Import
+    *types: [..] i64
+    *procedures: [..] Procedure
+    *globals: [..] Global
+    *exports: [..] Export
+    *data: [..] Data
+    *elements: [..] Elements
+    *custom: [..] Custom
+    *r := Reader⦃bytes, 8⦄
+    while r.at < bytes.count {
+        id := take_byte(r)
+        size := take_count(r)
+        *s := Reader⦃take_view(r, size)⦄
+        if r.overran then fail: bad_program = "it's cut short"
+
+        // (a custom section has no count: its name, then what it likes)
+        if id is {
+            case 0:
+                name := take_name(s)
+                custom.add(⦃name, s.bytes[s.at:]⦄)
+                continue
+            case 8:
+                program.start = take_count(s)
+                continue
+            case 12: continue
+            case: _
+        }
+
+        for 1 <= take_count(s) {
+            if s.overran then fail: bad_program = "its section «id» is cut short"
+
+            if id is {
+                case 1:
+                    form := take_byte(s)
+                    if form != 0x60 then fail: bad_program = "it has a type that isn't a procedure's (0x«form, ⦃base: 16⦄»)"
+
+                    if parameters := take_types(s) is bad_program
+                        fail: bad_program
+
+                    if results := take_types(s) is bad_program
+                        fail: bad_program
+
+                    if results.count > 1 then fail: bad_program = "it has a procedure of several results, which this can't run"
+
+                    signatures.add(⦃parameters, if results.count == 1 then results[0] else .NONE⦄)
+                case 2:
+                    module := take_name(s)
+                    name := take_name(s)
+                    if take_byte(s) is {
+                        case 0: imports.add(⦃module, name, take_count(s)⦄)
+                        case 2:
+                            program.memory_import = true
+                            take_limits(s, program)
+                        case: fail: bad_program = "it imports «module».«name», which isn't a procedure or its memory"
+                    }
+                case 3: `scratch types.add(take_count(s))
+                case 4:
+                    _ := take_byte(s)
+                    if program.table_count > 0 then fail: bad_program = "it has several tables, which this can't run"
+
+                    limits := take_byte(s)
+                    program.table_count = take_count(s)
+                    if limits & 1 != 0 then _ := take_count(s)
+                case 5: take_limits(s, program)
+                case 6:
+                    if type := take_type(s) is bad_program
+                        fail: bad_program
+
+                    mutable := take_byte(s) != 0
+                    if bits := take_constant(s, globals[:]) is bad_program
+                        fail: bad_program
+
+                    globals.add(⦃type, mutable, bits⦄)
+                case 7:
+                    name := take_name(s)
+                    kind := take_byte(s)
+                    if kind > 4 then fail: bad_program = "it exports «name», of a kind this doesn't know (0x«kind, ⦃base: 16⦄»)"
+
+                    exports.add(⦃name, Export_Kind''kind, take_count(s)⦄)
+                case 9:
+                    if take_number(s) != 0
+                        fail: bad_program = "its table is filled in a way this can't read"
+
+                    if at := take_constant(s, globals[:]) is bad_program
+                        fail: bad_program
+
+                    count := take_count(s)
+                    if count > s.bytes.count then fail: bad_program = "its table is cut short"
+
+                    *named: [count] u32 in #arena
+                    for *n: named { n = u32'take_count(s) }
+                    elements.add(⦃i64''at, named⦄)
+                case 10:
+                    body := take_view(s, take_count(s))
+                    if procedures.count >= types.count then fail: bad_program = "it has more bodies than procedures"
+
+                    procedures.add(⦃types[procedures.count], body, ""⦄)
+                case 11:
+                    flags := take_number(s)
+                    if flags > 1 then fail: bad_program = "it has data for another memory than its first"
+
+                    *at := u64'0
+                    if flags == 0 {
+                        if where := take_constant(s, globals[:]) is bad_program
+                            fail: bad_program
+
+                        at = where
+                    }
+
+                    data.add(⦃flags == 1, at, take_view(s, take_count(s))⦄)
+                case: fail: bad_program = "it has a section this doesn't know, «id»"
+            }
+        }
+
+        if s.overran then fail: bad_program = "its section «id» is cut short"
+    }
+
+    if procedures.count != types.count then fail: bad_program = "it has procedures with no bodies"
+
+    for p: types {
+        if p >= signatures.count then fail: bad_program = "a procedure's type isn't there"
+    }
+
+    for i: imports {
+        if i.signature >= signatures.count then fail: bad_program = "an import's type isn't there"
+    }
+
+    // (no more than there's address space kept for: `create_memory`)
+    most := if program.wide then ADDRESS_LIMIT / PAGE else 65536
+    if program.first_pages < 0 or program.first_pages > most or program.most_pages < program.first_pages
+        fail: bad_program = "its memory's size isn't one it can have"
+
+    if globals.count > GLOBALS_MOST then fail: bad_program = "it has «globals.count» globals, and this runs one of «GLOBALS_MOST» at most"
+
+    for c: custom {
+        if c.name == "name" then read_names(c.bytes, imports.count, procedures)
+    }
+
+    program.signatures = signatures[:]
+    program.imports = imports[:]
+    program.procedures = procedures[:]
+    program.globals = globals[:]
+    program.exports = exports[:]
+    program.data = data[:]
+    program.elements = elements[:]
+    program.custom = custom[:]
+}
+
+take_types :: (r: *Reader -> [] Type) [bad_program: string] {
+    count := take_count(r)
+    if count > r.bytes.count - r.at
+        fail: bad_program = "a type is cut short"
+
+    *types: [count] Type in #arena
+    for *t: types {
+        if type := take_type(r) is bad_program
+            fail: bad_program
+
+        t = type
+    }
+
+    return types
+}
+
+// A memory's pages, and whether it's shared, and its addresses 64 bits.
+take_limits :: (r: *Reader, program: *Program) {
+    flags := take_byte(r)
+    program.shared = flags & 2 != 0
+    program.wide = flags & 4 != 0
+    program.first_pages = i64''take_number(r)
+    program.most_pages = if flags & 1 != 0 then i64''take_number(r) else if program.wide then 262144 else 65536
+}
+
+// The procedures' names, from the file's name section: its part 1, each a
+// procedure's index and its name.
+read_names :: (bytes: [] u8, imports: i64, procedures: [] *Procedure) {
+    *r := Reader⦃bytes⦄
+    while r.at < bytes.count and !r.overran {
+        part := take_byte(r)
+        *s := Reader⦃take_view(r, take_count(r))⦄
+        if part != 1 then continue
+
+        for 1 <= take_count(s) {
+            if s.overran then return
+
+            index := take_count(s) - imports
+            name := take_name(s)
+            if index >= 0 and index < procedures.count then procedures[index].name = name
+        }
+    }
+}

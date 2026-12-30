@@ -11,8 +11,8 @@ your file (`ledger.rain`) with each step as you go. Step 8 adds `#test`
 procedures above `main`, and Step 9 is a short standalone JSON demo. Keep files
 encoded as **UTF-8 with LF line endings**.
 
-Commands below show Windows PowerShell (`.\bin\rain.exe`); on Linux,
-use `./bin/rain-linux` instead. The compilers come built:
+Commands below show Windows PowerShell (`.\bin\rain.exe`); on Linux and macOS,
+use `./bin/rain-linux` or `./bin/rain-macos` instead. The compilers come built:
 see [Getting started](getting-started.md).
 
 ## 1. Run your first program
@@ -21,6 +21,9 @@ Save this as `ledger.rain`:
 
 <!-- rain-example: program -->
 ```rain
+program { rain: "0.1.0" }
+
+
 #import Console
 
 main :: () {
@@ -38,6 +41,9 @@ Run it:
 beside your source, and runs it immediately. Run the same command again with no
 edits and it reuses the cached binary without recompiling.
 
+- `program { rain: "0.1.0" }` says the version of rain the program is written
+  for. The steps after this one leave it out: rain adds it to your file as it
+  builds it.
 - `#import Console` imports the Console module. Most module names are qualified
   (`String.trim`), while Console's `echo`, `write`, and `read_line` are
   `#global` and written bare.
@@ -72,7 +78,7 @@ main :: () {
 
     dollars := f64'spent / 100.0
     status := if spent > BUDGET_CENTS then "over" else "within"
-    echo("«owner» spent $«dollars, ⟨precision: 2⟩» («status» budget)")
+    echo("«owner» spent $«dollars, ⦃precision: 2⦄» («status» budget)")
     assert(first == 25 and second == 10)
 }
 ```
@@ -96,8 +102,8 @@ Key ideas:
 - `first, second = second, first` evaluates every right-hand value before
   assigning, so swaps need no temporary variable.
 - Inside any string, `«expr»` interpolates a value, with optional `Format`
-  fields after a comma (`⟨precision: 2⟩`).
-- **Typing Unicode delimiters:** 'rain uses `« »` (interpolation), `⟨ ⟩`
+  fields after a comma (`⦃precision: 2⦄`).
+- **Typing Unicode delimiters:** 'rain uses `« »` (interpolation), `⦃ ⦄`
   (structs), `⟦ ⟧` (arrays), and `⌈ ⌋` (notes). [nephos](../nephos/README.md) inserts paired delimiters automatically
   (other editors can be configured to do the same).
 - There is no `?:` ternary operator. Instead, `if ... then ... else ...` (and
@@ -136,9 +142,9 @@ category_name :: (category: Category -> string) {
 
 main :: () {
     entries: [3] Entry = ⟦
-        ⟨category: .FOOD, cents: 1250, note: "ramen"⟩,
-        ⟨category: .TRANSIT, cents: 320, note: "train"⟩,
-        ⟨category: .BOOKS, cents: 2400, note: "handbook"⟩,
+        ⦃category: .FOOD, cents: 1250, note: "ramen"⦄,
+        ⦃category: .TRANSIT, cents: 320, note: "train"⦄,
+        ⦃category: .BOOKS, cents: 2400, note: "handbook"⦄,
     ⟧
 
     for entry: entries {
@@ -147,7 +153,7 @@ main :: () {
 }
 ```
 
-- Struct literals use `⟨ ⟩`; array literals use `⟦ ⟧`.
+- Struct literals use `⦃ ⦄`; array literals use `⟦ ⟧`.
 - When context gives the type, enum values shorten from `Category.FOOD` to
   `.FOOD`.
 - `if category is { case ... }` is a switch expression — there is no
@@ -204,14 +210,14 @@ format_money :: (cents: i64 -> string) {
     dollars := cents / 100
     rem := cents % 100
 
-    return "$«dollars».«rem, ⟨width: 2, pad: "0"⟩»"
+    return "$«dollars».«rem, ⦃width: 2, pad: "0"⦄»"
 }
 
 main :: () {
     entries: [3] Entry = ⟦
-        ⟨category: .FOOD, cents: 1250, note: "ramen"⟩,
-        ⟨category: .TRANSIT, cents: 320, note: "train"⟩,
-        ⟨category: .FOOD, cents: 680, note: "coffee"⟩,
+        ⦃category: .FOOD, cents: 1250, note: "ramen"⦄,
+        ⦃category: .TRANSIT, cents: 320, note: "train"⦄,
+        ⦃category: .FOOD, cents: 680, note: "coffee"⦄,
     ⟧
 
     summary := summarize(entries)
@@ -270,7 +276,7 @@ matches :: (entry: Entry, filter: Filter -> bool) {
 }
 
 main :: () {
-    lunch := Entry⟨category: .FOOD, cents: 1250⟩
+    lunch := Entry⦃category: .FOOD, cents: 1250⦄
     f: Filter = .at_least(1000)
     assert(matches(lunch, f))
     assert(f is not all)
@@ -339,7 +345,7 @@ parse_entry :: (line: string -> Entry) [bad_entry: string] {
 
     if cents <= 0 then fail: bad_entry = "cents must be positive"
 
-    return ⟨category: category, cents: cents, note: fields[2]⟩
+    return ⦃category: category, cents: cents, note: fields[2]⦄
 }
 
 main :: () {
@@ -374,7 +380,7 @@ the complete [docs/examples/ledger.rain](examples/ledger.rain):
 <!-- rain-example: program -->
 ```rain
 Ledger :: program {
-    rain: "0.0.1"
+    rain: "0.1.0"
     version: "0.1.0"
 
     debug {
@@ -456,14 +462,14 @@ parse_entry :: (line: string -> Entry) [bad_entry: string] {
 
     if cents <= 0 then fail: bad_entry = "cents must be positive"
 
-    return ⟨category: category, cents: cents, note: fields[2]⟩
+    return ⦃category: category, cents: cents, note: fields[2]⦄
 }
 
 format_money :: (cents: i64 -> string) {
     dollars := cents / 100
     rem := cents % 100
 
-    return "$«dollars».«rem, ⟨width: 2, pad: "0"⟩»"
+    return "$«dollars».«rem, ⦃width: 2, pad: "0"⦄»"
 }
 
 summarize :: (text: string, min_cents: i64 = 0 -> Summary) [bad_input: string] {
@@ -644,7 +650,7 @@ Two final habits that pay off immediately:
 ### Where to go next
 
 - Continue to **[Part 2: Memory, arenas, pools, and concurrency](tutorial-memory-threads.md)**
-  to learn growing arrays, scoped arenas, `with scratch.rewind()`, `Pool(T)`,
-  threads, zero-copy arena transfers over closing channels, and `Published(T)`.
+  to learn growing arrays, scoped arenas, `with scratch.rewind()`, `Pool⟨T⟩`,
+  threads, zero-copy arena transfers over closing channels, and `Published⟨T⟩`.
 - Keep [Language](language.md), [Modules](modules.md), and
   [Tooling](tooling.md) open as concise references.

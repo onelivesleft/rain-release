@@ -132,7 +132,7 @@ it's an assert; one whose array C can go without, as a binding's
 `viewport_count`, is a parameter too, the last), copies each string with C's 0 in the current
 arena, and points at each view's elements where they are, so they must
 last as long as the struct is used (a local array, not a `⟦...⟧` written in
-the call). Every other field is a parameter with its default (`⟨⟩`), so a
+the call). Every other field is a parameter with its default (`⦃⦄`), so a
 call names only what it sets. (A parameter named as a command is, as
 `wait_semaphores` is, ends in `_value`.)
 
@@ -168,8 +168,8 @@ remain Vulkan's; these wrappers do not provide a renderer or allocator.
 
 C's unions are structs whose members share bytes (`#overlay`): a
 `Clear_Color_Value`'s `float32`, `int32` and `uint32`, a `Clear_Value`'s
-`color` and `depth_stencil`, written by the member meant, `⟨color:
-⟨float32: ⟦0.1, 0.2, 0.3, 1⟧⟩⟩` or `⟨depth_stencil: ⟨depth: 1⟩⟩`, and C
+`color` and `depth_stencil`, written by the member meant, `⦃color:
+⦃float32: ⟦0.1, 0.2, 0.3, 1⟧⦄⦄` or `⦃depth_stencil: ⦃depth: 1⦄⦄`, and C
 bit-fields use `struct #bits(u32)` (as in `Acceleration_Structure_Instance_KHR`).
 Debug-utils bindings provide typed callbacks, messenger creation, object names
 and command/queue labels.

@@ -1,0 +1,543 @@
+// What nephos asks of Windows itself: system_posix.rain is Linux's and macOS's
+// form of the same names, and system_web.rain a page's (those it needs).
+
+////////////////////////////////
+// An agent's pipe (mcp.rain): the window's side, a named pipe, an instance a
+// link, read and written overlapped, so the window never waits for one
+
+Link_System :: struct {
+    pipe: OS_Windows.File_Handle
+    event: OS_Windows.Event_Handle
+    overlapped: OS_Windows.Overlapped
+    write: OS_Windows.Overlapped // a line's being written: here, not in `write_to_link`, as Windows may finish with it just after that gives up
+}
+
+Server_System :: struct {
+    write_event: OS_Windows.Event_Handle
+}
+
+// The pipe for a project's folder: \\.\pipe\nephos-<a hash of its path>
+// (in the current arena).
+agent_pipe_name :: (folder: string -> string) {
+    *hash: u64 = 0
+    `scratch {
+        normal := String.to_lower(String.trim_end(String.replace(folder, "\\", "/"), "/"))
+        hash = u64''Hash.meow(normal)
+    }
+
+    return String.copy(#"\\.\pipe\nephos-«hash, ⦃base: 16⦄»"#)
+}
+
+// What the links need, made once: whether it was.
+prepare_links :: (server: *Agent_Server -> bool) {
+    if made_write := OS_Windows.create_event() is os_error
+        return false
+
+    server.system.write_event = made_write
+    for *link: server.links {
+        if made_event := OS_Windows.create_event() is os_error
+            return false
+
+        link.system.event = made_event
+    }
+
+    return true
+}
+
+// A free link listening on the server's pipe, `first` if it's to be the only
+// program's that does (refused, if another has it): whether a client came
+// before the wait began.
+open_link :: (server: *Agent_Server, i: i64, first: bool -> connected: bool) [refused] {
+    connected = false
+    if made := OS_Windows.create_named_pipe(server.name, 65536, first) is taken or os_error
+        fail: refused
+
+    server.links[i].system.pipe = made
+    server.links[i].system.overlapped = ⦃⦄
+    server.links[i].system.overlapped.event = server.links[i].system.event
+    OS_Windows.reset_event(server.links[i].system.event)
+    if came := OS_Windows.connect_named_pipe(made, ^server.links[i].system.overlapped) is os_error {
+        OS_Windows.close_handle(made)
+        fail: refused
+    }
+
+    connected = came
+}
+
+// A link's next read begun, into its buffer: false if its client's gone.
+begin_read :: (server: *Agent_Server, i: i64 -> bool) {
+    server.links[i].system.overlapped = ⦃⦄
+    server.links[i].system.overlapped.event = server.links[i].system.event
+    if OS_Windows.read_file_overlapped(server.links[i].system.pipe, server.links[i].buffer[:], ^server.links[i].system.overlapped) is os_error
+        return false
+
+    return true
+}
+
+// What a link's wait has come to: a client (LISTENING, 0), or how many bytes
+// of its buffer are read.
+link_result :: (server: *Agent_Server, i: i64 -> count: i64) [incomplete, gone] {
+    count = 0
+    if got := OS_Windows.overlapped_result(server.links[i].system.pipe, ^server.links[i].system.overlapped, false) is incomplete { fail: incomplete }
+    else if os_error { fail: gone }
+
+    count = got
+}
+
+// A line written to a link's client, waited for (`WRITE_WAIT` at most):
+// whether it was.
+write_to_link :: (server: *Agent_Server, i: i64, line: string -> bool) {
+    *written: i64 = 0
+    until := Time.since_launch().in_seconds() + f64'WRITE_WAIT / 1000
+    while written < line.count {
+        server.links[i].system.write = ⦃⦄
+        server.links[i].system.write.event = server.system.write_event
+        if OS_Windows.write_file_overlapped(server.links[i].system.pipe, [] u8'(line[written:]), ^server.links[i].system.write) is os_error
+            return false
+
+        left := Math.max((until - Time.since_launch().in_seconds()) * 1000, 0)
+        events := [1] OS_Windows.Event_Handle⟦server.system.write_event⟧
+        if _ := OS_Windows.wait_for_multiple_objects(events, u32'i64'left) is { case timed_out, os_error: _ }
+        if n := OS_Windows.overlapped_result(server.links[i].system.pipe, ^server.links[i].system.write, false) is incomplete or os_error
+            return false
+
+        written += n
+    }
+
+    return true
+}
+
+shut_link :: (server: *Agent_Server, i: i64) {
+    OS_Windows.close_handle(server.links[i].system.pipe)
+}
+
+// What a wait wakes for, for a link that's waiting.
+link_event :: (server: Agent_Server, i: i64 -> Window.Event_Handle) {
+    return server.links[i].system.event
+}
+
+// (each instance is its link's)
+stop_listening :: (server: *Agent_Server) {
+    _ := server.running
+}
+
+////////////////////////////////
+// ...and the stub's side, a plain read and write
+
+Pipe_Handle :: #alias OS_Windows.File_Handle
+NO_PIPE : Pipe_Handle : null
+
+standard_input :: (-> pipe: Pipe_Handle) [absent] {
+    pipe = NO_PIPE
+    if found := OS_Windows.standard_handle(.INPUT) is absent or os_error
+        fail: absent
+
+    pipe = found
+}
+
+standard_output :: (-> pipe: Pipe_Handle) [absent] {
+    pipe = NO_PIPE
+    if found := OS_Windows.standard_handle(.OUTPUT) is absent or os_error
+        fail: absent
+
+    pipe = found
+}
+
+// What comes next, waited for: how many bytes, 0 once it's ended.
+read_pipe :: (pipe: Pipe_Handle, buffer: [] *u8 -> i64) {
+    if got := OS_Windows.read_file(pipe, buffer) is os_error
+        return 0
+
+    return got
+}
+
+// All of it written: whether it was.
+write_pipe :: (pipe: Pipe_Handle, text: string -> bool) {
+    if _ := OS_Windows.write_file(pipe, [] u8'text) is os_error
+        return false
+
+    return true
+}
+
+// ...to the output several threads write lines to, never mixed: one write is
+// whole.
+write_output :: (output: Pipe_Handle, text: string) {
+    _ := write_pipe(output, text)
+}
+
+close_pipe :: (pipe: Pipe_Handle) {
+    OS_Windows.close_handle(pipe)
+}
+
+// The window's pipe, opened for a plain read and write (absent: none's
+// listening, or every instance stays busy).
+open_window_pipe :: (name: string -> pipe: Pipe_Handle) [absent] {
+    pipe = NO_PIPE
+    for attempt: 0 < 2 {
+        if opened := OS_Windows.create_file(name, .READ | .WRITE, ⦃⦄, .OPEN_EXISTING) {
+            return opened
+        }
+        else if absent {
+            fail: absent
+        }
+        else if os_error {
+            if os_error != .PIPE_BUSY or attempt > 0
+                fail: absent
+
+            if OS_Windows.wait_named_pipe(name, 2000) is absent or timed_out or os_error
+                fail: absent
+        }
+    }
+
+    fail: absent
+}
+
+// Whether a window's listening on the pipe (busy or not), without taking it.
+window_listening :: (name: string -> bool) {
+    if OS_Windows.wait_named_pipe(name, 1) is {
+        case absent: return false
+        case timed_out, os_error: _
+    }
+
+    return true
+}
+
+// Every nephos window's pipe, each once (in the current arena).
+window_pipe_names :: (-> names: [..] string) {
+    names = ⦃⦄
+    *find: OS_Windows.Find_Handle = null
+    *first := ""
+    if handle, found := `scratch OS_Windows.find_first_file(#"\\.\pipe\*"#) is absent or os_error
+        return
+
+    find = handle
+    first = found.name
+
+    defer OS_Windows.find_close(find)
+    *name := first
+    loop {
+        if String.starts_with(name, "nephos-") {
+            full := `scratch "\\\\.\\pipe\\«name»"
+            if !names.contains(full) then names.add(String.copy(full))
+        }
+
+        if next := `scratch OS_Windows.find_next_file(find) is out_of_files or os_error
+            break
+
+        name = next.name
+    }
+}
+
+////////////////////////////////
+// Programs, this one and others
+
+NEPHOS_PROGRAM :: "nephos.exe"
+RAIN_PROGRAM :: "rain.exe"
+
+// This process's ID.
+process_id :: (-> u32) {
+    return OS_Windows.current_process_id()
+}
+
+// This program's file, with / (in the current arena).
+own_path :: (-> path: string) [absent] {
+    path = ""
+    *found := ""
+    if me := `scratch OS_Windows.module_file_name() is os_error
+        fail: absent
+
+    found = me
+    path = String.replace(found, "\\", "/")
+}
+
+// The program in front lets whatever window it opens next come to the front
+// (as this process, just started by the user, may).
+let_others_to_front :: () {
+    if OS_Windows.allow_set_foreground_window() is { case os_error: _ }
+}
+
+// A window started on a project, outliving this stub: whether it was.
+//
+// It's started by `nephos --start`, a process of its own that starts it
+// and ends, given the desktop app policy that puts what it starts outside a
+// packaged app's environment: so a window an agent's app starts (the Claude
+// app is an MSIX package, which redirects what its processes write to
+// AppData and HKCU to a copy of its own) sees the files and settings a
+// window the user starts sees.
+start_nephos_on :: (project: string -> bool) {
+    with scratch.rewind()
+
+    *exe := ""
+    if found := `scratch nephos_exe() is absent
+        return false
+
+    exe = found
+
+    return launch(`scratch "\"«exe»\" --start \"«project»\"", true) or launch(`scratch "\"«exe»\" \"«project»\"", false)
+}
+
+// nephos --start folder: a window started on it, by this process, which
+// then ends (`start_nephos_on`'s first step).
+start_from_stub :: (folder: string) [failed: string] {
+    *exe := ""
+    if found := `scratch nephos_exe() is absent
+        fail: failed = "nephos.exe wasn't found"
+
+    exe = found
+    if !launch(`scratch "\"«exe»\" \"«folder»\"", false)
+        fail: failed = "nephos couldn't be started on «folder»."
+}
+
+// A command line started as a process of its own, with no console (or one of
+// its own, `console`), in a folder ("": this process's), with an environment
+// (none: this process's), outside this one's job where that's allowed (and,
+// `children_outside_package`, what it starts outside a package's
+// environment): whether it started.
+launch :: (command: string, children_outside_package: bool, console := false, folder := "", environment: [] string = ⦃⦄ -> bool) {
+    own := if console then OS_Windows.Process_Creation.CREATE_NEW_CONSOLE else .DETACHED_PROCESS
+
+    // (the second, for a job that doesn't allow breaking away)
+    for flags: [] OS_Windows.Process_Creation⟦own | .CREATE_BREAKAWAY_FROM_JOB, own⟧ {
+        if process, first_thread := OS_Windows.create_process(command, null, null, null, folder: folder, flags: flags, environment: environment, children_outside_package: children_outside_package) is not absent or os_error {
+            OS_Windows.close_handle(process)
+            OS_Windows.close_handle(first_thread)
+
+            return true
+        }
+    }
+
+    return false
+}
+
+// Restart's new window: the nephos beside this one started on the folder,
+// showing a file (none: "") at a line, once this process has ended (--after:
+// till then this one holds the project's pipe, and a window started on it
+// would hand its file to this one and end).
+restart_window :: (folder: string, file: string, line: i64) [failed: string] {
+    with scratch.rewind()
+
+    *exe := ""
+    if found := `scratch nephos_exe() is absent
+        fail: failed = "nephos.exe wasn't found"
+
+    exe = found
+    windows_exe := `scratch String.replace(exe, "/", "\\")
+    shown := if file.count > 0 then `scratch " --open \"«file»\" --line «line»" else ""
+    command := `scratch "\"«windows_exe»\" --after «process_id()»«shown» \"«folder»\""
+    if !launch(command, false) then fail: failed = "nephos couldn't be started again"
+}
+
+// --after: this process waits for the one restarting it to end (10 seconds
+// at most).
+wait_for_restart :: (id: u32) {
+    if process := OS_Windows.open_process(id, .SYNCHRONIZE) is not os_error {
+        if _ := OS_Windows.wait_for_single_object(process, 10_000) is { case os_error: _ }
+        OS_Windows.close_handle(process)
+    }
+}
+
+// A program run in a terminal of its own (Windows Terminal's, else a
+// console's), in a folder: whether one was started. The terminal's PATH is the
+// registry's as it is now (`fresh_environment`), not nephos's, which may be
+// older than the program. Its cmd stays when the program ends, to show why.
+run_in_terminal :: (folder: string, command: [] string -> bool) {
+    with scratch.rewind()
+
+    `scratch {
+        *b: String.Builder
+        for part, k: command {
+            if k > 0 then b.add(" ")
+            b.add(quoted(part))
+        }
+
+        line := b.build_and_reset()
+        windows_folder := String.replace(folder, "/", "\\")
+
+        // (cmd /k takes a command with quotes in it whole only in a pair of its
+        // own)
+        run := if String.contains(line, "\"") then #"cmd.exe /k "«line»""# else "cmd.exe /k «line»"
+        environment := fresh_environment()
+        for terminal: [] string⟦#"wt.exe -d "«windows_folder»" «run»"#, run⟧ {
+            if launch(terminal, true, console: true, folder: windows_folder, environment: environment)
+                return true
+        }
+    }
+
+    return false
+}
+
+// A command line's argument, in quotes if it has a space (in the current
+// arena).
+quoted :: (argument: string -> string) {
+    if String.contains(argument, " ")
+        return String.copy(`scratch "\"«argument»\"")
+
+    return argument
+}
+
+// This process's environment with the PATH a fresh login has: the
+// computer's, then the user's, as the registry has them now. A process's
+// environment is a copy of its parent's as it was when it started, and
+// isn't changed after, so nephos's PATH lacks a folder added since whatever
+// started it (Explorer, the Claude app) last read the registry. In the
+// current arena; none (nephos's own, unchanged) if the registry has neither.
+fresh_environment :: (-> entries: [] string) {
+    entries = ⦃⦄
+    *path := ""
+    `scratch {
+        *parts: [..] string
+        machine_key := #"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"#
+        if machine := OS_Windows.registry_text(OS_Windows.LOCAL_MACHINE, machine_key, "Path") is not absent then parts.add(String.trim_end(machine, ";"))
+        if user := OS_Windows.registry_text(OS_Windows.CURRENT_USER, "Environment", "Path") is not absent then parts.add(String.trim_end(user, ";"))
+        for part: parts {
+            if part.count == 0 then continue
+
+            path = if path.count == 0 then part else "«path»;«part»"
+        }
+    }
+
+    if path.count == 0 then return
+
+    *list: [..] string
+    for entry: OS_Windows.environment_strings() {
+        if !String.starts_with(entry, "PATH=", .IGNORING_CASE) then list.add(entry)
+    }
+
+    list.add("Path=«path»")
+    entries = list
+}
+
+////////////////////////////////
+// Threads, files and the window
+
+// A worker's thread's work (names.rain's `do_deep_work`), done on a fiber,
+// whose stack may be as big as it's asked.
+on_deep_stack :: () {
+    if _ := OS_Windows.convert_thread_to_fiber() is not os_error {
+        if fiber := OS_Windows.create_fiber(deep_fiber, null, DEEP_STACK) is not os_error then OS_Windows.switch_to_fiber(fiber)
+    }
+
+    do_deep_work()
+}
+
+deep_fiber :: (parameter: ^void) #c {
+    _ := parameter
+    do_deep_work()
+}
+
+// nephos's own folder of settings (keys.json, layout.json), in scratch.
+settings_folder :: (-> string) [absent] {
+    *folder := ""
+    if appdata := `scratch System.environment("APPDATA") is absent or os_error
+        fail: absent
+
+    folder = "«String.replace(appdata, "\\", "/")»/nephos"
+
+    return folder
+}
+
+// The folder backups go in, each time's in one of its own:
+// %TEMP%/nephos-backups (in the current arena).
+backups_folder :: (-> string) {
+    *temp := "."
+    `scratch {
+        if found := System.environment("TEMP") is not absent or os_error then temp = String.replace(found, "\\", "/")
+    }
+
+    return "«temp»/nephos-backups"
+}
+
+// A file's own name, where a new file written beside it can take its place,
+// and the permissions to give that (absent: it isn't there, or a new one
+// wouldn't be the same: a link, a hidden file). Named as it is there: a rename
+// would give it the path's capitals. In the current arena.
+replaceable_file :: (path: string -> name: string, permissions: u32) [absent] {
+    name = ""
+    permissions = 0
+    *there := ""
+    if find, found := `scratch OS_Windows.find_first_file(path) is absent or os_error
+        fail: absent
+
+    OS_Windows.find_close(find)
+    own := OS_Windows.File_Attributes.READONLY | .HIDDEN | .SYSTEM | .REPARSE_POINT
+    if found.attributes & own
+        fail: absent
+
+    there = found.name
+    name = String.copy(there)
+}
+
+// (a file has its folder's)
+give_permissions :: (path: string, permissions: u32 -> bool) {
+    _ := path
+    _ := permissions
+
+    return true
+}
+
+// A folder watched for files and folders made, deleted or renamed in it, in
+// any folder in it too (⦃⦄: none is).
+Folder_Watch :: struct {
+    changes: OS_Windows.Change_Handle
+}
+
+start_watching :: (watch: *Folder_Watch, folder: string) {
+    watch.changes = null
+    if made := OS_Windows.find_first_change_notification(folder, true, .FILE_NAME | .DIR_NAME) is not os_error then watch.changes = made
+}
+
+// Whether a watch has seen a change (and if so, it's made to wait for the
+// next).
+watch_changed :: (watch: *Folder_Watch -> bool) {
+    if watch.changes == null then return false
+
+    waiting := [1] OS_Windows.Event_Handle⟦OS_Windows.Event_Handle'watch.changes⟧
+    if _ := OS_Windows.wait_for_multiple_objects(waiting, 0) is timed_out or os_error
+        return false
+
+    if OS_Windows.find_next_change_notification(watch.changes) is { case os_error: _ }
+
+    return true
+}
+
+// What a wait wakes for as it sees one.
+watch_event :: (watch: Folder_Watch -> event: Window.Event_Handle) [absent] {
+    event = null
+    if watch.changes == null then fail: absent
+
+    event = Window.Event_Handle'watch.changes
+}
+
+stop_watching :: (watch: *Folder_Watch) {
+    if watch.changes != null then OS_Windows.find_close_change_notification(watch.changes)
+    watch.changes = null
+}
+
+// The window's state now (minimized, as it was before).
+window_state_of :: (w: ^Window -> state: Window_State) [absent] {
+    state = ⦃⦄
+    if placement := OS_Windows.window_placement(w.handle) is os_error
+        fail: absent
+
+    r := placement.normal_position
+
+    // (minimized: maximized if it'll be restored to that,
+    // WPF_RESTORETOMAXIMIZED)
+    maximized := w.handle.is_zoomed() or (w.handle.is_iconic() and (placement.flags & 2) != 0)
+    state = ⦃r.left, r.top, r.right, r.bottom, maximized⦄
+}
+
+// A window not shown yet put where a state says, maximized as it's shown if it
+// was.
+place_window :: (w: ^Window, state: Window_State) {
+    if state.right <= state.left or state.bottom <= state.top
+        return
+
+    if placement := OS_Windows.window_placement(w.handle) is not os_error {
+        *placed := placement
+        placed.show = .HIDE
+        placed.normal_position = ⦃state.left, state.top, state.right, state.bottom⦄
+        if OS_Windows.set_window_placement(w.handle, placed) is { case os_error: _ }
+        if state.maximized then w.flags.START_MAXIMIZED = true
+    }
+}

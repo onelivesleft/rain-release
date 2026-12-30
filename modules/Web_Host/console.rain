@@ -1,0 +1,218 @@
+// A program's run, and each of the loader's procedures it imports, as Node
+// answered them (src/rain_web.c's text). One that fails gives -errno, Linux's
+// numbers.
+
+ENOENT :: 2
+EIO :: 5
+EBADF :: 9
+ENOMEM :: 12
+EACCES :: 13
+EFAULT :: 14
+EBUSY :: 16
+EEXIST :: 17
+ENOTDIR :: 20
+EINVAL :: 22
+EMFILE :: 24
+ENOSPC :: 28
+EROFS :: 30
+ENAMETOOLONG :: 36
+ENOSYS :: 38
+ENOTEMPTY :: 39
+
+STOPPED :: 3 // the exit code of a program that stopped at a trap
+
+// The programs run (each a Running: what its threads share), the last first:
+// each is kept, as its threads may run on.
+last_run: ^Running
+
+// One of its threads.
+Web_Thread :: struct {
+    program: ^Running
+    id: u64
+    fetched: Held // what it's fetched, and been answered, that it hasn't taken yet
+    requested: Held
+}
+
+// A thread that's done, waiting to be given another of the program's.
+Kept_Thread :: struct {
+    given: Thread_Given
+    go: i64
+    next: ^Kept_Thread
+}
+
+// What rain_web_thread is given, and the thread's number.
+Thread_Given :: struct {
+    id: u64
+    entry: u64
+    parameter: u64
+    stack: u64
+    block: u64
+    done: u64
+}
+
+run_program :: (bytes: [] u8, name: string, args: [] string -> code: u32) [bad_program: string, os_error: System_Error] {
+    if begin_program(bytes, name, args, null) is bad_program { fail: bad_program }
+    else if os_error { fail: os_error }
+
+    running := last_run
+    loop {
+        now := Atomics.load(^running.finished)
+        if now == 2 then break
+
+        wait_on_address(^running.finished, now, -1)
+    }
+
+    return running.exit_code
+}
+
+// A program read and translated, and its main thread started: the last run.
+begin_program :: (bytes: [] u8, name: string, args: [] string, page: ^Page) [bad_program: string, os_error: System_Error] {
+    if program := `global Wasm.read_program(bytes) is bad_program
+        fail: bad_program
+
+    if made := `global Wasm.translate(program, HOSTS[:]) is bad_program { fail: bad_program }
+    else if os_error { fail: os_error }
+
+    if memory := `global Wasm.create_memory(program) is os_error
+        fail: os_error
+
+    *line: String.Builder
+    line.add(name)
+    line.add_byte(0)
+    for a: args {
+        line.add(a)
+        line.add_byte(0)
+    }
+
+    *running: Running in global
+    `global running = ⦃code: made, memory: memory, command_line: [] u8'line.build_and_reset(), started: Time.now(), clock: Time.instant(), threads: 1, thread_main: -1, stack_pointer: -1, page: page, before: last_run⦄
+    last_run = ^running
+    if page != null then page.program = ^running
+    if main := Wasm.find_export(program, "_start", .PROCEDURE) is absent
+        fail: bad_program = "it has no _start: it isn't a program rain built for the web"
+
+    if index := Wasm.find_export(program, "rain_web_thread_main", .PROCEDURE) is not absent then running.thread_main = index
+    if global := Wasm.find_export(program, "__stack_pointer", .GLOBAL) is not absent then running.stack_pointer = global
+    if Wasm.start_thread(run_main, ⟦u64'^running, u64'main⟧) is os_error
+        fail: os_error
+}
+
+run_main :: (given: [] u64) {
+    program := ^Running'(^void'given[0])
+    *thread := Web_Thread⦃program, 1⦄
+    *state := Wasm.thread_state(^program.code, ^program.memory, ^thread)
+    if !run_whole(^thread, ^state, i64'given[1], ⟦⟧)
+        return
+
+    finish(program, 0)
+}
+
+// The program's end, by the first of its threads to say so.
+finish :: (program: ^Running, code: u32) {
+    if Atomics.compare_exchange(^program.finished, 0, 1) != 0
+        return
+
+    program.exit_code = code
+    Atomics.store(^program.finished, 2)
+    wake_address(^program.finished, all: true)
+}
+
+// A procedure of the program's run on this thread, after what every thread of
+// it does first: whether it returned.
+run_whole :: (thread: ^Web_Thread, state: ^Wasm.Thread_State, procedure: i64, arguments: [] u64 -> bool) {
+    with scratch.rewind()
+
+    start := thread.program.code.program.start
+    if start >= 0 {
+        if !ended_well(thread, `scratch Wasm.run_here(state, start, ⟦⟧))
+            return false
+    }
+
+    return ended_well(thread, `scratch Wasm.run_here(state, procedure, arguments))
+}
+
+ended_well :: (thread: ^Web_Thread, ended: Wasm.Ended -> bool) {
+    if ended.trap == .NONE then return true
+
+    program := thread.program
+    if ended.trap != .ENDED and Atomics.load(^program.finished) == 0 {
+        say_why(program, ended)
+        finish(program, STOPPED)
+    }
+
+    return false
+}
+
+say_why :: (program: ^Running, ended: Wasm.Ended) {
+    with scratch.rewind()
+
+    *text: String.Builder
+    name := string'program.command_line[:first_zero(program.command_line)]
+    text.add("«name» stopped: «Wasm.trap_text(ended.trap)»\n")
+    for f: ended.frames { text.add("    in «Wasm.procedure_name(program.code.program, f)»\n") }
+    _ := write_file(program, 2, [] u8'(`scratch text.build_and_reset()))
+}
+
+first_zero :: (bytes: [] u8 -> i64) {
+    for b, k: bytes {
+        if b == 0 then return k
+    }
+
+    return bytes.count
+}
+
+////////////////////////////////
+// Threads
+
+// (its entry, parameter, stack, thread-local block, and the word it sets at
+// its end)
+start_web_thread :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    program := program_of(thread)
+    if program.thread_main < 0 or program.stack_pointer < 0
+        return 0
+
+    given := Thread_Given⦃u64'(Atomics.add(^program.threads, 1) + 1), number(arguments, 0), number(arguments, 1), number(arguments, 2), number(arguments, 3), number(arguments, 4)⦄
+    with lock_word(^program.lock) {
+        kept := program.kept
+        if kept != null {
+            program.kept = kept.next
+            kept.given = given
+            Atomics.store(^kept.go, 1)
+            wake_address(^kept.go, all: false)
+
+            return given.id
+        }
+    }
+
+    if Wasm.start_thread(run_threads, ⟦u64'program, given.id, given.entry, given.parameter, given.stack, given.block, given.done⟧) is os_error
+        return 0
+
+    return given.id
+}
+
+run_threads :: (given: [] u64) {
+    program := ^Running'(^void'given[0])
+    *kept := Kept_Thread⦃given: ⦃given[1], given[2], given[3], given[4], given[5], given[6]⦄⦄
+    loop {
+        // (a new instance of the program each time: its globals as they start)
+        g := kept.given
+        *thread := Web_Thread⦃program, g.id⦄
+        *state := Wasm.thread_state(^program.code, ^program.memory, ^thread)
+        state.globals[program.stack_pointer][0] = g.stack
+        if !run_whole(^thread, ^state, program.thread_main, ⟦g.entry, g.parameter, g.block⟧)
+            return
+
+        if done := Wasm.bytes_at(^state, g.done, 4) is not absent {
+            Atomics.store(^u32'done.data, 1)
+            _ := Wasm.wake_waiting(^program.memory, g.done, 0xFFFF_FFFF)
+        }
+
+        kept.go = 0
+        with lock_word(^program.lock) {
+            kept.next = program.kept
+            program.kept = ^kept
+        }
+
+        while Atomics.load(^kept.go) == 0 { wait_on_address(^kept.go, 0, -1) }
+    }
+}

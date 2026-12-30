@@ -1,0 +1,616 @@
+// StoreKit on iOS and macOS: the first StoreKit's classes, loaded as it starts
+// (dlopen: nothing of it is a C function to link by), sent their messages
+// through Cocoa.
+//
+// Its answers come to a delegate, one object of a class made here, on whichever
+// thread StoreKit likes: its methods keep what came (retained) in the object's
+// own memory, the Mailbox, by C's calls and atomics alone, as they're on no
+// thread of rain's. All else is the main thread's. The payment queue is asked
+// what it holds each time it's said it has changed, so nothing about a
+// purchase is handed across: an SKPaymentTransaction stays in the queue until
+// it's finished.
+
+Id :: #alias Cocoa.Id
+Selector :: #alias Cocoa.Selector
+
+libsystem :: #system_library "libSystem.B.dylib"
+dlopen :: (path: ^u8, mode: i32 -> ^void) #foreign libsystem
+RTLD_LAZY : i32 : 1
+
+STOREKIT :: "/System/Library/Frameworks/StoreKit.framework/StoreKit"
+
+objc :: #system_library "libobjc.dylib"
+objc_retain :: (object: Id -> Id) #foreign objc
+objc_release :: (object: Id) #foreign objc
+class_createInstance :: (class: Id, extra_bytes: u64 -> Id) #foreign objc
+object_getIndexedIvars :: (object: Id -> ^void) #foreign objc
+msg_bool_id :: (receiver: Id, message: Selector, a: Id -> bool) #foreign objc "objc_msgSend"
+
+////////////////////////////////
+// The mailbox
+
+// An SKProductsRequest under way, and what came of it.
+Asking :: struct #c {
+    request: ^void
+    response: ^void // an SKProductsResponse, retained
+    error: ^void // an NSError, retained
+    came: i32
+}
+
+SLOTS :: 32
+MOST_REVOKED :: 16 // told at once, before `events` has seen them
+
+Mailbox :: struct #c {
+    asking: [SLOTS] Asking // a slot's, where it's asked for products
+    changes: i32 // how many times the queue's said it has changed
+    restores: i32 // how many times a restoring's ended
+    restore_error: ^void // the last one's, retained
+    revoked: [MOST_REVOKED] ^void // NSArrays of products' ids, retained
+}
+
+started: bool
+delegate: Id
+box: ^Mailbox
+
+DELEGATE_CLASS :: "RainStoreKitDelegate"
+
+delegate_class :: (-> Cocoa.Class) {
+    found := Cocoa.class_named(DELEGATE_CLASS)
+    if found != null then return found
+
+    made := Cocoa.make_class(DELEGATE_CLASS, Cocoa.class_named("NSObject"))
+    _ := Cocoa.add_protocol(made, "SKProductsRequestDelegate")
+    _ := Cocoa.add_protocol(made, "SKPaymentTransactionObserver")
+    Cocoa.add_method(made, Cocoa.selector("productsRequest:didReceiveResponse:"), response_came, "v@:@@")
+    Cocoa.add_method(made, Cocoa.selector("request:didFailWithError:"), request_failed, "v@:@@")
+    Cocoa.add_method(made, Cocoa.selector("paymentQueue:updatedTransactions:"), queue_changed, "v@:@@")
+    Cocoa.add_method(made, Cocoa.selector("paymentQueueRestoreCompletedTransactionsFinished:"), restored_all, "v@:@")
+    Cocoa.add_method(made, Cocoa.selector("paymentQueue:restoreCompletedTransactionsFailedWithError:"), restore_failed, "v@:@@")
+    Cocoa.add_method(made, Cocoa.selector("paymentQueue:didRevokeEntitlementsForProductIdentifiers:"), entitlements_revoked, "v@:@@")
+    Cocoa.register_class(made)
+
+    return made
+}
+
+// The delegate's methods, on StoreKit's thread: C's calls and atomics alone
+
+response_came :: (object: Id, message: Selector, request: Id, response: Id) #c {
+    b := ^Mailbox'object_getIndexedIvars(object)
+    for i: 0 < SLOTS {
+        a := ^b.asking[i]
+        if Atomics.load(^a.request) != ^void'request
+            continue
+
+        a.response = ^void'objc_retain(response)
+        Atomics.store(^a.came, 1)
+    }
+}
+
+request_failed :: (object: Id, message: Selector, request: Id, error: Id) #c {
+    b := ^Mailbox'object_getIndexedIvars(object)
+    for i: 0 < SLOTS {
+        a := ^b.asking[i]
+        if Atomics.load(^a.request) != ^void'request
+            continue
+
+        a.error = ^void'objc_retain(error)
+        Atomics.store(^a.came, 1)
+    }
+}
+
+queue_changed :: (object: Id, message: Selector, queue: Id, transactions: Id) #c {
+    b := ^Mailbox'object_getIndexedIvars(object)
+    _ := Atomics.add(^b.changes, 1)
+}
+
+restored_all :: (object: Id, message: Selector, queue: Id) #c {
+    b := ^Mailbox'object_getIndexedIvars(object)
+    objc_release(Id'Atomics.exchange(^b.restore_error, null))
+    _ := Atomics.add(^b.restores, 1)
+}
+
+restore_failed :: (object: Id, message: Selector, queue: Id, error: Id) #c {
+    b := ^Mailbox'object_getIndexedIvars(object)
+    objc_release(Id'Atomics.exchange(^b.restore_error, ^void'objc_retain(error)))
+    _ := Atomics.add(^b.restores, 1)
+}
+
+entitlements_revoked :: (object: Id, message: Selector, queue: Id, ids: Id) #c {
+    b := ^Mailbox'object_getIndexedIvars(object)
+    _ := objc_retain(ids)
+    for i: 0 < MOST_REVOKED {
+        if Atomics.compare_exchange(^b.revoked[i], null, ^void'ids) == null
+            return
+    }
+
+    objc_release(ids)
+}
+
+////////////////////////////////
+// Calls
+
+Doing :: enum u8 {
+    NOTHING
+    PRODUCTS
+    BUYING
+    RESTORING
+}
+
+Slot :: struct {
+    doing: Doing
+    generation: i32
+    has_come: bool // (buying, or restoring; `products` by its Asking)
+    memory: Arena // of the three below
+    product: string // being bought
+    purchase: Purchase
+    failure: Failure
+    has_failed: bool
+}
+
+slots: [SLOTS] Slot
+
+// (a call that was never made: StoreKit hadn't started, or was keeping as many
+// as it can)
+NOT_STARTED : i32 : -1
+TOO_MANY : i32 : -2
+
+// A slot for a call, and its number (or one of the two above, with no slot).
+take :: (doing: Doing -> number: i32, index: i64) {
+    index = -1
+    if !started {
+        number = NOT_STARTED
+        return
+    }
+
+    for *s, i: slots {
+        if s.doing != .NOTHING then continue
+
+        s.doing = doing
+        s.generation = (s.generation + 1) % 1_000_000
+        number = s.generation * SLOTS + i32'i
+        index = i
+
+        return
+    }
+
+    number = TOO_MANY
+}
+
+let_go :: (slot: *Slot, asking: ^Asking) {
+    slot.doing = .NOTHING
+    slot.has_come = false
+    slot.has_failed = false
+    slot.product = ""
+    slot.purchase = ⦃⦄
+    slot.failure = ⦃⦄
+    slot.memory.reset()
+    if asking == null then return
+
+    objc_release(Id'Atomics.exchange(^asking.request, null))
+    objc_release(Id'Atomics.exchange(^asking.response, null))
+    objc_release(Id'Atomics.exchange(^asking.error, null))
+    Atomics.store(^asking.came, 0)
+}
+
+result :: (call: Call⟨$T⟩ -> value: T) [pending, failed: Failure] {
+    value = ⦃⦄
+    if call.number == NOT_STARTED then fail: failed = ⦃kind: .UNAVAILABLE, message: "StoreKit hadn't started"⦄
+
+    if call.number == TOO_MANY then fail: failed = ⦃kind: .FAILED, message: "more calls at once than StoreKit keeps («SLOTS»)"⦄
+
+    index := i64'call.number % SLOTS
+    if call.number < 0 or slots[index].generation != call.number / SLOTS or slots[index].doing == .NOTHING
+        fail: failed = ⦃kind: .GONE, message: "this call's result was taken already"⦄
+
+    asking := if box == null then null else ^box.asking[index]
+    if !slots[index].has_come and (asking == null or Atomics.load(^asking.came) == 0)
+        fail: pending
+
+    defer let_go(slots[index], asking)
+
+    if slots[index].has_failed {
+        why := slots[index].failure
+        fail: failed = ⦃why.kind, why.code, why.message.copy()⦄
+    }
+
+    #if T == Done {
+        value = ⦃true⦄
+    }
+    #elseif T == Purchase {
+        value = copy_of(slots[index].purchase)
+    }
+    #else {
+        #assert(#element_of(T) == Product, "a Call gives Done, Purchase or [] Product")
+        pool := Cocoa.push_pool()
+        defer Cocoa.pop_pool(pool)
+        if asking.error != null then fail: failed = failure_of(Id'asking.error)
+
+        value = products_of(Id'asking.response)
+    }
+}
+
+copy_of :: (p: Purchase -> Purchase) { return ⦃p.id.copy(), p.product.copy(), p.state, p.quantity, p.restored, p.time⦄ }
+
+// Why StoreKit said no, from its NSError.
+failure_of :: (error: Id -> failure: Failure) {
+    if error == null
+        return ⦃message: "StoreKit didn't say why"⦄
+
+    code := i64''Cocoa.u64_of(error, Cocoa.selector("code")) // (NSURLErrorDomain's are below 0)
+    domain := `scratch Cocoa.text_of(Cocoa.send(error, Cocoa.selector("domain")))
+    message := Cocoa.text_of(Cocoa.send(error, Cocoa.selector("localizedDescription")))
+    kind := if domain is {
+        case "SKErrorDomain": kind_of(code)
+        case "NSURLErrorDomain": Failure_Kind.NETWORK
+        case: Failure_Kind.FAILED
+    }
+
+    failure = ⦃kind, code, message⦄
+}
+
+// An SKErrorCode's kind.
+kind_of :: (code: i64 -> Failure_Kind) #pure {
+    return if code is {
+        case 2, 15: .CANCELLED // SKErrorPaymentCancelled, SKErrorOverlayCancelled
+        case 7: .NETWORK // SKErrorCloudServiceNetworkConnectionFailed
+        case 5, 19: .UNAVAILABLE // SKErrorStoreProductNotAvailable, SKErrorUnsupportedPlatform
+        case 3: .NOT_FOUND // SKErrorPaymentInvalid
+        case 1, 4: .RESTRICTED // SKErrorClientInvalid, SKErrorPaymentNotAllowed
+        case: .FAILED
+    }
+}
+
+////////////////////////////////
+// Starting
+
+start :: #with () [unsupported] {
+    if start() is unsupported
+        fail: unsupported
+
+    defer stop()
+}
+
+start :: () [unsupported] {
+    if started then return
+
+    if dlopen(String.to_c(STOREKIT), RTLD_LAZY) == null
+        fail: unsupported
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    if payment_queue() == null
+        fail: unsupported
+
+    // (one for the program's life: StoreKit may call it after `stop`)
+    if delegate == null {
+        delegate = class_createInstance(delegate_class(), #size_of(Mailbox))
+        box = ^Mailbox'object_getIndexedIvars(delegate)
+    }
+
+    started = true
+    seen = Atomics.load(^box.changes) - 1 // (look at what's there already)
+    told.clear()
+    _ := Cocoa.send_id(payment_queue(), Cocoa.selector("addTransactionObserver:"), delegate)
+}
+
+stop :: () {
+    if !started then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    _ := Cocoa.send_id(payment_queue(), Cocoa.selector("removeTransactionObserver:"), delegate)
+    started = false
+    for *s, i: slots {
+        asking := ^box.asking[i]
+        if asking.request != null then _ := Cocoa.send(Id'asking.request, Cocoa.selector("cancel"))
+        let_go(s, asking)
+    }
+
+    for p: known { Cocoa.release(p) }
+    known.clear()
+}
+
+payment_queue :: (-> Id) { return Cocoa.send(Cocoa.class_named("SKPaymentQueue"), Cocoa.selector("defaultQueue")) }
+
+allowed :: (-> bool) {
+    if !started then return false
+
+    return Cocoa.bool_of(Cocoa.class_named("SKPaymentQueue"), Cocoa.selector("canMakePayments"))
+}
+
+// (an NSString the pool lets go of)
+autoreleased :: (text: string -> Id) { return Cocoa.send(Cocoa.string_object(text), Cocoa.selector("autorelease")) }
+
+count_of :: (list: Id -> i64) { return if list == null then 0 else i64'Cocoa.u64_of(list, Cocoa.selector("count")) }
+at :: (list: Id, i: i64 -> Id) { return Cocoa.send_i64(list, Cocoa.selector("objectAtIndex:"), i) }
+
+////////////////////////////////
+// Products
+
+// The SKProducts given since it started, each retained: `buy` needs them.
+known: [..] Id
+
+products :: (ids: [] string -> Call⟨[] Product⟩) {
+    with scratch.rewind()
+
+    number, index := take(.PRODUCTS)
+    if index < 0 then return ⦃number⦄
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    set := Cocoa.send(Cocoa.class_named("NSMutableSet"), Cocoa.selector("set"))
+    for id: ids { _ := Cocoa.send_id(set, Cocoa.selector("addObject:"), autoreleased(id)) }
+    made := Cocoa.send(Cocoa.class_named("SKProductsRequest"), Cocoa.selector("alloc"))
+    request := Cocoa.send_id(made, Cocoa.selector("initWithProductIdentifiers:"), set)
+    Atomics.store(^box.asking[index].request, ^void'request)
+    _ := Cocoa.send_id(request, Cocoa.selector("setDelegate:"), delegate)
+    _ := Cocoa.send(request, Cocoa.selector("start"))
+
+    return ⦃number⦄
+}
+
+products_of :: (response: Id -> list: [] Product) {
+    came := Cocoa.send(response, Cocoa.selector("products"))
+    *out: [count_of(came)] Product in #arena
+    for i: 0 < out.count {
+        p := at(came, i)
+        remember(p)
+        locale := Cocoa.send(p, Cocoa.selector("priceLocale"))
+        price := Cocoa.send(p, Cocoa.selector("price"))
+        out[i] = ⦃
+            id: Cocoa.text_of(Cocoa.send(p, Cocoa.selector("productIdentifier"))),
+            name: Cocoa.text_of(Cocoa.send(p, Cocoa.selector("localizedTitle"))),
+            description: Cocoa.text_of(Cocoa.send(p, Cocoa.selector("localizedDescription"))),
+            price: price_text(price, locale),
+            amount: Cocoa.f64_of(price, Cocoa.selector("doubleValue")),
+            currency: Cocoa.text_of(Cocoa.send(locale, Cocoa.selector("currencyCode"))),
+        ⦄
+    }
+
+    list = out
+}
+
+// As the App Store writes it: by the store's country's locale, not the
+// device's.
+price_text :: (price: Id, locale: Id -> string) {
+    style := 2 // NSNumberFormatterCurrencyStyle
+    formatter := Cocoa.send(Cocoa.send(Cocoa.class_named("NSNumberFormatter"), Cocoa.selector("new")), Cocoa.selector("autorelease"))
+    _ := Cocoa.send_i64(formatter, Cocoa.selector("setNumberStyle:"), style)
+    _ := Cocoa.send_id(formatter, Cocoa.selector("setLocale:"), locale)
+
+    return Cocoa.text_of(Cocoa.send_id(formatter, Cocoa.selector("stringFromNumber:"), price))
+}
+
+remember :: (product: Id) {
+    id := Cocoa.send(product, Cocoa.selector("productIdentifier"))
+    if index := index_known(id) is not absent {
+        Cocoa.release(known[index])
+        known[index] = Cocoa.retain(product)
+    }
+    else {
+        `global known.add(Cocoa.retain(product))
+    }
+}
+
+index_known :: (id: Id -> i64) [absent] {
+    for p, i: known {
+        if msg_bool_id(Cocoa.send(p, Cocoa.selector("productIdentifier")), Cocoa.selector("isEqualToString:"), id)
+            return i
+    }
+
+    fail: absent
+}
+
+////////////////////////////////
+// Purchases
+
+// SKPaymentTransactionState
+PURCHASING : i64 : 0
+PURCHASED : i64 : 1
+FAILED : i64 : 2
+RESTORED : i64 : 3
+DEFERRED : i64 : 4
+
+// A transaction `events` has told of already, by its id (or a deferred one's,
+// which has none, by its product's).
+Told :: struct {
+    id: String.Array_String⟨200⟩
+    is_pending: bool
+}
+
+told: [..] Told
+seen: i32 // the queue's changes `events` has seen
+seen_restores: i32
+
+was_told :: (id: string, is_pending: bool -> bool) {
+    for *t: told {
+        if t.is_pending == is_pending and t.id.as_string() == id
+            return true
+    }
+
+    *now: Told = ⦃is_pending: is_pending⦄
+    now.id.set(id)
+    `global told.add(now)
+
+    return false
+}
+
+forget_pending :: (product: string) {
+    for t: told {
+        if t.is_pending and t.id.as_string() == product then remove t
+    }
+}
+
+buy :: (product: string, account: string = "", quantity: i64 = 1 -> Call⟨Purchase⟩) {
+    with scratch.rewind()
+
+    number, index := take(.BUYING)
+    if index < 0 then return ⦃number⦄
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    if !allowed() {
+        end_badly(slots[index], ⦃kind: .RESTRICTED, message: "this player isn't allowed to buy things"⦄)
+        return ⦃number⦄
+    }
+
+    if k := index_known(autoreleased(product)) is absent {
+        end_badly(slots[index], ⦃kind: .NOT_FOUND, message: "no such product has come from `products`"⦄)
+    }
+    else {
+        slots[index].buys(product)
+        payment := Cocoa.send_id(Cocoa.class_named("SKMutablePayment"), Cocoa.selector("paymentWithProduct:"), known[k])
+        _ := Cocoa.send_i64(payment, Cocoa.selector("setQuantity:"), if quantity < 1 then 1 else quantity)
+        if account != "" then _ := Cocoa.send_id(payment, Cocoa.selector("setApplicationUsername:"), autoreleased(account))
+        forget_pending(product)
+        _ := Cocoa.send_id(payment_queue(), Cocoa.selector("addPayment:"), payment)
+    }
+
+    return ⦃number⦄
+}
+
+buys :: (slot: *Slot, product: string) { slot.product = `slot.memory product.copy() }
+
+end_well :: (slot: *Slot, purchase: Purchase) {
+    slot.purchase = `slot.memory copy_of(purchase)
+    slot.has_come = true
+}
+
+end_badly :: (slot: *Slot, failure: Failure) {
+    slot.failure = `slot.memory⦃failure.kind, failure.code, failure.message.copy()⦄
+    slot.has_failed = true
+    slot.has_come = true
+}
+
+// The oldest call buying that product, given what came of it.
+end_buying :: (product: string, purchase: Purchase) {
+    if index := index_buying(product) is not absent {
+        end_well(slots[index], purchase)
+    }
+}
+
+end_buying :: (product: string, failure: Failure) {
+    if index := index_buying(product) is not absent then end_badly(slots[index], failure)
+}
+
+index_buying :: (product: string -> index: i64) [absent] {
+    index = -1
+    for *s, i: slots {
+        if s.doing != .BUYING or s.has_come or s.product != product
+            continue
+
+        if index < 0 or s.generation < slots[index].generation then index = i
+    }
+
+    if index < 0 then fail: absent
+}
+
+// A transaction's purchase, in the current arena.
+purchase_of :: (t: Id, state: i64 -> Purchase) {
+    payment := Cocoa.send(t, Cocoa.selector("payment"))
+    date := Cocoa.send(t, Cocoa.selector("transactionDate"))
+    seconds := if date == null then 0.0 else Cocoa.f64_of(date, Cocoa.selector("timeIntervalSince1970"))
+
+    return ⦃
+        id: Cocoa.text_of(Cocoa.send(t, Cocoa.selector("transactionIdentifier"))),
+        product: Cocoa.text_of(Cocoa.send(payment, Cocoa.selector("productIdentifier"))),
+        state: if state == DEFERRED then .PENDING else .PAID,
+        quantity: i64'Cocoa.u64_of(payment, Cocoa.selector("quantity")),
+        restored: state == RESTORED,
+        time: Time.Timestamp'i64'(seconds * 1.0e9),
+    ⦄
+}
+
+finish :: (purchase: Purchase) {
+    if !started or purchase.id == ""
+        return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    all := Cocoa.send(payment_queue(), Cocoa.selector("transactions"))
+    for i: 0 < count_of(all) {
+        t := at(all, i)
+        id := `scratch Cocoa.text_of(Cocoa.send(t, Cocoa.selector("transactionIdentifier")))
+        if id == purchase.id then _ := Cocoa.send_id(payment_queue(), Cocoa.selector("finishTransaction:"), t)
+    }
+}
+
+restore :: (-> Call⟨Done⟩) {
+    number, index := take(.RESTORING)
+    if index < 0 then return ⦃number⦄
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    _ := Cocoa.send(payment_queue(), Cocoa.selector("restoreCompletedTransactions"))
+
+    return ⦃number⦄
+}
+
+receipt :: (-> bytes: [] u8) [absent] {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    bundle := Cocoa.send(Cocoa.class_named("NSBundle"), Cocoa.selector("mainBundle"))
+    url := Cocoa.send(bundle, Cocoa.selector("appStoreReceiptURL"))
+    if url == null then fail: absent
+
+    data := Cocoa.send_id(Cocoa.class_named("NSData"), Cocoa.selector("dataWithContentsOfURL:"), url)
+    if data == null then fail: absent
+
+    bytes = Cocoa.bytes_of(data)
+}
+
+events :: #for (-> event: Event) {
+    if started {
+        pool := Cocoa.push_pool()
+        defer Cocoa.pop_pool(pool)
+
+        // (counted before the queue's looked at, so what's restored is told
+        // before the call's done)
+        restores := Atomics.load(^box.restores)
+        changes := Atomics.load(^box.changes)
+        if changes != seen {
+            seen = changes
+
+            // (a copy: one finished meanwhile goes from the queue's own)
+            all := Cocoa.send(payment_queue(), Cocoa.selector("transactions"))
+            for i: 0 < count_of(all) {
+                t := at(all, i)
+                state := i64'Cocoa.u64_of(t, Cocoa.selector("transactionState"))
+                if state == PURCHASING then continue
+
+                p := purchase_of(t, state)
+                if state == FAILED {
+                    end_buying(p.product, `scratch failure_of(Cocoa.send(t, Cocoa.selector("error"))))
+                    _ := Cocoa.send_id(payment_queue(), Cocoa.selector("finishTransaction:"), t)
+                }
+                else if state == DEFERRED {
+                    end_buying(p.product, p)
+                    if !was_told(p.product, true) then yield .purchase_pending(p.product)
+                }
+                else {
+                    if state == PURCHASED then end_buying(p.product, p)
+                    if !was_told(p.id, false) then yield .purchased(p)
+                }
+            }
+        }
+
+        if restores != seen_restores {
+            seen_restores = restores
+            error := Id'Atomics.exchange(^box.restore_error, null)
+            for *s: slots {
+                if s.doing != .RESTORING or s.has_come
+                    continue
+
+                if error == null { s.has_come = true } else { end_badly(s, `scratch failure_of(error)) }
+            }
+
+            objc_release(error)
+        }
+
+        for i: 0 < MOST_REVOKED {
+            ids := Id'Atomics.exchange(^box.revoked[i], null)
+            for k: 0 < count_of(ids) { yield .revoked(Cocoa.text_of(at(ids, k))) }
+            objc_release(ids)
+        }
+    }
+}

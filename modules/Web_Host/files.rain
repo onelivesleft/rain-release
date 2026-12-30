@@ -1,0 +1,455 @@
+// What the loader's JavaScript gives a program, each a host's procedure.
+
+FILES_MOST :: 1024 // the most a program may have open at once
+
+// An argument, by its place: a number, or an address or a size.
+number :: (arguments: ^u64, k: i64 -> u64) { return (arguments ++ k)^ & 0xFFFF_FFFF }
+
+small :: (arguments: ^u64, k: i64 -> i64) { return i64'i32''(arguments ++ k)^ }
+
+real :: (arguments: ^u64, k: i64 -> f64) { return (^f64'(arguments ++ k))^ }
+
+program_of :: (thread: ^Wasm.Thread_State -> ^Running) { return (^Web_Thread'thread.user).program }
+
+error_result :: (errno: i64 -> u64) { return u64''-errno }
+
+// Bytes of the program's, by its address and size arguments.
+bytes_given :: (thread: ^Wasm.Thread_State, arguments: ^u64, k: i64 -> bytes: [] *u8) [absent] {
+    if given := Wasm.bytes_at(thread, number(arguments, k), number(arguments, k + 1)) is absent
+        fail: absent
+
+    return given
+}
+
+// Text of the program's, copied (another thread may change its own).
+text_given :: (thread: ^Wasm.Thread_State, arguments: ^u64, k: i64 -> text: string) [absent] {
+    if given := bytes_given(thread, arguments, k) is absent
+        fail: absent
+
+    return String.copy(string'given)
+}
+
+// Bytes given back, into a buffer and its size, the arguments at k: how many
+// there are, written only if they fit.
+give_bytes :: (thread: ^Wasm.Thread_State, arguments: ^u64, k: i64, bytes: [] u8 -> u64) {
+    if u64'bytes.count > number(arguments, k + 1)
+        return u64'bytes.count
+
+    if buffer := bytes_given(thread, arguments, k) is absent
+        return error_result(EFAULT)
+
+    copy_bytes(buffer.data, bytes.data, u64'bytes.count)
+
+    return u64'bytes.count
+}
+
+////////////////////////////////
+// Files
+
+// The file of a descriptor's number.
+file_of :: (program: ^Running, descriptor: i64 -> file: ^Open_File) [absent] {
+    if descriptor < 0 or descriptor >= FILES_MOST
+        fail: absent
+
+    file = ^program.files[descriptor]
+    if descriptor > 2 and !file.used
+        fail: absent
+}
+
+write_file :: (program: ^Running, descriptor: i64, bytes: [] u8 -> i64) {
+    if file := file_of(program, descriptor) is absent
+        return -EBADF
+
+    written := write_all(file, descriptor, bytes)
+    if program.page == null or descriptor > 2
+        return written
+
+    // (a page's output is always taken, where a player with no console has
+    // nowhere to put it; the last of its errors is kept, to say)
+    if descriptor == 2 {
+        page := program.page
+        with lock_word(^page.lock) {
+            with scratch.rewind()
+
+            all := `scratch "«page.errors.as_string()»«string'bytes»"
+            page.errors.set(if all.count > ERRORS_KEPT then all[# - ERRORS_KEPT:] else all)
+        }
+    }
+
+    return bytes.count
+}
+
+web_write :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    if bytes := bytes_given(thread, arguments, 1) is absent
+        return error_result(EFAULT)
+
+    return u64''write_file(program_of(thread), small(arguments, 0), bytes)
+}
+
+web_read :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    if bytes := bytes_given(thread, arguments, 1) is absent
+        return error_result(EFAULT)
+
+    // (a page's input is empty)
+    descriptor := small(arguments, 0)
+    if descriptor == 0 and program_of(thread).page != null
+        return 0
+
+    if file := file_of(program_of(thread), descriptor) is absent
+        return error_result(EBADF)
+
+    return u64''read_some(file, descriptor, bytes, i64'real(arguments, 3))
+}
+
+web_open :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if path := `scratch path_given(thread, arguments, 0) is refused
+        return error_result(refused)
+
+    program := program_of(thread)
+    *descriptor := 3
+    with lock_word(^program.lock) {
+        while descriptor < FILES_MOST and program.files[descriptor].used { descriptor += 1 }
+        if descriptor == FILES_MOST
+            return error_result(EMFILE)
+
+        program.files[descriptor].used = true
+    }
+
+    failed := open_at(^program.files[descriptor], path, number(arguments, 2), number(arguments, 3))
+    if failed != 0 {
+        program.files[descriptor].used = false
+
+        return error_result(failed)
+    }
+
+    return u64'descriptor
+}
+
+web_close :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    descriptor := small(arguments, 0)
+    if descriptor > 2 {
+        if file := file_of(program_of(thread), descriptor) is not absent {
+            close_open(file)
+            file.used = false
+        }
+    }
+
+    return 0
+}
+
+// (the web's File_Status: its size, when it was modified in seconds and
+// nanoseconds, and its mode)
+web_status :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if path := `scratch path_given(thread, arguments, 0) is refused
+        return error_result(refused)
+
+    if found := Wasm.bytes_at(thread, number(arguments, 3), 32) is absent
+        return error_result(EFAULT)
+
+    size, modified, mode, failed := status_of(path, small(arguments, 2) != 0)
+    if failed != 0
+        return error_result(failed)
+
+    nanoseconds := i64'modified
+    *seconds := nanoseconds / 1_000_000_000
+    if nanoseconds % 1_000_000_000 < 0 then seconds -= 1
+    Bytes.store_u64_le(found, 0, u64'size)
+    Bytes.store_u64_le(found, 8, u64''seconds)
+    Bytes.store_u64_le(found, 16, u64'(nanoseconds - seconds * 1_000_000_000))
+    Bytes.store_u32_le(found, 24, mode)
+
+    return 0
+}
+
+web_unlink :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if path := `scratch path_given(thread, arguments, 0) is refused
+        return error_result(refused)
+
+    if File.delete_file(path) is {
+        case absent:
+            return error_result(ENOENT)
+        case os_error:
+            return error_result(errno_of(os_error))
+    }
+
+    return 0
+}
+
+web_rename :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if from := `scratch path_given(thread, arguments, 0) is refused
+        return error_result(refused)
+
+    if to := `scratch path_given(thread, arguments, 2) is refused
+        return error_result(refused)
+
+    if File.rename_file(from, to) is {
+        case absent:
+            return error_result(ENOENT)
+        case os_error:
+            return error_result(errno_of(os_error))
+    }
+
+    return 0
+}
+
+web_make_folder :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if path := `scratch path_given(thread, arguments, 0) is refused
+        return error_result(refused)
+
+    return error_result(make_folder(path))
+}
+
+web_remove_folder :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if path := `scratch path_given(thread, arguments, 0) is refused
+        return error_result(refused)
+
+    if File.delete_folder(path) is {
+        case absent:
+            return error_result(ENOENT)
+        case os_error:
+            return error_result(errno_of(os_error))
+    }
+
+    return 0
+}
+
+web_change_mode :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if path := `scratch path_given(thread, arguments, 0) is refused
+        return error_result(refused)
+
+    return error_result(change_mode(path, number(arguments, 2)))
+}
+
+// Each entry its kind (d_type's), its name and a 0.
+web_folder_entries :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if path := `scratch path_given(thread, arguments, 0) is refused
+        return error_result(refused)
+
+    if found := `scratch File.files_in(path) is {
+        case absent:
+            return error_result(ENOENT)
+        case os_error:
+            return error_result(errno_of(os_error))
+    }
+
+    `scratch {
+        *all: String.Builder
+        for e: found {
+            all.add_byte(if e.is_folder then 4 else 8)
+            all.add(e.name)
+            all.add_byte(0)
+        }
+
+        return give_bytes(thread, arguments, 2, [] u8'all.build_and_reset())
+    }
+}
+
+web_full_path :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if path := `scratch text_given(thread, arguments, 0) is absent
+        return error_result(EFAULT)
+
+    // (a page's current folder is its files' root)
+    if program_of(thread).page != null {
+        *whole: String.Builder
+        for name: `scratch path_names(path) { whole.add("/«name»") }
+        if whole.count == 0 then whole.add("/")
+
+        return give_bytes(thread, arguments, 2, [] u8'(`scratch whole.build_and_reset()))
+    }
+
+    if path == ""
+        return give_bytes(thread, arguments, 2, [] u8'(`scratch System.current_folder()))
+
+    if whole := `scratch File.full_path(path) is os_error
+        return error_result(errno_of(os_error))
+
+    return give_bytes(thread, arguments, 2, [] u8'whole)
+}
+
+////////////////////////////////
+// The rest of the system's
+
+web_exit :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    thread.trap = .ENDED
+    thread.ending = 1
+    finish(program_of(thread), u32'number(arguments, 0))
+
+    return 0
+}
+
+as_result :: (x: f64 -> u64) {
+    *held := x
+
+    return (^u64'^held)^
+}
+
+web_now :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    program := program_of(thread)
+
+    return as_result(f64'(i64'program.started + i64'Time.since(program.clock)) / 1_000_000)
+}
+
+web_local_offset :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    return u64''Time.local_offset_minutes(Time.from_unix_seconds(i64'(real(arguments, 0) / 1000)))
+}
+
+web_sleep :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    milliseconds := real(arguments, 0)
+    if milliseconds > 0 then System.sleep(i64'milliseconds + (if f64'i64'milliseconds < milliseconds then 1 else 0))
+
+    return 0
+}
+
+web_random :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    if buffer := bytes_given(thread, arguments, 0) is not absent {
+        if Random.secure_bytes(buffer) is { case os_error: _ }
+    }
+
+    return 0
+}
+
+web_processor_count :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c { return u64'System.processor_count() }
+
+web_process_id :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c { return if program_of(thread).page != null then 0 else u64'System.process_id() }
+
+web_thread_id :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c { return (^Web_Thread'thread.user).id }
+
+web_grow :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    return u64''Wasm.grow_memory(thread.memory, i64'number(arguments, 0))
+}
+
+web_arguments_size :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c { return u64'program_of(thread).command_line.count }
+
+web_arguments :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    line := program_of(thread).command_line
+    if buffer := Wasm.bytes_at(thread, number(arguments, 0), u64'line.count) is not absent {
+        copy_bytes(buffer.data, line.data, u64'line.count)
+    }
+
+    return 0
+}
+
+// (its size, and as much of it as there's room for; -1 where it isn't set, as
+// nothing is in a page)
+web_environment :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    if program_of(thread).page != null
+        return error_result(1)
+
+    if name := `scratch text_given(thread, arguments, 0) is absent
+        return error_result(1)
+
+    if value := `scratch System.environment(name) is absent or os_error
+        return error_result(1)
+
+    if buffer := bytes_given(thread, arguments, 2) is absent
+        return error_result(1)
+
+    room := if value.count < buffer.count then value.count else buffer.count
+    copy_bytes(buffer.data, value.data, u64'room)
+
+    return u64'value.count
+}
+
+web_languages :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    with scratch.rewind()
+
+    `scratch {
+        *text: String.Builder
+        for tag, k: Locale.system_languages() {
+            if k > 0 then text.add("\n")
+            text.add(tag)
+        }
+
+        return give_bytes(thread, arguments, 0, [] u8'text.build_and_reset())
+    }
+}
+
+web_wait :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    address := number(arguments, 0) & ~u64'3
+    milliseconds := real(arguments, 2)
+    if _ := Wasm.bytes_at(thread, address, 4) is absent
+        return 0
+
+    nanoseconds := if milliseconds < 0 or milliseconds > 1e12 then -1 else i64'(milliseconds * 1_000_000)
+
+    return Wasm.wait_for_change(thread.memory, address, 4, number(arguments, 1), nanoseconds)
+}
+
+web_wake :: (thread: ^Wasm.Thread_State, arguments: ^u64 -> u64) #c {
+    return Wasm.wake_waiting(thread.memory, number(arguments, 0) & ~u64'3, number(arguments, 1))
+}
+
+// (those of a page's alone are page.rain's)
+HOSTS :: [51] Wasm.Host_Procedure⟦
+    ⦃"rain_web", "rain_web_write", web_write⦄,
+    ⦃"rain_web", "rain_web_read", web_read⦄,
+    ⦃"rain_web", "rain_web_open", web_open⦄,
+    ⦃"rain_web", "rain_web_close", web_close⦄,
+    ⦃"rain_web", "rain_web_status", web_status⦄,
+    ⦃"rain_web", "rain_web_unlink", web_unlink⦄,
+    ⦃"rain_web", "rain_web_rename", web_rename⦄,
+    ⦃"rain_web", "rain_web_make_folder", web_make_folder⦄,
+    ⦃"rain_web", "rain_web_remove_folder", web_remove_folder⦄,
+    ⦃"rain_web", "rain_web_change_mode", web_change_mode⦄,
+    ⦃"rain_web", "rain_web_folder_entries", web_folder_entries⦄,
+    ⦃"rain_web", "rain_web_full_path", web_full_path⦄,
+    ⦃"rain_web", "rain_web_random", web_random⦄,
+    ⦃"rain_web", "rain_web_local_offset", web_local_offset⦄,
+    ⦃"rain_web", "rain_web_sleep", web_sleep⦄,
+    ⦃"rain_web", "rain_web_processor_count", web_processor_count⦄,
+    ⦃"rain_web", "rain_web_process_id", web_process_id⦄,
+    ⦃"rain_web", "rain_web_exit", web_exit⦄,
+    ⦃"rain_web", "rain_web_now", web_now⦄,
+    ⦃"rain_web", "rain_web_grow", web_grow⦄,
+    ⦃"rain_web", "rain_web_arguments_size", web_arguments_size⦄,
+    ⦃"rain_web", "rain_web_arguments", web_arguments⦄,
+    ⦃"rain_web", "rain_web_environment", web_environment⦄,
+    ⦃"rain_web", "rain_web_languages", web_languages⦄,
+    ⦃"rain_web", "rain_web_wait", web_wait⦄,
+    ⦃"rain_web", "rain_web_wake", web_wake⦄,
+    ⦃"rain_web", "rain_web_thread", start_web_thread⦄,
+    ⦃"rain_web", "rain_web_thread_id", web_thread_id⦄,
+    ⦃"rain_web", "rain_web_window_open", web_window_open⦄,
+    ⦃"rain_web", "rain_web_window_close", web_window_close⦄,
+    ⦃"rain_web", "rain_web_set_title", web_set_title⦄,
+    ⦃"rain_web", "rain_web_set_cursor", web_set_cursor⦄,
+    ⦃"rain_web", "rain_web_want_text", web_want_text⦄,
+    ⦃"rain_web", "rain_web_window_state", web_window_state⦄,
+    ⦃"rain_web", "rain_web_events", web_events⦄,
+    ⦃"rain_web", "rain_web_wait_events", web_wait_events⦄,
+    ⦃"rain_web", "rain_web_gamepads", web_gamepads⦄,
+    ⦃"rain_web", "rain_web_gamepad_rumble", web_gamepad_rumble⦄,
+    ⦃"rain_web", "rain_web_present", web_present⦄,
+    ⦃"rain_web", "rain_web_gpu_start", web_gpu_start⦄,
+    ⦃"rain_web", "rain_web_gpu_send", web_gpu_send⦄,
+    ⦃"rain_web", "rain_web_gpu_read", web_gpu_read⦄,
+    ⦃"rain_web", "rain_web_gpu_read_buffer", web_gpu_read_buffer⦄,
+    ⦃"rain_web", "rain_web_in_page", web_in_page⦄,
+    ⦃"rain_web", "rain_web_ask", web_ask⦄,
+    ⦃"rain_web", "rain_web_fetch", web_fetch⦄,
+    ⦃"rain_web", "rain_web_http", web_http⦄,
+    ⦃"rain_web", "rain_web_audio_start", web_audio_start⦄,
+    ⦃"rain_web", "rain_web_audio_stop", web_audio_stop⦄,
+    ⦃"rain_web", "rain_web_audio_room", web_audio_room⦄,
+    ⦃"rain_web", "rain_web_audio_write", web_audio_write⦄,
+⟧

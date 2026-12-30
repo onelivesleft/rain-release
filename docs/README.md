@@ -7,6 +7,7 @@ This guide introduces writing and running 'rain programs.
 | [Tutorial](tutorial.md) | Learn modern 'rain step by step by building an expense analyzer (`ledger`) |
 | [Follow-on tutorial](tutorial-memory-threads.md) | Master growing arrays, arenas, pools, channels, and shared snapshots |
 | [Getting started](getting-started.md) | Installation, a first program, arguments, presets, and cross-platform builds |
+| [Starting a project](new-project.md) | For agents: what to read before writing code, choosing modules, and a new project's files |
 | [Language](language.md) | Syntax, types, control flow, procedures, fail states, and compile-time code |
 | [Advanced features](advanced.md) | Variadics, interfaces, operators, `#swizzles`, iterators, reflection, and C interop |
 | [Faults](faults.md) | Defined results, handlers, build policies, and assertions |
@@ -17,7 +18,9 @@ This guide introduces writing and running 'rain programs.
 
 Complete runnable examples live in [examples/](examples/). Code fragments
 elsewhere illustrate the surrounding topic and may need enclosing declarations
-or imports. Commands assume PowerShell in the repository root and `bin/rain.exe`. On Linux use `./bin/rain-linux`, with forward slashes, and
+or imports. Most leave out a program's first line, which says the version of
+rain it's written for, `program { rain: "0.1.0" }`: rain adds it to the file as
+it first builds it. Commands assume PowerShell in the repository root and `bin/rain.exe`. On Linux use `./bin/rain-linux`, on macOS use `./bin/rain-macos`, with forward slashes, and
 executable names without `.exe`; see [getting started](getting-started.md).
 
 ## Run the examples
@@ -53,7 +56,8 @@ LLVM's clang is needed for `-Optimization speed`.
 
 Fences marked with an HTML `rain-example` comment specify their context:
 complete program, declarations with an empty entry point, or statements in
-`main` with Console imported. The failure-handling fragment uses the
+`main` with Console imported. The checker adds the line that says a program's
+version of rain, `program { rain: "0.1.0" }`, where a fence leaves it out. The failure-handling fragment uses the
 preceding `divide` declaration; the module example gets a small importing
 program. The tutorial's test block pairs with the tutorial's preceding ledger
 program. Generic examples are instantiated. Missing context annotations fail

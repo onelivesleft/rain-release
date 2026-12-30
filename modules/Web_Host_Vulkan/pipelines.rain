@@ -1,0 +1,390 @@
+// Pipelines, made of the program's WGSL, and what a draw or a dispatch binds.
+
+// What a pipeline's made of. (A kernel's `vertex` is its one stage's text.)
+Described :: struct {
+    vertex: string
+    fragment: string // "": it draws no colour
+    stride: i64
+    attributes: [Shader.MAX_ATTRIBUTES] Vulkan.Vertex_Input_Attribute_Description
+    attribute_count: i64
+    bindings: [Shader.MAX_BINDINGS] Layout_Binding
+    binding_count: i64
+    colour: Vulkan.Format
+    depth: Vulkan.Format
+    blend: u32
+    compare: Vulkan.Compare_Op
+    writes_depth: bool
+    cull: Vulkan.Cull_Mode_Flags
+}
+
+// Shader's Format's numbers, as a vertex's attribute has them.
+VERTEX_FORMATS :: [Shader.Format] Vulkan.Format⟦
+    F32: .R32_SFLOAT,
+    F32X2: .R32G32_SFLOAT,
+    F32X3: .R32G32B32_SFLOAT,
+    F32X4: .R32G32B32A32_SFLOAT,
+    I32: .R32_SINT,
+    I32X2: .R32G32_SINT,
+    I32X3: .R32G32B32_SINT,
+    I32X4: .R32G32B32A32_SINT,
+    U32: .R32_UINT,
+    U32X2: .R32G32_UINT,
+    U32X3: .R32G32B32_UINT,
+    U32X4: .R32G32B32A32_UINT,
+    I16: .R16_SINT,
+    I16X2: .R16G16_SINT,
+    I16X4: .R16G16B16A16_SINT,
+    U16: .R16_UINT,
+    U16X2: .R16G16_UINT,
+    U16X4: .R16G16B16A16_UINT,
+    I8: .R8_SINT,
+    I8X2: .R8G8_SINT,
+    I8X4: .R8G8B8A8_SINT,
+    U8: .R8_UINT,
+    U8X2: .R8G8_UINT,
+    U8X4: .R8G8B8A8_UINT,
+⟧
+
+// How a colour goes over what's there, by the loader's numbers: in its place,
+// over it, over it premultiplied, added toward white, and added.
+blend_of :: (number: u32 -> state: Vulkan.Pipeline_Color_Blend_Attachment_State) {
+    all: Vulkan.Color_Component_Flags = .R | .G | .B | .A
+    if number is {
+        case 1: state = ⦃Vulkan.TRUE, .SRC_ALPHA, .ONE_MINUS_SRC_ALPHA, .ADD, .ONE, .ZERO, .ADD, all⦄
+        case 2: state = ⦃Vulkan.TRUE, .ONE, .ONE_MINUS_SRC_ALPHA, .ADD, .ONE, .ONE_MINUS_SRC_ALPHA, .ADD, all⦄
+        case 3: state = ⦃Vulkan.TRUE, .ONE, .ONE_MINUS_SRC_COLOR, .ADD, .ONE, .ONE, .MAX, all⦄
+        case 4: state = ⦃Vulkan.TRUE, .ONE, .ONE, .ADD, .ONE, .ONE, .ADD, all⦄
+        case: state = ⦃color_write_mask: all⦄
+    }
+}
+
+descriptor_type_of :: (kind: Bound_Kind -> Vulkan.Descriptor_Type) {
+    return if kind is {
+        case .UNIFORMS: .UNIFORM_BUFFER
+        case .TEXTURE: .SAMPLED_IMAGE
+        case .SAMPLER, .COMPARISON_SAMPLER: .SAMPLER
+        case .STORAGE: .STORAGE_BUFFER
+    }
+}
+
+BINDINGS_MOST :: 1000 // WebGPU's
+
+destroy_pipeline :: (api: Vulkan.Device_Dispatch, p: *Pipeline) {
+    if p.pipeline != null then api.destroy_pipeline(p.pipeline)
+    if p.layout != null then api.destroy_pipeline_layout(p.layout)
+    if p.set_layout != null then api.destroy_descriptor_set_layout(p.set_layout)
+    p = ⦃⦄
+}
+
+////////////////////////////////
+// Made, on any thread
+
+// A pipeline (a drawing one, or a kernel's), or why its shader can't be one, in
+// the current arena.
+make_pipeline :: (api: Vulkan.Device_Dispatch, d: Described, is_kernel: bool -> made: Pipeline) [refused: string, vk_error: Vulkan.Result] {
+    made = ⦃stride: d.stride, colour: d.colour, depth: d.depth, bindings: d.bindings, binding_count: d.binding_count⦄
+
+    *layout_bindings: [Shader.MAX_BINDINGS] Vulkan.Descriptor_Set_Layout_Binding
+    for b, k: d.bindings[:d.binding_count] {
+        // (a driver's table of them is as long as the highest)
+        if b.binding >= BINDINGS_MOST then fail: refused = "a shader's bindings go up to «BINDINGS_MOST - 1»"
+
+        stages: Vulkan.Shader_Stage_Flags = if is_kernel then .COMPUTE else if b.written then .FRAGMENT else .VERTEX | .FRAGMENT
+        layout_bindings[k] = ⦃binding: b.binding, descriptor_type: descriptor_type_of(b.kind), descriptor_count: 1, stage_flags: stages⦄
+        for other: d.bindings[:k] {
+            if other.binding == b.binding then fail: refused = "a shader has two bindings of one number"
+        }
+    }
+
+    if set_layout := api.create_descriptor_set_layout(Vulkan.make_descriptor_set_layout_create_info(bindings: layout_bindings[:d.binding_count])) is vk_error
+        fail: vk_error
+
+    made.set_layout = set_layout
+    set_layouts := [1] Vulkan.Descriptor_Set_Layout⟦set_layout⟧
+    if layout := api.create_pipeline_layout(Vulkan.make_pipeline_layout_create_info(set_layouts: set_layouts)) is vk_error {
+        destroy_pipeline(api, made)
+        fail: vk_error
+    }
+
+    made.layout = layout
+    if first := make_stage(api, d, d.vertex, if is_kernel then .COMPUTE else .VERTEX) is refused {
+        destroy_pipeline(api, made)
+        fail: refused
+    }
+    else if vk_error {
+        destroy_pipeline(api, made)
+        fail: vk_error
+    }
+
+    defer api.destroy_shader_module(first)
+    if is_kernel {
+        stage := `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .COMPUTE, module: first, name: "main")
+        *kernels: [1] Vulkan.Pipeline
+        if _ := api.create_compute_pipelines(null, ⟦⦃stage: stage, layout: layout⦄⟧, pipelines: kernels) is vk_error {
+            destroy_pipeline(api, made)
+            fail: vk_error
+        }
+
+        made.pipeline = kernels[0]
+
+        return
+    }
+
+    *second: Vulkan.Shader_Module = null
+    defer if second != null then api.destroy_shader_module(second)
+    if d.fragment != "" {
+        if fragment := make_stage(api, d, d.fragment, .FRAGMENT) is refused {
+            destroy_pipeline(api, made)
+            fail: refused
+        }
+        else if vk_error {
+            destroy_pipeline(api, made)
+            fail: vk_error
+        }
+
+        second = fragment
+    }
+
+    if pipeline := make_drawing(api, d, layout, first, second) is vk_error {
+        destroy_pipeline(api, made)
+        fail: vk_error
+    }
+
+    made.pipeline = pipeline
+}
+
+make_drawing :: (api: Vulkan.Device_Dispatch, d: Described, layout: Vulkan.Pipeline_Layout, vertex: Vulkan.Shader_Module, fragment: Vulkan.Shader_Module -> pipeline: Vulkan.Pipeline) [vk_error: Vulkan.Result] {
+    stages := [2] Vulkan.Pipeline_Shader_Stage_Create_Info⟦
+        `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .VERTEX, module: vertex, name: "main"),
+        `scratch Vulkan.make_pipeline_shader_stage_create_info(stage: .FRAGMENT, module: fragment, name: "main"),
+    ⟧
+    stage_count := if fragment != null then 2 else 1
+    input_bindings := [1] Vulkan.Vertex_Input_Binding_Description⟦⦃0, u32'd.stride, .VERTEX⦄⟧
+    input_count := if d.stride > 0 then 1 else 0
+    inputs := Vulkan.make_pipeline_vertex_input_state_create_info(vertex_binding_descriptions: input_bindings[:input_count], vertex_attribute_descriptions: d.attributes[:d.attribute_count])
+    assembly: Vulkan.Pipeline_Input_Assembly_State_Create_Info = ⦃topology: .TRIANGLE_LIST⦄
+    viewport: Vulkan.Pipeline_Viewport_State_Create_Info = ⦃viewport_count: 1, scissor_count: 1⦄
+
+    // (a front's corners go anticlockwise on the screen, as WebGPU's ccw)
+    raster: Vulkan.Pipeline_Rasterization_State_Create_Info = ⦃polygon_mode: .FILL, cull_mode: d.cull, front_face: .COUNTER_CLOCKWISE, line_width: 1⦄
+    samples: Vulkan.Pipeline_Multisample_State_Create_Info = ⦃rasterization_samples: .VALUE_1⦄
+    tested: Vulkan.Pipeline_Depth_Stencil_State_Create_Info = ⦃depth_test_enable: Vulkan.TRUE, depth_write_enable: Vulkan.Bool32'd.writes_depth, depth_compare_op: d.compare⦄
+    colour_count := if d.colour != .UNDEFINED then 1 else 0
+    attachments := [1] Vulkan.Pipeline_Color_Blend_Attachment_State⟦blend_of(d.blend)⟧
+    blend := Vulkan.make_pipeline_color_blend_state_create_info(attachments: attachments[:colour_count])
+    dynamic_states := [2] Vulkan.Dynamic_State⟦.VIEWPORT, .SCISSOR⟧
+    dynamic := Vulkan.make_pipeline_dynamic_state_create_info(dynamic_states: dynamic_states)
+    formats := [1] Vulkan.Format⟦d.colour⟧
+    rendering := Vulkan.make_pipeline_rendering_create_info(color_attachment_formats: formats[:colour_count], depth_attachment_format: d.depth)
+    depth: ^Vulkan.Pipeline_Depth_Stencil_State_Create_Info = if d.depth != .UNDEFINED then ^tested else null
+    info := Vulkan.make_graphics_pipeline_create_info(
+        next: ^rendering,
+        stages: stages[:stage_count],
+        vertex_input_state: ^inputs,
+        input_assembly_state: ^assembly,
+        viewport_state: ^viewport,
+        rasterization_state: ^raster,
+        multisample_state: ^samples,
+        depth_stencil_state: depth,
+        color_blend_state: ^blend,
+        dynamic_state: ^dynamic,
+        layout: layout,
+    )
+    *pipelines: [1] Vulkan.Pipeline
+    if _ := api.create_graphics_pipelines(null, ⟦info⟧, pipelines: pipelines) is vk_error
+        fail: vk_error
+
+    pipeline = pipelines[0]
+}
+
+// A stage's text as a module, each of its bindings one the pipeline's told of,
+// of its kind.
+make_stage :: (api: Vulkan.Device_Dispatch, d: Described, text: string, kind: WGSL.Stage_Kind -> module: Vulkan.Shader_Module) [refused: string, vk_error: Vulkan.Result] {
+    module = null
+    if stage := `scratch WGSL.to_spirv(text) is bad_wgsl
+        fail: refused = "a shader's text can't be read: line «bad_wgsl.line»: «bad_wgsl.why»"
+
+    if stage.kind != kind then fail: refused = "a shader's text is another stage's: «stage.kind», not «kind»"
+
+    for b: stage.bindings {
+        wanted: Bound_Kind = if b.kind is {
+            case .UNIFORM: .UNIFORMS
+            case .STORAGE: .STORAGE
+            case .TEXTURE: .TEXTURE
+            case .SAMPLER: .SAMPLER
+            case .COMPARISON_SAMPLER: .COMPARISON_SAMPLER
+        }
+
+        if b.group != 0 or !d.bindings[:d.binding_count].any((l) { i64'l.binding == b.binding and l.kind == wanted and (l.written or !b.writes) })
+            fail: refused = "a shader's «b.name» isn't among its pipeline's bindings"
+    }
+
+    if made := api.create_shader_module(⦃code_size: u64'(stage.spirv.count * 4), code: stage.spirv.data⦄) is vk_error
+        fail: vk_error
+
+    module = made
+}
+
+////////////////////////////////
+// Kept, or compiled on a thread of its own
+
+// A pipeline the program's told of by a word of its memory once it's compiled
+// (`ready`: 1, or 2 where it can't be), or with none, made here and now.
+keep_pipeline :: (gpu: *Gpu, id: u32, d: Described, ready: u64) [vk_error: Vulkan.Result] {
+    if ready != 0 {
+        if compile_apart(gpu, id, d, ready) is not os_error
+            return
+
+        // (no thread to be had: here, then)
+    }
+
+    if made := `scratch make_pipeline(gpu.vk.api, d, false) is refused {
+        refuse(gpu, refused)
+        if ready != 0 then Web_Host.tell_word(gpu.page, ready, 2)
+
+        return
+    }
+    else if vk_error {
+        fail: vk_error
+    }
+
+    `gpu.memory gpu.pipelines[id] = made
+    if ready != 0 then Web_Host.tell_word(gpu.page, ready, 1)
+}
+
+keep_kernel :: (gpu: *Gpu, id: u32, d: Described) [vk_error: Vulkan.Result] {
+    if made := `scratch make_pipeline(gpu.vk.api, d, true) is refused {
+        refuse(gpu, refused)
+        return
+    }
+    else if vk_error {
+        fail: vk_error
+    }
+
+    `gpu.memory gpu.kernels[id] = made
+}
+
+Job :: struct {
+    memory: Arena
+    gpu: ^Gpu
+    api: Vulkan.Device_Dispatch
+    id: u32
+    ready: u64
+    described: Described
+}
+
+compile_apart :: (gpu: *Gpu, id: u32, d: Described, ready: u64) [os_error: Wasm.System_Error] {
+    *memory := arena(size: u64'(d.vertex.count + d.fragment.count + #size_of(Job) + 64 * 1024))
+    *job: Job in memory
+    job.gpu = ^gpu
+    job.api = gpu.vk.api
+    job.id = id
+    job.ready = ready
+    job.described = d
+    `memory {
+        job.described.vertex = String.copy(d.vertex)
+        job.described.fragment = String.copy(d.fragment)
+    }
+
+    if Wasm.start_thread(compile, ⟦u64'^job⟧) is os_error
+        fail: os_error
+
+    gpu.compiling += 1
+    job.memory = memory
+    memory = ⦃⦄
+}
+
+compile :: (given: [] u64) {
+    with scratch.rewind()
+
+    job := ^Job'(^void'given[0])
+    gpu := job.gpu
+    *told: u32 = 1
+    if made := `scratch make_pipeline(job.api, job.described, false) {
+        with locked(gpu) {
+            `gpu.memory gpu.pipelines[job.id] = made
+            gpu.compiling -= 1
+        }
+    }
+    else if refused {
+        with locked(gpu) {
+            refuse(gpu^, refused)
+            gpu.compiling -= 1
+        }
+
+        told = 2
+    }
+    else if vk_error {
+        with locked(gpu) {
+            lose(gpu^, vk_error)
+            gpu.compiling -= 1
+        }
+
+        told = 2
+    }
+
+    // (told last, and what it was given let go: nothing's asked of it after)
+    Web_Host.tell_word(gpu.page, job.ready, told)
+    job.memory.reset()
+}
+
+////////////////////////////////
+// What's bound
+
+// What a draw gives a binding.
+Given :: struct {
+    binding: u32
+    kind: Bound_Kind
+    place: Place // a buffer's part
+    texture: u32
+    sampler: Vulkan.Sampler
+}
+
+// A set of what a pipeline's bindings are given, or what's wrong with it.
+bind :: (gpu: *Gpu, p: Pipeline, given: [] Given -> set: Vulkan.Descriptor_Set) [refused: string, vk_error: Vulkan.Result] {
+    set = null
+    *buffers: [Shader.MAX_BINDINGS] Vulkan.Descriptor_Buffer_Info
+    *images: [Shader.MAX_BINDINGS] Vulkan.Descriptor_Image_Info
+    *writes: [Shader.MAX_BINDINGS] Vulkan.Write_Descriptor_Set
+    for b, k: p.bindings[:p.binding_count] {
+        *found := -1
+        for g, j: given { if g.binding == b.binding and g.kind == b.kind then found = j }
+        if found < 0 then fail: refused = "a shader isn't given its binding «b.binding»"
+
+        g := given[found]
+        writes[k] = ⦃dst_binding: b.binding, descriptor_count: 1, descriptor_type: descriptor_type_of(b.kind)⦄
+        if b.kind is {
+            case .UNIFORMS, .STORAGE:
+                most := if b.kind == .UNIFORMS then i64'gpu.vk.properties.limits.max_uniform_buffer_range else i64'gpu.vk.properties.limits.max_storage_buffer_range
+                if g.place.size <= 0 or g.place.size > most
+                    fail: refused = "a shader's binding «b.binding» is given «g.place.size» bytes"
+
+                buffers[k] = ⦃g.place.buffer, u64'g.place.offset, u64'g.place.size⦄
+                writes[k].buffer_info = ^buffers[k]
+            case .TEXTURE:
+                if t := gpu.textures[g.texture] is absent then fail: refused = "a shader's binding «b.binding» is given texture «g.texture», which isn't there"
+
+                if (t.layers > 1) != b.is_array
+                    fail: refused = "a shader's binding «b.binding» is given a texture of «t.layers» layers"
+
+                if t.is_depth and !b.loaded
+                    fail: refused = "a shader's binding «b.binding» is a depth texture, which it can only load from"
+
+                if gpu.pass.is_open and (gpu.pass.colour == g.texture or gpu.pass.depth == g.texture)
+                    fail: refused = "a shader reads texture «g.texture», which its pass draws into"
+
+                images[k] = ⦃image_view: t.view, image_layout: AT_REST⦄
+                writes[k].image_info = ^images[k]
+            case .SAMPLER, .COMPARISON_SAMPLER:
+                images[k] = ⦃sampler: g.sampler⦄
+                writes[k].image_info = ^images[k]
+        }
+    }
+
+    if made := take_set(gpu, p.set_layout) is vk_error
+        fail: vk_error
+
+    for *w: writes[:p.binding_count] { w.dst_set = made }
+    gpu.vk.api.update_descriptor_sets(writes[:p.binding_count], ⦃⦄)
+    set = made
+}

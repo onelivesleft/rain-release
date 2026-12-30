@@ -11,6 +11,8 @@ if (-not $Compiler) { $Compiler = Join-Path $repo 'bin/rain.exe' }
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $output = Join-Path $repo 'build/documentation-examples'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
+# (the line that says a program's rain, which most fences leave out: hello.rain's)
+$declaration = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot 'examples/hello.rain'))[0]
 $utf8 = [Text.UTF8Encoding]::new($false)
 $pattern = '(?m)(?:^<!-- rain-example: ([\w-]+) -->\n)?^```rain\n([\s\S]*?)^```[ \t]*$'
 # (a release's AGENTS.md, which the repository keeps in tools/release)
@@ -84,7 +86,7 @@ try {
                 'body' { $code = "#import Console`n`nmain :: () {`n" + (Indent-Body $code) + "}`n" }
                 'declarations' { $code += "`nmain :: () { }`n" }
                 'generics' {
-                    $code += "`nmain :: () {`n    assert(identity(42) == 42)`n    pair: Pair(i64) = ⟨1, 2⟩`n    assert(pair.second == 2)`n}`n"
+                    $code += "`nmain :: () {`n    assert(identity(42) == 42)`n    pair: Pair⟨i64⟩ = ⦃1, 2⦄`n    assert(pair.second == 2)`n}`n"
                 }
                 'divide-body' {
                     $code = "#import Console`n`n" + $divide.Groups[2].Value + "`nmain :: () {`n" + (Indent-Body $code) + "}`n"
@@ -107,11 +109,12 @@ try {
                     $moduleDir = Join-Path $moduleRoot 'Vector'
                     New-Item -ItemType Directory -Force -Path $moduleDir | Out-Null
                     [IO.File]::WriteAllText((Join-Path $moduleDir 'Vector.rain'), $code, $utf8)
-                    $code = "#import Vector`n`nmain :: () { assert(Vector.length_squared(⟨3, 4⟩) == 25) }`n"
+                    $code = "#import Vector`n`nmain :: () { assert(Vector.length_squared(⦃3, 4⦄) == 25) }`n"
                     $extra = @("-modules:$moduleRoot")
                 }
                 default { throw "Missing or unknown example context '$mode': $label" }
             }
+            if ($code -notmatch '(?m)^(\w+ :: )?(#libc )?program \{') { $code = "$declaration`n`n`n" + $code }
             [IO.File]::WriteAllText($source, $code, $utf8)
             Invoke-ExampleCompile $source $label $extra
         }

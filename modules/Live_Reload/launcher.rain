@@ -1,0 +1,415 @@
+// The live build's launcher (Windows): the window, the folder watched, the
+// compiler run on what's saved, and each DLL put in the last one's place.
+
+#import File
+#import OS_Windows
+#import System
+
+DLL_Action :: #signature () #c
+Fill_API :: #signature (api: ^API -> bool) #c
+
+SETTLES :: 0.35 // seconds after a file's saved before it's built, as others are often saved with it
+SAVED_WITHIN :: 5.0 // seconds a rehearsal waits to be told of the file it saves
+
+// A build of the game that's loaded.
+Library :: struct {
+    handle: OS_Windows.Module_Handle
+    stop: DLL_Action
+    api: API
+}
+
+unload :: (library: *Library) {
+    if library.handle == null then return
+
+    if library.stop != null {
+        if library.api.close != null then (library.api.close)()
+        (library.stop)()
+    }
+
+    if library.handle.free_library() is os_error then echo(.ERROR, "FreeLibrary failed: «os_error»")
+    library = ⦃⦄
+}
+
+// Why the DLL's last call failed, copied, as its text goes with it.
+problem_of :: (api: API -> string) {
+    *count: i64
+    text := (api.problem)(^count)
+    if count == 0 then return "it didn't say why"
+
+    return (string'view_from(text, count)).copy()
+}
+
+// Puts the DLL at `path` in the place of the one that's playing. The old one is
+// kept, its renderer and all, until the new one has taken its state and opened,
+// so one that's refused changes nothing. The state goes as bytes, decoded into
+// the new DLL's own arenas, so nothing points into the old one's.
+install :: (library: *Library, path: string, w: ^Window, rehearsal: bool) [refused: string] {
+    if handle := OS_Windows.load_library(path) is os_error
+        fail: refused = "Can't load «path»: «os_error»"
+
+    *next := Library⦃handle: handle⦄
+    *installed := false
+    defer if !installed {
+        next.unload()
+        if library.handle != null then _ := (library.api.resume)()
+    }
+
+    start := handle.procedure_address("rain_start")
+    stop := handle.procedure_address("rain_stop")
+    fill := handle.procedure_address("live_api")
+    if start == null or stop == null
+        fail: refused = "«path» isn't a DLL of rain's"
+
+    if fill == null then fail: refused = "The program has no live_api for its launcher to find it by:\n\n    live_api :: (api: ^Live_Reload.API -> bool) #c #export { return Live_Reload.fill_api(api, GAME) }\n"
+
+    ((^DLL_Action'^start)^)()
+    next.stop = (^DLL_Action'^stop)^
+    *api := API⦃layout: layout_hash(API)⦄
+    if !((^Fill_API'^fill)^)(^api)
+        fail: refused = "This launcher was built when Window or Live_Reload was laid out otherwise: close it and make the live build again"
+
+    next.api = api
+    if library.handle != null {
+        count := (library.api.save)(null, 0)
+        *bytes: [count] u8 in scratch
+        if (library.api.save)(bytes.data, count) != count
+            fail: refused = "The game's state changed as it was saved"
+
+        if !(api.load)(bytes.data, count) {
+            why := `scratch problem_of(api)
+            fail: refused = "The new build can't take the game's state: «why»"
+        }
+    }
+
+    if !(api.open)(w, rehearsal) {
+        why := `scratch problem_of(api)
+        fail: refused = "The new build didn't open: «why»"
+    }
+
+    if library.handle != null {
+        // (each DLL's renderer has the thread as it lets go of what it made)
+        if !(library.api.resume)()
+            fail: refused = problem_of(library.api)
+
+        library.unload()
+        if !(api.resume)() then echo(.ERROR, `scratch problem_of(api))
+    }
+
+    library = next
+    installed = true
+}
+
+// The compiler, run on the program, and run again when it's saved.
+Builder :: struct {
+    compiler: string
+    source: string
+    preset: string // preset=live, or "" where the program built isn't this one
+    output: string // the folder the DLLs go in
+    id: u32 // this process's, so two launchers never share a DLL
+    slot: i64 // the DLL to build, of two: the other's the one that's playing
+    child: System.Child
+    building: bool
+    due: f64 // when to build, or below 0 for not until something's saved
+    log: [..] u8
+}
+
+slot_path :: (builder: Builder, slot: i64, extension: string -> string) {
+    return "«builder.output»/live-«builder.id»-«slot».«extension»"
+}
+
+// Whether a saved file is one the game might be made of: what rain itself
+// writes beside it, and what an editor does as it saves, aren't.
+starts_build :: (path: string -> bool) #pure {
+    name := path.file_name()
+
+    return !name.ends_with(".rain_usage") and !name.ends_with(".tmp") and !name.ends_with("~") and !name.starts_with(".")
+}
+
+note_changes :: (builder: *Builder, watch: *File.Folder_Watch, now: f64) {
+    if paths := `scratch watch.changes() is gone
+        return
+
+    for path: paths {
+        // (what's built there isn't what it's built from)
+        if starts_build(path) and !path.starts_with(`scratch "«builder.output»/") then builder.due = now + SETTLES
+    }
+}
+
+// Builds into the DLL that isn't playing, so a build that fails leaves the
+// other as it was.
+start_when_due :: (builder: *Builder, now: f64, arguments: [] string) [failed: string] {
+    if builder.building or builder.due < 0 or now < builder.due
+        return
+
+    builder.due = -1
+    builder.log.clear()
+    *given: [..] string
+    `scratch {
+        given.add("-dll")
+        given.append(arguments)
+        given.add("-out:«builder.slot_path(builder.slot, "dll")»")
+        if builder.preset != "" then given.add("preset=«builder.preset»")
+        given.add(builder.source)
+    }
+
+    if child := System.start(⦃⦄, builder.compiler, given..) is absent {
+        fail: failed = "can't find the compiler, «builder.compiler»"
+    }
+    else if os_error {
+        fail: failed = "can't start the compiler, «builder.compiler»: «os_error»"
+    }
+
+    builder.child = child
+    builder.building = true
+}
+
+// (kept from one frame to the next, so not in a frame's scratch)
+take_log :: (builder: *Builder) {
+    if _ := `global builder.child.take_output(builder.log) is { case ended, os_error: _ }
+    if _ := `global builder.child.take_errors(builder.log) is { case ended, os_error: _ }
+}
+
+// Whether the build that's just finished made a DLL.
+finished_build :: (builder: *Builder -> bool) [waiting] {
+    if !builder.building then fail: waiting
+
+    builder.take_log()
+    if builder.child.is_running() then fail: waiting
+
+    builder.take_log()
+    if code := builder.child.finish() is timed_out or os_error then code = 1
+    builder.building = false
+
+    return code == 0
+}
+
+// The library's to be unloaded first, as Windows keeps a DLL that's in use.
+clean_up :: (builder: *Builder) {
+    with scratch.rewind()
+
+    if builder.building then builder.child.stop()
+    for slot: 0 <= 1 {
+        for extension: ([2] string⟦"dll", "pdb"⟧) {
+            if File.delete_file(`scratch builder.slot_path(slot, extension)) is { case absent, os_error: _ }
+        }
+    }
+}
+
+// A live build that's running.
+Session :: struct {
+    w: ^Window
+    title: string
+    rehearsing: bool
+    library: Library
+    builder: Builder
+    builds: i64
+}
+
+error_path :: (session: Session -> string) { return "«session.builder.output»/error.txt" }
+
+// A step of the build: what's saved is noted, a build that's due begun, and one
+// that's finished put in. True as one is.
+step :: (session: *Session, watch: *File.Folder_Watch, now: f64, arguments: [] string -> installed: bool) [refused: string, failed: string] {
+    installed = false
+    session.builder.note_changes(watch, now)
+    if session.builder.start_when_due(now, arguments) is failed
+        fail: failed
+
+    if built := session.builder.finished_build() is waiting
+        return
+
+    if !built {
+        said := (string'session.builder.log[:]).trim()
+        fail: refused = if said == "" then "The build failed, and rain said nothing" else said.copy()
+    }
+
+    if session.library.install(session.builder.slot_path(session.builder.slot, "dll"), session.w, session.rehearsing) is refused
+        fail: refused
+
+    session.builder.slot = 1 - session.builder.slot
+    session.builds += 1
+    installed = true
+}
+
+// Plays until the game or its window ends. (Why it couldn't is kept in the
+// global arena, as scratch goes with each frame: it's said once, at the end.)
+play_live :: (session: *Session, watch: *File.Folder_Watch) [failed: string] {
+    with scratch.rewind()
+
+    error_file := `scratch session.error_path()
+    while Window.update_windows() {
+        with scratch.rewind()
+
+        now := Time.since_launch().in_seconds()
+        if installed := `scratch session.step(watch, now, ⟦⟧) is refused {
+            echo(.ERROR, refused)
+            if File.write_file(error_file, refused) is { case absent, os_error: _ }
+            if session.library.handle == null then fail: failed = `global refused.copy()
+
+            session.w.set_title(`scratch "«session.title»  ·  Build failed, see «error_file»")
+            installed = false
+        }
+        else if failed {
+            fail: failed = `global failed.copy()
+        }
+
+        if installed {
+            echo("Live build «session.builds»")
+            if File.delete_file(error_file) is { case absent, os_error: _ }
+            session.w.set_title(session.title)
+            if session.builds == 1 then session.w.show()
+        }
+
+        if session.library.handle == null {
+            // (the first build: the window's not shown yet)
+            System.sleep(8)
+            continue
+        }
+
+        playing := (session.library.api.frame)(session.w, now)
+        if !playing {
+            *count: i64
+            _ := (session.library.api.problem)(^count)
+            if count > 0 then fail: failed = `global problem_of(session.library.api)
+        }
+
+        if !playing or session.w.close_requested
+            return
+    }
+}
+
+// Each build begun by a file saved in the folder that's watched, as an edit
+// would begin it.
+rehearse_live :: (session: *Session, watch: *File.Folder_Watch, stages: [] Stage) [failed: string] {
+    *stage := 0
+    *waits_until := SAVED_WITHIN
+    while Window.update_windows() {
+        with scratch.rewind()
+
+        now := Time.since_launch().in_seconds()
+        expected := stages[stage]
+        *refusal := ""
+        if installed := `scratch session.step(watch, now, expected.arguments) is refused {
+            refusal = refused
+            installed = false
+        }
+        else if failed {
+            fail: failed = `global failed.copy()
+        }
+
+        if refusal == "" and !installed {
+            if session.builder.due < 0 and !session.builder.building and now > waits_until
+                fail: failed = `global "build «stage»: nothing said a file was saved"
+
+            System.sleep(8)
+            continue
+        }
+
+        if refusal != "" and (expected.refused == "" or !refusal.contains(expected.refused))
+            fail: failed = `global "build «stage»: «refusal»"
+
+        if installed and expected.refused != ""
+            fail: failed = `global "build «stage» was put in, and should have been refused"
+
+        if installed and !(session.library.api.check)(stage) {
+            why := `scratch problem_of(session.library.api)
+            fail: failed = `global "build «stage»: «why»"
+        }
+
+        // (after one that's refused, the last must still be able to draw)
+        if session.library.handle != null and !(session.library.api.frame)(session.w, now) {
+            why := `scratch problem_of(session.library.api)
+            fail: failed = `global "build «stage», drawing: «why»"
+        }
+
+        stage += 1
+        if stage == stages.count then return
+
+        if File.write_file(`scratch File.join_path(watch.folder, "saved.txt"), `scratch "build «stage»") is absent or os_error
+            fail: failed = `global "can't save a file in «watch.folder»"
+
+        waits_until = now + SAVED_WITHIN
+    }
+}
+
+// The program's main file: as it was given to the compiler, from the current
+// folder (-run's), or from a folder above the launcher's own (opened from
+// Explorer, its current folder is the one it's in).
+find_source :: (source: string -> path: string) [absent] {
+    if File.file_exists(source) {
+        if whole := File.full_path(source) is not os_error
+            return whole
+    }
+
+    if exe := `scratch OS_Windows.module_file_name() is os_error
+        fail: absent
+
+    *folder := File.folder_of(exe)
+    while folder != "" {
+        found := File.join_path(folder, source)
+        if File.file_exists(found) then return found
+
+        above := File.folder_of(folder)
+        if above == folder then break
+
+        folder = above
+    }
+
+    fail: absent
+}
+
+// A path of the options, whole, from the main file's folder.
+from_folder :: (folder: string, path: string -> string) {
+    if whole := File.full_path(if path.contains(":") or path.starts_with("/") or path.starts_with("\\") then path else `scratch File.join_path(folder, path)) is os_error then whole = path
+
+    return whole
+}
+
+launch :: (title: string, size: Wide.i32x2, options: Options, source: string, stages: [] Stage) [failed: string] {
+    *memory := arena()
+    if main_file := `memory find_source(source) is absent
+        fail: failed = "can't find «source», the program's main file, from the current folder or this program's"
+
+    rehearsal := stages.count > 0
+    folder := `memory File.folder_of(main_file)
+    *output := `memory from_folder(folder, options.output)
+    if options.output == "" {
+        if cache := `memory System.cache_folder() is absent then cache = folder
+        output = `memory from_folder(cache, "live")
+    }
+
+    if File.create_folder(output) is os_error
+        fail: failed = "can't make «output»: «os_error»"
+
+    // (a rehearsal saves its own files, and nobody's edits start it)
+    watched := if rehearsal then `memory "«output»-saved-«System.process_id()»" else `memory from_folder(folder, options.watch)
+    if rehearsal {
+        if File.create_folder(watched) is os_error
+            fail: failed = "can't make «watched»: «os_error»"
+    }
+
+    defer if rehearsal {
+        if File.delete_folder(watched, everything: true) is { case absent, os_error: _ }
+    }
+
+    preset := if options.source == "" then `memory "«#program.preset»" else ""
+    with *watch := File.watch_folder(watched, everything: true), w := Window.create_window(title, size, flags: options.flags | .START_HIDDEN) {
+        *session := Session⦃w: w, title: title, rehearsing: rehearsal⦄
+        session.builder = ⦃compiler: options.compiler, source: main_file, preset: preset, output: output, id: System.process_id()⦄
+        defer `scratch session.builder.clean_up()
+        defer session.library.unload()
+        if rehearsal {
+            if session.rehearse_live(watch, stages) is failed
+                fail: failed
+        }
+        else if session.play_live(watch) is failed {
+            fail: failed
+        }
+    }
+    else if absent {
+        fail: failed = "there's no folder «watched» to watch"
+    }
+    else if os_error {
+        fail: failed = "can't open a window, or watch «watched»: «os_error»"
+    }
+}

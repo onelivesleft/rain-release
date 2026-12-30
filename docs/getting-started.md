@@ -4,11 +4,12 @@
 
 ## Using the compiler
 
-This release ships prebuilt compiler binaries for Windows (x64) and Linux
-(x64), but none for macOS yet, though both build programs for it:
+This release ships prebuilt compiler binaries for Windows (x64), Linux (x64),
+and macOS (Apple Silicon arm64):
 
 - Windows: `.\bin\rain.exe`
 - Linux: `./bin/rain-linux` (requires glibc 2.34 or newer)
+- macOS: `./bin/rain-macos`
 
 Keep `bin/`, `modules/`, and `tools/` together in the release folder: the
 compiler locates its standard library in `../modules` and its version upgrader
@@ -25,6 +26,9 @@ Save this as `hello.rain`, encoded as UTF-8 with **LF** line endings (not CRLF):
 
 <!-- rain-example: program -->
 ```rain
+program { rain: "0.1.0" }
+
+
 #import Console
 
 main :: () {
@@ -36,6 +40,9 @@ main :: () {
 .\bin\rain.exe -run hello.rain
 ```
 
+`program { rain: "0.1.0" }` says the version of rain the program is written
+for. Every program starts with it, so a later rain can bring the program up to
+date; leave it out and rain adds it to the file as it builds it.
 `#import Console` brings in the Console module. Most module names are written
 qualified (`File.read_file(path)`), while Console's `echo`, `write`, and
 `read_line` are `#global` and written bare everywhere. `main` is the entry
@@ -74,6 +81,9 @@ options, import the `Arguments` module (see [the tutorial](tutorial.md) or
 
 <!-- rain-example: program -->
 ```rain
+program { rain: "0.1.0" }
+
+
 #import Console
 
 main :: (args: [] string) [usage: string] {
@@ -87,20 +97,21 @@ Save as `greet.rain`, then run `bin/rain.exe -run greet.rain Ada`.
 Text inside `« »` is interpolated. A string detail on a fail state of
 `main` prints to standard error and exits with the fail state's 1-based
 position; an integer detail (`[failed: i32]`, 32 bits at most) is the exit code. Use `Exit_Reason`
-(`fail: bad_input = Exit_Reason⟨code: 2, message: "missing file"⟩`) when both
+(`fail: bad_input = Exit_Reason⦃code: 2, message: "missing file"⦄`) when both
 a specific exit code and a message are needed. There is no `exit` procedure;
 end through `main`.
 
 ## Program build settings and presets
 
 A program's settings go in its declaration at the very top of the entry file
-(only comments before it; `#import`s go after it). Put shared settings first,
+(only comments before it; `#import`s go after it). That's the same block with
+more in it, and a name for the program, `Hello ::`. Put shared settings first,
 then named presets that override them:
 
 <!-- rain-example: declarations -->
 ```rain
 Hello :: program {
-    rain: "0.0.1"
+    rain: "0.1.0"
     version: "0.1.0"
     output_folder: "bin/"
 
@@ -116,14 +127,18 @@ Hello :: program {
 
 ```
 
-Every declaration begins with `rain: "0.0.1"`, the rain version it was written
+Every declaration begins with `rain: "0.1.0"`, the rain version it was written
 for. The compiler builds only its own version: it upgrades an older program's
-main file as it builds it (with `tools/rain-upgrade.rain`), and refuses one
-written for a newer rain. The first preset is built unless the command line picks another before the
-file: `preset=release` (or `mode=release`, `os=linux`, or any preset setting;
-every matching preset is built). A program without a declaration gets implicit
-`debug` and `release` presets. The executable is named for the program unless
-`executable:` overrides it (`.exe` is added on Windows). Paths are resolved
+files as it builds it (with `tools/rain-upgrade.rain`), and refuses one
+written for a newer rain. A program with no declaration is taken as written
+for rain 0.0.1, upgraded if it is, and given its line. The first preset is
+built unless the command line picks another before the file: `preset=release`
+(or `mode=release`, `os=linux`, or any preset setting; every matching preset is
+built). A program that declares no presets has `debug` and `release`. One whose
+declaration gives no name takes its file's, `hello` here (`-publish` needs a
+name given, as what the program stores for its users is kept by it). The
+executable is named for the program unless `executable:` overrides it (`.exe` is
+added on Windows). Paths are resolved
 relative to the entry file's folder, and the compiler creates missing folders.
 Command-line flags override preset settings:
 
@@ -164,7 +179,8 @@ data):
   (`subsystem: .WINDOWS`) are packaged as an ad hoc signed `.app` bundle
   (requiring `identifier:`; full signing when cross-compiling off-Mac requires a
   Mac's `codesign`); on Linux, a `.desktop` file and PNG icons are written; on
-  Android, an `.apk` is built. Publishing different code under an already
+  Android, an `.apk` is built, and with `app_bundle: true` an `.aab` beside it,
+  the bundle Google Play takes. Publishing different code under an already
   published version is an error — bump it first with `rain -bump:patch` (or
   `minor`, `major`).
 
@@ -193,17 +209,19 @@ Use `-os:` on the command line, `os:` on a preset, or `systems: .WINDOWS |
 - **`-os:android`:** builds arm64 APKs (windowed) or static console binaries
   using the Android NDK. `-run` installs and launches an APK via `adb`.
 - **`-os:web`:** builds WebAssembly (`.wasm` + JS loader) via clang and
-  `wasm-ld` for Node or browsers (with WebGPU or software rendering).
+  `wasm-ld` for browsers (with WebGPU or software rendering). `-run` runs a
+  console program with no browser, by rain's own runner (Node on a Mac).
 
 ### Other program settings
 
-- `subsystem: .WINDOWS` — windowed app with no console (`.CONSOLE` is default).
+- `subsystem: .WINDOWS` — windowed app with no console (`.CONSOLE` is default). On Windows, a message `main` fails with is shown in a message box where there's no console, pipe or file to print it to.
 - `icon: "app.ico"`, `assets: "assets/"`, `notices: "THIRD_PARTY_NOTICES.txt"`
   (default combined file; a `.txt` path writes one file, a folder writes one
   `<name>.txt` per notice, `""` writes none), `identifier:
   "com.example.app"`, `description:`, `publisher:`, `copyright:`,
   `dpi_awareness:`, `orientation: .LANDSCAPE` (or `.PORTRAIT`: an Android
-  app's screen, from its start).
+  app's screen, from its start), `app_bundle: true` (`-publish` writes an
+  Android app's `NAME.aab` for Google Play beside its `NAME.apk`).
   Windows debug builds add an amber spanner to each size in the specified
   icon. Release builds use the original images. To make a badged copy
   yourself, run `rain -run modules/Image_Files/badge.rain app.ico debug.ico`
@@ -216,11 +234,12 @@ Use `-os:` on the command line, `os:` on a preset, or `systems: .WINDOWS |
   flags — `-preset:`, `-os:`, `-mode:`, `-output_folder:`, `-build_folder:`,
   `-executable:`, and `-version:` (all full paths/strings) — so a hook can
   parse them straight into a struct with `Arguments`.
-- `faults: ⟨overflow: .DEFINED, bounds: log_bounds⟩` — per-kind fault levels
+- `faults: ⦃overflow: .DEFINED, bounds: log_bounds⦄` — per-kind fault levels
   or handlers.
 - `small_reserve`, `large_reserve`, `arena_reserve` — virtual address space
   reserved in bytes for growing arrays (64 MB scratch / 2 GB other; 256 MB on
-  Android) and arenas (16 GB; 1 GB on Android); `global_reserve` and
+  Android; 32 MB / 64 MB on iOS) and arenas (16 GB; 1 GB on Android, 256 MB on
+  iOS); `global_reserve` and
   `scratch_reserve` size the global arena and each thread's scratch arena on
   their own (`rain -usage:` says what a program's debug runs used of each). `reuse_limit` caps committed
   bytes kept for reuse (64 MB default; 0 keeps none).

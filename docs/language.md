@@ -63,8 +63,8 @@ Numeric variables do not implicitly widen: write `i64'small` to convert.
 `T'value` is a checked cast; `T''value` is an unchecked cast (including
 reinterpreting plain data as byte views, `[] u8''value` or `string''value`).
 
-Struct literals use `⟨ ⟩`, with positional or named fields, and an array's
-or a view's elements go in `⟦ ⟧`. `⟨⟩` is the type's default, including
+Struct literals use `⦃ ⦄`, with positional or named fields, and an array's
+or a view's elements go in `⟦ ⟧`. `⦃⦄` is the type's default, including
 declared field defaults.
 
 <!-- rain-example: program -->
@@ -75,8 +75,8 @@ Point :: struct {
 }
 
 main :: () {
-    origin: Point = ⟨⟩
-    position := Point⟨x: 3, y: 4⟩
+    origin: Point = ⦃⦄
+    position := Point⦃x: 3, y: 4⦄
     numbers: [3] i64 = ⟦2, 4, 6⟧
     assert(origin.x == 0 and position.y == 4 and numbers[2] == 6)
 }
@@ -187,7 +187,7 @@ written as its UTF-8: `"\u{1F600}"` is 😀).
 All string forms interpolate, but here-strings accept only a variable name
 inside `« »`; compute expressions above them. `««` writes a literal `«`.
 Formatting accepts a `Format` after a comma, for example
-`"«255, ⟨base: 16, width: 4, pad: "0"⟩»"` gives `00ff`.
+`"«255, ⦃base: 16, width: 4, pad: "0"⦄»"` gives `00ff`.
 All `Format` fields:
 
 - **Integers:** `base` (`2`–`36`, default `10`), `upper: true` (capital hex
@@ -482,7 +482,7 @@ identity :: (value: $T -> T) {
     return value
 }
 
-Pair :: struct (T: Type) {
+Pair :: struct⟨T: Type⟩ {
     first: T
     second: T
 }
@@ -491,7 +491,7 @@ Pair :: struct (T: Type) {
 `$T` infers a type from an argument; an explicit `$T: Type` parameter
 accepts a type argument. `$` parameters can also bind constant integers,
 arrays, and structs. Each set of arguments gets its own compiled copy.
-`Pair(i64)` is a concrete struct type.
+`Pair⟨i64⟩` is a concrete struct type.
 
 Pure procedures can compute constants, field defaults, and `#assert`
 expressions during compilation, including constant strings and views. Purity

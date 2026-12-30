@@ -1,0 +1,746 @@
+// The commands a program sends, a list of u32s, each done as src/rain_web.c's
+// gpu_run does it in a page: the number each starts with is there, and what
+// follows it.
+
+Command :: enum u32 {
+    TEXTURE :: 1
+    FREE_TEXTURE :: 2
+    WRITE_TEXTURE :: 3
+    PIPELINE :: 4
+    DATA :: 5
+    DRAW :: 6
+    SHOW :: 7
+    BUFFER :: 8
+    FREE_BUFFER :: 9
+    WRITE_BUFFER :: 10
+    KERNEL :: 11
+    DISPATCH :: 12
+    MARK :: 13
+    FRAME :: 14
+    SAMPLER :: 15
+    LAYERED_TEXTURE :: 16
+    WRITE_LEVEL :: 17
+    PASS_PIPELINE :: 18
+    PASS :: 19
+    PASS_DRAW :: 20
+    OTHER :: #undeclared
+}
+
+// The list, as it's read. Another thread of the program's may change it
+// meanwhile, so each word is read once.
+Commands :: struct {
+    words: [] u32
+    at: i64
+    is_short: bool // it's ended before what was asked of it
+}
+
+next :: (c: *Commands -> u32) {
+    if c.at >= c.words.count {
+        c.is_short = true
+        return 0
+    }
+
+    c.at += 1
+
+    return c.words[c.at - 1]
+}
+
+next_i32 :: (c: *Commands -> i32) { return i32''next(c) }
+
+next_f32 :: (c: *Commands -> f32) {
+    *word := next(c)
+    return (^f32'^word)^
+}
+
+// So many bytes, padded to a whole word.
+take :: (c: *Commands, size: u32 -> bytes: [] u8) {
+    count := (i64'size + 3) / 4
+    if count > c.words.count - c.at {
+        c.is_short = true
+        return ⟦⟧
+    }
+
+    from := c.at
+    c.at += count
+
+    return ([] u8''c.words) [from * 4: from * 4 + i64'size]
+}
+
+run_commands :: (gpu: *Gpu, bytes: [] u8) [vk_error: Vulkan.Result] {
+    reclaim(gpu)
+    take_times(gpu)
+    *c := Commands⦃view_from(^u32'bytes.data, bytes.count / 4)⦄
+    while c.at < c.words.count {
+        with scratch.rewind()
+
+        command := Command'next(c)
+        if run_command(gpu, c, command) is vk_error
+            fail: vk_error
+
+        if c.is_short {
+            refuse(gpu, `scratch "its commands are cut short, or aren't commands, at «command»")
+            break
+        }
+
+        // (nothing's known of what follows it)
+        if command == .OTHER {
+            refuse(gpu, `scratch "«command» isn't a command")
+            break
+        }
+    }
+
+    end_pass(gpu)
+    if _ := gpu.vk.submit() is vk_error
+        fail: vk_error
+}
+
+run_command :: (gpu: *Gpu, c: *Commands, command: Command) [vk_error: Vulkan.Result] {
+    if command is {
+        case .TEXTURE:
+            // its number, size, and kind: a canvas's, a mask's, an image's
+            id, width, height, kind := next(c), next(c), next(c), next(c)
+            if c.is_short then return
+
+            format: Vulkan.Format = if kind == 1 then .R8_UNORM else COLOUR_FORMAT
+            texture := Texture⦃width: width, height: height, layers: 1, levels: 1, format: format, texel: if kind == 1 then 1 else 4, drawn_into: kind == 0⦄
+            if make_texture(gpu, id, texture, opaque: kind == 0) is vk_error {
+                if !is_too_much(vk_error) then fail: vk_error
+
+                refuse(gpu, `scratch "there's no memory for texture «id», «width» by «height»")
+            }
+        case .LAYERED_TEXTURE:
+            id, width, height, layers, levels, format, drawn_into := next(c), next(c), next(c), next(c), next(c), next(c), next(c)
+            if c.is_short then return
+
+            if texel_format, texel, is_depth := format_of(format) is absent {
+                refuse(gpu, `scratch "there's no texture format «format»")
+                return
+            }
+
+            texture := Texture⦃width: width, height: height, layers: layers, levels: levels, format: texel_format, texel: texel, is_depth: is_depth, drawn_into: drawn_into != 0⦄
+            if make_texture(gpu, id, texture, opaque: false) is vk_error {
+                if !is_too_much(vk_error) then fail: vk_error
+
+                refuse(gpu, `scratch "there's no memory for texture «id», «width» by «height»")
+            }
+        case .FREE_TEXTURE: free_texture(gpu, next(c))
+        case .WRITE_TEXTURE:
+            id, x, y, width, height, row := next(c), next(c), next(c), next(c), next(c), next(c)
+            pixels := take(c, next(c))
+            if c.is_short then return
+
+            if write_texture(gpu, id, 0, 0, x, y, width, height, i64'row, pixels) is vk_error
+                fail: vk_error
+        case .WRITE_LEVEL:
+            id, level, layer, y, width, height, row := next(c), next(c), next(c), next(c), next(c), next(c), next(c)
+            pixels := take(c, next(c))
+            if c.is_short then return
+
+            if write_texture(gpu, id, level, layer, 0, y, width, height, i64'row, pixels) is vk_error
+                fail: vk_error
+        case .PIPELINE, .PASS_PIPELINE:
+            if take_pipeline(gpu, c, of_pass: command == .PASS_PIPELINE) is vk_error
+                fail: vk_error
+        case .DATA:
+            which := next(c)
+            bytes := take(c, next(c))
+            if c.is_short then return
+
+            if which >= 3 {
+                refuse(gpu, `scratch "there's no data «which» for draws to read")
+                return
+            }
+
+            if place := put_bytes(gpu, bytes) is vk_error
+                fail: vk_error
+
+            gpu.data[which] = place
+        case .DRAW:
+            if draw_on_canvas(gpu, c) is vk_error
+                fail: vk_error
+        case .SHOW:
+            id, x, y, width, height := next(c), next_i32(c), next_i32(c), next(c), next(c)
+            if c.is_short then return
+
+            if show(gpu, id, x, y, width, height) is vk_error
+                fail: vk_error
+        case .BUFFER:
+            id, size := next(c), next(c)
+            if c.is_short then return
+
+            if make_buffer(gpu, id, i64'size) is vk_error {
+                if !is_too_much(vk_error) then fail: vk_error
+
+                refuse(gpu, `scratch "there's no memory for buffer «id», of «size» bytes")
+            }
+        case .FREE_BUFFER: free_buffer(gpu, next(c))
+        case .WRITE_BUFFER:
+            id, offset := next(c), next(c)
+            bytes := take(c, next(c))
+            if c.is_short then return
+
+            if write_buffer(gpu, id, i64'offset, bytes) is vk_error
+                fail: vk_error
+        case .KERNEL:
+            if take_kernel(gpu, c) is vk_error
+                fail: vk_error
+        case .DISPATCH:
+            if dispatch(gpu, c) is vk_error
+                fail: vk_error
+        case .MARK:
+            k, ends := next(c), next(c)
+            if c.is_short then return
+
+            _ := ends
+            if mark(gpu, i64'k) is vk_error
+                fail: vk_error
+        case .FRAME:
+            count, number, into, ready := next(c), next(c), next(c), next(c)
+            if !c.is_short then end_timed_frame(gpu, i64'count, number, u64'into, u64'ready)
+        case .SAMPLER:
+            if take_sampler(gpu, c) is vk_error
+                fail: vk_error
+        case .PASS:
+            if take_pass(gpu, c) is vk_error
+                fail: vk_error
+        case .PASS_DRAW:
+            if draw_in_pass(gpu, c) is vk_error
+                fail: vk_error
+        case .OTHER: _
+    }
+}
+
+// Whether it's only that there isn't the memory, which what's drawn so far
+// needn't stop for.
+is_too_much :: (why: Vulkan.Result -> bool) { return why == .ERROR_OUT_OF_DEVICE_MEMORY or why == .ERROR_OUT_OF_HOST_MEMORY }
+
+// The WebGPU module's formats, as the loader numbers them.
+format_of :: (number: u32 -> format: Vulkan.Format, texel: i64, is_depth: bool) [absent] {
+    format, texel, is_depth = .UNDEFINED, 0, false
+    if number is {
+        case 0: format, texel = .R8G8B8A8_UNORM, 4
+        case 1: format, texel = COLOUR_FORMAT, 4
+        case 2: format, texel = .R8_UNORM, 1
+        case 3: format, texel = .R16G16B16A16_SFLOAT, 8
+        case 4: format, texel, is_depth = .D16_UNORM, 2, true
+        case 5: format, texel, is_depth = .D32_SFLOAT, 4, true
+        case: fail: absent
+    }
+}
+
+////////////////////////////////
+// Samplers and pipelines
+
+// Its number, its filters (magnified, made smaller, between levels), its wraps,
+// its last level and its most anisotropy.
+take_sampler :: (gpu: *Gpu, c: *Commands) [vk_error: Vulkan.Result] {
+    filter :: (n: u32 -> Vulkan.Filter) { return if n != 0 then .LINEAR else .NEAREST }
+    wrap :: (n: u32 -> Vulkan.Sampler_Address_Mode) { return if n is { case 1: .REPEAT; case 2: .MIRRORED_REPEAT; case: .CLAMP_TO_EDGE } }
+    id := next(c)
+    larger, smaller, between := next(c), next(c), next(c)
+    u, v, w := next(c), next(c), next(c)
+    last_level, anisotropy := next(c), next(c)
+    if c.is_short then return
+
+    most := f32'gpu.vk.properties.limits.max_sampler_anisotropy
+    turned := Math.clamp(f32'anisotropy, 1, Math.max(most, 1))
+    info := Vulkan.Sampler_Create_Info⦃
+        mag_filter: filter(larger),
+        min_filter: filter(smaller),
+        mipmap_mode: if between != 0 then .LINEAR else .NEAREST,
+        address_mode_u: wrap(u),
+        address_mode_v: wrap(v),
+        address_mode_w: wrap(w),
+        anisotropy_enable: Vulkan.Bool32'(turned > 1),
+        max_anisotropy: turned,
+        max_lod: f32'last_level,
+    ⦄
+    if sampler := gpu.vk.api.create_sampler(info) is vk_error
+        fail: vk_error
+
+    // (nothing lets one go but the program's end, so its number's never had)
+    `gpu.memory gpu.samplers[id] = sampler
+}
+
+// (what it's told it draws into, over a canvas unless it's a pass's)
+take_pipeline :: (gpu: *Gpu, c: *Commands, of_pass: bool) [vk_error: Vulkan.Result] {
+    *d := Described⦃colour: COLOUR_FORMAT, blend: 2⦄
+    id := next(c)
+    ready := if of_pass then 0 else next(c)
+    vertex_size, fragment_size := next(c), next(c)
+    d.stride = i64'next(c)
+    attribute_count := i64'next(c)
+    if attribute_count > Shader.MAX_ATTRIBUTES {
+        c.is_short = true
+        return
+    }
+
+    *wrong := false
+    for *a: d.attributes[:attribute_count] {
+        location, format, offset := next(c), next(c), next(c)
+        if i64'format >= #values_of(Shader.Format).count then wrong = true else a = ⦃location, 0, VERTEX_FORMATS[i64'format], offset⦄
+    }
+
+    d.attribute_count = attribute_count
+    binding_count := i64'next(c)
+    if binding_count > Shader.MAX_BINDINGS {
+        c.is_short = true
+        return
+    }
+
+    for *b: d.bindings[:binding_count] {
+        binding, kind, shape, written := next(c), next(c), next(c), next(c)
+        loaded := of_pass and next(c) != 0
+
+        // (a texture of layers is Shader's TEXTURE_2D_ARRAY)
+        b = ⦃binding: binding, is_array: i64'shape == i64'Shader.Texture_Shape.D2_ARRAY, written: written != 0, loaded: loaded⦄
+        if kind > 4 then wrong = true else b.kind = Bound_Kind'kind
+    }
+
+    d.binding_count = binding_count
+    if of_pass {
+        colour, depth := next(c), next(c)
+        d.blend = next(c)
+        compare := next(c)
+        d.writes_depth = next(c) != 0
+        d.cull = if next(c) is { case 1: .BACK; case 2: .FRONT; case: .NONE }
+        d.compare = Vulkan.Compare_Op'i32'(compare & 7)
+        d.colour = .UNDEFINED
+        if colour != 0 {
+            if format, _, is_depth := format_of(colour - 1) is absent {
+                wrong = true
+            }
+            else {
+                if is_depth then wrong = true
+                d.colour = format
+            }
+        }
+
+        if depth != 0 {
+            if depth_format, _, is_depth_too := format_of(depth - 1) is absent {
+                wrong = true
+            }
+            else {
+                if !is_depth_too then wrong = true
+                d.depth = depth_format
+            }
+        }
+    }
+
+    d.vertex = string'take(c, vertex_size)
+    d.fragment = string'take(c, fragment_size)
+    if c.is_short then return
+
+    if d.colour == .UNDEFINED then d.fragment = ""
+    if d.colour != .UNDEFINED and d.fragment == "" then wrong = true
+
+    // (each attribute inside its vertex, and the most Vulkan promises)
+    for a: d.attributes[:attribute_count] {
+        if i64'a.offset + 4 > d.stride + 3 or a.location >= gpu.vk.properties.limits.max_vertex_input_attributes then wrong = true
+    }
+
+    if d.stride > i64'gpu.vk.properties.limits.max_vertex_input_binding_stride then wrong = true
+    if wrong {
+        refuse(gpu, `scratch "pipeline «id» isn't one there can be")
+        if ready != 0 then Web_Host.tell_word(gpu.page, u64'ready, 2)
+
+        return
+    }
+
+    if keep_pipeline(gpu, id, d, u64'ready) is vk_error
+        fail: vk_error
+}
+
+take_kernel :: (gpu: *Gpu, c: *Commands) [vk_error: Vulkan.Result] {
+    *d: Described
+    id, size := next(c), next(c)
+    binding_count := i64'next(c)
+    if binding_count > Shader.MAX_BINDINGS {
+        c.is_short = true
+        return
+    }
+
+    for *b: d.bindings[:binding_count] {
+        binding, written := next(c), next(c)
+        b = ⦃binding: binding, kind: .STORAGE, written: written != 0⦄
+    }
+
+    d.binding_count = binding_count
+    d.vertex = string'take(c, size)
+    if c.is_short then return
+
+    if keep_kernel(gpu, id, d) is vk_error
+        fail: vk_error
+}
+
+////////////////////////////////
+// Draws and dispatches
+
+// Draw's: a canvas and its size, its clip, a pipeline, the vertices from first,
+// how many, and its bindings.
+draw_on_canvas :: (gpu: *Gpu, c: *Commands) [vk_error: Vulkan.Result] {
+    target, width, height := next(c), next(c), next(c)
+    x, y, wide, high := next(c), next(c), next(c), next(c)
+    id, first, count := next(c), next(c), next(c)
+    binding_count := i64'next(c)
+    if c.is_short or binding_count > Shader.MAX_BINDINGS {
+        c.is_short = true
+        return
+    }
+
+    *given: [Shader.MAX_BINDINGS] Given
+    for *g: given[:binding_count] {
+        binding, kind := next(c), next(c)
+        g = ⦃binding: binding⦄
+        if kind is {
+            case 0:
+                bytes := take(c, next(c))
+                if c.is_short then return
+
+                g.kind = .UNIFORMS
+                if place := put_bytes(gpu, bytes) is vk_error
+                    fail: vk_error
+
+                g.place = place
+            case 1:
+                g.kind = .TEXTURE
+                g.texture = next(c)
+            case 2:
+                g.kind = .SAMPLER
+                g.sampler = if next(c) != 0 then gpu.linear else gpu.nearest
+            case:
+                which := next(c)
+                g.kind = .STORAGE
+                if which < 3 then g.place = gpu.data[which]
+                if g.place.buffer != null then keep_place(gpu, g.place)
+        }
+    }
+
+    if c.is_short then return
+
+    if p := gpu.pipelines[id] is absent {
+        refuse(gpu, `scratch "a draw is by pipeline «id», which isn't there")
+        return
+    }
+
+    if t := gpu.textures[target] is absent {
+        refuse(gpu, `scratch "a draw is into texture «target», which isn't there")
+        return
+    }
+
+    if !t.drawn_into or t.is_depth or t.format != p.colour or p.depth != .UNDEFINED {
+        refuse(gpu, `scratch "pipeline «id» doesn't draw into texture «target»")
+        return
+    }
+
+    if width == 0 or height == 0 or width > t.width or height > t.height or u64'x + u64'wide > u64't.width or u64'y + u64'high > u64't.height {
+        refuse(gpu, `scratch "a draw is outside texture «target», which is «t.width» by «t.height»")
+        return
+    }
+
+    vertices := gpu.data[0]
+    if (p.stride > 0 and vertices.buffer == null) or !has_vertices(p, vertices.size, i64'first, i64'count) {
+        refuse(gpu, `scratch "a draw reads «count» vertices from «first», which aren't all there")
+        return
+    }
+
+    if !gpu.pass.is_open or gpu.pass.given or gpu.pass.colour != target {
+        if begin_pass(gpu, ⦃colour: target, width: width, height: height⦄, false, false, ⟦0, 0, 0, 0, 0⟧) is vk_error
+            fail: vk_error
+    }
+
+    if p.stride > 0 then keep_place(gpu, vertices)
+    gpu.vk.api.cmd_set_scissor(gpu.vk.commands, 0, ⟦⦃offset: ⦃i32'x, i32'y⦄, extent: ⦃wide, high⦄⦄⟧)
+    if draw(gpu, p, given[:binding_count], vertices.buffer, vertices.offset, first, count, 1) is vk_error
+        fail: vk_error
+}
+
+has_vertices :: (p: Pipeline, size: i64, first: i64, count: i64 -> bool) { return p.stride == 0 or first + count <= size / p.stride }
+
+draw :: (gpu: *Gpu, p: Pipeline, given: [] Given, vertices: Vulkan.Buffer, from: i64, first: u32, count: u32, instances: u32) [vk_error: Vulkan.Result] {
+    if set := `scratch bind(gpu, p, given) is refused {
+        refuse(gpu, refused)
+        return
+    }
+    else if vk_error {
+        fail: vk_error
+    }
+
+    api := gpu.vk.api
+    commands := gpu.vk.commands
+    sets := [1] Vulkan.Descriptor_Set⟦set⟧
+    api.cmd_bind_pipeline(commands, .GRAPHICS, p.pipeline)
+    api.cmd_bind_descriptor_sets(commands, .GRAPHICS, p.layout, 0, sets, ⦃⦄)
+    if p.stride > 0 {
+        buffers := [1] Vulkan.Buffer⟦vertices⟧
+        offsets := [1] u64⟦u64'from⟧
+        api.cmd_bind_vertex_buffers(commands, 0, buffers, offsets)
+    }
+
+    api.cmd_draw(commands, count, instances, first, 0)
+}
+
+// A pass begun: its colour's and its depth's textures, its size, whether each
+// is cleared, and what to.
+take_pass :: (gpu: *Gpu, c: *Commands) [vk_error: Vulkan.Result] {
+    colour, depth, width, height := next(c), next(c), next(c), next(c)
+    clears, clears_depth := next(c) != 0, next(c) != 0
+    *to: [5] f32
+    for *f: to { f = next_f32(c) }
+    if c.is_short then return
+
+    end_pass(gpu)
+    for id, k: [2] u32⟦colour, depth⟧ {
+        if id == 0 then continue
+
+        if t := gpu.textures[id] is absent {
+            refuse(gpu, `scratch "a pass draws into texture «id», which isn't there")
+            return
+        }
+
+        if !t.drawn_into or t.is_depth != (k == 1) or t.layers != 1 or t.levels != 1 or width > t.width or height > t.height {
+            refuse(gpu, `scratch "a pass can't draw «width» by «height» into texture «id»")
+            return
+        }
+    }
+
+    if (colour == 0 and depth == 0) or width == 0 or height == 0 {
+        refuse(gpu, "a pass draws into nothing")
+        return
+    }
+
+    if colour != 0 and depth != 0 {
+        if a := gpu.textures[colour] is absent then return
+        if b := gpu.textures[depth] is absent then return
+
+        if a.width != b.width or a.height != b.height {
+            refuse(gpu, "a pass's colour and its depth aren't one size")
+            return
+        }
+    }
+
+    if begin_pass(gpu, ⦃given: true, colour: colour, depth: depth, width: width, height: height⦄, clears, clears_depth, to) is vk_error
+        fail: vk_error
+}
+
+// A draw in the pass: its pipeline, its vertices' buffer and where they start
+// in it, the first, how many, how many instances, and its bindings.
+draw_in_pass :: (gpu: *Gpu, c: *Commands) [vk_error: Vulkan.Result] {
+    id, vertices, from, first, count, instances := next(c), next(c), next(c), next(c), next(c), next(c)
+    binding_count := i64'next(c)
+    if c.is_short or binding_count > Shader.MAX_BINDINGS {
+        c.is_short = true
+        return
+    }
+
+    *wrong := ""
+    *given: [Shader.MAX_BINDINGS] Given
+    for *g: given[:binding_count] {
+        binding, kind, bound := next(c), next(c), next(c)
+        g = ⦃binding: binding⦄
+        if kind is {
+            case 1:
+                g.kind = .TEXTURE
+                g.texture = bound
+            case 2, 3:
+                g.kind = .SAMPLER
+                if sampler := gpu.samplers[bound] is absent { wrong = "a draw is given a sampler that isn't there" }
+                else { g.sampler = sampler }
+            case:
+                offset, size := i64'next(c), i64'next(c)
+                g.kind = if kind == 0 then .UNIFORMS else .STORAGE
+                if b := gpu.buffers[bound] is absent {
+                    wrong = "a draw is given a buffer that isn't there"
+                }
+                else {
+                    g.place = ⦃b.gpu.buffer, -1, offset, size⦄
+                    if offset % PLACE_STEP != 0 or offset + size > b.size then wrong = "a draw is given a part of a buffer that isn't inside it, or isn't at a whole 256 bytes"
+                }
+        }
+    }
+
+    if c.is_short then return
+
+    if !gpu.pass.is_open or !gpu.pass.given then wrong = "a draw is in no pass"
+    if p := gpu.pipelines[id] is absent {
+        refuse(gpu, `scratch "a draw is by pipeline «id», which isn't there")
+        return
+    }
+
+    colour := if t := gpu.textures[gpu.pass.colour] is absent { Vulkan.Format.UNDEFINED } else { t.format }
+    depth := if t := gpu.textures[gpu.pass.depth] is absent { Vulkan.Format.UNDEFINED } else { t.format }
+    if wrong == "" and (colour != p.colour or depth != p.depth) then wrong = "a draw's pipeline is for a pass of other formats"
+    *buffer: Vulkan.Buffer = null
+    if p.stride > 0 {
+        if b := gpu.buffers[vertices] is absent {
+            wrong = "a draw's vertices are in a buffer that isn't there"
+        }
+        else {
+            buffer = b.gpu.buffer
+            if from & 3 != 0 or !has_vertices(p, b.size - i64'from, i64'first, i64'count) then wrong = "a draw reads vertices that aren't in their buffer"
+        }
+    }
+
+    if wrong != "" {
+        refuse(gpu, wrong)
+        return
+    }
+
+    if draw(gpu, p, given[:binding_count], buffer, i64'from, first, count, instances) is vk_error
+        fail: vk_error
+}
+
+// A dispatch: its pipeline, its workgroups, and a storage buffer for each of
+// the pipeline's bindings in order. Each sees what those before it wrote.
+dispatch :: (gpu: *Gpu, c: *Commands) [vk_error: Vulkan.Result] {
+    id, x, y, z := next(c), next(c), next(c), next(c)
+    binding_count := i64'next(c)
+    if c.is_short or binding_count > Shader.MAX_BINDINGS {
+        c.is_short = true
+        return
+    }
+
+    *numbers: [Shader.MAX_BINDINGS] u32
+    for *n: numbers[:binding_count] { n = next(c) }
+    if c.is_short then return
+
+    if p := gpu.kernels[id] is absent {
+        refuse(gpu, `scratch "a dispatch is of kernel «id», which isn't there")
+        return
+    }
+
+    most := gpu.vk.properties.limits.max_compute_work_group_count
+    if binding_count != p.binding_count or x > most[0] or y > most[1] or z > most[2] {
+        refuse(gpu, `scratch "a dispatch of kernel «id» is of «x» by «y» by «z» workgroups on «binding_count» buffers")
+        return
+    }
+
+    *given: [Shader.MAX_BINDINGS] Given
+    *waits := false
+    for n, k: numbers[:binding_count] {
+        if b := gpu.buffers[n] is absent {
+            refuse(gpu, `scratch "a dispatch is given buffer «n», which isn't there")
+            return
+        }
+
+        given[k] = ⦃binding: p.bindings[k].binding, kind: .STORAGE, place: ⦃b.gpu.buffer, -1, 0, b.size⦄⦄
+        if b.written_in == gpu.epoch or (p.bindings[k].written and b.read_in == gpu.epoch) then waits = true
+    }
+
+    end_pass(gpu)
+    if begin(gpu) is vk_error
+        fail: vk_error
+
+    if waits then everything(gpu)
+    for n, k: numbers[:binding_count] {
+        if *b: in gpu.buffers[n] is not absent {
+            if p.bindings[k].written then b.written_in = gpu.epoch else b.read_in = gpu.epoch
+        }
+    }
+
+    if set := `scratch bind(gpu, p, given[:binding_count]) is refused {
+        refuse(gpu, refused)
+        return
+    }
+    else if vk_error {
+        fail: vk_error
+    }
+
+    api := gpu.vk.api
+    sets := [1] Vulkan.Descriptor_Set⟦set⟧
+    api.cmd_bind_pipeline(gpu.vk.commands, .COMPUTE, p.pipeline)
+    api.cmd_bind_descriptor_sets(gpu.vk.commands, .COMPUTE, p.layout, 0, sets, ⦃⦄)
+    api.cmd_dispatch(gpu.vk.commands, x, y, z)
+}
+
+////////////////////////////////
+// The GPU's times (Draw's gpu_frame, src/rain_web.c's clock)
+
+CANT_TIME :: 0x7FFF_FFFF
+
+// A mark, by its place among its frame's: the time as all before it is done.
+mark :: (gpu: *Gpu, k: i64) [vk_error: Vulkan.Result] {
+    *clock := ^gpu.clock
+    if clock.queries == null then return
+
+    end_pass(gpu)
+    if begin(gpu) is vk_error
+        fail: vk_error
+
+    from := u32'(clock.place * MARKS_MOST)
+    if !clock.begun {
+        clock.begun = true
+        clock.full = clock.waiting[clock.place].busy
+        clock.marked = ⟦⟧
+        if !clock.full then gpu.vk.api.cmd_reset_query_pool(gpu.vk.commands, clock.queries, from, MARKS_MOST)
+    }
+
+    if k >= MARKS_MOST then clock.full = true
+    if clock.full or clock.marked[k]
+        return
+
+    clock.marked[k] = true
+    gpu.vk.api.cmd_write_timestamp(gpu.vk.commands, .BOTTOM_OF_PIPE, clock.queries, from + u32'k)
+}
+
+// A frame's end: where its times go, and the word then told, twice its number,
+// and one more where they're lost.
+end_timed_frame :: (gpu: *Gpu, count: i64, number: u32, into: u64, ready: u64) {
+    *clock := ^gpu.clock
+    if clock.queries == null {
+        Web_Host.tell_word(gpu.page, ready, CANT_TIME)
+        return
+    }
+
+    kept := clock.begun and !clock.full and count > 0 and count <= MARKS_MOST
+    clock.begun = false
+    if !kept {
+        Web_Host.tell_word(gpu.page, ready, Wide.add_wrapping(Wide.add_wrapping(number, number), 1))
+        return
+    }
+
+    clock.waiting[clock.place] = ⦃true, serial_now(gpu), count, number, into, ready⦄
+    clock.place = (clock.place + 1) % TIMED_FRAMES
+}
+
+// The times of the frames the GPU's done with, given the program, the oldest
+// first.
+take_times :: (gpu: *Gpu) {
+    *clock := ^gpu.clock
+    for k: 0 < TIMED_FRAMES {
+        place := (clock.place + k) % TIMED_FRAMES
+        frame := clock.waiting[place]
+        if !frame.busy then continue
+        if !is_past(gpu.vk, frame.after) then break
+
+        clock.waiting[place].busy = false
+        lost: u32 = if give_times(gpu, place, frame) then 0 else 1
+        Web_Host.tell_word(gpu.page, frame.ready, Wide.add_wrapping(Wide.add_wrapping(frame.number, frame.number), lost))
+    }
+}
+
+give_times :: (gpu: *Gpu, place: i64, frame: Timed_Frame -> bool) {
+    with scratch.rewind()
+
+    clock := gpu.clock
+    *data: [frame.count * 2] u64 in scratch
+    if _ := gpu.vk.api.get_query_pool_results(clock.queries, u32'(place * MARKS_MOST), u32'frame.count, [] *u8''data, 16, .VALUE_64 | .WITH_AVAILABILITY) is vk_error
+        return false
+
+    if into := Web_Host.program_bytes(gpu.page, frame.into, u64'(frame.count * 8)) is absent
+        return false
+
+    // (a mark that wasn't made has the time of the one before it, or the first
+    // there is)
+    *last: u64 = 0
+    for k: 0 < frame.count {
+        if data[k * 2 + 1] != 0 { last = data[k * 2] & clock.mask; break }
+    }
+
+    for k: 0 < frame.count {
+        if data[k * 2 + 1] != 0 then last = data[k * 2] & clock.mask
+        Bytes.store_u64_le(into, k * 8, u64'(f64'last * clock.tick))
+    }
+
+    return true
+}

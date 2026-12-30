@@ -1,0 +1,684 @@
+// Game_Center on iOS and macOS: GameKit's classes, loaded as it starts
+// (dlopen: nothing of GameKit's is a C function to link by), sent their
+// messages through Cocoa.
+//
+// Each call is a slot of `slots`, its handler a block of the slot's (Cocoa's
+// global blocks, so GameKit's copies of them are the slot's own): GameKit
+// calls it on a thread of its choosing, where it keeps what came (retained)
+// and marks the slot come, by C's calls and atomics alone, as it's no thread
+// of rain's. A call that's two of GameKit's (an achievement's descriptions,
+// then the player's progress; a leaderboard, then its entries) sends the
+// second from the first's handler. `result`, on the main thread, makes the
+// value of what came and lets the slot go; a call nobody waits for
+// (`unlock`, `submit_score`) is let go by `events` once it's come.
+
+Id :: #alias Cocoa.Id
+Selector :: #alias Cocoa.Selector
+
+libsystem :: #system_library "libSystem.B.dylib"
+dlopen :: (path: ^u8, mode: i32 -> ^void) #foreign libsystem
+RTLD_LAZY : i32 : 1
+
+GAMEKIT :: "/System/Library/Frameworks/GameKit.framework/GameKit"
+
+objc :: #system_library "libobjc.dylib"
+objc_retain :: (object: Id -> Id) #foreign objc
+objc_release :: (object: Id) #foreign objc
+
+// (objc_msgSend as each message's C signature: the handlers' and the
+// blocks')
+msg_u64 :: (receiver: Id, message: Selector -> u64) #foreign objc "objc_msgSend"
+msg_id_i64 :: (receiver: Id, message: Selector, a: i64 -> Id) #foreign objc "objc_msgSend"
+msg_bool_id :: (receiver: Id, message: Selector, a: Id -> bool) #foreign objc "objc_msgSend"
+msg_bool_selector :: (receiver: Id, message: Selector, a: Selector -> bool) #foreign objc "objc_msgSend"
+msg_block :: (receiver: Id, message: Selector, block: ^void) #foreign objc "objc_msgSend"
+msg_id_block :: (receiver: Id, message: Selector, a: Id, block: ^void) #foreign objc "objc_msgSend"
+msg_i64_block :: (receiver: Id, message: Selector, a: i64, block: ^void) #foreign objc "objc_msgSend"
+msg_id_i64_i64_block :: (receiver: Id, message: Selector, a: Id, b: i64, c: i64, block: ^void) #foreign objc "objc_msgSend"
+msg_id_bool_block :: (receiver: Id, message: Selector, a: Id, b: bool, block: ^void) #foreign objc "objc_msgSend"
+
+// (an NSRange by value, its location and length, is two words)
+msg_entries :: (receiver: Id, message: Selector, scope: i64, span: i64, location: u64, length: u64, block: ^void) #foreign objc "objc_msgSend"
+msg_submit :: (receiver: Id, message: Selector, score: i64, context: u64, player: Id, ids: Id, block: ^void) #foreign objc "objc_msgSend"
+
+// GKGameCenterViewControllerState
+STATE_LEADERBOARDS : i64 : 0
+STATE_ACHIEVEMENTS : i64 : 1
+STATE_DASHBOARD : i64 : 4
+
+started: bool
+
+////////////////////////////////
+// Calls
+
+SLOTS :: 64
+
+FREE : i32 : 0
+PENDING : i32 : 1
+CAME : i32 : 2
+
+Slot :: struct #c {
+    done_block: Cocoa.Block⟨Cocoa.Block_Id⟩
+    pair_block: Cocoa.Block⟨Cocoa.Block_Id_Id⟩
+    next_block: Cocoa.Block⟨Cocoa.Block_Id_Id⟩
+    entries_block: Cocoa.Block⟨Cocoa.Block_Id_Id_I64_Id⟩
+    state: i32 // FREE, PENDING or CAME
+    generation: i32
+    dropped: bool // nobody waits for it: let go once it's come
+    missing: bool // (a leaderboard that isn't there)
+
+    // what came: an error, or GameKit's objects (each retained)
+    error: Id
+    first: Id
+    second: Id
+    local: Id
+    count: i64
+
+    // the second call, sent from the first's handler
+    next_receiver: Id
+    next_message: Selector
+    count_message: Selector
+    at_message: Selector
+    scope: i64
+    span: i64
+    from: i64
+    length: i64
+}
+
+slots: [SLOTS] Slot
+
+// (a call that was never made: Game_Center hadn't started, or was keeping as
+// many as it can)
+NOT_STARTED : i32 : -1
+TOO_MANY : i32 : -2
+
+// A slot for a call, and its number (or one of the two above, with no slot).
+take :: (-> number: i32, slot: ^Slot) {
+    slot = null
+    if !started {
+        number = NOT_STARTED
+        return
+    }
+
+    sweep()
+    for i: 0 < SLOTS {
+        s := ^slots[i]
+        if Atomics.load(^s.state) == FREE {
+            s.generation = (s.generation + 1) % 1_000_000
+            s.dropped = false
+            s.missing = false
+            s.error = null
+            s.first = null
+            s.second = null
+            s.local = null
+            s.count = 0
+            Atomics.store(^s.state, PENDING)
+            number = s.generation * SLOTS + i32'i
+            slot = s
+
+            return
+        }
+    }
+
+    number = TOO_MANY
+}
+
+// What came let go, and the slot with it.
+let_go :: (slot: ^Slot) {
+    objc_release(slot.error)
+    objc_release(slot.first)
+    objc_release(slot.second)
+    objc_release(slot.local)
+    slot.error = null
+    slot.first = null
+    slot.second = null
+    slot.local = null
+    Atomics.store(^slot.state, FREE)
+}
+
+// The calls nobody waits for that have come, let go.
+sweep :: () {
+    for i: 0 < SLOTS {
+        s := ^slots[i]
+        if s.dropped and Atomics.load(^s.state) == CAME then let_go(s)
+    }
+}
+
+result :: (call: Call⟨$T⟩ -> value: T) [pending, failed: Failure] {
+    value = ⦃⦄
+    if call.number == NOT_STARTED then fail: failed = ⦃kind: .UNAVAILABLE, message: "Game_Center hadn't started"⦄
+
+    if call.number == TOO_MANY then fail: failed = ⦃kind: .FAILED, message: "more calls at once than Game_Center keeps («SLOTS»)"⦄
+
+    slot := ^slots[call.number % SLOTS]
+    state := Atomics.load(^slot.state)
+    if call.number < 0 or slot.generation != call.number / SLOTS or state == FREE or slot.dropped
+        fail: failed = ⦃kind: .GONE, message: "this call's result was taken already"⦄
+
+    if state == PENDING then fail: pending
+
+    defer let_go(slot)
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    if slot.error != null then fail: failed = failure_of(slot.error)
+
+    #if T == Done {
+        value = ⦃true⦄
+    }
+    #elseif T == Scores {
+        if slot.missing then fail: failed = ⦃kind: .NOT_FOUND, message: "there's no such leaderboard"⦄
+
+        value = scores_of(slot)
+    }
+    #elseif #type_kind(T) == .VIEW {
+        #assert(#element_of(T) == Achievement, "a Call gives Done, Scores or [] Achievement")
+        value = achievements_of(slot)
+    }
+}
+
+// Why GameKit said no, from its NSError.
+failure_of :: (error: Id -> failure: Failure) {
+    code := i64''Cocoa.u64_of(error, Cocoa.selector("code")) // (NSURLErrorDomain's are below 0)
+    domain := `scratch Cocoa.text_of(Cocoa.send(error, Cocoa.selector("domain")))
+    message := Cocoa.text_of(Cocoa.send(error, Cocoa.selector("localizedDescription")))
+    kind := if domain is {
+        case "GKErrorDomain": kind_of(code)
+        case "NSURLErrorDomain": Failure_Kind.NETWORK
+        case: Failure_Kind.FAILED
+    }
+
+    failure = ⦃kind, code, message⦄
+}
+
+// A GKErrorCode's kind.
+kind_of :: (code: i64 -> Failure_Kind) {
+    return if code is {
+        case 2: .CANCELLED // GKErrorCancelled
+        case 3, 33: .NETWORK // GKErrorCommunicationsFailure, GKErrorConnectionTimeout
+        case 6, 7, 8: .NOT_SIGNED_IN // GKErrorNotAuthenticated, GKErrorAuthenticationInProgress, GKErrorInvalidPlayer
+        case 15, 37: .MISCONFIGURED // GKErrorGameUnrecognized, GKErrorAppUnlisted
+        case 16, 31, 34: .UNAVAILABLE // GKErrorNotSupported, GKErrorAPINotAvailable, GKErrorAPIObsolete
+        case 4, 10, 14, 32: .RESTRICTED // GKErrorUserDenied, GKErrorParentalControlsBlocked, GKErrorUnderage, GKErrorNotAuthorized
+        case: .FAILED
+    }
+}
+
+////////////////////////////////
+// The handlers: on GameKit's thread, C's calls alone
+
+// (a block's slot, its context)
+error_came :: (block: ^void, error: Id) #c {
+    slot := ^Slot'(^Cocoa.Block⟨Cocoa.Block_Id⟩'block).context
+    slot.error = objc_retain(error)
+    Atomics.store(^slot.state, CAME)
+}
+
+// An achievement's descriptions, then the player's progress asked for.
+descriptions_came :: (block: ^void, descriptions: Id, error: Id) #c {
+    slot := ^Slot'(^Cocoa.Block⟨Cocoa.Block_Id_Id⟩'block).context
+    if error != null or descriptions == null {
+        slot.error = objc_retain(error)
+        Atomics.store(^slot.state, CAME)
+
+        return
+    }
+
+    slot.first = objc_retain(descriptions)
+    msg_block(slot.next_receiver, slot.next_message, ^void'^slot.next_block)
+}
+
+// (the player's progress, none where they've none: its error, too, is no
+// failure of the descriptions')
+progress_came :: (block: ^void, progress: Id, error: Id) #c {
+    slot := ^Slot'(^Cocoa.Block⟨Cocoa.Block_Id_Id⟩'block).context
+    slot.second = objc_retain(progress)
+    Atomics.store(^slot.state, CAME)
+}
+
+// A leaderboard, then its entries asked for.
+leaderboards_came :: (block: ^void, leaderboards: Id, error: Id) #c {
+    slot := ^Slot'(^Cocoa.Block⟨Cocoa.Block_Id_Id⟩'block).context
+    if error != null or leaderboards == null {
+        slot.error = objc_retain(error)
+        Atomics.store(^slot.state, CAME)
+
+        return
+    }
+
+    if msg_u64(leaderboards, slot.count_message) == 0 {
+        slot.missing = true
+        Atomics.store(^slot.state, CAME)
+
+        return
+    }
+
+    board := msg_id_i64(leaderboards, slot.at_message, 0)
+    slot.first = objc_retain(board)
+    msg_entries(board, slot.next_message, slot.scope, slot.span, u64'slot.from, u64'slot.length, ^void'^slot.entries_block)
+}
+
+entries_came :: (block: ^void, local: Id, entries: Id, players: i64, error: Id) #c {
+    slot := ^Slot'(^Cocoa.Block⟨Cocoa.Block_Id_Id_I64_Id⟩'block).context
+    slot.error = objc_retain(error)
+    slot.local = objc_retain(local)
+    slot.second = objc_retain(entries)
+    slot.count = players
+    Atomics.store(^slot.state, CAME)
+}
+
+nothing_came :: (block: ^void) #c { }
+
+nothing: Cocoa.Block⟨Cocoa.Block_Void⟩ // (a screen's handler: it's given nothing)
+
+////////////////////////////////
+// Starting, and the player's sign-in
+
+// The sign-in's handler's: what GameKit last said (each retained, swapped in
+// by atomics), and how many times it's said it.
+Sign_In :: struct #c {
+    block: Cocoa.Block⟨Cocoa.Block_Id_Id⟩
+    controller: ^void // GameKit's sheet, to show over the game
+    error: ^void
+    changes: i32
+}
+
+sign_in: Sign_In
+seen: i32 // the changes `events` has seen
+told_in: bool // what `events` last said: signed in, as told_player
+told_player: [..] u8 // (the id)
+
+// (GameKit calls it as the game starts, and whenever the sign-in changes)
+sign_in_came :: (block: ^void, controller: Id, error: Id) #c {
+    s := ^Sign_In'(^Cocoa.Block⟨Cocoa.Block_Id_Id⟩'block).context
+    objc_release(Id'Atomics.exchange(^s.controller, ^void'objc_retain(controller)))
+    objc_release(Id'Atomics.exchange(^s.error, ^void'objc_retain(error)))
+    _ := Atomics.add(^s.changes, 1)
+}
+
+start :: #with () [unsupported] {
+    if start() is unsupported
+        fail: unsupported
+
+    defer stop()
+}
+
+start :: () [unsupported] {
+    if started then return
+
+    if dlopen(String.to_c(GAMEKIT), RTLD_LAZY) == null
+        fail: unsupported
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    local := local_player()
+    if local == null then fail: unsupported
+
+    started = true
+    Cocoa.make_block(^nothing, nothing_came, null)
+    Cocoa.make_block(^sign_in.block, sign_in_came, ^void'^sign_in)
+    _ := Cocoa.send_pointer(local, Cocoa.selector("setAuthenticateHandler:"), ^void'^sign_in.block)
+}
+
+stop :: () {
+    if !started then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    hide_access_point()
+    _ := Cocoa.send_pointer(local_player(), Cocoa.selector("setAuthenticateHandler:"), null)
+    started = false
+}
+
+local_player :: (-> Id) {
+    return Cocoa.send(Cocoa.class_named("GKLocalPlayer"), Cocoa.selector("local"))
+}
+
+signed_in :: (-> bool) {
+    if !started then return false
+
+    return Cocoa.bool_of(local_player(), Cocoa.selector("isAuthenticated"))
+}
+
+underage :: (-> bool) {
+    if !started then return false
+
+    return Cocoa.bool_of(local_player(), Cocoa.selector("isUnderage"))
+}
+
+player :: (-> Player) [absent] {
+    if !signed_in() then fail: absent
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+
+    return player_of(local_player())
+}
+
+// A GKPlayer's names, in the current arena.
+player_of :: (p: Id -> Player) {
+    if p == null then return ⦃⦄
+
+    return ⦃
+        id: Cocoa.text_of(Cocoa.send(p, Cocoa.selector("gamePlayerID"))),
+        team_id: Cocoa.text_of(Cocoa.send(p, Cocoa.selector("teamPlayerID"))),
+        name: Cocoa.text_of(Cocoa.send(p, Cocoa.selector("displayName"))),
+        alias: Cocoa.text_of(Cocoa.send(p, Cocoa.selector("alias"))),
+    ⦄
+}
+
+events :: #for (-> event: Event) {
+    if started {
+        sweep()
+        changes := Atomics.load(^sign_in.changes)
+        if changes != seen {
+            seen = changes
+            pool := Cocoa.push_pool()
+            defer Cocoa.pop_pool(pool)
+            controller := Id'Atomics.exchange(^sign_in.controller, null)
+            error := Id'Atomics.exchange(^sign_in.error, null)
+            if controller != null {
+                present(controller)
+                objc_release(controller)
+            }
+
+            if signed_in() {
+                now := player_of(local_player())
+                if !told_in or string'told_player[:] != now.id {
+                    told_in = true
+                    told_player.clear()
+                    `global told_player.append([] u8'now.id)
+                    yield .signed_in(now)
+                }
+            }
+            else if error != null {
+                failure := failure_of(error)
+                told_in = false
+                yield .sign_in_failed(failure)
+            }
+            else if told_in {
+                told_in = false
+                yield .signed_out
+            }
+
+            objc_release(error)
+        }
+    }
+}
+
+// GameKit's sheet over the game: on iOS by the frontmost view controller of
+// the key window's scene, on macOS by GameKit's own dialog over the key
+// window.
+present :: (controller: Id) {
+    #if #program.os == .IOS {
+        application := Cocoa.send(Cocoa.class_named("UIApplication"), Cocoa.selector("sharedApplication"))
+        scenes := Cocoa.send(Cocoa.send(application, Cocoa.selector("connectedScenes")), Cocoa.selector("allObjects"))
+        n := i64'Cocoa.u64_of(scenes, Cocoa.selector("count"))
+        kind := Cocoa.class_named("UIWindowScene")
+        for i: 0 < n {
+            scene := Cocoa.send_i64(scenes, Cocoa.selector("objectAtIndex:"), i)
+            if !msg_bool_id(scene, Cocoa.selector("isKindOfClass:"), kind)
+                continue
+
+            window := Cocoa.send(scene, Cocoa.selector("keyWindow"))
+            if window == null then continue
+
+            *top := Cocoa.send(window, Cocoa.selector("rootViewController"))
+            if top == null then continue
+
+            *above := Cocoa.send(top, Cocoa.selector("presentedViewController"))
+            while above != null {
+                top = above
+                above = Cocoa.send(top, Cocoa.selector("presentedViewController"))
+            }
+
+            msg_id_bool_block(top, Cocoa.selector("presentViewController:animated:completion:"), controller, true, null)
+
+            return
+        }
+    }
+    #elseif #program.os == .MACOS {
+        dialog := Cocoa.send(Cocoa.class_named("GKDialogController"), Cocoa.selector("sharedDialogController"))
+        application := Cocoa.send(Cocoa.class_named("NSApplication"), Cocoa.selector("sharedApplication"))
+        _ := Cocoa.send_id(dialog, Cocoa.selector("setParentWindow:"), Cocoa.send(application, Cocoa.selector("keyWindow")))
+        _ := Cocoa.send_id(dialog, Cocoa.selector("presentViewController:"), controller)
+    }
+}
+
+// (an NSString the pool lets go of)
+autoreleased :: (text: string -> Id) {
+    return Cocoa.send(Cocoa.string_object(text), Cocoa.selector("autorelease"))
+}
+
+one_of :: (object: Id -> Id) {
+    return Cocoa.send_id(Cocoa.class_named("NSArray"), Cocoa.selector("arrayWithObject:"), object)
+}
+
+////////////////////////////////
+// Achievements
+
+unlock :: (achievement: string) {
+    call := report(achievement, 100)
+    if call.number >= 0 then slots[call.number % SLOTS].dropped = true
+}
+
+report :: (achievement: string, percent: f64, banner: bool = true -> Call⟨Done⟩) {
+    with scratch.rewind()
+
+    number, slot := take()
+    if slot == null then return ⦃number⦄
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    kind := Cocoa.class_named("GKAchievement")
+    made := Cocoa.send_id(Cocoa.send(kind, Cocoa.selector("alloc")), Cocoa.selector("initWithIdentifier:"), autoreleased(achievement))
+    _ := Cocoa.send_f64(made, Cocoa.selector("setPercentComplete:"), percent)
+    _ := Cocoa.send_bool(made, Cocoa.selector("setShowsCompletionBanner:"), banner)
+    list := one_of(made)
+    Cocoa.release(made)
+    Cocoa.make_block(^slot.done_block, error_came, ^void'slot)
+    msg_id_block(kind, Cocoa.selector("reportAchievements:withCompletionHandler:"), list, ^void'^slot.done_block)
+
+    return ⦃number⦄
+}
+
+achievements :: (-> Call⟨[] Achievement⟩) {
+    number, slot := take()
+    if slot == null then return ⦃number⦄
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    slot.next_receiver = Cocoa.class_named("GKAchievement")
+    slot.next_message = Cocoa.selector("loadAchievementsWithCompletionHandler:")
+    Cocoa.make_block(^slot.pair_block, descriptions_came, ^void'slot)
+    Cocoa.make_block(^slot.next_block, progress_came, ^void'slot)
+    msg_block(Cocoa.class_named("GKAchievementDescription"), Cocoa.selector("loadAchievementDescriptionsWithCompletionHandler:"), ^void'^slot.pair_block)
+
+    return ⦃number⦄
+}
+
+reset_achievements :: (-> Call⟨Done⟩) {
+    number, slot := take()
+    if slot == null then return ⦃number⦄
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    Cocoa.make_block(^slot.done_block, error_came, ^void'slot)
+    msg_block(Cocoa.class_named("GKAchievement"), Cocoa.selector("resetAchievementsWithCompletionHandler:"), ^void'^slot.done_block)
+
+    return ⦃number⦄
+}
+
+// Each description, with the player's progress at it.
+achievements_of :: (slot: ^Slot -> list: [] Achievement) {
+    descriptions := slot.first
+    n := i64'Cocoa.u64_of(descriptions, Cocoa.selector("count"))
+    progress := slot.second
+    kept := if progress == null then 0 else i64'Cocoa.u64_of(progress, Cocoa.selector("count"))
+    *out: [n] Achievement in #arena
+    for i: 0 < n {
+        d := Cocoa.send_i64(descriptions, Cocoa.selector("objectAtIndex:"), i)
+        id := Cocoa.send(d, Cocoa.selector("identifier"))
+        *percent := 0.0
+        for k: 0 < kept {
+            a := Cocoa.send_i64(progress, Cocoa.selector("objectAtIndex:"), k)
+            if msg_bool_id(Cocoa.send(a, Cocoa.selector("identifier")), Cocoa.selector("isEqualToString:"), id) {
+                percent = Cocoa.f64_of(a, Cocoa.selector("percentComplete"))
+                break k
+            }
+        }
+
+        done := percent >= 100
+        hidden := Cocoa.bool_of(d, Cocoa.selector("isHidden"))
+        told := if done then Cocoa.selector("achievedDescription") else Cocoa.selector("unachievedDescription")
+        out[i] = ⦃
+            id: Cocoa.text_of(id),
+            name: Cocoa.text_of(Cocoa.send(d, Cocoa.selector("title"))),
+            description: Cocoa.text_of(Cocoa.send(d, told)),
+            state: if done then .UNLOCKED else if hidden and percent == 0 then .HIDDEN else .REVEALED,
+            percent: percent,
+            points: i64'Cocoa.u64_of(d, Cocoa.selector("maximumPoints")),
+        ⦄
+    }
+
+    list = out
+}
+
+////////////////////////////////
+// Leaderboards
+
+submit_score :: (leaderboard: string, score: i64, context: u64 = 0) {
+    with scratch.rewind()
+
+    _, slot := take()
+    if slot == null then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    slot.dropped = true
+    Cocoa.make_block(^slot.done_block, error_came, ^void'slot)
+    msg_submit(Cocoa.class_named("GKLeaderboard"), Cocoa.selector("submitScore:context:player:leaderboardIDs:completionHandler:"), score, context, local_player(), one_of(autoreleased(leaderboard)), ^void'^slot.done_block)
+}
+
+scores :: (leaderboard: string, span: Span = .ALL_TIME, friends: bool = false, from: i64 = 1, count: i64 = 25 -> Call⟨Scores⟩) {
+    with scratch.rewind()
+
+    number, slot := take()
+    if slot == null then return ⦃number⦄
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    slot.next_message = Cocoa.selector("loadEntriesForPlayerScope:timeScope:range:completionHandler:")
+    slot.count_message = Cocoa.selector("count")
+    slot.at_message = Cocoa.selector("objectAtIndex:")
+    slot.scope = if friends then 1 else 0 // GKLeaderboardPlayerScope
+    slot.span = time_scope(span)
+    slot.from = if from < 1 then 1 else from
+    slot.length = if count < 1 then 1 else if count > 100 then 100 else count
+    Cocoa.make_block(^slot.pair_block, leaderboards_came, ^void'slot)
+    Cocoa.make_block(^slot.entries_block, entries_came, ^void'slot)
+    msg_id_block(Cocoa.class_named("GKLeaderboard"), Cocoa.selector("loadLeaderboardsWithIDs:completionHandler:"), one_of(autoreleased(leaderboard)), ^void'^slot.pair_block)
+
+    return ⦃number⦄
+}
+
+// A span's GKLeaderboardTimeScope.
+time_scope :: (span: Span -> i64) {
+    return if span is {
+        case .TODAY: 0
+        case .WEEK: 1
+        case .ALL_TIME: 2
+    }
+}
+
+scores_of :: (slot: ^Slot -> given: Scores) {
+    entries := slot.second
+    n := if entries == null then 0 else i64'Cocoa.u64_of(entries, Cocoa.selector("count"))
+    *out: [n] Score in #arena
+    for i: 0 < n {
+        out[i] = score_of(Cocoa.send_i64(entries, Cocoa.selector("objectAtIndex:"), i))
+    }
+
+    given = ⦃entries: out, has_mine: slot.local != null, players: slot.count⦄
+    if slot.local != null then given.mine = score_of(slot.local)
+}
+
+// A GKLeaderboardEntry's score.
+score_of :: (entry: Id -> Score) {
+    date := Cocoa.send(entry, Cocoa.selector("date"))
+    seconds := if date == null then 0.0 else Cocoa.f64_of(date, Cocoa.selector("timeIntervalSince1970"))
+
+    return ⦃
+        rank: i64'Cocoa.u64_of(entry, Cocoa.selector("rank")),
+        score: i64''Cocoa.u64_of(entry, Cocoa.selector("score")),
+        score_text: Cocoa.text_of(Cocoa.send(entry, Cocoa.selector("formattedScore"))),
+        player: player_of(Cocoa.send(entry, Cocoa.selector("player"))),
+        context: Cocoa.u64_of(entry, Cocoa.selector("context")),
+        time: Time.Timestamp'i64'(seconds * 1.0e9),
+    ⦄
+}
+
+////////////////////////////////
+// Game Center's screens, by its access point (iOS 14's and macOS 11's)
+
+access_point :: (-> Id) {
+    return Cocoa.send(Cocoa.class_named("GKAccessPoint"), Cocoa.selector("shared"))
+}
+
+show_dashboard :: () { show_state(STATE_DASHBOARD) }
+show_achievements :: () { show_state(STATE_ACHIEVEMENTS) }
+
+show_state :: (state: i64) {
+    if !started then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    msg_i64_block(access_point(), Cocoa.selector("triggerAccessPointWithState:handler:"), state, ^void'^nothing)
+}
+
+// (one leaderboard by its own trigger, iOS 18's and macOS 15's: before them,
+// all of them)
+show_leaderboard :: (leaderboard: string = "", span: Span = .ALL_TIME, friends: bool = false) {
+    with scratch.rewind()
+
+    if !started then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    point := access_point()
+    message := Cocoa.selector("triggerAccessPointWithLeaderboardID:playerScope:timeScope:handler:")
+    if leaderboard == "" or !msg_bool_selector(point, Cocoa.selector("respondsToSelector:"), message) {
+        show_state(STATE_LEADERBOARDS)
+        return
+    }
+
+    msg_id_i64_i64_block(point, message, autoreleased(leaderboard), if friends then 1 else 0, time_scope(span), ^void'^nothing)
+}
+
+show_access_point :: (corner: Corner = .TOP_LEFT) {
+    if !started then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    point := access_point()
+
+    // (GKAccessPointLocation: top leading, top trailing, bottom leading, bottom
+    // trailing)
+    where := if corner is {
+        case .TOP_LEFT: 0
+        case .TOP_RIGHT: 1
+        case .BOTTOM_LEFT: 2
+        case .BOTTOM_RIGHT: 3
+    }
+
+    _ := Cocoa.send_i64(point, Cocoa.selector("setLocation:"), where)
+    _ := Cocoa.send_bool(point, Cocoa.selector("setActive:"), true)
+}
+
+hide_access_point :: () {
+    if !started then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    _ := Cocoa.send_bool(access_point(), Cocoa.selector("setActive:"), false)
+}

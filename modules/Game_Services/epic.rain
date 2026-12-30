@@ -1,0 +1,728 @@
+// Game_Services by Epic Online Services (the Epic module).
+//
+// The player signs in twice: to their Epic account (Auth), which gives a
+// token, and with it to the game's own services (Connect), whose user the
+// achievements, stats, scores and saves are. Epic's launcher starts a game
+// with a code that says who they are (-AUTH_TYPE=exchangecode
+// -AUTH_PASSWORD=...); started otherwise, it's whoever signed in last time,
+// or else asked for, by `sign_in`, in Epic's own page. For testing,
+// -AUTH_TYPE=developer -AUTH_LOGIN=localhost:6547 -AUTH_PASSWORD=name takes a
+// name from the SDK's Developer Authentication Tool.
+
+#import Locale
+
+// What a call's waiting for, in turn.
+Working :: struct {
+    definitions: Epic.Call⟨Epic.Result⟩
+    second: Epic.Call⟨Epic.Result⟩ // the player's achievements, once the definitions have come; or a call's only one
+    is_second: bool
+    is_ranking: bool // the scores asked for (one at a time: Epic keeps the last)
+    offers: Epic.Call⟨Epic.Ecom_Query_Offers_Callback_Info⟩
+    checkout: Epic.Call⟨Epic.Ecom_Checkout_Callback_Info⟩
+    is_paid: bool // ...and Epic's yet to list what was bought
+    paid_at: Time.Instant
+    times: i64 // the shelf's, as it was asked
+
+    // A saved game on its way: how much is written, or what's been read.
+    sent: i64
+    bytes: [..] u8
+    is_over: bool // (Epic's callback has said how it went)
+    outcome: Epic.Result
+}
+
+// (each callback's info starts with its result, all that's wanted of most)
+code_of :: (call: Epic.Call⟨$T⟩ -> Epic.Call⟨Epic.Result⟩) #pure { return ⦃id: call.id⦄ }
+
+////////////////////////////////
+// Signing in
+
+Signing :: enum u8 {
+    IDLE
+    AUTH // to their Epic account
+    NAMING // what they're called
+    CONNECT // to the game's services
+    CREATING // their first time in this game
+}
+
+signing: Signing
+is_renewing: bool // signed in still: the token's running out
+auth_call: Epic.Call⟨Epic.Auth_Login_Callback_Info⟩
+name_call: Epic.Call⟨Epic.Result⟩
+connect_call: Epic.Call⟨Epic.Connect_Login_Callback_Info⟩
+create_call: Epic.Call⟨Epic.Connect_Create_User_Callback_Info⟩
+account: Epic.Epic_Account_ID
+user: Epic.Product_User_ID
+
+// Unlocks and stats on their way: their results are taken, and let be.
+sent_calls: [..] Epic.Call⟨Epic.Result⟩
+
+service_start :: (args: [] string) [absent: string, restarting] {
+    with scratch.rewind()
+
+    if EPIC.product_id == "" or EPIC.sandbox_id == "" or EPIC.deployment_id == "" or EPIC.client_id == ""
+        fail: absent = "Game_Services.EPIC needs the game's product_id, sandbox_id, deployment_id and client_id, from Epic's Developer Portal"
+
+    if EPIC.encryption_key != "" and EPIC.encryption_key.count != 64
+        fail: absent = "Game_Services.EPIC's encryption_key is 64 hex digits"
+
+    *cache := ""
+    if folder := `scratch System.cache_folder() is not absent {
+        cache = folder
+        if File.create_folder(folder) is { case os_error: _ }
+    }
+
+    config: Epic.Config = ⦃
+        product_name: #program.name,
+        product_version: if #program.version == "" then "1.0" else #program.version,
+        product_id: EPIC.product_id,
+        sandbox_id: EPIC.sandbox_id,
+        deployment_id: EPIC.deployment_id,
+        client_id: EPIC.client_id,
+        client_secret: EPIC.client_secret,
+        encryption_key: EPIC.encryption_key,
+        cache_directory: cache,
+    ⦄
+    if Epic.start(config) is {
+        case already_configured: fail: absent = "Epic's SDK is started already"
+        case invalid_parameters: fail: absent = "Epic's SDK won't take the game's ids or name"
+        case failed: fail: absent = "Epic's SDK didn't start: the game's ids, or its client's, are wrong"
+    }
+
+    sent_calls.clear()
+    account = null
+    user = null
+    is_renewing = false
+    _ := Epic.auth().add_notify_login_status_changed()
+    _ := Epic.connect().add_notify_auth_expiration()
+    _ := Epic.ui().add_notify_display_settings_updated()
+
+    type := argument(args, "-AUTH_TYPE=")
+    password := argument(args, "-AUTH_PASSWORD=")
+    if type is {
+        case "exchangecode": log_in(.EXCHANGE_CODE, "", password)
+        case "developer": log_in(.DEVELOPER, argument(args, "-AUTH_LOGIN="), password)
+        case: log_in(.PERSISTENT_AUTH, "", "")
+    }
+
+    return
+
+    unreachable restarting
+}
+
+service_stop :: () { Epic.stop() }
+
+argument :: (args: [] string, name: string -> value: string) #pure {
+    value = ""
+    for a: args {
+        if a.starts_with(name) then value = a[name.count:]
+    }
+}
+
+service_sign_in :: () {
+    if signing == .IDLE then log_in(.ACCOUNT_PORTAL, "", "")
+}
+
+log_in :: (type: Epic.Login_Credential_Type, id: string, token: string) {
+    with scratch.rewind()
+
+    *credentials: Epic.Auth_Credentials = ⦃type: type⦄
+    if id != "" then credentials.id = String.to_c(id)
+    if token != "" then credentials.token = String.to_c(token)
+    auth_call = Epic.auth().login(⦃credentials: ^credentials, scope_flags: .BASIC_PROFILE⦄)
+    signing = .AUTH
+}
+
+// To the game's services, by a token of the Epic account.
+connect :: () {
+    returned, token := Epic.auth().copy_id_token(⦃account_id: account⦄)
+    if returned != .SUCCESS {
+        sign_in_over(returned)
+        return
+    }
+
+    defer token.release()
+    *credentials: Epic.Connect_Credentials = ⦃token: token.json_web_token, type: .EPIC_ID_TOKEN⦄
+    connect_call = Epic.connect().login(⦃credentials: ^credentials⦄)
+    signing = .CONNECT
+}
+
+connected :: (id: Epic.Product_User_ID) {
+    with scratch.rewind()
+
+    signing = .IDLE
+    user = id
+    if is_renewing {
+        is_renewing = false
+        return
+    }
+
+    *name := ""
+    returned, best := Epic.user_info().copy_best_display_name(⦃local_user_id: account, target_user_id: account⦄)
+    if returned == .SUCCESS {
+        name = `scratch Epic.text_of(best.display_name)
+        best.release()
+    }
+
+    arrive(⦃`scratch Epic.to_string(id), name⦄)
+}
+
+sign_in_over :: (why: Epic.Result) {
+    with scratch.rewind()
+
+    signing = .IDLE
+    if is_renewing {
+        is_renewing = false
+        user = null
+        leave()
+
+        return
+    }
+
+    *failure := `scratch failure_of(why)
+    if failure.kind == .FAILED or failure.kind == .NOT_FOUND then failure.kind = .NOT_SIGNED_IN
+    refuse_sign_in(failure)
+}
+
+advance_signing :: () {
+    if signing is {
+        case .IDLE: _
+        case .AUTH:
+            if came := auth_call.result() is {
+                case pending: _
+                case invalid: sign_in_over(.UNEXPECTED_ERROR)
+            }
+            else {
+                if came.result_code != .SUCCESS {
+                    sign_in_over(came.result_code)
+                }
+                else {
+                    account = came.local_user_id
+                    signing = .NAMING
+                    name_call = code_of(Epic.user_info().query_user_info(⦃local_user_id: account, target_user_id: account⦄))
+                }
+            }
+        case .NAMING:
+            // (a name that can't be had stops nothing)
+            if _ := name_call.result() is {
+                case pending: _
+                case invalid: connect()
+            }
+            else {
+                connect()
+            }
+        case .CONNECT:
+            if came := connect_call.result() is {
+                case pending: _
+                case invalid: sign_in_over(.UNEXPECTED_ERROR)
+            }
+            else {
+                if came.result_code == .SUCCESS {
+                    connected(came.local_user_id)
+                }
+                else if came.result_code == .INVALID_USER and came.continuance_token != null {
+                    signing = .CREATING
+                    create_call = Epic.connect().create_user(⦃continuance_token: came.continuance_token⦄)
+                }
+                else {
+                    sign_in_over(came.result_code)
+                }
+            }
+        case .CREATING:
+            if came := create_call.result() is {
+                case pending: _
+                case invalid: sign_in_over(.UNEXPECTED_ERROR)
+            }
+            else {
+                if came.result_code == .SUCCESS { connected(came.local_user_id) } else { sign_in_over(came.result_code) }
+            }
+    }
+}
+
+service_events :: #for (-> event: Native_Event) {
+    for e: Epic.events() {
+        if e is ui_on_display_settings_updated {
+            tell_overlay(ui_on_display_settings_updated.is_exclusive_input != Epic.FALSE)
+        }
+        else if e is connect_auth_expiration {
+            if signing == .IDLE and user != null {
+                is_renewing = true
+                connect()
+            }
+        }
+        else if e is auth_login_status_changed {
+            if auth_login_status_changed.current_status == .NOT_LOGGED_IN and user != null {
+                user = null
+                leave()
+            }
+        }
+
+        yield e
+    }
+
+    advance_signing()
+    for call: sent_calls {
+        if _ := call.result() is {
+            case pending: _
+            case invalid: remove call
+        }
+        else {
+            remove call
+        }
+    }
+}
+
+////////////////////////////////
+// Achievements and scores told
+
+service_unlock :: (achievement: Achievement) {
+    with scratch.rewind()
+
+    *ids := [1] ^u8⟦String.to_c(id_of(achievement))⟧
+    call := Epic.achievements().unlock_achievements(⦃user_id: user, achievement_ids: ^ids[0], achievements_count: 1⦄)
+    `global sent_calls.add(code_of(call))
+}
+
+// (Epic unlocks one by its stat itself: one with none, at its last step)
+service_progress :: (achievement: Achievement, steps: i64) {
+    if achievement.stat != "" { give_stat(achievement.stat, steps) }
+    else if steps >= achievement.steps { service_unlock(achievement) }
+}
+
+service_submit :: (leaderboard: Leaderboard, score: i64) {
+    give_stat(if leaderboard.stat == "" then id_of(leaderboard) else leaderboard.stat, score)
+}
+
+MIN_I32 :: -2147483648
+MAX_I32 :: 2147483647
+
+give_stat :: (name: string, amount: i64) {
+    with scratch.rewind()
+
+    assert(amount >= MIN_I32 and amount <= MAX_I32, "Epic's stats are i32s: «amount» isn't one")
+    *data: Epic.Stats_Ingest_Data = ⦃stat_name: String.to_c(name), ingest_amount: i32'Math.clamp(amount, MIN_I32, MAX_I32)⦄
+    call := Epic.stats().ingest_stat(⦃local_user_id: user, stats: ^data, stats_count: 1, target_user_id: user⦄)
+    `global sent_calls.add(code_of(call))
+}
+
+// (Epic has no screens of either: the game draws its own)
+service_show_achievements :: () { }
+service_show_leaderboard :: (leaderboard: Leaderboard) { }
+
+////////////////////////////////
+// Calls
+
+service_begin :: (slot: *Slot) {
+    if !is_in {
+        slot.refuse(.NOT_SIGNED_IN, "the player isn't signed in to Epic")
+        return
+    }
+
+    if slot.request is {
+        case statuses:
+            slot.working.definitions = code_of(Epic.achievements().query_definitions(⦃local_user_id: user⦄))
+        case reset: slot.refuse(.UNAVAILABLE, "Epic takes no achievements back from a game: reset them in its Developer Portal, for a player")
+        case entries:
+            if entries.span != .ALL_TIME {
+                slot.refuse(.UNAVAILABLE, "Epic's leaderboards are of the time their console says")
+            }
+            else if entries.whose == .FRIENDS {
+                slot.refuse(.UNAVAILABLE, "Epic gives a leaderboard's best, not friends' alone")
+            }
+        case save:
+            if can_keep(slot) then write_save(slot, save)
+        case load:
+            if can_keep(slot) then read_save(slot, load)
+        case files:
+            if can_keep(slot) then slot.working.second = code_of(Epic.player_data_storage().query_file_list(⦃local_user_id: user⦄))
+        case delete_save:
+            if can_keep(slot) {
+                name := `scratch String.to_c(delete_save)
+                slot.working.second = code_of(Epic.player_data_storage().delete_file(⦃local_user_id: user, filename: name⦄))
+            }
+        case shop: slot.working.offers = Epic.ecom().query_offers(⦃local_user_id: account⦄)
+        case purchase: check_out(slot, purchase)
+        case nothing, restoring: unreachable "a call asks something"
+    }
+}
+
+can_keep :: (slot: *Slot -> bool) {
+    if EPIC.encryption_key != "" then return true
+
+    slot.refuse(.MISCONFIGURED, "saved games by Epic need Game_Services.EPIC's encryption_key")
+
+    return false
+}
+
+service_advance :: (slot: *Slot) {
+    if slot.request is {
+        case statuses:
+            if !slot.working.is_second {
+                if came_well(slot, slot.working.definitions) {
+                    slot.working.is_second = true
+                    slot.working.second = code_of(Epic.achievements().query_player_achievements(⦃target_user_id: user, local_user_id: user⦄))
+                }
+            }
+            else if came_well(slot, slot.working.second) {
+                slot.give(.statuses(`slot.memory statuses_now()))
+            }
+        case entries:
+            if !slot.working.is_ranking {
+                for s: slots {
+                    if s.state == .WAITING and s.working.is_ranking
+                        return
+                }
+
+                id := `scratch String.to_c(id_of(entries.leaderboard))
+                slot.working.is_ranking = true
+                slot.working.second = code_of(Epic.leaderboards().query_leaderboard_ranks(⦃leaderboard_id: id, local_user_id: user⦄))
+            }
+            else if came_well(slot, slot.working.second) {
+                slot.give(.entries(`slot.memory ranks_now(entries.whose, entries.count)))
+            }
+        case files:
+            if came_well(slot, slot.working.second) then slot.give(.files(`slot.memory files_now()))
+        case delete_save:
+            if came_well(slot, slot.working.second) then slot.give(.done)
+        case save:
+            if slot.working.is_over {
+                if slot.working.outcome == .SUCCESS { slot.give(.done) } else { slot.refuse(failure_of(slot.working.outcome)) }
+            }
+        case load:
+            if slot.working.is_over {
+                if slot.working.outcome == .SUCCESS { slot.give(.contents(slot.working.bytes)) } else { slot.refuse(failure_of(slot.working.outcome)) }
+            }
+        case shop:
+            if came := slot.working.offers.result() is {
+                case pending: _
+                case invalid: slot.refuse(.FAILED, "Epic didn't take the call")
+            }
+            else {
+                if came.result_code == .SUCCESS {
+                    list := `slot.memory offers_now()
+                    slot.give(.shop(list))
+                }
+                else {
+                    slot.refuse(failure_of(came.result_code))
+                }
+            }
+        case purchase:
+            if slot.working.is_paid {
+                if index := index_of(purchase.id) is not absent {
+                    if shelves[index].times > slot.working.times or Time.since(slot.working.paid_at) > LISTING_TIME then slot.give(.done)
+                }
+
+                return
+            }
+
+            if came := slot.working.checkout.result() is {
+                case pending: _
+                case invalid: slot.refuse(.FAILED, "Epic didn't take the call")
+            }
+            else {
+                if came.result_code is {
+                    case .SUCCESS:
+                        look_for_bought()
+                        slot.working.is_paid = true
+                        slot.working.paid_at = Time.instant()
+                    case .ECOM_PURCHASE_PROCESSING:
+                        look_for_bought()
+                        if index := index_of(purchase.id) is not absent then awaited(index)
+                        slot.refuse(.PAYMENT_PENDING, "Epic's yet to take the payment")
+                    case: slot.refuse(failure_of(came.result_code))
+                }
+            }
+        case nothing, reset, restoring: unreachable "refused as it's asked"
+    }
+}
+
+// Whether a step of the slot's call has come, and well: one that came badly
+// ends the call.
+came_well :: (slot: *Slot, call: Epic.Call⟨Epic.Result⟩ -> bool) {
+    if code := call.result() is {
+        case pending: _
+        case invalid: slot.refuse(.FAILED, "Epic didn't take the call")
+    }
+    else {
+        if code == .SUCCESS then return true
+
+        slot.refuse(failure_of(code))
+    }
+
+    return false
+}
+
+statuses_now :: (-> list: [] Achievement_Status) {
+    all := Epic.achievements()
+    *out: [..] Achievement_Status
+    for i: 0 < i64'all.get_player_achievement_count(⦃user_id: user⦄) {
+        returned, a := all.copy_player_achievement_by_index(⦃target_user_id: user, achievement_index: u32'i, local_user_id: user⦄)
+        if returned != .SUCCESS then continue
+
+        defer a.release()
+        done := a.progress >= 1
+        *hidden := false
+        known, definition := all.copy_achievement_definition_v2_by_achievement_id(⦃achievement_id: a.achievement_id⦄)
+        if known == .SUCCESS {
+            hidden = definition.is_hidden != Epic.FALSE
+            definition.release()
+        }
+
+        out.add(⦃
+            id: Epic.text_of(a.achievement_id),
+            name: Epic.text_of(a.display_name),
+            description: Epic.text_of(a.description),
+            unlocked: done,
+            hidden: hidden and !done,
+            percent: 100 * Math.clamp(a.progress, 0, 1),
+        ⦄)
+    }
+
+    list = out
+}
+
+// Those Epic gave (its best 1000), or the part of them about the player.
+ranks_now :: (whose: Whose, count: i64 -> list: [] Score) {
+    boards := Epic.leaderboards()
+    total := i64'boards.get_leaderboard_record_count()
+    *from := 0
+    if whose == .AROUND_PLAYER {
+        *found := -1
+        for i: 0 < total {
+            returned, r := boards.copy_leaderboard_record_by_index(⦃leaderboard_record_index: u32'i⦄)
+            if returned != .SUCCESS then continue
+
+            if (`scratch Epic.to_string(r.user_id)) == me.id then found = i
+            r.release()
+            if found >= 0 then break
+        }
+
+        if found < 0 {
+            list = ⟦⟧
+            return
+        }
+
+        from = Math.max(0, found - count / 2)
+    }
+
+    *out: [..] Score
+    for i: from < Math.min(from + count, total) {
+        returned, r := boards.copy_leaderboard_record_by_index(⦃leaderboard_record_index: u32'i⦄)
+        if returned != .SUCCESS then continue
+
+        defer r.release()
+        id := Epic.to_string(r.user_id)
+        text := `scratch "«r.score»"
+        out.add(⦃
+            rank: i64'r.rank,
+            score: i64'r.score,
+            text: text.copy(),
+            player: ⦃id, Epic.text_of(r.user_display_name)⦄,
+            mine: id == me.id,
+        ⦄)
+    }
+
+    list = out
+}
+
+files_now :: (-> list: [] Saved_Game) {
+    storage := Epic.player_data_storage()
+    *out: [..] Saved_Game
+    returned, count := storage.get_file_metadata_count(⦃local_user_id: user⦄)
+    if returned == .SUCCESS {
+        for i: 0 < count {
+            got, data := storage.copy_file_metadata_at_index(⦃local_user_id: user, index: u32'i⦄)
+            if got != .SUCCESS then continue
+
+            defer data.release()
+            name := Epic.text_of(data.filename)
+            if is_save_name(name) then out.add(⦃name, Time.Timestamp'(Math.max(0, data.last_modified_time) * i64'Time.SECOND)⦄)
+        }
+    }
+
+    list = out
+}
+
+////////////////////////////////
+// Saved games, a piece at a time: Epic asks for each piece of one written,
+// and gives each of one read, as `Epic.events` runs, on the main thread. The
+// slot is the callbacks' client_data: it's let go of only once they're over.
+
+CHUNK :: 256 * 1024
+
+write_save :: (slot: *Slot, save: Save_Request) {
+    options: Epic.Player_Data_Storage_Write_File_Options = ⦃
+        local_user_id: user,
+        filename: `scratch String.to_c(save.name),
+        chunk_length_bytes: CHUNK,
+        write_file_data_callback: piece_wanted,
+    ⦄
+    request := Epic.player_data_storage().write_file(options, ^void'^slot, written)
+    if request == null { slot.refuse(.FAILED, "Epic didn't take the saved game") } else { request.release() }
+}
+
+read_save :: (slot: *Slot, name: string) {
+    options: Epic.Player_Data_Storage_Read_File_Options = ⦃
+        local_user_id: user,
+        filename: `scratch String.to_c(name),
+        read_chunk_length_bytes: CHUNK,
+        read_file_data_callback: piece_came,
+    ⦄
+    request := Epic.player_data_storage().read_file(options, ^void'^slot, was_read)
+    if request == null { slot.refuse(.FAILED, "Epic didn't take the call") } else { request.release() }
+}
+
+piece_wanted :: (info: ^Epic.Player_Data_Storage_Write_File_Data_Callback_Info, into: ^void, count: ^u32 -> Epic.Player_Data_Storage_Write_Result) #c {
+    slot := ^Slot'info.client_data
+    count^ = 0
+    if slot.request is save {
+        n := Math.min(save.contents.count - slot.working.sent, i64'info.data_buffer_length_bytes)
+        if n > 0 then copy_bytes(^u8'into, ^save.contents[slot.working.sent], u64'n)
+        slot.working.sent += n
+        count^ = u32'n
+
+        return if slot.working.sent == save.contents.count then .COMPLETE_REQUEST else .CONTINUE_WRITING
+    }
+
+    return .CANCEL_REQUEST
+}
+
+written :: (info: ^Epic.Player_Data_Storage_Write_File_Callback_Info) #c { over(^Slot'info.client_data, info.result_code) }
+
+piece_came :: (info: ^Epic.Player_Data_Storage_Read_File_Data_Callback_Info -> Epic.Player_Data_Storage_Read_Result) #c {
+    slot := ^Slot'info.client_data
+    piece := [] u8'string_from(^u8'info.data_chunk, i64'info.data_chunk_length_bytes)
+    `slot.memory slot.working.bytes.append(piece)
+
+    return .CONTINUE_READING
+}
+
+was_read :: (info: ^Epic.Player_Data_Storage_Read_File_Callback_Info) #c { over(^Slot'info.client_data, info.result_code) }
+
+over :: (slot: ^Slot, outcome: Epic.Result) {
+    slot.working.outcome = outcome
+    slot.working.is_over = true
+}
+
+// Why Epic said no, its message in the current arena.
+failure_of :: (r: Epic.Result -> Failure) {
+    kind := if r is {
+        case .NO_CONNECTION, .TIMED_OUT: Failure_Kind.NETWORK
+        case .CANCELED: Failure_Kind.CANCELLED
+        case .INVALID_USER, .INVALID_AUTH, .AUTH_EXPIRED, .AUTH_INVALID_TOKEN, .AUTH_INVALID_REFRESH_TOKEN, .AUTH_USER_INTERFACE_REQUIRED, .AUTH_EXCHANGE_CODE_NOT_FOUND, .CONNECT_AUTH_EXPIRED: Failure_Kind.NOT_SIGNED_IN
+        case .NOT_FOUND: Failure_Kind.NOT_FOUND
+        case .NOT_CONFIGURED, .AUTH_SCOPE_NOT_FOUND, .AUTH_APPLICATION_NOT_FOUND, .AUTH_WRONG_CLIENT: Failure_Kind.MISCONFIGURED
+        case .AUTH_PARENTAL_CONTROLS, .AUTH_ACCOUNT_LOCKED, .AUTH_ACCOUNT_FEATURE_RESTRICTED: Failure_Kind.RESTRICTED
+        case: Failure_Kind.FAILED
+    }
+
+    return ⦃kind, i64'r, Epic.result_string(r)⦄
+}
+
+////////////////////////////////
+// Selling, by Epic's Ecom: an offer of one item, and what's bought an
+// entitlement of the item's entitlement name, by its id. One used up is
+// redeemed as it's finished. All of it is the Epic account's.
+
+// How long what's been paid for is waited for, before `buy` is done without
+// it: so that one kept isn't bought twice.
+LISTING_TIME :: 20 * Time.SECOND
+
+look_call: Epic.Call⟨Epic.Ecom_Query_Entitlements_Callback_Info⟩
+
+Finishing :: struct {
+    redeem: Epic.Call⟨Epic.Ecom_Redeem_Entitlements_Callback_Info⟩
+}
+
+LOOKS_AT_ALL :: true
+
+service_can_look :: (-> bool) { return is_in }
+service_sell :: () { }
+
+offers_now :: (-> list: [] Offer) {
+    shop := Epic.ecom()
+    here := Locale.system()
+    *out: [..] Offer
+    for i: 0 < i64'shop.get_offer_count(⦃local_user_id: account⦄) {
+        returned, offer := shop.copy_offer_by_index(⦃local_user_id: account, offer_index: u32'i⦄)
+
+        // (one that's stale, or whose price didn't come, is given all the same)
+        if offer == null then continue
+
+        defer offer.release()
+        if returned != .SUCCESS or offer.price_result != .SUCCESS or offer.available_for_purchase == Epic.FALSE
+            continue
+
+        if index := shelf_offered(offer.id) is not absent {
+            amount := f64'offer.current_price64 / Math.pow(10.0, f64'offer.decimal_point)
+            currency := `scratch Epic.text_of(offer.currency_code)
+            shelves[index].offer.set(`scratch Epic.text_of(offer.id))
+            out.add(⦃
+                shelves[index].product,
+                Epic.text_of(offer.title_text),
+                Epic.text_of(offer.description_text),
+                (`scratch here.money(amount, currency)).copy(),
+            ⦄)
+        }
+    }
+
+    list = out
+}
+
+// What an offer sells, by its one item's entitlement: absent for a bundle.
+shelf_offered :: (offer: ^u8 -> i64) [absent] {
+    shop := Epic.ecom()
+    if shop.get_offer_item_count(⦃local_user_id: account, offer_id: offer⦄) != 1
+        fail: absent
+
+    returned, item := shop.copy_offer_item_by_index(⦃local_user_id: account, offer_id: offer, item_index: 0⦄)
+    if item == null then fail: absent
+
+    defer item.release()
+    if returned != .SUCCESS then fail: absent
+
+    if index := shelf_of(`scratch Epic.text_of(item.entitlement_name)) is absent { fail: absent }
+    else { return index }
+}
+
+check_out :: (slot: *Slot, product: Product) {
+    if index := index_of(product.id) is not absent {
+        entry: Epic.Ecom_Checkout_Entry = ⦃offer_id: `scratch String.to_c(shelves[index].offer.as_string())⦄
+        slot.working.times = shelves[index].times
+        slot.working.checkout = Epic.ecom().checkout(⦃local_user_id: account, entry_count: 1, entries: ^entry⦄)
+    }
+}
+
+service_look :: (asked: bool) { look_call = Epic.ecom().query_entitlements(⦃local_user_id: account⦄) }
+
+service_looked :: () [pending, failed: Failure] {
+    if came := look_call.result() is pending { fail: pending }
+    else if invalid { fail: failed = ⦃message: "Epic didn't take the call"⦄ }
+
+    if came.result_code != .SUCCESS then fail: failed = failure_of(came.result_code)
+
+    shop := Epic.ecom()
+    for i: 0 < i64'shop.get_entitlements_count(⦃local_user_id: account⦄) {
+        returned, e := shop.copy_entitlement_by_index(⦃local_user_id: account, entitlement_index: u32'i⦄)
+        if e == null then continue
+
+        defer e.release()
+        if returned != .SUCCESS or e.redeemed != Epic.FALSE
+            continue
+
+        if index := shelf_of(`scratch Epic.text_of(e.entitlement_name)) is not absent then _ := paid(index, `scratch Epic.text_of(e.entitlement_id))
+    }
+}
+
+service_finish :: (b: *Bought) {
+    with scratch.rewind()
+
+    id := String.to_c(b.token.as_string())
+    b.finishing.redeem = Epic.ecom().redeem_entitlements(⦃local_user_id: account, entitlement_id_count: 1, entitlement_ids: ^id⦄)
+}
+
+service_finished :: (b: *Bought) [pending, failed: Failure] {
+    if came := b.finishing.redeem.result() is pending { fail: pending }
+    else if invalid { fail: failed = ⦃message: "Epic didn't take the call"⦄ }
+
+    if came.result_code != .SUCCESS then fail: failed = failure_of(came.result_code)
+}

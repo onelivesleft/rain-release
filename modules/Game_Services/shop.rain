@@ -1,0 +1,421 @@
+// What a game sells, in common to every service: the shelves `sell` was given,
+// what's owned of them (kept in Storage, so it's known at once and offline),
+// and the purchases to be used up that the game hasn't finished yet.
+//
+// The service's file says what the player has bought by `paid`, `awaited` and
+// `lost`, as often as it likes: each is told once. It looks for what they have
+// when it's asked (service_look): as the game starts to sell, after a purchase,
+// and to `restore`. It declares, beside what calls.rain says:
+//
+//     Finishing :: struct                      // what it keeps of a purchase being finished
+//     LOOKS_AT_ALL :: bool                     // a look finds all that's kept, so what it doesn't is lost
+//     service_can_look :: (-> bool)            // (the player may have to be signed in)
+//     service_sell :: ()
+//     service_look :: (asked: bool)            // asked for by the player, by `restore`
+//     service_looked :: () [pending, failed: Failure]
+//     service_finish :: (b: *Bought)
+//     service_finished :: (b: *Bought) [pending, failed: Failure]
+
+#import Storage
+
+Shelf :: struct {
+    product: Product
+    is_offered: bool // `offers` has given it
+    is_owned: bool
+    is_seen: bool // by the look that's under way
+    times: i64 // how many times it's been bought this run
+    was_gained: bool // these three to be told by `events` yet
+    was_lost: bool
+    is_awaited: bool
+    offer: String.Array_String⟨64⟩ // (Epic's, for its checkout)
+}
+
+shelves: [..] Shelf
+
+// (Google Play's tokens are the longest: some 150 bytes)
+TOKEN_BYTES :: 1024
+
+Bought_State :: enum u8 {
+    NEW // `events` hasn't told of it
+    TOLD
+    FINISHING
+    TO_FINISH // ...which failed, and is to be tried again
+    FINISHED // kept, so that it isn't told again if a late answer has it
+}
+
+// A purchase of something used up.
+Bought :: struct {
+    shelf: i64
+    token: String.Array_String⟨TOKEN_BYTES⟩
+    quantity: i64
+    state: Bought_State
+    finishing: Finishing
+    tried_at: Time.Instant
+}
+
+bought: [..] Bought
+
+////////////////////////////////
+// The shelves
+
+// (by service, as one player's computer may have the game from two)
+owned_key :: (-> string) { return "game_services.owned.«CHOSEN»" }
+
+sell :: (products: [] Product) {
+    with scratch.rewind()
+
+    assert(started, "Game_Services sells once it's started")
+    assert(shelves.count == 0, "`sell` is given all there is once, after `start`")
+    if shelves.count > 0 then return
+
+    kept: string = `scratch Storage.get(`scratch owned_key(), "")
+    for p: products {
+        assert(p.id != "", "a product has an id")
+        assert(!is_sold(p), "two products are '«p.id»'")
+        *shelf: Shelf = ⦃product: p⦄
+        for line: kept.split("\n") {
+            if line == p.id and p.kind == .KEPT then shelf.is_owned = true
+        }
+
+        `global shelves.add(shelf)
+    }
+
+    if !running then return
+
+    service_sell()
+    look_soon()
+}
+
+index_of :: (id: string -> i64) [absent] {
+    for *s, i: shelves {
+        if s.product.id == id then return i
+    }
+
+    fail: absent
+}
+
+is_sold :: (product: Product -> bool) {
+    if _ := index_of(product.id) is absent
+        return false
+
+    return true
+}
+
+// The shelf of what the chosen service knows by an id: absent for one this
+// version of the game doesn't sell, which is let be, for one that does.
+shelf_of :: (id: string -> i64) [absent] {
+    for *s, i: shelves {
+        if id_of(s.product) == id
+            return i
+    }
+
+    fail: absent
+}
+
+id_of :: (product: Product -> string) #pure {
+    own := #if BY_EPIC { product.epic } #elseif BY_GOOGLE_PLAY { product.google_play } #elseif BY_GAME_CENTER { product.apple } #else { "" }
+
+    return if own == "" then product.id else own
+}
+
+owns :: (product: Product -> bool) {
+    if index := index_of(product.id) is absent { return false }
+    else { return shelves[index].is_owned }
+}
+
+// Whether what's owned was kept in Storage.
+keep_owned :: (-> bool) {
+    with scratch.rewind()
+
+    *out: String.Builder
+    for *s: shelves {
+        if s.is_owned then out.add(s.product.id, "\n")
+    }
+
+    if Storage.set(`scratch owned_key(), `scratch out.build_and_reset()) is os_error
+        return false
+
+    return true
+}
+
+forget_sales :: () {
+    shelves.clear()
+    bought.clear()
+    look = .IDLE
+    look_asked = false
+    asked_now = false
+    looks_left = 0
+}
+
+////////////////////////////////
+// What the service says of what's bought
+
+// A shelf's thing paid for: whether it's kept safe, so that a service that
+// says it only until it's told may be. One used up has a token of the
+// service's, the same however often it's said; `is_left` says that the
+// service has more of one that was finished.
+paid :: (index: i64, token: string, quantity: i64 = 1, is_left: bool = false -> bool) {
+    shelves[index].is_seen = true
+    shelves[index].is_awaited = false
+    if shelves[index].product.kind == .KEPT {
+        if shelves[index].is_owned then return true
+
+        shelves[index].is_owned = true
+        shelves[index].was_gained = true
+        shelves[index].times += 1
+
+        return keep_owned()
+    }
+
+    for *b: bought {
+        if b.token.as_string() != token
+            continue
+
+        if b.state == .FINISHED and is_left {
+            b.state = .NEW
+            b.quantity = quantity
+        }
+
+        return false
+    }
+
+    *now: Bought = ⦃shelf: index, quantity: quantity⦄
+    if now.token.try_set(token) is full {
+        assert(false, "a purchase's token is «token.count» bytes, more than TOKEN_BYTES")
+        return false
+    }
+
+    `global bought.add(now)
+    shelves[index].times += 1
+
+    return false
+}
+
+// Bought, and to be paid for or allowed yet.
+awaited :: (index: i64) { shelves[index].is_awaited = true }
+
+// A kept thing the player has no more: their money's been given back.
+lost :: (index: i64) {
+    if !shelves[index].is_owned then return
+
+    shelves[index].is_owned = false
+    shelves[index].was_lost = true
+    _ := keep_owned()
+}
+
+// Those to be told put in `coming`, for `events` to give.
+tell_sales :: () {
+    for *s: shelves {
+        if s.was_gained then `global coming.add(Event.purchased(⦃product: s.product, quantity: 1⦄))
+        if s.was_lost then `global coming.add(Event.taken_back(s.product))
+        if s.is_awaited then `global coming.add(Event.purchase_pending(s.product))
+        s.was_gained = false
+        s.was_lost = false
+        s.is_awaited = false
+    }
+
+    for *b: bought {
+        if b.state != .NEW then continue
+
+        b.state = .TOLD
+        token := `coming_memory b.token.as_string().copy()
+        `global coming.add(Event.purchased(⦃shelves[b.shelf].product, token, b.quantity⦄))
+    }
+}
+
+////////////////////////////////
+// Finishing
+
+// How long after one that failed it's tried again.
+FINISH_AGAIN :: 10 * Time.SECOND
+
+finish :: (purchase: Purchase) {
+    if !running or purchase.token == ""
+        return
+
+    for *b: bought {
+        if b.token.as_string() != purchase.token
+            continue
+
+        if b.state == .TOLD {
+            b.state = .FINISHING
+            service_finish(b)
+        }
+
+        return
+    }
+}
+
+is_finishing :: (-> bool) {
+    for *b: bought {
+        if b.state == .FINISHING then return true
+    }
+
+    return false
+}
+
+advance_finishing :: () {
+    for *b: bought {
+        if b.state == .TO_FINISH and Time.since(b.tried_at) > FINISH_AGAIN {
+            b.state = .FINISHING
+            service_finish(b)
+        }
+
+        if b.state != .FINISHING then continue
+
+        if `scratch service_finished(b) is {
+            case pending: _
+            case failed:
+                b.state = .TO_FINISH
+                b.tried_at = Time.instant()
+        }
+        else {
+            b.state = .FINISHED
+        }
+    }
+}
+
+////////////////////////////////
+// Looking for what the player has
+
+Look :: enum u8 {
+    IDLE
+    WANTED
+    LOOKING
+}
+
+LOOK_AFTER_BUYING :: 2 * Time.SECOND
+LOOK_AFTER_FAILING :: 60 * Time.SECOND
+
+look: Look
+look_at: Time.Instant // when it's wanted, not before
+look_asked: bool // the next is by `restore`
+asked_now: bool // ...as the one under way is
+looks_left: i64 // to be made yet, until what was bought is found
+bought_before: i64
+
+look_soon :: () {
+    if look == .LOOKING then looks_left = Math.max(looks_left, 1)
+    if look == .IDLE then look = .WANTED
+    look_at = Time.instant()
+}
+
+// After something's paid for, looked for until it comes: a service may say
+// so some seconds late.
+look_for_bought :: () {
+    look_soon()
+    looks_left = 10
+    bought_before = times_bought()
+}
+
+times_bought :: (-> count: i64) {
+    count = 0
+    for *s: shelves { count += s.times }
+}
+
+look_later :: (after: Time.Duration) {
+    look = .WANTED
+    look_at = Time.instant() + after
+}
+
+// (never while a purchase is being finished, which the look would find there
+// still)
+advance_look :: () {
+    if look == .WANTED {
+        if !service_can_look() or is_finishing() or Time.since(look_at) < Time.Duration'0
+            return
+
+        for *s: shelves { s.is_seen = false }
+        asked_now = look_asked
+        look_asked = false
+        look = .LOOKING
+        service_look(asked_now)
+    }
+
+    if look != .LOOKING then return
+
+    if `scratch service_looked() is {
+        case pending: _
+        case failed:
+            look = .IDLE
+            if asked_now { answer_restores(failed) } else { look_later(LOOK_AFTER_FAILING) }
+    }
+    else {
+        look = .IDLE
+        if LOOKS_AT_ALL {
+            for *s, i: shelves {
+                if s.is_owned and !s.is_seen then lost(i)
+            }
+        }
+
+        if asked_now then answer_restores()
+        if looks_left > 0 {
+            looks_left -= 1
+            if times_bought() == bought_before then look_later(LOOK_AFTER_BUYING)
+        }
+    }
+
+    if look == .IDLE and look_asked then look_soon()
+}
+
+answer_restores :: () {
+    for *slot: slots {
+        if slot.state == .WAITING and slot.request == Request.restoring then slot.give(.done)
+    }
+}
+
+answer_restores :: (failure: Failure) {
+    for *slot: slots {
+        if slot.state == .WAITING and slot.request == Request.restoring then slot.refuse(failure)
+    }
+}
+
+////////////////////////////////
+// Calls
+
+offers :: (-> Call⟨[] Offer⟩) { return ⦃ask(.shop)⦄ }
+
+buy :: (product: Product -> Call⟨Done⟩) {
+    assert(is_sold(product), "'«product.id»' isn't one `sell` was given")
+
+    return ⦃ask(.purchase(product))⦄
+}
+
+restore :: (-> Call⟨Done⟩) { return ⦃ask(.restoring)⦄ }
+
+// Whether a call is done with already: one of selling that can't be, or that's
+// the same by every service.
+is_settled :: (slot: *Slot -> bool) {
+    if slot.request is {
+        case shop:
+            if !HAS.SELLING then slot.refuse(.UNAVAILABLE, "nothing's sold in a release build by LOCAL, which takes no money")
+        case purchase:
+            if index := index_of(purchase.id) is absent {
+                slot.refuse(.NOT_FOUND, "`sell` wasn't given it")
+            }
+            else {
+                if shelves[index].is_owned { slot.refuse(.ALREADY_OWNED, "the player has it already") }
+                else if !shelves[index].is_offered { slot.refuse(.NOT_FOUND, "it isn't one `offers` has given") }
+            }
+        case restoring:
+            if !service_can_look() {
+                slot.refuse(.NOT_SIGNED_IN, "the player isn't signed in")
+            }
+            else {
+                look_asked = true
+                look_soon()
+
+                return true
+            }
+        case nothing, statuses, reset, entries, save, load, files, delete_save: _
+    }
+
+    return slot.state != .WAITING
+}
+
+// (the shelves' things that can be bought now)
+mark_offered :: (list: [] Offer) {
+    for o: list {
+        if index := index_of(o.product.id) is not absent then shelves[index].is_offered = true
+    }
+}

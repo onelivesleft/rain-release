@@ -34,8 +34,9 @@ interface, the `Name :: module { ... }` block at the top of
 | Unicode | UTF-8/UTF-16/UTF-32 encodings, Unicode character categories, UAX #9 bidi, UTS #51 emoji sequences |
 | Regex | Linear-time regular expressions (RE2 core), compile-time checked constants |
 | Array | Named sorts (`merge_sort`, `pdq_sort`, `radix_sort`, `insertion_sort`, `select_nth`, `sorted_order`), binary heap (`heap_push`, `heap_pop`), binary search, `copied`, `deep_copy`, deduplication |
-| Table | Hash tables with insertion-order iteration (`place`, `place_or_add`, `hash_combine`) |
-| File | Whole-file I/O, `map_file`, `read_asset`, `watch_folder`, directories, paths, metadata |
+| Table | Hash tables with insertion-order iteration (`counts[word] += 1`, `place_or_add`, `hash_combine`) |
+| Set | Hash sets, each item once in the order added (`seen.add(name)`, `seen.contains(name)`, `if seen.add_new(name)`) |
+| File | Whole-file I/O, `map_file`, `read_asset`, `watch_folder`, `move_to_trash`, directories, paths, metadata |
 | Storage, Secrets | Cross-platform key-value persistence (`Storage`: Windows registry, Linux/macOS files, web localStorage) and OS-encrypted credential storage (`Secrets`: Credential Manager, Keychain, Secret Service) |
 | System | Running programs (`run`, `run_with` with `environment:`/`timeout:`/`output_limit:`, `start`), environment variables, `cache_folder`, `find_program`, known folders |
 | Json | JSON parsing (`parse_json`), `for value, name: object` (`Json.each`), lookup, and writing |
@@ -55,26 +56,35 @@ interface, the `Name :: module { ... }` block at the top of
 | Cryptography, Hash | SHA-256/384, HMAC, HKDF, AES-256 (GCM/CTR), X25519, Ed25519, ECDSA, RSA verification, fast non-crypto hashes |
 | Mail | Sending mail by SMTP over TLS: text, HTML, attachments, any language |
 | Network, Tls, Http, Ssh, Peer | TCP client/server sockets, TLS 1.3 + X.509, HTTP/HTTPS client + server + CGI (Windows, Linux, macOS, Android, Web), SSH + SFTP, WebRTC data channels (`Peer`) |
+| Wasm, Web_Host | WebAssembly run as x64 machine code, 32-bit and 64-bit memories, SIMD and threads (`Wasm`); a console program rain built for the web run with no browser or Node, or a windowed one played, its window, sound and files another program's to show (`Web_Host`; `rain -run -os:web`, `-test -os:web` and `tools/wasm/play.rain` use it). Windows and Linux |
+| Web_Host_Vulkan | WebGPU for a web program played by `Web_Host`, through Vulkan 1.3: Draw's WebGPU renderer, Compute's and the WebGPU module draw by it in a window or with none |
+| WGSL | A shader's WGSL, as rain writes it, read and written as Vulkan's SPIR-V (`WGSL.to_spirv`), its bindings and workgroup said; an error with its line for what it doesn't know |
 
 ### Graphics, UI, media, and tools
 
 | Module | Main purpose |
 | --- | --- |
+| Controller, Input | Gamepads on every system (`Controller`); a game's controls bound to keys, mouse buttons and gamepads alike, in layers (`Input`) |
 | Window, Loading_Screen | Cross-platform windows (Windows, Linux X11/Wayland, macOS Cocoa, Android, Web), input, touches, precision touchpad, clipboard, file dialogs, `open_link`, tray/menus; borderless translucent splash surface (`Loading_Screen`) |
-| Draw, Frame_Capture | 2D/shader drawing across Vulkan, D3D11, GL, Metal, WebGPU, Software, and GDI renderers: rotated/tinted images, scaled & off-thread text, `ink_box`, gradients, light layers, `gpu_frame`, `read_pixels`; per-frame draw capture (`Frame_Capture`) for `rain -capture` |
+| Draw, Frame_Capture | 2D/shader drawing across Vulkan, D3D11, GL (OpenGL ES on Android), Metal, WebGPU, Software, and GDI renderers: rotated/tinted images, scaled & off-thread text, `ink_box`, gradients, light layers, `gpu_frame`, `read_pixels`; per-frame draw capture (`Frame_Capture`) for `rain -capture` |
 | Color | `RGBA` (`#swizzles`), hex parsing/formatting, HSV, blending |
 | Shader, Compute, Software_Pipeline | Shaders written in 'rain targeting GLSL 3.3/4.3, HLSL 5.0, SPIR-V, MSL, WGSL, and CPU; cross-backend GPU compute (`Compute`) |
 | UI | Immediate-mode UI (RTL, touch, `Line_Edit`, `picture`/`picture_button`, `panel(id:)`, `draw_floating`, `slider(quiet:)`, `unfocus`, `Widget.clip`, `tweak_overlay`) |
 | Audio, Audio_Files | Real-time audio output & spatial emitters (Windows, Linux, macOS, Android, Web); WAV/FLAC/OGG/MP3 decoding, WAV writing & tone synthesis |
 | Speech | Windows' text to speech (SAPI 5): the voices installed, a voice and rate chosen, a line spoken into a sound or a WAV file |
 | Camera, Video, Video_Files | Live camera capture (Windows Media Foundation, Linux V4L2, macOS AVFoundation, Android camera2) and writing video: MP4s by the system's encoder (Windows, macOS) or Video_Files' own H.264 and AAC, in 'rain (Linux, Android, web; its bytes the same anywhere) |
-| Image_Files, SVG, Icons, QR | PNG (RGB & alpha), JPEG, GIF, BMP, QOI, ICO (`image_size`, `resample_part`, `premultiply_all`), SVG rendering, Iconify icon sets (`ink_middle`), QR codes |
+| Image_Files, SVG, Icons, QR | PNG (RGB & alpha), JPEG, GIF, BMP, QOI, ICO (`image_size`, `resample_part`, `premultiply_all`), SVG rendering, Iconify icon sets (`ink_middle`; found by meaning: `tools/icons/icons.rain find`; picked by the user in a window: `browse`), QR codes |
 | Atlas | Deterministic padded multi-page rectangle packing with optional 90-degree rotation and bleed-free mip isolation. [Storefront signs and a contact sheet](../modules/Atlas/examples/storefront_signs.rain) |
 | Distance_Field | Squared and signed Euclidean distances and nearest sample indices on strided masks, with [shoreline and colour extension examples](../modules/Distance_Field/examples/shore.rain) |
 | Font_Files, Text_Shape, Typefaces, Raster | Font loading and drawing, text shaping, both all in 'rain, colour emoji, glyph caching, outline/shadow rasterization |
 | Patterns, Particles | Procedural shaders (stars, flames, water, chrome, noise) and particle systems |
 | GL, Vulkan, D3D11, DXGI, D3D, Metal, WebGPU, Raylib | Direct graphics API bindings (including `DXGI` `Adapter3` GPU memory/budget queries) |
 | Record, Steam, Epic | Deterministic event recording/replay; Steamworks and Epic Online Services (EOS) integration |
+| Live_Reload | A game whose code changes while it's played (Windows): written once, an ordinary program by any preset but one with `Live_Reload.LIVE: true`, which rebuilds it as its files are saved and keeps its window and state. [A game](../modules/Live_Reload/examples/catch.rain) |
+| Game_Services | One interface to Steam, Epic, Google Play and Game Center, chosen by a preset: the player's sign-in, achievements, leaderboards, saved games and things sold in the game, and all of it kept on the device where there's no store. [A clicker](../modules/Game_Services/examples/clicker.rain) |
+| Google_Play | On Android, things sold in the app (Play Billing), Play Games' sign-in, achievements, leaderboards and saved games, and asking for a rating. [A shop](../modules/Google_Play/examples/shop.rain) |
+| Game_Center | On iOS, iPadOS and macOS, Game Center's sign-in, achievements and leaderboards, and its own screens over the game (GameKit's). [Medals](../modules/Game_Center/examples/medals.rain) |
+| StoreKit | On iOS, iPadOS and macOS, things sold in the app by the App Store: prices, buying, and restoring what's been bought. [A shop](../modules/StoreKit/examples/shop.rain) |
 | Go, KataGo | Go rules/board engine and KataGo neural-net evaluation |
 | Rain_Lang | Compiler-compatible lexer, parser, style/canonical formatter, and AST/catalog tools |
 | OS_Windows, OS_Linux, OS_MacOS, OS_Android, OS_Web, Cocoa, X11, Wayland, DBus, WIC, Media_Foundation, Core_Audio, COM_Types | Platform-specific system bindings |
@@ -100,6 +110,18 @@ for tests).
 | Animation | Skeleton evaluation, motion matching (pose search), inertial blending and compute skinning |
 | Audio_Graph | A sample-accurate synthesizer graph rendered into Audio's clips |
 | Replication | Per-observer delta streams of a game's objects, bit-packed for the network |
+
+### Backends, chosen by a parameter
+
+A program imports `Draw`, `Compute` or `Render_Graph`, and says which of these
+it runs on (`#import Draw(RENDERER: .VULKAN)`), rather than importing one.
+
+| Module | Main purpose |
+| --- | --- |
+| Draw_Software, Draw_GDI, Draw_GL, Draw_Vulkan, Draw_D3D11, Draw_Metal, Draw_WebGPU | Draw's renderers |
+| Draw_Renderer, Draw_Batch | The interface a renderer of Draw's has, and what the GPU's share |
+| Compute_Software, Compute_GL, Compute_Vulkan, Compute_D3D11, Compute_Metal, Compute_WebGPU, Compute_Backend | Compute's backends, and the interface one has |
+| Render_Graph_Software, Render_Graph_Vulkan, Render_Graph_Backend | Render_Graph's backends, and the interface one has |
 
 This is a navigation list, not an exhaustive API reference. Ask the compiler with `rain -query:module Name` for exact interfaces.
 
@@ -180,9 +202,9 @@ cyclic because the whole program is compiled together.
 #import Table
 
 main :: () {
-    *counts: Table(string, i64)
+    *counts: Table⟨string, i64⟩
     for word: String.split("rain sun rain", " ") {
-        counts.place_or_add(word, 0)^ += 1
+        counts[word] += 1
     }
 
     for count, word: counts {
@@ -199,7 +221,7 @@ procedure (`hash` is `#extensible`, so it's written bare); use
 `Table.hash_combine` to combine the hashes of its fields.
 
 Build text with `String.Builder` (or `*out: [..] u8`, `out.append(text)`,
-then `string'out`). `String.Array_String(N)` holds a short fixed-capacity
+then `string'out`). `String.Array_String⟨N⟩` holds a short fixed-capacity
 string inline in a struct with no arena allocation. An `Alternating_Buffer`
 holds two buffers that a chain of text changes alternates between: `text =
 buffers.replace(text, "&lt;", "<")`. Its procedures return strings viewing
@@ -229,10 +251,36 @@ removing all duplicates. `copied` makes a shallow copy of any view into the
 current arena (sharing referenced strings/views), while `deep_copy` recursively
 copies strings, views, and `[..]` arrays inside a `[..]` list.
 
-Table's `get` returns a copy. `place` and `place_or_add` return a pointer
+A table is indexed by its keys. Assigning (`ages["ann"] = 31`, `counts[word] +=
+1`) adds a missing key, starting from the value type's default. Reading fails
+with `absent`: `if age := ages["ann"] { ... } else if absent { ... }`. To change
+a value only if it's there, `if *age: in ages["ann"] is not absent { age += 1 }`.
+
+Table's `get` returns a copy, as reading by index does. `place` and `place_or_add` return a pointer
 to its stored value, valid until the keys change: adding or removing a key
 can rebuild the table. Growing-array address stability does not make a
 table value's place stable across all table operations.
+
+To keep only whether something's there, use a `Set`, not a table of bools:
+
+<!-- rain-example: program -->
+```rain
+#import Console
+#import Set
+
+main :: () {
+    *seen: Set⟨string⟩
+    for name: [] string⟦"ann", "bob", "ann"⟧ {
+        if seen.add_new(name) then echo("hello, «name»")
+    }
+
+    echo("«seen.count» met, «if seen.contains("bob") then "bob too" else "not bob"»")
+}
+```
+
+`add` puts an item in, `add_new` does and says whether it's new, `remove`
+fails with `absent` if it isn't there, and a loop goes over the items in the
+order they were added. Its items need what a table's keys do.
 
 ## Files and processes
 
@@ -266,10 +314,16 @@ paths, sizes, and modification times. `File.watch_folder` watches a folder:
 `watch.wait_changes()` waits for some (`modules/File/examples/watch.rain`).
 Use `File.join_path`, `path.file_name()`, and `path.extension()` for paths.
 
+`File.delete_file` deletes for good. `File.move_to_trash` moves a file or a
+folder to the system's trash (Windows' Recycle Bin) instead, where its user can
+get it back. It fails with `unsupported`, leaving it where it was, where there's
+no trash that can take it: a network's drive, a thing too big for Windows' bin,
+Android, and the web.
+
 `System.run("git", "status")` returns exit code, standard output, and
 standard error; launching can fail with `absent` or `os_error`.
-`System.run_with(⟨folder: "src", input: text, environment: changes, timeout:
-60⟩, "program", args..)` adds working-directory, input, environment changes
+`System.run_with(⦃folder: "src", input: text, environment: changes, timeout:
+60⦄, "program", args..)` adds working-directory, input, environment changes
 (`Environment_Change` entries set or removed for that child alone), timeout,
 and `output_limit` control, returning `timed_out` and `cut` as well.
 `System.start` launches a background process without waiting,
@@ -317,7 +371,7 @@ Tables (CSV, TSV and their like) are Csv's. A struct is read from each row,
 its fields by the names in the first; `parse_rows` gives every cell's text
 instead, for a table whose columns aren't known. Both take a dialect,
 `Csv.TABS` for TSV, or `Csv.guess_dialect(text)`. Where the first row isn't the
-columns' names, `Csv.parse_csv(text, Person, ⟨header: .NONE⟩)` takes the struct's
+columns' names, `Csv.parse_csv(text, Person, ⦃header: .NONE⦄)` takes the struct's
 fields as the columns, in order, every cell of its field's type. Json's
 `parse_json(text, T)`, Xml's `parse_xml(text, T)` and Http's `parse_form(query, T)`
 read a struct the same way, each failing with `mismatch`, which says where and
@@ -431,7 +485,7 @@ Save :: struct #2 {
 }
 
 main :: () [failed: string] {
-    bytes := Data_Files.encode(Save⟨"Ann", 3⟩)
+    bytes := Data_Files.encode(Save⦃"Ann", 3⦄)
     if save := Data_Files.decode(bytes, Save) is bad_data or mismatch
         fail: failed = "it couldn't be read"
 
@@ -526,7 +580,7 @@ For networking:
   via `#import Draw(RENDERER: .VULKAN)` (`.D3D11`, `.GL`, `.METAL`, `.WEBGPU`,
   `.SOFTWARE`, or `.GDI`).
 - **`Shader` & `Compute`:** Write shaders directly in 'rain (`Shader` stages
-  compiling to `.GLSL_330`, `.GLSL_430`, `.HLSL_5_0`, `.SPIRV`, `.MSL`,
+  compiling to `.GLSL_330`, `.GLSL_430`, `.GLSL_ES_300`, `.HLSL_5_0`, `.SPIRV`, `.MSL`,
   `.WGSL`, or `.CPU` via `Software_Pipeline`), and dispatch GPU compute shaders
   portably through `Compute`.
 - **`UI`:** Immediate-mode panels (`panel(id:)`), buttons, bare picture

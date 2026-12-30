@@ -1,0 +1,2297 @@
+// A program's procedures made x64's code, one pass over each, straight from its
+// instructions.
+//
+// WebAssembly's instructions work on a stack; the code made of them mostly
+// doesn't. What each pushes is followed here as a Value: a constant, a local, a
+// register, a place in the frame, or the flags a comparison left. So a constant
+// or a local pushed and then used is part of the instruction that uses it, and
+// a comparison just before the branch on it is that branch's.
+//
+// Where ways through a procedure meet, everything on the stack is in its own
+// place in the frame, and a block's result in RAX or XMM0, whichever way it's
+// come. The locals used most have registers of their own, kept across calls by
+// whatever they call.
+
+Value_Kind :: enum u8 {
+    CONSTANT
+    LOCAL
+    REGISTER
+    XMM
+    SLOT
+    FLAGS
+}
+
+Value :: struct {
+    kind: Value_Kind
+    type: Type
+    register: i64 // a REGISTER's or an XMM's
+    n: i64 // a constant's bits, a local's number, a slot's depth, or the flags' condition
+}
+
+Local :: struct {
+    type: Type
+    register: i64 = -1 // the one it's kept in (an xmm for a float or a V128), or -1
+    offset: i64 // its place, from the frame's base
+    argument: i64 // a parameter's own place there, or 0
+    weight: i64
+}
+
+Control_Kind :: enum u8 { BLOCK; LOOP; IF }
+
+Control :: struct {
+    kind: Control_Kind
+    result: Type
+    height: i64 // the stack's as it starts
+    label: Label // its end, or a loop's start
+    otherwise: Label // an if's else
+    has_else: bool
+    reached: bool // something jumps to its end
+}
+
+Pool_Use :: struct {
+    at: i64 // where the distance is, in the code
+    offset: i64 // of the constant, in the pool
+    after: i64 // the instruction's bytes past it
+}
+
+Table_Place :: struct {
+    at: i64 // in the pool
+    from: i64 // its table's start there
+}
+
+Call_Use :: struct {
+    at: i64
+    target: i64 // a procedure's index, or a helper's past HELPER
+}
+
+// The calls into this module a program's code makes, each by a small piece of
+// code (as an import's is): numbered from HELPER.
+HELPER :: 1 << 40
+
+Helper :: enum i64 {
+    COPY
+    FILL
+    DATA
+    DROP
+    GROW
+    WAIT_32
+    WAIT_64
+    WAKE
+}
+
+HELPERS :: [Helper] Host⟦COPY: copy_memory, FILL: fill_memory, DATA: place_data, DROP: drop_data, GROW: grow_by, WAIT_32: wait_32, WAIT_64: wait_64, WAKE: wake⟧
+
+Translator :: struct {
+    program: Program
+    signature_numbers: [] i64 // each signature's first that's the same, and 1
+    out: [..] u8
+    calls: [..] Call_Use
+    failure: string
+
+    // the procedure being made
+    from: i64
+    r: Reader
+    locals: [..] Local
+    stack: [..] Value
+    controls: [..] Control
+    kinds: [..] u8 // the blocks it's in, as it's looked over
+    jumps: [..] Jump
+    pool: [..] u8
+    pool_uses: [..] Pool_Use
+    table_places: [..] Table_Place
+    traps: [Trap] Label
+    used: i64 // the general registers holding a value, a bit each
+    used_x: i64
+    saved: i64 // the ones kept for locals
+    saved_x: i64
+    slots_from: i64 // where the stack's places start, below the frame's base
+    deepest: i64
+    most_out: i64 // the bytes of the most arguments it gives a call
+    dead: bool
+    dead_blocks: i64
+    result: Type
+}
+
+////////////////////////////////
+// The registers
+
+FREE_REGISTERS :: [6] i64⟦RAX, RCX, RDX, R8, R9, R10⟧
+FREE_XMMS :: 5 // XMM0 to XMM4
+LOCAL_REGISTERS :: [5] i64⟦RBX, RSI, RDI, R12, R13⟧
+LOCAL_XMMS_FROM :: 6
+
+is_float :: (type: Type -> bool) #pure { return type == .F32 or type == .F64 or type == .V128 }
+
+is_wide :: (type: Type -> bool) #pure { return type == .I64 }
+
+slot_place :: (t: *Translator, depth: i64 -> Operand) { return offset_from(RBP, -(t.slots_from + 16 * (depth + 1))) }
+
+local_place :: (t: *Translator, k: i64 -> Operand) { return offset_from(RBP, t.locals[k].offset) }
+
+// The place a value's in (not a constant's, nor the flags').
+operand_of :: (t: *Translator, v: Value -> Operand) {
+    return if v.kind is {
+        case .REGISTER, .XMM: register(v.register)
+        case .LOCAL: if t.locals[v.n].register >= 0 then register(t.locals[v.n].register) else local_place(t, v.n)
+        case .SLOT: slot_place(t, v.n)
+        case .CONSTANT, .FLAGS: unreachable
+    }
+}
+
+// A value written to a place, by R11 or XMM5 where it's in another.
+store_value :: (t: *Translator, v: Value, to: Operand) {
+    if v.kind == .CONSTANT {
+        if v.type == .I32 or v.type == .F32 {
+            emit(t, 0, 0xC7, 0, to, after: 4)
+            four(t, v.n)
+        }
+        else if fits_four(v.n) {
+            emit(t, 0, 0xC7, 0, to, wide: true, after: 4)
+            four(t, v.n)
+        }
+        else {
+            move_constant(t, SPARE, v.n)
+            emit(t, 0, 0x89, SPARE, to, wide: true)
+        }
+
+        return
+    }
+
+    from := operand_of(t, v)
+    if from.kind == .REGISTER {
+        if v.type is {
+            case .I32: emit(t, 0, 0x89, from.register, to)
+            case .I64: emit(t, 0, 0x89, from.register, to, wide: true)
+            case .F32: vex(t, P_F3, MAP_0F, 0x11, from.register, 0, to)
+            case .F64: vex(t, P_F2, MAP_0F, 0x11, from.register, 0, to)
+            case .V128: vex(t, P_NONE, MAP_0F, 0x11, from.register, 0, to)
+            case .NONE: _
+        }
+    }
+    else if v.type == .V128 {
+        vex(t, P_NONE, MAP_0F, 0x10, XMM_SPARE, 0, from)
+        vex(t, P_NONE, MAP_0F, 0x11, XMM_SPARE, 0, to)
+    }
+    else {
+        wide := v.type == .I64 or v.type == .F64
+        emit(t, 0, 0x8B, SPARE, from, wide: wide)
+        emit(t, 0, 0x89, SPARE, to, wide: wide)
+    }
+}
+
+// A value read into a general register, the flags left as they are.
+load_register :: (t: *Translator, v: Value, to: i64) {
+    if v.kind == .CONSTANT {
+        move_constant(t, to, if v.type == .I32 then v.n & 0xFFFF_FFFF else v.n)
+        return
+    }
+
+    from := operand_of(t, v)
+    if from.kind == .REGISTER and from.register == to
+        return
+
+    emit(t, 0, 0x8B, to, from, wide: is_wide(v.type))
+}
+
+load_xmm :: (t: *Translator, v: Value, to: i64) {
+    if v.kind == .CONSTANT and v.n == 0 {
+        zero_x(t, to)
+        return
+    }
+
+    from := if v.kind == .CONSTANT then pool_constant(t, v.n) else operand_of(t, v)
+    if from.kind == .REGISTER {
+        move_x(t, to, from.register)
+        return
+    }
+
+    if v.type is {
+        case .F32: vex(t, P_F3, MAP_0F, 0x10, to, 0, from)
+        case .F64: vex(t, P_F2, MAP_0F, 0x10, to, 0, from)
+        case .I32, .I64, .V128, .NONE: vex(t, P_NONE, MAP_0F, 0x10, to, 0, from)
+    }
+}
+
+// A constant of 8 bytes in the procedure's pool, or of 16.
+pool_constant :: (t: *Translator, low: i64 -> Operand) {
+    at := t.pool.count
+    for k: 0 < 8 { t.pool.add(u8''(low >> (k * 8))) }
+
+    return ⦃.POOL, 0, 0, at⦄
+}
+
+pool_wide :: (t: *Translator, low: i64, high: i64 -> Operand) {
+    first := pool_constant(t, low)
+    _ := pool_constant(t, high)
+
+    return first
+}
+
+// A value on the stack put in its own place in the frame.
+spill :: (t: *Translator, k: i64) {
+    v := t.stack[k]
+    if v.kind == .CONSTANT or v.kind == .SLOT
+        return
+
+    store_value(t, v, slot_place(t, k))
+    release(t, v)
+    t.stack[k] = ⦃.SLOT, v.type, 0, k⦄
+}
+
+// Every value on the stack in its own place: before ways through part or meet.
+flush :: (t: *Translator) {
+    settle_flags(t)
+    *from := t.controls[# - 1].height
+    while from < t.stack.count {
+        spill(t, from)
+        from += 1
+    }
+}
+
+// The same, only of what a call would lose: its registers.
+flush_registers :: (t: *Translator) {
+    for k: t.controls[# - 1].height < t.stack.count {
+        kind := t.stack[k].kind
+        if kind == .REGISTER or kind == .XMM then spill(t, k)
+    }
+}
+
+// A register for a value, none of `avoid`'s: a free one, or one whose value on
+// the stack goes to its place in the frame.
+take_register :: (t: *Translator, avoid: i64 = 0 -> i64) {
+    for r: FREE_REGISTERS {
+        if (t.used | avoid) & (1 << r) == 0 {
+            t.used |= 1 << r
+
+            return r
+        }
+    }
+
+    for k: 0 < t.stack.count {
+        v := t.stack[k]
+        if v.kind == .REGISTER and avoid & (1 << v.register) == 0 {
+            spill(t, k)
+            t.used |= 1 << v.register
+
+            return v.register
+        }
+    }
+
+    unreachable "an instruction holds fewer values than there are registers"
+}
+
+take_xmm :: (t: *Translator -> i64) {
+    for r: 0 < FREE_XMMS {
+        if t.used_x & (1 << r) == 0 {
+            t.used_x |= 1 << r
+
+            return r
+        }
+    }
+
+    for k: 0 < t.stack.count {
+        v := t.stack[k]
+        if v.kind == .XMM {
+            spill(t, k)
+            t.used_x |= 1 << v.register
+
+            return v.register
+        }
+    }
+
+    unreachable "an instruction holds fewer values than there are registers"
+}
+
+// This one, whatever on the stack is in it.
+claim_register :: (t: *Translator, r: i64) {
+    if t.used & (1 << r) != 0 {
+        for k: 0 < t.stack.count {
+            v := t.stack[k]
+            if v.kind == .REGISTER and v.register == r then spill(t, k)
+        }
+    }
+
+    t.used |= 1 << r
+}
+
+claim_xmm :: (t: *Translator, r: i64) {
+    if t.used_x & (1 << r) != 0 {
+        for k: 0 < t.stack.count {
+            v := t.stack[k]
+            if v.kind == .XMM and v.register == r then spill(t, k)
+        }
+    }
+
+    t.used_x |= 1 << r
+}
+
+release :: (t: *Translator, v: Value) {
+    if v.kind == .REGISTER then t.used &= ~(1 << v.register)
+    if v.kind == .XMM then t.used_x &= ~(1 << v.register)
+}
+
+push :: (t: *Translator, v: Value) {
+    t.stack.add(v)
+    if t.stack.count > t.deepest then t.deepest = t.stack.count
+}
+
+push_register :: (t: *Translator, type: Type, r: i64) { push(t, ⦃.REGISTER, type, r⦄) }
+push_xmm :: (t: *Translator, type: Type, r: i64) { push(t, ⦃.XMM, type, r⦄) }
+push_flags :: (t: *Translator, condition: i64) { push(t, ⦃.FLAGS, .I32, 0, condition⦄) }
+
+// The top of the stack, of the type the instruction takes: what register it's
+// in stays its own until `release`. The code made is only right for that type
+// (an address of 64 bits in a 32-bit memory would reach outside it), so one of
+// another is the program's failure, and what's made after it is thrown away.
+take :: (t: *Translator, type: Type -> Value) {
+    v := take_any(t)
+    if v.type == type then return v
+
+    fail_with(t, "it gives an instruction a value of another type than it takes")
+    release(t, v)
+
+    return ⦃.SLOT, type⦄
+}
+
+// The same, of whatever type it is.
+take_any :: (t: *Translator -> Value) {
+    if t.stack.count <= t.controls[# - 1].height {
+        fail_with(t, "it takes a value that isn't there")
+
+        return ⦃.SLOT, .I32⦄
+    }
+
+    return t.stack.pop()
+}
+
+// A constant so many values under the top of the stack: its bits.
+constant_under :: (t: *Translator, under: i64 -> n: i64) [absent] {
+    at := t.stack.count - 1 - under
+    if at < t.controls[# - 1].height or t.stack[at].kind != .CONSTANT
+        fail: absent
+
+    return t.stack[at].n
+}
+
+// The stack back to how many it had as a block started.
+drop_to :: (t: *Translator, height: i64) {
+    while t.stack.count > height { _ := t.stack.pop() }
+}
+
+// Where the top of the stack is a comparison's flags, they're made a 0 or a 1:
+// before anything that would change them.
+settle_flags :: (t: *Translator) {
+    if t.stack.count == 0 or t.stack[# - 1].kind != .FLAGS
+        return
+
+    condition := t.stack.pop().n
+    r := take_register(t)
+    emit(t, 0, 0x0F90 | condition, 0, register(r), low: true)
+    emit(t, 0, 0x0FB6, r, register(r), low: true)
+    push_register(t, .I32, r)
+}
+
+// A value in a register to be read: a local's own, or one it's loaded into.
+in_register :: (t: *Translator, v: *Value, avoid: i64 = 0) {
+    if v.kind == .REGISTER and avoid & (1 << v.register) == 0
+        return
+
+    if v.kind == .LOCAL and t.locals[v.n].register >= 0
+        return
+
+    own_register(t, v, avoid: avoid, afresh: true)
+}
+
+// A value in a register of its own, to be changed.
+own_register :: (t: *Translator, v: *Value, avoid: i64 = 0, afresh: bool = false) {
+    if v.kind == .REGISTER and !afresh and avoid & (1 << v.register) == 0
+        return
+
+    r := take_register(t, avoid)
+    load_register(t, v, r)
+    release(t, v)
+    v = ⦃.REGISTER, v.type, r⦄
+}
+
+in_xmm :: (t: *Translator, v: *Value) {
+    if v.kind == .XMM or v.kind == .LOCAL and t.locals[v.n].register >= 0
+        return
+
+    r := take_xmm(t)
+    load_xmm(t, v, r)
+    v = ⦃.XMM, v.type, r⦄
+}
+
+// The register a value is in, once it's in one.
+register_of :: (t: *Translator, v: Value -> i64) { return if v.kind == .LOCAL then t.locals[v.n].register else v.register }
+
+// A value in this register, whatever else was in it.
+into_register :: (t: *Translator, v: *Value, r: i64) {
+    if v.kind == .REGISTER and v.register == r
+        return
+
+    claim_register(t, r)
+    load_register(t, v, r)
+    release(t, v)
+    v = ⦃.REGISTER, v.type, r⦄
+}
+
+into_xmm :: (t: *Translator, v: *Value, r: i64) {
+    if v.kind == .XMM and v.register == r
+        return
+
+    claim_xmm(t, r)
+    load_xmm(t, v, r)
+    release(t, v)
+    v = ⦃.XMM, v.type, r⦄
+}
+
+// A float's operand: where it is, or a constant's place in the pool.
+float_operand :: (t: *Translator, v: Value -> Operand) {
+    return if v.kind == .CONSTANT then pool_constant(t, v.n) else operand_of(t, v)
+}
+
+// The xmm for a result of these: one of theirs that's free to change, or
+// another.
+result_xmm :: (t: *Translator, a: Value, b: Value = ⦃⦄ -> i64) {
+    if a.kind == .XMM {
+        release(t, b)
+
+        return a.register
+    }
+
+    if b.kind == .XMM
+        return b.register
+
+    return take_xmm(t)
+}
+
+////////////////////////////////
+// A procedure
+
+fail_with :: (t: *Translator, why: string) { if t.failure == "" then t.failure = why }
+
+// What follows an instruction in its procedure's body, passed over.
+pass_over :: (r: *Reader, op: i64) [bad_program: string] {
+    if op is {
+        case 0x02, 0x03, 0x04: _ := take_signed(r)
+        case 0x0C, 0x0D, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xD0, 0xD2: _ := take_number(r)
+        case 0x0E: for 0 <= take_count(r) { _ := take_number(r) }
+        case 0x11:
+            _ := take_number(r)
+            _ := take_number(r)
+        case 0x1C: _ := take_view(r, take_count(r))
+        case 0x3F, 0x40: _ := take_byte(r)
+        case 0x41, 0x42: _ := take_signed(r)
+        case 0x43: _ := take_view(r, 4)
+        case 0x44: _ := take_view(r, 8)
+        case 0xFC:
+            kind := take_number(r)
+            if kind is {
+                case 8, 10, 12, 14:
+                    _ := take_number(r)
+                    _ := take_number(r)
+                case 9, 11, 13, 15, 16, 17: _ := take_number(r)
+                case: _
+            }
+        case 0xFD:
+            kind := take_number(r)
+            if kind <= 11 or kind == 92 or kind == 93 {
+                pass_place(r)
+            }
+            else if kind == 12 or kind == 13 {
+                _ := take_view(r, 16)
+            }
+            else if kind >= 21 and kind <= 34 {
+                _ := take_byte(r)
+            }
+            else if kind >= 84 and kind <= 91 {
+                pass_place(r)
+                _ := take_byte(r)
+            }
+        case 0xFE: if take_number(r) == 3 { _ := take_byte(r) } else { pass_place(r) }
+        case 0x06, 0x07, 0x08, 0x09, 0x0A, 0x18, 0x19, 0x1F: fail: bad_program = "it throws, which this can't run (0x«op, ⦃base: 16⦄»)"
+        case 0x12, 0x13, 0x14, 0x15: fail: bad_program = "it has a call this can't run (0x«op, ⦃base: 16⦄»)"
+        case: if op >= 0x28 and op <= 0x3E then pass_place(r)
+    }
+}
+
+pass_place :: (r: *Reader) #pure {
+    _ := take_number(r)
+    _ := take_number(r)
+}
+
+signature_of :: (t: *Translator, procedure: i64 -> Signature) {
+    imports := t.program.imports
+    k := if procedure < imports.count then imports[procedure].signature else t.program.procedures[procedure - imports.count].signature
+
+    return t.program.signatures[k]
+}
+
+argument_size :: (type: Type -> i64) #pure { return if type == .V128 then 16 else 8 }
+
+argument_bytes :: (s: Signature -> n: i64) {
+    n = 0
+    for p: s.parameters { n += argument_size(p) }
+}
+
+// The body looked over before it's made: how much each local's used, a loop's
+// uses counting more, and the most arguments a call's given.
+look_over :: (t: *Translator) [bad_program: string] {
+    *r := t.r
+    *depth := 1
+    *loops := 0
+    t.kinds.clear()
+    t.kinds.add(0)
+    while depth > 0 {
+        if r.overran then fail: bad_program = "its code is cut short"
+
+        op := i64'take_byte(r)
+        if op is {
+            case 0x20, 0x21, 0x22:
+                k := take_count(r)
+                if k >= t.locals.count then fail: bad_program = "it names a local that isn't there"
+
+                t.locals[k].weight += 1 << (3 * loops)
+                continue
+            case 0x02, 0x03, 0x04:
+                depth += 1
+                t.kinds.add(u8'op)
+                if op == 0x03 and loops < 6 then loops += 1
+            case 0x0B:
+                depth -= 1
+                if t.kinds.pop() == 3 and loops > 0 then loops -= 1
+            case 0x10, 0x11:
+                *inner := r
+                k := take_count(inner)
+                if op == 0x10 {
+                    if k >= t.program.imports.count + t.program.procedures.count
+                        fail: bad_program = "it calls a procedure that isn't there"
+
+                    t.most_out = larger(t.most_out, argument_bytes(signature_of(t, k)))
+                }
+                else {
+                    if k >= t.program.signatures.count then fail: bad_program = "it calls by a type that isn't there"
+
+                    t.most_out = larger(t.most_out, argument_bytes(t.program.signatures[k]))
+                }
+            case: _
+        }
+
+        if pass_over(r, op) is bad_program
+            fail: bad_program
+    }
+}
+
+larger :: (a: i64, b: i64 -> i64) #pure { return if a > b then a else b }
+
+// The most used locals' registers: the general ones', and the xmms', each
+// worth it for one used more than it costs to save.
+choose_registers :: (t: *Translator) {
+    for r: LOCAL_REGISTERS {
+        if k := heaviest_local(t, float: false) is absent
+            break
+
+        t.locals[k].register = r
+        t.saved |= 1 << r
+    }
+
+    for r: LOCAL_XMMS_FROM < 16 {
+        if k := heaviest_local(t, float: true) is absent
+            break
+
+        t.locals[k].register = r
+        t.saved_x |= 1 << r
+    }
+}
+
+heaviest_local :: (t: *Translator, float: bool -> k: i64) [absent] {
+    k = -1
+    for l, i: t.locals {
+        if l.register >= 0 or is_float(l.type) != float or l.weight < 3
+            continue
+
+        if k < 0 or l.weight > t.locals[k].weight then k = i
+    }
+
+    if k < 0 then fail: absent
+}
+
+translate_procedure :: (t: *Translator, p: Procedure) [bad_program: string] {
+    signature := t.program.signatures[p.signature]
+    while t.out.count & 15 != 0 { byte(t, 0xCC) }
+    t.from = t.out.count
+    t.r = ⦃p.body⦄
+    t.locals.clear()
+    t.stack.clear()
+    t.controls.clear()
+    t.jumps.clear()
+    t.pool.clear()
+    t.pool_uses.clear()
+    t.table_places.clear()
+    t.traps = ⦃⦄
+    t.used = 0
+    t.used_x = 0
+    t.saved = 0
+    t.saved_x = 0
+    t.deepest = 0
+    t.most_out = 48
+    t.dead = false
+    t.dead_blocks = 0
+    t.result = signature.result
+    *argument := 16
+    for type: signature.parameters {
+        t.locals.add(⦃type: type, argument: argument, offset: argument⦄)
+        argument += argument_size(type)
+    }
+
+    for 1 <= take_count(t.r) {
+        count := take_count(t.r)
+        if type := take_type(t.r) is bad_program
+            fail: bad_program
+
+        if t.r.overran or t.locals.count + count > 1_000_000
+            fail: bad_program = "its locals are cut short"
+
+        for 1 <= count { t.locals.add(⦃type: type⦄) }
+    }
+
+    if look_over(t) is bad_program
+        fail: bad_program
+
+    choose_registers(t)
+    start_procedure(t)
+    t.controls.add(⦃.BLOCK, signature.result⦄)
+    while t.controls.count > 0 {
+        if t.r.overran then fail: bad_program = "its code is cut short"
+
+        op := i64'take_byte(t.r)
+        if t.dead {
+            if pass_dead(t, op) is bad_program
+                fail: bad_program
+
+            if t.failure != "" then fail: bad_program = t.failure
+
+            continue
+        }
+
+        // (what can use a comparison's flags as they are; the rest might change
+        // them)
+        if op != 0x04 and op != 0x0D and op != 0x1A and op != 0x1B and op != 0x45 then settle_flags(t)
+
+        if translate_instruction(t, op) is bad_program
+            fail: bad_program
+
+        if t.failure != "" then fail: bad_program = t.failure
+    }
+
+    end_procedure(t)
+}
+
+// Code nothing reaches: passed over, to the end (or the else) of the block it's
+// in.
+pass_dead :: (t: *Translator, op: i64) [bad_program: string] {
+    if op is {
+        case 0x02, 0x03, 0x04: t.dead_blocks += 1
+        case 0x0B, 0x05:
+            if t.dead_blocks == 0 {
+                if op == 0x0B then end_block(t) else start_else(t)
+                return
+            }
+
+            if op == 0x0B then t.dead_blocks -= 1
+        case: _
+    }
+
+    if pass_over(t.r, op) is bad_program
+        fail: bad_program
+}
+
+// Where the frame's size is, in its code: known once it's made.
+FRAME_AT :: 7
+
+start_procedure :: (t: *Translator) {
+    byte(t, 0x55)
+    emit(t, 0, 0x8B, RBP, register(RSP), wide: true)
+    emit(t, 0, 0x81, SUB, register(RSP), wide: true)
+    assert(t.out.count - t.from == FRAME_AT)
+    four(t, 0)
+    emit(t, 0, 0x3B, RSP, offset_from(STATE, STATE_STACK_LIMIT), wide: true)
+    trap_if(t, BELOW, .STACK)
+    *below := 0
+    for r: LOCAL_REGISTERS {
+        if t.saved & (1 << r) != 0 {
+            below += 8
+            emit(t, 0, 0x89, r, offset_from(RBP, -below), wide: true)
+        }
+    }
+
+    below = (below + 15) & ~15
+    for r: LOCAL_XMMS_FROM < 16 {
+        if t.saved_x & (1 << r) != 0 {
+            below += 16
+            vex(t, P_NONE, MAP_0F, 0x11, r, 0, offset_from(RBP, -below))
+        }
+    }
+
+    // (the locals with a place in the frame: those that aren't parameters, all
+    // zeros)
+    top := below
+    for *l: t.locals {
+        if l.argument > 0 or l.register >= 0
+            continue
+
+        size := if l.type is { case .I32, .F32: 4; case .I64, .F64: 8; case .V128, .NONE: 16 }
+        below = (below + size + size - 1) & ~(size - 1)
+        l.offset = -below
+    }
+
+    below = (below + 15) & ~15
+    t.slots_from = below
+    zeros := below - top
+    if zeros > 0 and zeros <= 256 {
+        zero_x(t, XMM_SPARE)
+        *at := top
+        while at < below {
+            at += 16
+            vex(t, P_NONE, MAP_0F, 0x11, XMM_SPARE, 0, offset_from(RBP, -at))
+        }
+    }
+    else if zeros > 0 {
+        // (rep stosq, before rdi's own local is set)
+        move(t, SPARE, RDI)
+        emit(t, 0, 0x8D, RDI, offset_from(RBP, -below), wide: true)
+        emit(t, 0, 0x33, RAX, register(RAX))
+        move_constant(t, RCX, zeros / 8)
+        byte(t, 0xF3)
+        byte(t, 0x48)
+        byte(t, 0xAB)
+        move(t, RDI, SPARE)
+    }
+
+    for k: 0 < t.locals.count {
+        l := t.locals[k]
+        if l.register < 0 then continue
+
+        if l.argument > 0 {
+            from := offset_from(RBP, l.argument)
+            if is_float(l.type) {
+                load_xmm(t, ⦃.SLOT, l.type⦄, l.register, from)
+            }
+            else {
+                emit(t, 0, 0x8B, l.register, from, wide: is_wide(l.type))
+            }
+        }
+        else if is_float(l.type) {
+            zero_x(t, l.register)
+        }
+        else {
+            emit(t, 0, 0x33, l.register, register(l.register))
+        }
+    }
+}
+
+load_xmm :: (t: *Translator, v: Value, to: i64, from: Operand) {
+    prefix := if v.type == .F32 then P_F3 else if v.type == .F64 then P_F2 else P_NONE
+    vex(t, prefix, MAP_0F, 0x10, to, 0, from)
+}
+
+// Its way out, then what its code uses: its traps, its constants and tables.
+end_procedure :: (t: *Translator) {
+    *below := 0
+    for r: LOCAL_REGISTERS {
+        if t.saved & (1 << r) != 0 {
+            below += 8
+            emit(t, 0, 0x8B, r, offset_from(RBP, -below), wide: true)
+        }
+    }
+
+    below = (below + 15) & ~15
+    for r: LOCAL_XMMS_FROM < 16 {
+        if t.saved_x & (1 << r) != 0 {
+            below += 16
+            vex(t, P_NONE, MAP_0F, 0x10, r, 0, offset_from(RBP, -below))
+        }
+    }
+
+    byte(t, 0xC9)
+    byte(t, 0xC3)
+    #unroll for trap: #values_of(Trap) {
+        if t.traps[trap].first >= 0 {
+            place_label(t, t.traps[trap])
+
+            // (its frame may be past the stack's end, which the fault would be
+            // written in)
+            if trap == .STACK then move(t, RSP, RBP)
+            trap_here(t, trap)
+        }
+    }
+
+    frame := (t.slots_from + 16 * t.deepest + t.most_out + 15) & ~15
+    put_four(t.out, t.from + FRAME_AT, frame)
+    if t.pool.count == 0 then return
+
+    while t.out.count & 15 != 0 { byte(t, 0xCC) }
+    pool := t.out.count
+    for p: t.table_places {
+        // (each a place in the procedure's code: made its distance from its
+        // table's start)
+        *n := i64'0
+        for k: 0 < 4 { n |= i64't.pool[p.at + k] << (k * 8) }
+        put_four(t.pool, p.at, n - (pool - t.from + p.from))
+    }
+
+    t.out.append(t.pool[:])
+    for u: t.pool_uses { put_four(t.out, u.at, pool + u.offset - (u.at + 4 + u.after)) }
+}
+
+////////////////////////////////
+// Blocks and branches
+
+// A block's result where every way to its end has it: RAX, or XMM0.
+result_in_place :: (t: *Translator, v: *Value) { if is_float(v.type) then into_xmm(t, v, 0) else into_register(t, v, RAX) }
+
+block_type :: (t: *Translator -> type: Type) [bad_program: string] {
+    n := take_signed(t.r)
+
+    return if n is {
+        case -64: .NONE
+        case -1: .I32
+        case -2: .I64
+        case -3: .F32
+        case -4: .F64
+        case -5: .V128
+        case: fail: bad_program = "it has a block of a kind this can't run"
+    }
+}
+
+end_block :: (t: *Translator) {
+    c := ^t.controls[# - 1]
+    if !t.dead and c.result != .NONE {
+        *v := take(t, c.result)
+        result_in_place(t, v)
+        release(t, v)
+    }
+
+    if c.kind == .IF and !c.has_else {
+        if c.result != .NONE then fail_with(t, "it has an if that gives a value, with no else")
+        place_label(t, c.otherwise)
+        c.reached = true
+    }
+
+    if c.kind != .LOOP then place_label(t, c.label)
+    if c.reached then t.dead = false
+    drop_to(t, c.height)
+    t.used = 0
+    t.used_x = 0
+    result := c.result
+    _ := t.controls.pop()
+    if t.controls.count > 0 and !t.dead and result != .NONE {
+        if is_float(result) {
+            t.used_x = 1
+            push_xmm(t, result, 0)
+        }
+        else {
+            t.used = 1 << RAX
+            push_register(t, result, RAX)
+        }
+    }
+}
+
+start_else :: (t: *Translator) {
+    c := ^t.controls[# - 1]
+    if c.kind != .IF or c.has_else then fail_with(t, "it has an else that isn't an if's")
+    if !t.dead {
+        if c.result != .NONE {
+            *v := take(t, c.result)
+            result_in_place(t, v)
+            release(t, v)
+        }
+
+        jump_to(t, c.label)
+        c.reached = true
+    }
+
+    place_label(t, c.otherwise)
+    c.has_else = true
+    drop_to(t, c.height)
+    t.used = 0
+    t.used_x = 0
+    t.dead = false
+}
+
+// Whether a value isn't 0, as the flags: the condition that says so.
+condition_of :: (t: *Translator, v: *Value -> i64) {
+    if v.kind == .FLAGS
+        return v.n
+
+    if v.kind == .CONSTANT then own_register(t, v)
+    o := operand_of(t, v)
+    if o.kind == .REGISTER {
+        emit(t, 0, 0x85, o.register, o)
+    }
+    else {
+        emit(t, 0, 0x83, CMP, o, after: 1)
+        byte(t, 0)
+    }
+
+    release(t, v)
+
+    return UNEQUAL
+}
+
+control_at :: (t: *Translator, depth: i64 -> ^Control) {
+    if depth >= t.controls.count {
+        fail_with(t, "it branches out of more blocks than it's in")
+
+        return ^t.controls[0]
+    }
+
+    return ^t.controls[t.controls.count - 1 - depth]
+}
+
+// What a branch to a block carries there: its result, or nothing back to a
+// loop's start.
+carried_to :: (c: ^Control -> Type) { return if c.kind == .LOOP then .NONE else c.result }
+
+carries :: (c: ^Control -> bool) { return carried_to(c) != .NONE }
+
+branch :: (t: *Translator, depth: i64) {
+    c := control_at(t, depth)
+    if carries(c) {
+        *v := take(t, c.result)
+        result_in_place(t, v)
+        release(t, v)
+    }
+
+    jump_to(t, c.label)
+    c.reached = true
+    t.dead = true
+}
+
+branch_if :: (t: *Translator, depth: i64) {
+    *test := take(t, .I32)
+    condition := condition_of(t, test)
+    c := control_at(t, depth)
+    if carries(c) {
+        *v := take(t, c.result)
+        result_in_place(t, v)
+        push(t, v)
+    }
+
+    jump_if(t, condition, c.label)
+    c.reached = true
+}
+
+branch_table :: (t: *Translator) {
+    count := take_count(t.r)
+    *index := take(t, .I32)
+    into_register(t, index, RCX)
+    while t.pool.count & 3 != 0 { t.pool.add(0) }
+    table := t.pool.count
+    *carried := Type.NONE
+    *alike := true
+    for i: 0 < count {
+        if t.r.overran then break i
+
+        c := control_at(t, take_count(t.r))
+        if i == 0 then carried = carried_to(c) else if carried_to(c) != carried then alike = false
+        c.reached = true
+        at := t.pool.count
+        for 1 <= 4 { t.pool.add(0) }
+        t.table_places.add(⦃at, table⦄)
+        if c.label.place >= 0 {
+            put_four(t.pool, at, c.label.place - t.from)
+        }
+        else {
+            t.jumps.add(⦃at, c.label.first, true⦄)
+            c.label.first = t.jumps.count - 1
+        }
+    }
+
+    otherwise := control_at(t, take_count(t.r))
+    otherwise.reached = true
+    if !alike or (count > 0 and carried_to(otherwise) != carried) then fail_with(t, "it has a table of branches that carry different values")
+    if carries(otherwise) {
+        *v := take(t, otherwise.result)
+        result_in_place(t, v)
+        release(t, v)
+    }
+
+    arithmetic_constant(t, CMP, RCX, count, wide: false)
+    jump_if(t, ABOVE_EQUAL, otherwise.label)
+    if count > 0 {
+        emit(t, 0, 0x8D, SPARE, ⦃.POOL, 0, 0, table⦄, wide: true)
+
+        // movsxd rcx, [r11 + rcx * 4]
+        byte(t, 0x49)
+        byte(t, 0x63)
+        byte(t, 0x0C)
+        byte(t, 0x8B)
+        arithmetic(t, ADD, RCX, register(SPARE), wide: true)
+        byte(t, 0xFF)
+        byte(t, 0xE1)
+    }
+
+    t.dead = true
+}
+
+// A call's arguments put where it finds them, from the stack's pointer up, and
+// what else is in a register kept in the frame.
+give_arguments :: (t: *Translator, s: Signature) {
+    *at := argument_bytes(s)
+    *k := s.parameters.count
+    while k > 0 {
+        k -= 1
+        type := s.parameters[k]
+        at -= argument_size(type)
+        v := take(t, type)
+        store_value(t, v, offset_from(RSP, at))
+        release(t, v)
+    }
+
+    flush_registers(t)
+}
+
+take_result :: (t: *Translator, type: Type) {
+    if type == .NONE then return
+
+    if is_float(type) {
+        t.used_x |= 1
+        push_xmm(t, type, 0)
+    }
+    else {
+        t.used |= 1 << RAX
+        push_register(t, type, RAX)
+    }
+}
+
+call_target :: (t: *Translator, target: i64) {
+    byte(t, 0xE8)
+    t.calls.add(⦃t.out.count, target⦄)
+    four(t, 0)
+}
+
+call_procedure :: (t: *Translator, target: i64) {
+    s := signature_of(t, target)
+    give_arguments(t, s)
+    call_target(t, target)
+    take_result(t, s.result)
+}
+
+call_helper :: (t: *Translator, helper: Helper, s: Signature) {
+    give_arguments(t, s)
+    call_target(t, HELPER + i64'helper)
+    take_result(t, s.result)
+}
+
+call_by_table :: (t: *Translator) {
+    signature := take_count(t.r)
+    _ := take_number(t.r)
+    *index := take(t, .I32)
+    into_register(t, index, RAX)
+    s := t.program.signatures[signature]
+    release(t, index)
+
+    // (rax is this call's own: an argument still in a register isn't in it)
+    give_arguments(t, s)
+    emit(t, 0, 0x3B, RAX, offset_from(STATE, STATE_TABLE_COUNT), wide: true)
+    trap_if(t, ABOVE_EQUAL, .TABLE)
+    emit(t, 0, 0xC1, 4, register(RAX), wide: true, after: 1)
+    byte(t, 4)
+    emit(t, 0, 0x03, RAX, offset_from(STATE, STATE_TABLE), wide: true)
+    emit(t, 0, 0x81, CMP, offset_from(RAX, 8), wide: true, after: 4)
+    four(t, t.signature_numbers[signature])
+    trap_if(t, UNEQUAL, .SIGNATURE)
+    emit(t, 0, 0xFF, 2, offset_from(RAX, 0))
+    take_result(t, s.result)
+}
+
+////////////////////////////////
+// Locals and globals
+
+// Every use of a local's value still on the stack, before it's changed, made a
+// copy of what it was.
+keep_local :: (t: *Translator, k: i64) {
+    for i: t.controls[# - 1].height < t.stack.count {
+        *v := t.stack[i]
+        if v.kind != .LOCAL or v.n != k
+            continue
+
+        if is_float(v.type) then in_xmm_of_own(t, v) else own_register(t, v)
+        t.stack[i] = v
+    }
+}
+
+in_xmm_of_own :: (t: *Translator, v: *Value) {
+    if v.kind == .XMM then return
+
+    r := take_xmm(t)
+    load_xmm(t, v, r)
+    v = ⦃.XMM, v.type, r⦄
+}
+
+set_local :: (t: *Translator, k: i64, keep: bool) {
+    l := t.locals[k]
+    v := take(t, l.type)
+    keep_local(t, k)
+    if l.register < 0 {
+        store_value(t, v, local_place(t, k))
+    }
+    else if is_float(l.type) {
+        load_xmm(t, v, l.register)
+    }
+    else {
+        load_register(t, v, l.register)
+    }
+
+    // (what's kept is read from the register it's in still, or the local)
+    if keep and (v.kind == .REGISTER or v.kind == .XMM or v.kind == .CONSTANT) {
+        push(t, v)
+    }
+    else {
+        release(t, v)
+        if keep then push(t, ⦃.LOCAL, l.type, 0, k⦄)
+    }
+}
+
+global_place :: (k: i64 -> Operand) { return offset_from(STATE, STATE_GLOBALS + 16 * k) }
+
+get_global :: (t: *Translator, k: i64) {
+    if k >= t.program.globals.count {
+        fail_with(t, "it names a global that isn't there")
+        return
+    }
+
+    g := t.program.globals[k]
+    if !g.mutable and g.type != .V128 {
+        push(t, ⦃.CONSTANT, g.type, 0, constant_bits(g.type, i64''g.bits)⦄)
+    }
+    else if is_float(g.type) {
+        r := take_xmm(t)
+        load_xmm(t, ⦃.SLOT, g.type⦄, r, global_place(k))
+        push_xmm(t, g.type, r)
+    }
+    else {
+        r := take_register(t)
+        emit(t, 0, 0x8B, r, global_place(k), wide: is_wide(g.type))
+        push_register(t, g.type, r)
+    }
+}
+
+// A constant as a Value holds it: an I32 signed.
+constant_bits :: (type: Type, n: i64 -> i64) #pure { return if type == .I32 then i64'i32''n else n }
+
+////////////////////////////////
+// Memory
+
+// Where a load or a store is, its address `v` and the offset its instruction
+// has. R11 may be part of it.
+memory_place :: (t: *Translator, v: *Value, offset: u64 -> Operand) {
+    if !t.program.wide {
+        if v.kind == .CONSTANT {
+            at := (v.n & 0xFFFF_FFFF) + i64''offset
+            if at <= 0x7FFF_FFFF
+                return offset_from(MEMORY, at)
+
+            move_constant(t, SPARE, at)
+
+            return ⦃.INDEXED, MEMORY, SPARE, 0⦄
+        }
+
+        in_register(t, v)
+        if offset <= 0x7FFF_FFFF
+            return ⦃.INDEXED, MEMORY, register_of(t, v), i64'offset⦄
+
+        move_constant(t, SPARE, i64''offset)
+        arithmetic(t, ADD, SPARE, register(register_of(t, v)), wide: true)
+
+        return ⦃.INDEXED, MEMORY, SPARE, 0⦄
+    }
+
+    // (a 64-bit address can be anything: held to the most a memory can have,
+    // past which are 4 GB that are never the program's)
+    in_register(t, v)
+    r := register_of(t, v)
+    emit(t, 0, 0x3B, r, offset_from(STATE, STATE_ADDRESS_LIMIT), wide: true)
+    trap_if(t, ABOVE, .MEMORY)
+    if offset <= 0x7FFF_FFFF
+        return ⦃.INDEXED, MEMORY, r, i64'offset⦄
+
+    if offset > ADDRESS_LIMIT {
+        jump_to(t, t.traps[.MEMORY])
+
+        return offset_from(MEMORY, 0)
+    }
+
+    move_constant(t, SPARE, i64''offset)
+    arithmetic(t, ADD, SPARE, register(r), wide: true)
+    emit(t, 0, 0x3B, SPARE, offset_from(STATE, STATE_ADDRESS_LIMIT), wide: true)
+    trap_if(t, ABOVE, .MEMORY)
+
+    return ⦃.INDEXED, MEMORY, SPARE, 0⦄
+}
+
+// (a 32-bit memory's is 32 bits: what's reserved for one goes no further)
+take_offset :: (t: *Translator -> u64) {
+    _ := take_number(t.r)
+    offset := take_number(t.r)
+    if t.program.wide or offset <= 0xFFFF_FFFF
+        return offset
+
+    fail_with(t, "it has an offset too big for its memory")
+
+    return 0
+}
+
+load_integer :: (t: *Translator, type: Type, opcode: i64, wide: bool) {
+    offset := take_offset(t)
+    *v := take(t, address_type(t))
+    from := memory_place(t, v, offset)
+    release(t, v)
+    r := take_register(t)
+    emit(t, 0, opcode, r, from, wide: wide)
+    push_register(t, type, r)
+}
+
+load_float :: (t: *Translator, type: Type) {
+    offset := take_offset(t)
+    *v := take(t, address_type(t))
+    from := memory_place(t, v, offset)
+    release(t, v)
+    r := take_xmm(t)
+    load_xmm(t, ⦃.SLOT, type⦄, r, from)
+    push_xmm(t, type, r)
+}
+
+// A store of the value's low `size` bytes.
+store_integer :: (t: *Translator, type: Type, size: i64) {
+    offset := take_offset(t)
+    *v := take(t, type)
+    *at := take(t, address_type(t))
+    if v.kind == .CONSTANT and (size < 8 or fits_four(v.n)) {
+        to := memory_place(t, at, offset)
+        n := if size == 4 or size == 8 then 4 else size
+        emit(t, if size == 2 then 0x66 else 0, if size == 1 then 0xC6 else 0xC7, 0, to, wide: size == 8, after: n)
+        for k: 0 < n { byte(t, v.n >> (8 * k)) }
+        release(t, at)
+
+        return
+    }
+
+    in_register(t, v)
+    to := memory_place(t, at, offset)
+    emit(t, if size == 2 then 0x66 else 0, if size == 1 then 0x88 else 0x89, register_of(t, v), to, wide: size == 8, low: size == 1)
+    release(t, v)
+    release(t, at)
+}
+
+store_float :: (t: *Translator, type: Type) {
+    offset := take_offset(t)
+    *v := take(t, type)
+    *at := take(t, address_type(t))
+    in_xmm(t, v)
+    store_value(t, v, memory_place(t, at, offset))
+    release(t, v)
+    release(t, at)
+}
+
+ADDRESS :: Type.I64
+
+// The types of a copy's or a fill's arguments: addresses are the memory's.
+address_type :: (t: *Translator -> Type) { return if t.program.wide then .I64 else .I32 }
+
+// A copy or a fill of a few bytes, a number known here: read all before any's
+// written, as its two places may overlap.
+FEW_BYTES :: 64
+
+copy_few :: (t: *Translator, count: i64) {
+    *from := take(t, address_type(t))
+    *to := take(t, address_type(t))
+    if count == 0 {
+        release(t, from)
+        release(t, to)
+
+        return
+    }
+
+    size, pieces := piece_of(count)
+    *held: [4] i64
+    in_register(t, from)
+    in_register(t, to)
+    for k: 0 < pieces {
+        at := memory_place(t, from, u64'piece_place(k, size, count))
+        if size >= 4 {
+            held[k] = take_xmm(t)
+            vex(t, if size == 4 then P_F3 else if size == 8 then P_F2 else P_NONE, MAP_0F, 0x10, held[k], 0, at)
+        }
+        else {
+            held[k] = take_register(t)
+            emit(t, 0, if size == 2 then 0x0FB7 else 0x0FB6, held[k], at)
+        }
+    }
+
+    for k: 0 < pieces {
+        at := memory_place(t, to, u64'piece_place(k, size, count))
+        if size >= 4 {
+            vex(t, if size == 4 then P_F3 else if size == 8 then P_F2 else P_NONE, MAP_0F, 0x11, held[k], 0, at)
+            t.used_x &= ~(1 << held[k])
+        }
+        else {
+            emit(t, if size == 2 then 0x66 else 0, if size == 2 then 0x89 else 0x88, held[k], at, low: size == 1)
+            t.used &= ~(1 << held[k])
+        }
+    }
+
+    release(t, from)
+    release(t, to)
+}
+
+// How many bytes at a time, and how many times: the last may go over what the
+// one before did.
+piece_of :: (count: i64 -> size: i64, pieces: i64) #pure {
+    size = if count >= 16 then 16 else if count >= 8 then 8 else if count >= 4 then 4 else if count >= 2 then 2 else 1
+    pieces = (count + size - 1) / size
+}
+
+piece_place :: (k: i64, size: i64, count: i64 -> i64) #pure { return if (k + 1) * size > count then count - size else k * size }
+
+fill_few :: (t: *Translator, value: i64, count: i64) {
+    *to := take(t, address_type(t))
+    if count == 0 {
+        release(t, to)
+        return
+    }
+
+    size, pieces := piece_of(count)
+    each := i64''(u64'(value & 0xFF) * 0x0101_0101_0101_0101)
+    in_register(t, to)
+    if size >= 4 {
+        if value & 0xFF == 0 then zero_x(t, XMM_SPARE) else vex(t, P_NONE, MAP_0F, 0x10, XMM_SPARE, 0, pool_wide(t, each, each))
+    }
+
+    for k: 0 < pieces {
+        at := memory_place(t, to, u64'piece_place(k, size, count))
+        if size >= 4 {
+            vex(t, if size == 4 then P_F3 else if size == 8 then P_F2 else P_NONE, MAP_0F, 0x11, XMM_SPARE, 0, at)
+        }
+        else {
+            emit(t, if size == 2 then 0x66 else 0, if size == 2 then 0xC7 else 0xC6, 0, at, after: size)
+            for j: 0 < size { byte(t, each >> (8 * j)) }
+        }
+    }
+
+    release(t, to)
+}
+
+////////////////////////////////
+// Numbers
+
+push_constant :: (t: *Translator, type: Type, n: i64) { push(t, ⦃.CONSTANT, type, 0, n⦄) }
+
+// + - & | ^ and comparisons: `op` by the number of its constant's form.
+integer_operation :: (t: *Translator, op: i64, type: Type) {
+    wide := type == .I64
+    *b := take(t, type)
+    *a := take(t, type)
+    if op != SUB and (a.kind == .CONSTANT or b.kind == .REGISTER and a.kind != .REGISTER) {
+        a, b = b, a
+    }
+
+    if op == ADD and a.kind == .LOCAL and t.locals[a.n].register >= 0 and b.kind == .CONSTANT and fits_four(b.n) {
+        r := take_register(t)
+        emit(t, 0, 0x8D, r, offset_from(t.locals[a.n].register, b.n), wide: wide)
+        push_register(t, type, r)
+
+        return
+    }
+
+    own_register(t, a)
+    if b.kind == .CONSTANT and !fits_four(b.n) then own_register(t, b)
+    if b.kind == .CONSTANT then arithmetic_constant(t, op, a.register, b.n, wide) else arithmetic(t, op, a.register, operand_of(t, b), wide)
+    release(t, b)
+    push_register(t, type, a.register)
+}
+
+COMPARISONS :: [10] i64⟦EQUAL, UNEQUAL, LESS, BELOW, GREATER, ABOVE, LESS_EQUAL, BELOW_EQUAL, GREATER_EQUAL, ABOVE_EQUAL⟧
+
+// The comparison of the same two the other way round.
+turned_round :: (condition: i64 -> i64) #pure {
+    return if condition is {
+        case LESS: GREATER
+        case GREATER: LESS
+        case LESS_EQUAL: GREATER_EQUAL
+        case GREATER_EQUAL: LESS_EQUAL
+        case BELOW: ABOVE
+        case ABOVE: BELOW
+        case BELOW_EQUAL: ABOVE_EQUAL
+        case ABOVE_EQUAL: BELOW_EQUAL
+        case: condition
+    }
+}
+
+compare_integers :: (t: *Translator, condition: i64, type: Type) {
+    wide := type == .I64
+    *b := take(t, type)
+    *a := take(t, type)
+    *c := condition
+    if a.kind == .CONSTANT and b.kind != .CONSTANT {
+        a, b = b, a
+        c = turned_round(c)
+    }
+
+    in_register(t, a)
+    if b.kind == .CONSTANT and !fits_four(b.n) then own_register(t, b)
+    r := register_of(t, a)
+    if b.kind == .CONSTANT and b.n == 0 {
+        emit(t, 0, 0x85, r, register(r), wide: wide)
+    }
+    else if b.kind == .CONSTANT {
+        arithmetic_constant(t, CMP, r, b.n, wide)
+    }
+    else {
+        arithmetic(t, CMP, r, operand_of(t, b), wide)
+    }
+
+    release(t, a)
+    release(t, b)
+    push_flags(t, c)
+}
+
+is_zero :: (t: *Translator, type: Type) {
+    *v := take(t, type)
+    if v.kind == .FLAGS {
+        push_flags(t, v.n ~ 1)
+        return
+    }
+
+    in_register(t, v)
+    r := register_of(t, v)
+    emit(t, 0, 0x85, r, register(r), wide: type == .I64)
+    release(t, v)
+    push_flags(t, EQUAL)
+}
+
+multiply :: (t: *Translator, type: Type) {
+    wide := type == .I64
+    *b := take(t, type)
+    *a := take(t, type)
+    if a.kind == .CONSTANT or b.kind == .REGISTER and a.kind != .REGISTER {
+        a, b = b, a
+    }
+
+    if b.kind == .CONSTANT and fits_four(b.n) {
+        in_register(t, a)
+        from := operand_of(t, a)
+        release(t, a)
+        r := take_register(t)
+        emit(t, 0, 0x69, r, from, wide: wide, after: 4)
+        four(t, b.n)
+        push_register(t, type, r)
+
+        return
+    }
+
+    own_register(t, a)
+    if b.kind == .CONSTANT then own_register(t, b)
+    emit(t, 0, 0x0FAF, a.register, operand_of(t, b), wide: wide)
+    release(t, b)
+    push_register(t, type, a.register)
+}
+
+// A division, or its remainder: the processor's own fault is the trap where
+// it's by 0, or gives what doesn't fit.
+divide :: (t: *Translator, type: Type, signed: bool, remainder: bool) {
+    wide := type == .I64
+    *b := take(t, type)
+    *a := take(t, type)
+    RESULTS :: (1 << RAX) | (1 << RDX)
+    in_register(t, b, avoid: RESULTS)
+    into_register(t, a, RAX)
+    claim_register(t, RDX)
+    d := register_of(t, b)
+    *end: Label
+    minus_one := signed and remainder
+    if signed {
+        if minus_one {
+            // (the least number's remainder by -1 is 0, not a fault)
+            *other: Label
+            arithmetic_constant(t, CMP, d, -1, wide)
+            jump_if(t, UNEQUAL, other)
+            emit(t, 0, 0x33, RDX, register(RDX))
+            jump_to(t, end)
+            place_label(t, other)
+        }
+
+        if wide then byte(t, 0x48)
+        byte(t, 0x99)
+        emit(t, 0, 0xF7, 7, register(d), wide: wide)
+    }
+    else {
+        emit(t, 0, 0x33, RDX, register(RDX))
+        emit(t, 0, 0xF7, 6, register(d), wide: wide)
+    }
+
+    place_label(t, end)
+    release(t, b)
+    result := if remainder then RDX else RAX
+    t.used &= ~RESULTS
+    t.used |= 1 << result
+    push_register(t, type, result)
+}
+
+// A shift or a turn, by its number: shl 4, shr 5, sar 7, rol 0, ror 1.
+shift_integer :: (t: *Translator, op: i64, type: Type) {
+    wide := type == .I64
+    *b := take(t, type)
+    *a := take(t, type)
+    if b.kind == .CONSTANT {
+        own_register(t, a)
+        emit(t, 0, 0xC1, op, register(a.register), wide: wide, after: 1)
+        byte(t, b.n & (if wide then 63 else 31))
+        push_register(t, type, a.register)
+
+        return
+    }
+
+    own_register(t, a, avoid: 1 << RCX)
+    into_register(t, b, RCX)
+    emit(t, 0, 0xD3, op, register(a.register), wide: wide)
+    release(t, b)
+    push_register(t, type, a.register)
+}
+
+// An instruction of one operand, `given`, and a result apart from it.
+one_operand :: (t: *Translator, given: Type, type: Type, prefix: i64, opcode: i64, wide: bool, low: bool = false) {
+    *v := take(t, given)
+    if v.kind == .CONSTANT then own_register(t, v)
+    in_register(t, v)
+    from := operand_of(t, v)
+    release(t, v)
+    r := take_register(t)
+    emit(t, prefix, opcode, r, from, wide: wide, low: low)
+    push_register(t, type, r)
+}
+
+// An I64's low half, or an I32 as an I64 with nothing above it.
+halve :: (t: *Translator, to: Type) {
+    v := take(t, if to == .I32 then .I64 else .I32)
+    if v.kind == .CONSTANT {
+        push_constant(t, to, if to == .I32 then i64'i32''v.n else v.n & 0xFFFF_FFFF)
+        return
+    }
+
+    from := operand_of(t, v)
+    release(t, v)
+    if v.kind == .REGISTER and to == .I64 {
+        t.used |= 1 << v.register
+        push_register(t, to, v.register)
+
+        return
+    }
+
+    r := take_register(t)
+    emit(t, 0, 0x8B, r, from)
+    push_register(t, to, r)
+}
+
+// a where the test isn't 0, or b: WebAssembly's select.
+choose :: (t: *Translator) {
+    *test := take(t, .I32)
+    condition := condition_of(t, test)
+    *b := take_any(t)
+    *a := take(t, b.type)
+    if is_float(a.type) {
+        // (the flags are the test's all through: nothing here changes them)
+        if a.kind != .XMM {
+            r := take_xmm(t)
+            load_xmm(t, a, r)
+            a = ⦃.XMM, a.type, r⦄
+        }
+
+        in_xmm(t, b)
+        *kept: Label
+        jump_if(t, condition, kept)
+        move_x(t, a.register, register_of(t, b))
+        place_label(t, kept)
+        release(t, b)
+        push_xmm(t, a.type, a.register)
+
+        return
+    }
+
+    own_register(t, a)
+    if b.kind == .CONSTANT then own_register(t, b)
+    emit(t, 0, 0x0F40 | (condition ~ 1), a.register, operand_of(t, b), wide: a.type == .I64)
+    release(t, b)
+    push_register(t, a.type, a.register)
+}
+
+////////////////////////////////
+// Floats
+
+scalar_prefix :: (type: Type -> i64) #pure { return if type == .F32 then P_F3 else P_F2 }
+
+float_operation :: (t: *Translator, opcode: i64, type: Type) {
+    *b := take(t, type)
+    *a := take(t, type)
+    in_xmm(t, a)
+    o := float_operand(t, b)
+    r := result_xmm(t, a, b)
+    vex(t, scalar_prefix(type), MAP_0F, opcode, r, register_of(t, a), o)
+    push_xmm(t, type, r)
+}
+
+// < > <= >= as the flags have them, none true of a NaN; == and != as a 0 or
+// a 1.
+compare_floats :: (t: *Translator, kind: i64, type: Type) {
+    *b := take(t, type)
+    *a := take(t, type)
+    if kind < 2 {
+        in_xmm(t, a)
+        vex_byte(t, scalar_prefix(type), MAP_0F, 0xC2, XMM_SPARE, register_of(t, a), float_operand(t, b), if kind == 0 then 0 else 4)
+        release(t, a)
+        release(t, b)
+        r := take_register(t)
+        vex(t, P_66, MAP_0F, 0x7E, XMM_SPARE, 0, register(r))
+        arithmetic_constant(t, AND, r, 1, wide: false)
+        push_register(t, .I32, r)
+
+        return
+    }
+
+    // (a < b is b > a: "above" is false where either's a NaN)
+    if kind == 2 or kind == 4 {
+        a, b = b, a
+    }
+
+    in_xmm(t, a)
+    vex(t, if type == .F32 then P_NONE else P_66, MAP_0F, 0x2E, register_of(t, a), 0, float_operand(t, b))
+    release(t, a)
+    release(t, b)
+    push_flags(t, if kind == 2 or kind == 3 then ABOVE else ABOVE_EQUAL)
+}
+
+SIGN_32 :: -0x7FFF_FFFF_8000_0000 // the top bit of each half
+SIGN_64 :: -0x8000_0000_0000_0000
+
+sign_bits :: (t: *Translator, type: Type -> Operand) {
+    n := if type == .F32 then i64'SIGN_32 else i64'SIGN_64
+
+    return pool_wide(t, n, n)
+}
+
+float_one :: (t: *Translator, kind: i64, type: Type) {
+    *v := take(t, type)
+    if kind is {
+        case 0, 1:
+            // abs, neg
+            in_xmm(t, v)
+            r := result_xmm(t, v)
+            if kind == 1 {
+                vex(t, P_NONE, MAP_0F, 0x57, r, register_of(t, v), sign_bits(t, type))
+            }
+            else {
+                vex(t, P_NONE, MAP_0F, 0x10, XMM_SPARE, 0, sign_bits(t, type))
+                vex(t, P_NONE, MAP_0F, 0x55, r, XMM_SPARE, register(register_of(t, v)))
+            }
+
+            push_xmm(t, type, r)
+        case 2, 3, 4, 5:
+            // ceil, floor, trunc, nearest
+            o := float_operand(t, v)
+            r := result_xmm(t, v)
+            zero_unless(t, r, o)
+            vex_byte(t, P_66, MAP_3A, if type == .F32 then 0x0A else 0x0B, r, r, o, if kind is { case 2: 10; case 3: 9; case 4: 11; case: 8 })
+            push_xmm(t, type, r)
+        case:
+            // sqrt
+            o := float_operand(t, v)
+            r := result_xmm(t, v)
+            zero_unless(t, r, o)
+            vex(t, scalar_prefix(type), MAP_0F, 0x51, r, r, o)
+            push_xmm(t, type, r)
+    }
+}
+
+// A result's register cleared first, where it isn't the operand's: the rest of
+// it goes in the result, which would otherwise wait for whatever made it.
+zero_unless :: (t: *Translator, r: i64, o: Operand) { if o.kind != .REGISTER or o.register != r then zero_x(t, r) }
+
+// The lesser or the greater, as WebAssembly has them: a NaN of either is the
+// result, and -0 is less than 0.
+least_or_most :: (t: *Translator, greatest: bool, type: Type) {
+    *b := take(t, type)
+    *a := take(t, type)
+    in_xmm(t, b)
+    in_xmm(t, a)
+    x := register_of(t, a)
+    y := register_of(t, b)
+    r := take_xmm(t)
+    *apart: Label
+    *not_a_number: Label
+    *end: Label
+    prefix := scalar_prefix(type)
+    vex(t, if type == .F32 then P_NONE else P_66, MAP_0F, 0x2E, x, 0, register(y))
+    jump_if(t, PARITY, not_a_number)
+    jump_if(t, UNEQUAL, apart)
+    vex(t, P_NONE, MAP_0F, if greatest then 0x54 else 0x56, r, x, register(y))
+    jump_to(t, end)
+    place_label(t, not_a_number)
+    vex(t, prefix, MAP_0F, 0x58, r, x, register(y))
+    jump_to(t, end)
+    place_label(t, apart)
+    vex(t, prefix, MAP_0F, if greatest then 0x5F else 0x5D, r, x, register(y))
+    place_label(t, end)
+    release(t, a)
+    release(t, b)
+    push_xmm(t, type, r)
+}
+
+copy_sign :: (t: *Translator, type: Type) {
+    *b := take(t, type)
+    *a := take(t, type)
+    in_xmm(t, a)
+    in_xmm(t, b)
+    r := take_xmm(t)
+    vex(t, P_NONE, MAP_0F, 0x10, XMM_SPARE, 0, sign_bits(t, type))
+    vex(t, P_NONE, MAP_0F, 0x55, r, XMM_SPARE, register(register_of(t, a)))
+    vex(t, P_NONE, MAP_0F, 0x54, XMM_SPARE, XMM_SPARE, register(register_of(t, b)))
+    vex(t, P_NONE, MAP_0F, 0x56, r, r, register(XMM_SPARE))
+    release(t, a)
+    release(t, b)
+    push_xmm(t, type, r)
+}
+
+f64_bits :: (x: f64 -> i64) {
+    *held := x
+
+    return (^i64'^held)^
+}
+
+// A float made a whole number: one too big the nearest there is, and a NaN 0,
+// or, where it's `checked`, each a trap.
+float_to_integer :: (t: *Translator, from: Type, to: Type, signed: bool, checked: bool = false) {
+    v := take(t, from)
+    o := float_operand(t, v)
+    x := XMM_SPARE
+    if from == .F32 {
+        zero_unless(t, x, o)
+        vex(t, P_F3, MAP_0F, 0x5A, x, x, o)
+    }
+    else {
+        load_xmm(t, v, x)
+    }
+
+    release(t, v)
+    if checked {
+        // (a comparison with a NaN is "below")
+        if to == .I64 and signed {
+            vex(t, P_66, MAP_0F, 0x2E, x, 0, pool_constant(t, f64_bits(-9223372036854775808.0)))
+            trap_if(t, BELOW, .CONVERSION)
+        }
+        else {
+            vex(t, P_66, MAP_0F, 0x2E, x, 0, pool_constant(t, f64_bits(if signed then -2147483649.0 else -1.0)))
+            trap_if(t, BELOW_EQUAL, .CONVERSION)
+        }
+
+        past := if to == .I32 { if signed then 2147483648.0 else 4294967296.0 } else { if signed then 9223372036854775808.0 else 18446744073709551616.0 }
+        vex(t, P_66, MAP_0F, 0x2E, x, 0, pool_constant(t, f64_bits(past)))
+        trap_if(t, ABOVE_EQUAL, .CONVERSION)
+    }
+
+    // (a NaN isn't equal to itself: 0 instead)
+    m := take_xmm(t)
+    vex_byte(t, P_F2, MAP_0F, 0xC2, m, x, register(x), 7)
+    vex(t, P_NONE, MAP_0F, 0x54, x, x, register(m))
+    r := take_register(t)
+    if to == .I32 {
+        least := if signed then -2147483648.0 else 0.0
+        greatest := if signed then 2147483647.0 else 4294967295.0
+        vex(t, P_F2, MAP_0F, 0x5F, x, x, pool_constant(t, f64_bits(least)))
+        vex(t, P_F2, MAP_0F, 0x5D, x, x, pool_constant(t, f64_bits(greatest)))
+        vex(t, P_F2, MAP_0F, 0x2C, r, 0, register(x), wide: true)
+        move_32(t, r, r)
+    }
+    else if signed {
+        vex(t, P_F2, MAP_0F, 0x2C, r, 0, register(x), wide: true)
+
+        // (too big either way gives the least there is: the greatest, where
+        // it's past 2 to the 63rd)
+        vex_byte(t, P_F2, MAP_0F, 0xC2, m, x, pool_constant(t, f64_bits(9223372036854775808.0)), 13)
+        vex(t, P_66, MAP_0F, 0x7E, m, 0, register(SPARE), wide: true)
+        arithmetic(t, XOR, r, register(SPARE), wide: true)
+    }
+    else {
+        vex(t, P_66, MAP_0F, 0x57, m, m, register(m))
+        vex(t, P_F2, MAP_0F, 0x5F, x, x, register(m))
+        vex(t, P_F2, MAP_0F, 0x2C, r, 0, register(x), wide: true)
+        vex(t, P_F2, MAP_0F, 0x5C, m, x, pool_constant(t, f64_bits(9223372036854775808.0)))
+        vex(t, P_F2, MAP_0F, 0x2C, SPARE, 0, register(m), wide: true)
+
+        // r | (r11 where r's top bit's set), then all ones past 2 to the 64th
+        other := take_register(t)
+        move(t, other, r)
+        emit(t, 0, 0xC1, 7, register(other), wide: true, after: 1)
+        byte(t, 63)
+        arithmetic(t, AND, SPARE, register(other), wide: true)
+        arithmetic(t, OR, r, register(SPARE), wide: true)
+        t.used &= ~(1 << other)
+        vex_byte(t, P_F2, MAP_0F, 0xC2, m, x, pool_constant(t, f64_bits(18446744073709551616.0)), 13)
+        vex(t, P_66, MAP_0F, 0x7E, m, 0, register(SPARE), wide: true)
+        arithmetic(t, OR, r, register(SPARE), wide: true)
+    }
+
+    t.used_x &= ~(1 << m)
+    push_register(t, to, r)
+}
+
+integer_to_float :: (t: *Translator, from: Type, to: Type, signed: bool) {
+    *v := take(t, from)
+    prefix := scalar_prefix(to)
+    x := take_xmm(t)
+    zero_x(t, x)
+    if signed or from == .I32 {
+        in_register(t, v)
+
+        // (an unsigned 32-bit one is a 64-bit one, its top half 0)
+        vex(t, prefix, MAP_0F, 0x2A, x, x, register(register_of(t, v)), wide: from == .I64 or !signed)
+        release(t, v)
+        push_xmm(t, to, x)
+
+        return
+    }
+
+    // (past what's signed: half of it, its last bit kept, then twice that)
+    own_register(t, v)
+    *big: Label
+    *end: Label
+    r := v.register
+    emit(t, 0, 0x85, r, register(r), wide: true)
+    jump_if(t, 8, big)
+    vex(t, prefix, MAP_0F, 0x2A, x, x, register(r), wide: true)
+    jump_to(t, end)
+    place_label(t, big)
+    move(t, SPARE, r)
+    arithmetic_constant(t, AND, SPARE, 1, wide: true)
+    emit(t, 0, 0xD1, 5, register(r), wide: true)
+    arithmetic(t, OR, r, register(SPARE), wide: true)
+    vex(t, prefix, MAP_0F, 0x2A, x, x, register(r), wide: true)
+    vex(t, prefix, MAP_0F, 0x58, x, x, register(x))
+    place_label(t, end)
+    release(t, v)
+    push_xmm(t, to, x)
+}
+
+////////////////////////////////
+// Each instruction
+
+ONE_WORD :: Signature⦃parameters: ⟦⟧, result: .NONE⦄
+
+// 0x45 to 0xA6: comparisons and arithmetic, a run of them for each type.
+translate_number :: (t: *Translator, op: i64) {
+    if op == 0x45 then is_zero(t, .I32)
+    else if op < 0x50 then compare_integers(t, COMPARISONS[op - 0x46], .I32)
+    else if op == 0x50 then is_zero(t, .I64)
+    else if op < 0x5B then compare_integers(t, COMPARISONS[op - 0x51], .I64)
+    else if op < 0x61 then compare_floats(t, op - 0x5B, .F32)
+    else if op < 0x67 then compare_floats(t, op - 0x61, .F64)
+    else if op < 0x79 then integer_instruction(t, op - 0x67, .I32)
+    else if op < 0x8B then integer_instruction(t, op - 0x79, .I64)
+    else if op < 0x99 then float_instruction(t, op - 0x8B, .F32)
+    else float_instruction(t, op - 0x99, .F64)
+}
+
+translate_instruction :: (t: *Translator, op: i64) [bad_program: string] {
+    if op >= 0x45 and op <= 0xA6 {
+        translate_number(t, op)
+        return
+    }
+
+    if op is {
+        case 0x00:
+            trap_here(t, .UNREACHABLE)
+            t.dead = true
+        case 0x01: _
+        case 0x02, 0x03:
+            if type := block_type(t) is bad_program
+                fail: bad_program
+
+            flush(t)
+            *c := Control⦃if op == 0x02 then .BLOCK else .LOOP, type, t.stack.count⦄
+            if op == 0x03 then place_label(t, c.label)
+            t.controls.add(c)
+        case 0x04:
+            if type := block_type(t) is bad_program
+                fail: bad_program
+
+            *test := take(t, .I32)
+            condition := condition_of(t, test)
+            flush(t)
+            *c := Control⦃.IF, type, t.stack.count⦄
+            jump_if(t, condition ~ 1, c.otherwise)
+            t.controls.add(c)
+        case 0x05: start_else(t)
+        case 0x0B: end_block(t)
+        case 0x0C: branch(t, take_count(t.r))
+        case 0x0D: branch_if(t, take_count(t.r))
+        case 0x0E: branch_table(t)
+        case 0x0F: branch(t, t.controls.count - 1)
+        case 0x10: call_procedure(t, take_count(t.r))
+        case 0x11: call_by_table(t)
+        case 0x1A: release(t, take_any(t))
+        case 0x1B: choose(t)
+        case 0x1C:
+            _ := take_view(t.r, take_count(t.r))
+            choose(t)
+        case 0x20:
+            k := take_count(t.r)
+            push(t, ⦃.LOCAL, t.locals[k].type, 0, k⦄)
+        case 0x21: set_local(t, take_count(t.r), keep: false)
+        case 0x22: set_local(t, take_count(t.r), keep: true)
+        case 0x23: get_global(t, take_count(t.r))
+        case 0x24:
+            k := take_count(t.r)
+            if k >= t.program.globals.count then fail: bad_program = "it names a global that isn't there"
+
+            g := t.program.globals[k]
+            if !g.mutable then fail: bad_program = "it changes a global that can't be"
+
+            v := take(t, g.type)
+            store_value(t, v, global_place(k))
+            release(t, v)
+        case 0x28: load_integer(t, .I32, 0x8B, false)
+        case 0x29: load_integer(t, .I64, 0x8B, true)
+        case 0x2A: load_float(t, .F32)
+        case 0x2B: load_float(t, .F64)
+        case 0x2C: load_integer(t, .I32, 0x0FBE, false)
+        case 0x2D: load_integer(t, .I32, 0x0FB6, false)
+        case 0x2E: load_integer(t, .I32, 0x0FBF, false)
+        case 0x2F: load_integer(t, .I32, 0x0FB7, false)
+        case 0x30: load_integer(t, .I64, 0x0FBE, true)
+        case 0x31: load_integer(t, .I64, 0x0FB6, false)
+        case 0x32: load_integer(t, .I64, 0x0FBF, true)
+        case 0x33: load_integer(t, .I64, 0x0FB7, false)
+        case 0x34: load_integer(t, .I64, 0x63, true)
+        case 0x35: load_integer(t, .I64, 0x8B, false)
+        case 0x36: store_integer(t, .I32, 4)
+        case 0x37: store_integer(t, .I64, 8)
+        case 0x38: store_float(t, .F32)
+        case 0x39: store_float(t, .F64)
+        case 0x3A: store_integer(t, .I32, 1)
+        case 0x3B: store_integer(t, .I32, 2)
+        case 0x3C: store_integer(t, .I64, 1)
+        case 0x3D: store_integer(t, .I64, 2)
+        case 0x3E: store_integer(t, .I64, 4)
+        case 0x3F, 0x40:
+            _ := take_byte(t.r)
+            type := address_type(t)
+
+            // (the memory's size is a growth of nothing)
+            if op == 0x3F then push_constant(t, type, 0)
+            call_helper(t, .GROW, ⦃⟦type⟧, type⦄)
+        case 0x41: push_constant(t, .I32, i64'i32''take_signed(t.r))
+        case 0x42: push_constant(t, .I64, take_signed(t.r))
+        case 0x43, 0x44:
+            bytes := take_view(t.r, if op == 0x43 then 4 else 8)
+            *n := i64'0
+            for b, k: bytes { n |= i64''(u64'b << u64'(k * 8)) }
+            push_constant(t, if op == 0x43 then .F32 else .F64, n)
+        case 0xA7: halve(t, .I32)
+        case 0xA8, 0xA9, 0xAA, 0xAB: float_to_integer(t, if op < 0xAA then .F32 else .F64, .I32, op & 1 == 0, checked: true)
+        case 0xAC: one_operand(t, .I32, .I64, 0, 0x63, true)
+        case 0xAD: halve(t, .I64)
+        case 0xAE, 0xAF, 0xB0, 0xB1: float_to_integer(t, if op < 0xB0 then .F32 else .F64, .I64, op & 1 == 0, checked: true)
+        case 0xB2, 0xB3, 0xB4, 0xB5: integer_to_float(t, if op < 0xB4 then .I32 else .I64, .F32, op & 1 == 0)
+        case 0xB7, 0xB8, 0xB9, 0xBA: integer_to_float(t, if op < 0xB9 then .I32 else .I64, .F64, op & 1 == 1)
+        case 0xB6, 0xBB:
+            from: Type = if op == 0xB6 then .F64 else .F32
+            v := take(t, from)
+            o := float_operand(t, v)
+            r := result_xmm(t, v)
+            zero_unless(t, r, o)
+            vex(t, scalar_prefix(from), MAP_0F, 0x5A, r, r, o)
+            push_xmm(t, if op == 0xB6 then .F32 else .F64, r)
+        case 0xBC, 0xBD:
+            *v := take(t, if op == 0xBC then .F32 else .F64)
+            v.type = if op == 0xBC then .I32 else .I64
+            reinterpret_float(t, v)
+        case 0xBE, 0xBF:
+            v := take(t, if op == 0xBE then .I32 else .I64)
+            type: Type = if op == 0xBE then .F32 else .F64
+            if v.kind == .CONSTANT {
+                push_constant(t, type, if type == .F32 then v.n & 0xFFFF_FFFF else v.n)
+            }
+            else {
+                o := operand_of(t, v)
+                release(t, v)
+                r := take_xmm(t)
+                vex(t, P_66, MAP_0F, 0x6E, r, 0, o, wide: type == .F64)
+                push_xmm(t, type, r)
+            }
+        case 0xC0: one_operand(t, .I32, .I32, 0, 0x0FBE, false, low: true)
+        case 0xC1: one_operand(t, .I32, .I32, 0, 0x0FBF, false)
+        case 0xC2: one_operand(t, .I64, .I64, 0, 0x0FBE, true, low: true)
+        case 0xC3: one_operand(t, .I64, .I64, 0, 0x0FBF, true)
+        case 0xC4: one_operand(t, .I64, .I64, 0, 0x63, true)
+        case 0xFC:
+            if translate_more(t) is bad_program
+                fail: bad_program
+        case 0xFD:
+            if translate_simd(t, take_count(t.r)) is bad_program
+                fail: bad_program
+        case 0xFE:
+            if translate_atomic(t, take_count(t.r)) is bad_program
+                fail: bad_program
+        case: fail: bad_program = "it has an instruction this can't run (0x«op, ⦃base: 16⦄»)"
+    }
+}
+
+// (a float's bits as they are: where it's kept in memory, they're read there)
+reinterpret_float :: (t: *Translator, v: *Value) {
+    if v.kind == .CONSTANT {
+        push_constant(t, v.type, constant_bits(v.type, v.n))
+        return
+    }
+
+    o := operand_of(t, v)
+    release(t, v)
+    r := take_register(t)
+    if o.kind == .REGISTER then vex(t, P_66, MAP_0F, 0x7E, o.register, 0, register(r), wide: v.type == .I64) else emit(t, 0, 0x8B, r, o, wide: v.type == .I64)
+    push_register(t, v.type, r)
+}
+
+integer_instruction :: (t: *Translator, kind: i64, type: Type) {
+    wide := type == .I64
+    if kind is {
+        case 0: one_operand(t, type, type, 0xF3, 0x0FBD, wide)
+        case 1: one_operand(t, type, type, 0xF3, 0x0FBC, wide)
+        case 2: one_operand(t, type, type, 0xF3, 0x0FB8, wide)
+        case 3: integer_operation(t, ADD, type)
+        case 4: integer_operation(t, SUB, type)
+        case 5: multiply(t, type)
+        case 6: divide(t, type, signed: true, remainder: false)
+        case 7: divide(t, type, signed: false, remainder: false)
+        case 8: divide(t, type, signed: true, remainder: true)
+        case 9: divide(t, type, signed: false, remainder: true)
+        case 10: integer_operation(t, AND, type)
+        case 11: integer_operation(t, OR, type)
+        case 12: integer_operation(t, XOR, type)
+        case 13: shift_integer(t, 4, type)
+        case 14: shift_integer(t, 7, type)
+        case 15: shift_integer(t, 5, type)
+        case 16: shift_integer(t, 0, type)
+        case: shift_integer(t, 1, type)
+    }
+}
+
+float_instruction :: (t: *Translator, kind: i64, type: Type) {
+    if kind is {
+        case 7: float_operation(t, 0x58, type)
+        case 8: float_operation(t, 0x5C, type)
+        case 9: float_operation(t, 0x59, type)
+        case 10: float_operation(t, 0x5E, type)
+        case 11: least_or_most(t, false, type)
+        case 12: least_or_most(t, true, type)
+        case 13: copy_sign(t, type)
+        case: float_one(t, kind, type)
+    }
+}
+
+// 0xFC's: floats made whole numbers, and the memory's.
+translate_more :: (t: *Translator) [bad_program: string] {
+    kind := take_count(t.r)
+    a := address_type(t)
+    if kind is {
+        case 0, 1, 2, 3, 4, 5, 6, 7: float_to_integer(t, if kind & 2 == 0 then .F32 else .F64, if kind < 4 then .I32 else .I64, kind & 1 == 0)
+        case 8:
+            k := take_count(t.r)
+            _ := take_byte(t.r)
+            push_constant(t, .I32, k)
+            call_helper(t, .DATA, ⦃⟦a, .I32, .I32, .I32⟧, .NONE⦄)
+        case 9:
+            push_constant(t, .I32, take_count(t.r))
+            call_helper(t, .DROP, ⦃⟦.I32⟧, .NONE⦄)
+        case 10:
+            _ := take_byte(t.r)
+            _ := take_byte(t.r)
+            if count := constant_under(t, 0) is not absent {
+                if count >= 0 and count <= FEW_BYTES {
+                    _ := take(t, a)
+                    copy_few(t, count)
+
+                    return
+                }
+            }
+
+            call_helper(t, .COPY, ⦃⟦a, a, a⟧, .NONE⦄)
+        case 11:
+            _ := take_byte(t.r)
+            if size := constant_under(t, 0) is not absent {
+                if value := constant_under(t, 1) is not absent {
+                    if size >= 0 and size <= FEW_BYTES {
+                        _ := take(t, a)
+                        _ := take(t, .I32)
+                        fill_few(t, value, size)
+
+                        return
+                    }
+                }
+            }
+
+            call_helper(t, .FILL, ⦃⟦a, .I32, a⟧, .NONE⦄)
+        case: fail: bad_program = "it has an instruction this can't run (0xFC «kind»)"
+    }
+}
+
+////////////////////////////////
+// Threads
+
+// Where an atomic instruction's place is: its address must be a whole number of
+// its size.
+atomic_place :: (t: *Translator, v: *Value, offset: u64, size: i64 -> Operand) {
+    at := memory_place(t, v, offset)
+    if size == 1 then return at
+
+    if at.kind == .INDEXED {
+        emit(t, 0, 0x8D, SPARE, offset_from(at.index, at.offset), wide: true)
+    }
+    else {
+        move_constant(t, SPARE, at.offset)
+    }
+
+    emit(t, 0, 0xF7, 0, register(SPARE), after: 4)
+    four(t, size - 1)
+    trap_if(t, UNEQUAL, .UNALIGNED)
+
+    return ⦃.INDEXED, MEMORY, SPARE, 0⦄
+}
+
+SIZES :: [7] i64⟦4, 8, 1, 2, 1, 2, 4⟧
+
+translate_atomic :: (t: *Translator, kind: i64) [bad_program: string] {
+    a := address_type(t)
+    if kind == 3 {
+        _ := take_byte(t.r)
+
+        // mfence
+        byte(t, 0x0F)
+        byte(t, 0xAE)
+        byte(t, 0xF0)
+
+        return
+    }
+
+    offset := take_offset(t)
+    if kind <= 2 {
+        // (its offset goes with it: an argument more)
+        push_constant(t, .I64, i64''offset)
+        if kind is {
+            case 0: call_helper(t, .WAKE, ⦃⟦a, .I32, .I64⟧, .I32⦄)
+            case 1: call_helper(t, .WAIT_32, ⦃⟦a, .I32, .I64, .I64⟧, .I32⦄)
+            case: call_helper(t, .WAIT_64, ⦃⟦a, .I64, .I64, .I64⟧, .I32⦄)
+        }
+
+        return
+    }
+
+    if kind < 0x10 or kind > 0x4E
+        fail: bad_program = "it has an instruction this can't run (0xFE «kind»)"
+
+    // (a load is any load, and a store an exchange, which every thread sees in
+    // one order)
+    group := if kind < 0x17 then 0 else if kind < 0x1E then 1 else 2 + (kind - 0x1E) / 7
+    which := if group == 0 then kind - 0x10 else if group == 1 then kind - 0x17 else (kind - 0x1E) % 7
+
+    // (a load's narrow ones are in another order from the rest: 32's 8 and 16,
+    // then 64's)
+    size := SIZES[which]
+    type: Type = if which == 1 or which >= 4 then .I64 else .I32
+    prefix := if size == 2 then 0x66 else 0
+    wide := size == 8
+    if group == 0 {
+        *v := take(t, a)
+        at := atomic_place(t, v, offset, size)
+        release(t, v)
+        r := take_register(t)
+        emit(t, 0, if size is { case 1: 0x0FB6; case 2: 0x0FB7; case: 0x8B }, r, at, wide: wide)
+        push_register(t, type, r)
+
+        return
+    }
+
+    *v := take(t, type)
+    if group == 8 {
+        // compare and exchange: what it's compared with in rax
+        *expected := take(t, type)
+        *address := take(t, a)
+        in_register(t, v, avoid: 1 << RAX)
+        in_register(t, address, avoid: 1 << RAX)
+        into_register(t, expected, RAX)
+        at := atomic_place(t, address, offset, size)
+        byte(t, 0xF0)
+        emit(t, prefix, if size == 1 then 0x0FB0 else 0x0FB1, register_of(t, v), at, wide: wide, low: size == 1)
+        release(t, v)
+        release(t, address)
+        narrow_result(t, RAX, size)
+        push_register(t, type, RAX)
+
+        return
+    }
+
+    *address := take(t, a)
+    if group >= 4 and group <= 6 {
+        // and, or, xor: what was there in rax, tried until no other thread
+        // changed it between
+        in_register(t, v, avoid: 1 << RAX)
+        in_register(t, address, avoid: 1 << RAX)
+        claim_register(t, RAX)
+        made := take_register(t)
+        at := atomic_place(t, address, offset, size)
+        emit(t, 0, if size is { case 1: 0x0FB6; case 2: 0x0FB7; case: 0x8B }, RAX, at, wide: wide)
+        *again: Label
+        place_label(t, again)
+        move(t, made, RAX)
+        arithmetic(t, if group is { case 4: AND; case 5: OR; case: XOR }, made, register(register_of(t, v)), wide: true)
+        byte(t, 0xF0)
+        emit(t, prefix, if size == 1 then 0x0FB0 else 0x0FB1, made, at, wide: wide, low: size == 1)
+        jump_if(t, UNEQUAL, again)
+        t.used &= ~(1 << made)
+        release(t, v)
+        release(t, address)
+        narrow_result(t, RAX, size)
+        push_register(t, type, RAX)
+
+        return
+    }
+
+    own_register(t, v)
+    at := atomic_place(t, address, offset, size)
+    if group == 3 then emit(t, 0, 0xF7, 3, register(v.register), wide: true)
+    if group == 2 or group == 3 {
+        byte(t, 0xF0)
+        emit(t, prefix, if size == 1 then 0x0FC0 else 0x0FC1, v.register, at, wide: wide, low: size == 1)
+    }
+    else {
+        emit(t, prefix, if size == 1 then 0x86 else 0x87, v.register, at, wide: wide, low: size == 1)
+    }
+
+    release(t, address)
+    if group == 1 {
+        release(t, v)
+        return
+    }
+
+    narrow_result(t, v.register, size)
+    push_register(t, type, v.register)
+}
+
+// (the rest of a register an 8- or 16-bit exchange left as it was)
+narrow_result :: (t: *Translator, r: i64, size: i64) {
+    if size is {
+        case 1: emit(t, 0, 0x0FB6, r, register(r), low: true)
+        case 2: emit(t, 0, 0x0FB7, r, register(r))
+        case 4: move_32(t, r, r)
+        case: _
+    }
+}

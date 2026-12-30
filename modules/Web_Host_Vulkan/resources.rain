@@ -1,0 +1,462 @@
+// Textures, buffers and passes. A texture is kept as shaders read it
+// (SHADER_READ_ONLY_OPTIMAL) but while it's drawn into or copied, and each move
+// waits for all that's recorded before it.
+
+COLOUR_FORMAT :: Vulkan.Format.B8G8R8A8_UNORM // a canvas's, a pixel a u32 0xAARRGGBB
+AT_REST :: Vulkan.Image_Layout.SHADER_READ_ONLY_OPTIMAL
+
+BUFFER_MOST :: 2 * 1024 * 1024 * 1024 // of a program's, whose own memory is 4 GB
+BLOCK_BYTES :: 4 * 1024 * 1024
+PLACE_STEP :: 256 // what Vulkan asks of a place in a buffer at most
+
+////////////////////////////////
+// What's recorded
+
+begin :: (gpu: *Gpu) [vk_error: Vulkan.Result] {
+    if gpu.vk.begin() is vk_error
+        fail: vk_error
+}
+
+// The number of the submission that what's recorded now is in.
+serial_now :: (gpu: *Gpu -> u64) { return gpu.vk.submitted + 1 }
+
+// (one that hasn't been submitted isn't done)
+is_past :: (vk: *Vulkan.Headless, serial: u64 -> bool) { return serial <= vk.submitted and vk.is_done(serial) }
+
+aspect_of :: (t: Texture -> Vulkan.Image_Aspect_Flags) { return if t.is_depth then .DEPTH else .COLOR }
+
+move_texture :: (gpu: *Gpu, t: Texture, from: Vulkan.Image_Layout, to: Vulkan.Image_Layout) {
+    move_image(gpu, gpu.vk.commands, t.image, aspect_of(t), from, to)
+}
+
+move_image :: (gpu: *Gpu, commands: Vulkan.Command_Buffer, image: Vulkan.Image, aspect: Vulkan.Image_Aspect_Flags, from: Vulkan.Image_Layout, to: Vulkan.Image_Layout) {
+    barrier := Vulkan.Image_Memory_Barrier⦃
+        src_access_mask: .MEMORY_WRITE,
+        dst_access_mask: .MEMORY_READ | .MEMORY_WRITE,
+        old_layout: from,
+        new_layout: to,
+        src_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: Vulkan.QUEUE_FAMILY_IGNORED,
+        image: image,
+        subresource_range: ⦃aspect_mask: aspect, level_count: Vulkan.REMAINING_MIP_LEVELS, layer_count: Vulkan.REMAINING_ARRAY_LAYERS⦄,
+    ⦄
+    gpu.vk.api.cmd_pipeline_barrier(commands, .ALL_COMMANDS, .ALL_COMMANDS, ⦃⦄, ⦃⦄, ⦃⦄, ⟦barrier⟧)
+}
+
+// Everything recorded so far done, and what it wrote seen, before what's next.
+everything :: (gpu: *Gpu) {
+    barrier := Vulkan.Memory_Barrier⦃src_access_mask: .MEMORY_WRITE, dst_access_mask: .MEMORY_READ | .MEMORY_WRITE⦄
+    gpu.vk.api.cmd_pipeline_barrier(gpu.vk.commands, .ALL_COMMANDS, .ALL_COMMANDS, ⦃⦄, ⟦barrier⟧, ⦃⦄, ⦃⦄)
+    gpu.epoch += 1
+}
+
+////////////////////////////////
+// Textures
+
+// A texture made, clear (a canvas's black, `opaque`), in place of any there was
+// of its number.
+make_texture :: (gpu: *Gpu, id: u32, asked: Texture, opaque: bool) [vk_error: Vulkan.Result] {
+    free_texture(gpu, id)
+    if id == 0 {
+        refuse(gpu, "there can't be a texture 0, which is none")
+        return
+    }
+
+    limits := gpu.vk.properties.limits
+    most := limits.max_image_dimension_2d
+    *side := Math.max(asked.width, asked.height)
+    *levels_most: u32 = 1
+    while side > 1 {
+        side >>= 1
+        levels_most += 1
+    }
+
+    if asked.width == 0 or asked.height == 0 or asked.width > most or asked.height > most or asked.layers == 0 or asked.layers > limits.max_image_array_layers or asked.levels == 0 or asked.levels > levels_most {
+        refuse(gpu, `scratch "there can't be a texture «asked.width» by «asked.height», of «asked.layers» layers and «asked.levels» levels")
+        return
+    }
+
+    *t := asked
+    *usage: Vulkan.Image_Usage_Flags = .SAMPLED | .TRANSFER_SRC | .TRANSFER_DST
+    if t.drawn_into and t.is_depth then usage |= .DEPTH_STENCIL_ATTACHMENT
+    if t.drawn_into and !t.is_depth then usage |= .COLOR_ATTACHMENT
+    api := gpu.vk.api
+    if image := api.create_image(⦃image_type: .VALUE_2D, format: t.format, extent: ⦃t.width, t.height, 1⦄, mip_levels: t.levels, array_layers: t.layers, samples: .VALUE_1, tiling: .OPTIMAL, usage: usage, sharing_mode: .EXCLUSIVE, initial_layout: .UNDEFINED⦄) is vk_error
+        fail: vk_error
+
+    t.image = image
+    if memory := api.bound_memory(gpu.vk.memory, image, .DEVICE_LOCAL) is vk_error {
+        destroy_texture(api, t)
+        fail: vk_error
+    }
+
+    t.memory = memory
+    view_type: Vulkan.Image_View_Type = if t.layers > 1 then .VALUE_2D_ARRAY else .VALUE_2D
+    whole := Vulkan.Image_Subresource_Range⦃aspect_mask: aspect_of(t), level_count: t.levels, layer_count: t.layers⦄
+    if view := api.create_image_view(⦃image: image, view_type: view_type, format: t.format, subresource_range: whole⦄) is vk_error {
+        destroy_texture(api, t)
+        fail: vk_error
+    }
+
+    t.view = view
+    `gpu.memory gpu.textures[id] = t
+
+    end_pass(gpu)
+    if begin(gpu) is vk_error
+        fail: vk_error
+
+    move_texture(gpu, t, .UNDEFINED, .TRANSFER_DST_OPTIMAL)
+    if t.is_depth {
+        api.cmd_clear_depth_stencil_image(gpu.vk.commands, image, .TRANSFER_DST_OPTIMAL, ⦃0, 0⦄, ⟦whole⟧)
+    }
+    else {
+        *clear := Vulkan.Clear_Color_Value⦃float32: ⟦0, 0, 0, if opaque then 1 else 0⟧⦄
+        api.cmd_clear_color_image(gpu.vk.commands, image, .TRANSFER_DST_OPTIMAL, ^clear, ⟦whole⟧)
+    }
+
+    move_texture(gpu, t, .TRANSFER_DST_OPTIMAL, AT_REST)
+}
+
+destroy_texture :: (api: Vulkan.Device_Dispatch, t: *Texture) {
+    if t.view != null then api.destroy_image_view(t.view)
+    if t.image != null then api.destroy_image(t.image)
+    if t.memory != null then api.free_memory(t.memory)
+    t = ⦃⦄
+}
+
+free_texture :: (gpu: *Gpu, id: u32) {
+    if t := gpu.textures[id] is absent then return
+
+    if gpu.pass.is_open and (gpu.pass.colour == id or gpu.pass.depth == id) then end_pass(gpu)
+    `gpu.memory gpu.retired.add(⦃after: serial_now(gpu), texture: t⦄)
+    if gpu.textures.remove(id) is { case absent: _ }
+}
+
+// What's no longer used, destroyed.
+reclaim :: (gpu: *Gpu) {
+    for *r: gpu.retired {
+        if !is_past(gpu.vk, r.after) then continue r
+
+        destroy_texture(gpu.vk.api, r.texture)
+        gpu.vk.api.destroy_bound_buffer(r.buffer)
+        remove r
+    }
+}
+
+// Rows of a texture's level, in a layer, `row` bytes apart: a big one a strip
+// at a time, as the staging buffer holds them.
+write_texture :: (gpu: *Gpu, id: u32, level: u32, layer: u32, x: u32, y: u32, width: u32, height: u32, row: i64, bytes: [] u8) [vk_error: Vulkan.Result] {
+    if t := gpu.textures[id] is absent {
+        refuse(gpu, `scratch "pixels are written to texture «id», which isn't there")
+        return
+    }
+
+    if width == 0 or height == 0
+        return
+
+    level_width := Math.max(t.width >> Math.min(level, 31), 1)
+    level_height := Math.max(t.height >> Math.min(level, 31), 1)
+    wide := i64'width * t.texel
+    if level >= t.levels or layer >= t.layers or u64'x + u64'width > u64'level_width or u64'y + u64'height > u64'level_height {
+        refuse(gpu, `scratch "pixels are written outside texture «id»: «width» by «height» at «x», «y» of its level «level», which is «level_width» by «level_height»")
+        return
+    }
+
+    if t.format == .D32_SFLOAT {
+        refuse(gpu, `scratch "depths aren't written to texture «id», but drawn")
+        return
+    }
+
+    if row < wide or row % t.texel != 0 or bytes.count < row * (i64'height - 1) + wide {
+        refuse(gpu, `scratch "«bytes.count» bytes aren't «height» rows of «row», each «width» texels of texture «id»'s")
+        return
+    }
+
+    end_pass(gpu)
+    *from: i64 = 0
+    most := Math.max(1, gpu.vk.staged.count / wide)
+    if wide > gpu.vk.staged.count then fail: vk_error = .ERROR_OUT_OF_HOST_MEMORY
+
+    while from < i64'height {
+        rows := Math.min(most, i64'height - from)
+        if at := gpu.vk.staging_room(rows * wide) is vk_error
+            fail: vk_error
+
+        // (each row's own bytes, whatever's between them left out)
+        for k: 0 < rows { _ := gpu.vk.staged.overwrite(at + k * wide, bytes[(from + k) * row: (from + k) * row + wide]) }
+
+        move_texture(gpu, t, AT_REST, .TRANSFER_DST_OPTIMAL)
+        copy := Vulkan.Buffer_Image_Copy⦃
+            buffer_offset: u64'at,
+            image_subresource: ⦃aspect_mask: aspect_of(t), mip_level: level, base_array_layer: layer, layer_count: 1⦄,
+            image_offset: ⦃i32'x, i32'(i64'y + from), 0⦄,
+            image_extent: ⦃width, u32'rows, 1⦄,
+        ⦄
+        gpu.vk.api.cmd_copy_buffer_to_image(gpu.vk.commands, gpu.vk.staging.buffer, t.image, .TRANSFER_DST_OPTIMAL, ⟦copy⟧)
+        move_texture(gpu, t, .TRANSFER_DST_OPTIMAL, AT_REST)
+        from += rows
+    }
+}
+
+// Part of a texture of four bytes a texel read back, its rows one after
+// another, waited for.
+read_texture :: (gpu: *Gpu, t: Texture, at: Wide.i32x2, size: Wide.i32x2, into: [] *u8) [vk_error: Vulkan.Result] {
+    end_pass(gpu)
+    row := i64'size.x * 4
+    most := gpu.vk.read.count / row
+    if most == 0 then fail: vk_error = .ERROR_OUT_OF_HOST_MEMORY
+
+    *from: i64 = 0
+    while from < i64'size.y {
+        rows := Math.min(most, i64'size.y - from)
+        if begin(gpu) is vk_error
+            fail: vk_error
+
+        move_texture(gpu, t, AT_REST, .TRANSFER_SRC_OPTIMAL)
+        copy := Vulkan.Buffer_Image_Copy⦃
+            image_subresource: ⦃aspect_mask: .COLOR, layer_count: 1⦄,
+            image_offset: ⦃at.x, at.y + i32'from, 0⦄,
+            image_extent: ⦃u32'size.x, u32'rows, 1⦄,
+        ⦄
+        api := gpu.vk.api
+        api.cmd_copy_image_to_buffer(gpu.vk.commands, t.image, .TRANSFER_SRC_OPTIMAL, gpu.vk.readback.buffer, ⟦copy⟧)
+        move_texture(gpu, t, .TRANSFER_SRC_OPTIMAL, AT_REST)
+        told := Vulkan.Memory_Barrier⦃src_access_mask: .TRANSFER_WRITE, dst_access_mask: .HOST_READ⦄
+        api.cmd_pipeline_barrier(gpu.vk.commands, .TRANSFER, .HOST, ⦃⦄, ⟦told⟧, ⦃⦄, ⦃⦄)
+        if gpu.vk.submit_and_wait() is vk_error
+            fail: vk_error
+
+        if bytes := gpu.vk.fetched(rows * row) is vk_error
+            fail: vk_error
+
+        _ := into.overwrite(from * row, bytes)
+        from += rows
+    }
+}
+
+////////////////////////////////
+// Buffers
+
+// A buffer of the program's, each byte 0.
+make_buffer :: (gpu: *Gpu, id: u32, size: i64) [vk_error: Vulkan.Result] {
+    free_buffer(gpu, id)
+    if size > BUFFER_MOST then fail: vk_error = .ERROR_OUT_OF_DEVICE_MEMORY
+
+    whole := Math.max(16, (size + 3) & ~i64'3)
+    usage: Vulkan.Buffer_Usage_Flags = .STORAGE_BUFFER | .VERTEX_BUFFER | .UNIFORM_BUFFER | .TRANSFER_SRC | .TRANSFER_DST
+    if made := gpu.vk.api.create_bound_buffer(gpu.vk.memory, ⦃size: u64'whole, usage: usage, sharing_mode: .EXCLUSIVE⦄, .DEVICE_LOCAL) is vk_error
+        fail: vk_error
+
+    `gpu.memory gpu.buffers[id] = ⦃gpu: made, size: whole⦄
+    end_pass(gpu)
+    if begin(gpu) is vk_error
+        fail: vk_error
+
+    gpu.vk.api.cmd_fill_buffer(gpu.vk.commands, made.buffer, 0, Vulkan.WHOLE_SIZE, 0)
+    everything(gpu)
+}
+
+free_buffer :: (gpu: *Gpu, id: u32) {
+    if b := gpu.buffers[id] is absent then return
+
+    `gpu.memory gpu.retired.add(⦃after: serial_now(gpu), buffer: b.gpu⦄)
+    if gpu.buffers.remove(id) is { case absent: _ }
+}
+
+write_buffer :: (gpu: *Gpu, id: u32, offset: i64, bytes: [] u8) [vk_error: Vulkan.Result] {
+    if b := gpu.buffers[id] is absent {
+        refuse(gpu, `scratch "bytes are written to buffer «id», which isn't there")
+        return
+    }
+
+    if offset & 3 != 0 or bytes.count & 3 != 0 or offset + bytes.count > b.size {
+        refuse(gpu, `scratch "«bytes.count» bytes at «offset» aren't whole words inside buffer «id», which holds «b.size»")
+        return
+    }
+
+    if bytes.count == 0 then return
+
+    // (what's recorded before may read it yet)
+    end_pass(gpu)
+    if begin(gpu) is vk_error
+        fail: vk_error
+
+    everything(gpu)
+    if gpu.vk.upload(b.gpu.buffer, offset, bytes) is vk_error
+        fail: vk_error
+}
+
+////////////////////////////////
+// What lasts as long as the draws that read it
+
+// Room for so many bytes, at a place any use of a buffer's may start at.
+take_place :: (gpu: *Gpu, size: i64 -> place: Place) [vk_error: Vulkan.Result] {
+    place = ⦃⦄
+    whole := Math.max(16, (size + 15) & ~i64'15)
+    if gpu.block < 0 or gpu.blocks[gpu.block].used + whole > gpu.blocks[gpu.block].mapped.count {
+        if block := block_for(gpu, whole) is vk_error
+            fail: vk_error
+
+        gpu.block = block
+    }
+
+    *b := ^gpu.blocks[gpu.block]
+    place = ⦃b.gpu.buffer, gpu.block, b.used, whole⦄
+    b.used = (b.used + whole + PLACE_STEP - 1) & ~i64'(PLACE_STEP - 1)
+    b.after = serial_now(gpu)
+}
+
+// A block with room for them that nothing reads any more, or a new one.
+block_for :: (gpu: *Gpu, size: i64 -> found: i64) [vk_error: Vulkan.Result] {
+    found = 0
+    for *b, k: gpu.blocks {
+        held := gpu.data.any((d) { d.buffer != null and d.block == k })
+        if held or b.mapped.count < size or !is_past(gpu.vk, b.after)
+            continue b
+
+        b.used = 0
+        found = k
+
+        return
+    }
+
+    count := Math.max(BLOCK_BYTES, size)
+    api := gpu.vk.api
+    if made := api.create_bound_buffer(gpu.vk.memory, ⦃size: u64'count, usage: .UNIFORM_BUFFER | .STORAGE_BUFFER | .VERTEX_BUFFER, sharing_mode: .EXCLUSIVE⦄, .HOST_VISIBLE | .HOST_COHERENT) is vk_error
+        fail: vk_error
+
+    *block := Block⦃gpu: made⦄
+    if mapped := api.map_memory(made.memory, 0, u64'count, ⦃⦄) is vk_error {
+        api.destroy_bound_buffer(block.gpu)
+        fail: vk_error
+    }
+
+    block.mapped = view_from(^u8'mapped, count)
+    `gpu.memory gpu.blocks.add(block)
+    found = gpu.blocks.count - 1
+}
+
+// Bytes put where draws read them.
+put_bytes :: (gpu: *Gpu, bytes: [] u8 -> place: Place) [vk_error: Vulkan.Result] {
+    if room := take_place(gpu, bytes.count) is vk_error
+        fail: vk_error
+
+    place = room
+    into := gpu.blocks[place.block].mapped[place.offset:place.offset + place.size]
+    _ := into.overwrite(0, bytes)
+    for *b: into[bytes.count:] { b = 0 }
+}
+
+keep_place :: (gpu: *Gpu, place: Place) { gpu.blocks[place.block].after = serial_now(gpu) }
+
+SETS_EACH :: 512
+
+// A descriptor set, for a draw or a dispatch.
+take_set :: (gpu: *Gpu, layout: Vulkan.Descriptor_Set_Layout -> set: Vulkan.Descriptor_Set) [vk_error: Vulkan.Result] {
+    set = null
+    api := gpu.vk.api
+    layouts := [1] Vulkan.Descriptor_Set_Layout⟦layout⟧
+    *sets: [1] Vulkan.Descriptor_Set
+    if gpu.set_pool >= 0 {
+        if api.allocate_descriptor_sets(Vulkan.make_descriptor_set_allocate_info(descriptor_pool: gpu.set_pools[gpu.set_pool].pool, set_layouts: layouts), sets) is vk_error {
+            if vk_error != .ERROR_OUT_OF_POOL_MEMORY and vk_error != .ERROR_FRAGMENTED_POOL
+                fail: vk_error
+        }
+        else {
+            gpu.set_pools[gpu.set_pool].after = serial_now(gpu)
+
+            return sets[0]
+        }
+    }
+
+    // (that one's full: one whose sets are all done with, or a new one)
+    if pool := set_pool_for(gpu) is vk_error
+        fail: vk_error
+
+    gpu.set_pool = pool
+    if api.allocate_descriptor_sets(Vulkan.make_descriptor_set_allocate_info(descriptor_pool: gpu.set_pools[pool].pool, set_layouts: layouts), sets) is vk_error
+        fail: vk_error
+
+    gpu.set_pools[pool].after = serial_now(gpu)
+
+    return sets[0]
+}
+
+set_pool_for :: (gpu: *Gpu -> found: i64) [vk_error: Vulkan.Result] {
+    found = 0
+    api := gpu.vk.api
+    for s, k: gpu.set_pools {
+        if !is_past(gpu.vk, s.after) then continue s
+
+        if api.reset_descriptor_pool(s.pool, ⦃⦄) is vk_error
+            fail: vk_error
+
+        found = k
+
+        return
+    }
+
+    // (room for a shader of MAX_BINDINGS of one kind in any)
+    EACH :: SETS_EACH * 4
+    sizes := [4] Vulkan.Descriptor_Pool_Size⟦⦃.UNIFORM_BUFFER, EACH⦄, ⦃.SAMPLED_IMAGE, EACH⦄, ⦃.SAMPLER, EACH⦄, ⦃.STORAGE_BUFFER, EACH⦄⟧
+    if made := api.create_descriptor_pool(Vulkan.make_descriptor_pool_create_info(max_sets: SETS_EACH, pool_sizes: sizes)) is vk_error
+        fail: vk_error
+
+    `gpu.memory gpu.set_pools.add(⦃pool: made⦄)
+    found = gpu.set_pools.count - 1
+}
+
+////////////////////////////////
+// Passes
+
+// A pass into a colour texture, a depth one, or both (each checked by the
+// caller to be there), its size what's drawn into from their top-left, `clears`
+// what to where each is cleared.
+begin_pass :: (gpu: *Gpu, pass: Pass, clears_colour: bool, clears_depth: bool, clears: [5] f32) [vk_error: Vulkan.Result] {
+    end_pass(gpu)
+    if begin(gpu) is vk_error
+        fail: vk_error
+
+    everything(gpu)
+    api := gpu.vk.api
+    *area := Vulkan.Rect_2D⦃⦄
+    *colours: [1] Vulkan.Rendering_Attachment_Info
+    *colour_count := 0
+    if t := gpu.textures[pass.colour] is not absent {
+        move_texture(gpu, t, AT_REST, .COLOR_ATTACHMENT_OPTIMAL)
+        load: Vulkan.Attachment_Load_Op = if clears_colour then .CLEAR else .LOAD
+        colours[0] = ⦃image_view: t.view, image_layout: .COLOR_ATTACHMENT_OPTIMAL, load_op: load, store_op: .STORE, clear_value: ⦃color: ⦃float32: ⟦clears[0], clears[1], clears[2], clears[3]⟧⦄⦄⦄
+        colour_count = 1
+        area.extent = ⦃t.width, t.height⦄
+    }
+
+    *deep: Vulkan.Rendering_Attachment_Info
+    *has_depth := false
+    if d := gpu.textures[pass.depth] is not absent {
+        move_texture(gpu, d, AT_REST, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        load: Vulkan.Attachment_Load_Op = if clears_depth then .CLEAR else .LOAD
+        *value: Vulkan.Clear_Value
+        value.depth_stencil = ⦃Math.clamp(clears[4], 0, 1), 0⦄
+        deep = ⦃image_view: d.view, image_layout: .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, load_op: load, store_op: .STORE, clear_value: value⦄
+        has_depth = true
+        area.extent = ⦃d.width, d.height⦄
+    }
+
+    depth: ^Vulkan.Rendering_Attachment_Info = if has_depth then ^deep else null
+    api.cmd_begin_rendering(gpu.vk.commands, Vulkan.make_rendering_info(render_area: area, layer_count: 1, color_attachments: colours[:colour_count], depth_attachment: depth))
+    api.cmd_set_viewport(gpu.vk.commands, 0, ⟦⦃0, 0, f32'pass.width, f32'pass.height, 0, 1⦄⟧)
+    api.cmd_set_scissor(gpu.vk.commands, 0, ⟦⦃extent: ⦃pass.width, pass.height⦄⦄⟧)
+    gpu.pass = pass
+    gpu.pass.is_open = true
+}
+
+// (its textures are still there: one let go ends the pass first)
+end_pass :: (gpu: *Gpu) {
+    if !gpu.pass.is_open then return
+
+    gpu.vk.api.cmd_end_rendering(gpu.vk.commands)
+    if t := gpu.textures[gpu.pass.colour] is not absent then move_texture(gpu, t, .COLOR_ATTACHMENT_OPTIMAL, AT_REST)
+    if d := gpu.textures[gpu.pass.depth] is not absent then move_texture(gpu, d, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, AT_REST)
+    everything(gpu)
+    gpu.pass = ⦃⦄
+}

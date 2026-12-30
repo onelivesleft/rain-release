@@ -1,0 +1,287 @@
+// A program's memory, and the instructions on it that are calls into here:
+// copies and fills of any size, growing, and waiting for another thread's
+// change to it.
+//
+// The memory's address space is all reserved as it's made, more than any
+// address the program's code can reach: a 32-bit one with its offset, or a
+// 64-bit one no more than ADDRESS_LIMIT with an offset below 2 GB. What the
+// program hasn't got yet is only reserved, so reaching it is a fault, which is
+// its trap: no 32-bit address is checked by the code itself.
+
+PAGE :: 65536
+
+ADDRESS_LIMIT :: 0x4_0000_0000 // 16 GB: the most a memory may be, as browsers have it
+
+reserved_size :: (wide: bool -> u64) { return if wide then ADDRESS_LIMIT + 0x1_0000_0000 else 0x2_0001_0000 }
+
+create_memory :: (program: Program -> memory: Memory) [os_error: System_Error] {
+    memory = ⦃⦄
+    if base := reserve_memory(reserved_size(program.wide)) is os_error
+        fail: os_error
+
+    memory.base = base
+    memory.wide = program.wide
+    memory.size = u64'(program.first_pages * PAGE)
+    memory.most = most_bytes(program)
+    if memory.size > 0 {
+        if commit_memory(base, memory.size) is os_error
+            fail: os_error
+    }
+
+    *dropped: [program.data.count] bool in #arena
+    memory.dropped = dropped
+    memory.data = program.data
+    for d: program.data {
+        if d.passive then continue
+
+        // (one that doesn't fit is the program's own fault: it's left out, as
+        // it would trap before it started)
+        if d.at <= memory.size and u64'd.bytes.count <= memory.size - d.at then copy_bytes(base ++ i64'd.at, d.bytes.data, u64'd.bytes.count)
+    }
+}
+
+most_bytes :: (program: Program -> u64) {
+    limit := if program.wide then ADDRESS_LIMIT / PAGE else 65536
+    pages := if program.most_pages < limit then program.most_pages else limit
+
+    return u64'(pages * PAGE)
+}
+
+free_memory :: (memory: *Memory) {
+    if memory.base != null then release_memory(memory.base, reserved_size(memory.wide))
+    memory = ⦃⦄
+}
+
+lock_memory :: #with (memory: ^Memory) {
+    while Atomics.compare_exchange(^memory.lock, 0, 1) != 0 { wait_on_address(^memory.lock, 1, 1) }
+    defer unlock_memory(memory)
+}
+
+unlock_memory :: (memory: ^Memory) {
+    Atomics.store(^memory.lock, 0)
+    wake_address(^memory.lock, all: false)
+}
+
+grow_memory :: (memory: ^Memory, pages: i64 -> i64) #any_thread {
+    if pages == 0
+        return i64'(Atomics.load(^memory.size) / PAGE)
+
+    with lock_memory(memory) {
+        before := memory.size
+        if pages < 0 or u64'pages > (memory.most - before) / PAGE
+            return -1
+
+        more := u64'pages * PAGE
+        if commit_memory(memory.base ++ i64'before, more) is os_error
+            return -1
+
+        Atomics.store(^memory.size, before + more)
+
+        return i64'(before / PAGE)
+    }
+}
+
+bytes_at :: (thread: ^Thread_State, address: u64, size: u64 -> bytes: [] *u8) [absent] #any_thread {
+    there := Atomics.load(^thread.memory.size)
+    if address > there or size > there - address
+        fail: absent
+
+    return view_from(thread.memory.base ++ i64'address, i64'size)
+}
+
+// An argument that's an address or a size, as wide as the memory's are.
+address_given :: (thread: ^Thread_State, n: u64 -> u64) { return if thread.memory.wide then n else n & 0xFFFF_FFFF }
+
+// ...with an instruction's own offset added: one past every address there is
+// stays past them.
+place_given :: (thread: ^Thread_State, n: u64, offset: u64 -> u64) {
+    address := address_given(thread, n)
+
+    return if address > ADDRESS_LIMIT or offset > ADDRESS_LIMIT then ADDRESS_LIMIT * 2 else address + offset
+}
+
+copy_memory :: (thread: ^Thread_State, arguments: ^u64 -> u64) #c {
+    size := address_given(thread, (arguments ++ 2)^)
+    if to := bytes_at(thread, address_given(thread, arguments^), size) is absent {
+        stop_at(thread, arguments, .MEMORY)
+
+        return 0
+    }
+
+    if from := bytes_at(thread, address_given(thread, (arguments ++ 1)^), size) is absent {
+        stop_at(thread, arguments, .MEMORY)
+
+        return 0
+    }
+
+    move_bytes(to, from)
+
+    return 0
+}
+
+fill_memory :: (thread: ^Thread_State, arguments: ^u64 -> u64) #c {
+    if to := bytes_at(thread, address_given(thread, arguments^), address_given(thread, (arguments ++ 2)^)) is absent {
+        stop_at(thread, arguments, .MEMORY)
+
+        return 0
+    }
+
+    value := u8''(arguments ++ 1)^
+    for *b: to { b = value }
+
+    return 0
+}
+
+place_data :: (thread: ^Thread_State, arguments: ^u64 -> u64) #c {
+    k := i64'((arguments ++ 3)^ & 0xFFFF_FFFF)
+    from := (arguments ++ 1)^ & 0xFFFF_FFFF
+    size := (arguments ++ 2)^ & 0xFFFF_FFFF
+    bytes := if k < thread.memory.data.count and !thread.memory.dropped[k] then thread.memory.data[k].bytes else ⟦⟧
+    there := u64'bytes.count
+    if from > there or size > there - from {
+        stop_at(thread, arguments, .MEMORY)
+
+        return 0
+    }
+
+    if to := bytes_at(thread, address_given(thread, arguments^), size) is absent {
+        stop_at(thread, arguments, .MEMORY)
+
+        return 0
+    }
+
+    move_bytes(to, bytes[i64'from:i64'(from + size)])
+
+    return 0
+}
+
+drop_data :: (thread: ^Thread_State, arguments: ^u64 -> u64) #c {
+    k := i64'(arguments^ & 0xFFFF_FFFF)
+    if k < thread.memory.dropped.count then thread.memory.dropped[k] = true
+
+    return 0
+}
+
+grow_by :: (thread: ^Thread_State, arguments: ^u64 -> u64) #c {
+    pages := address_given(thread, arguments^)
+    if pages > 0xFFFF_FFFF
+        return ~u64'0
+
+    return u64''grow_memory(thread.memory, i64'pages)
+}
+
+////////////////////////////////
+// Waiting
+
+// A thread waiting for a place in the memory to be woken: in the memory's list,
+// the first to wait the first in it.
+Waiter :: struct {
+    address: u64
+    woken: i64
+    next: ^Waiter
+}
+
+wait_32 :: (thread: ^Thread_State, arguments: ^u64 -> u64) #c {
+    return wait_at(thread, arguments, 4)
+}
+
+wait_64 :: (thread: ^Thread_State, arguments: ^u64 -> u64) #c {
+    return wait_at(thread, arguments, 8)
+}
+
+// 0 woken, 1 where the place doesn't hold what's expected, 2 out of time.
+wait_at :: (thread: ^Thread_State, arguments: ^u64, size: u64 -> u64) {
+    address := place_given(thread, arguments^, (arguments ++ 3)^)
+    if address & (size - 1) != 0 {
+        stop_at(thread, arguments, .UNALIGNED)
+
+        return 0
+    }
+
+    if _ := bytes_at(thread, address, size) is absent {
+        stop_at(thread, arguments, .MEMORY)
+
+        return 0
+    }
+
+    return wait_for_change(thread.memory, address, size, (arguments ++ 1)^, i64''(arguments ++ 2)^)
+}
+
+wait_for_change :: (memory: ^Memory, address: u64, size: u64, expected: u64, nanoseconds: i64 -> u64) #any_thread {
+    at := memory.base ++ i64'address
+    *mine := Waiter⦃address⦄
+    with lock_memory(memory) {
+        same := if size == 4 then Atomics.load(^u32'at) == u32''expected else Atomics.load(^u64'at) == expected
+        if !same then return 1
+
+        *last := ^memory.waiting
+        while last^ != null { last = ^last^.next }
+        last^ = ^mine
+    }
+
+    started := Time.instant()
+    loop {
+        if Atomics.load(^mine.woken) != 0
+            return 0
+
+        *left := i64'-1
+        if nanoseconds >= 0 {
+            left = nanoseconds - i64'Time.since(started)
+            if left <= 0 then break
+
+            left = left / 1_000_000 + 1
+        }
+
+        wait_on_address(^mine.woken, 0, left)
+    }
+
+    with lock_memory(memory) {
+        if mine.woken != 0 then return 0
+
+        *link := ^memory.waiting
+        while link^ != ^mine { link = ^link^.next }
+        link^ = mine.next
+    }
+
+    return 2
+}
+
+wake :: (thread: ^Thread_State, arguments: ^u64 -> u64) #c {
+    address := place_given(thread, arguments^, (arguments ++ 2)^)
+    if address & 3 != 0 {
+        stop_at(thread, arguments, .UNALIGNED)
+
+        return 0
+    }
+
+    if _ := bytes_at(thread, address, 4) is absent {
+        stop_at(thread, arguments, .MEMORY)
+
+        return 0
+    }
+
+    return wake_waiting(thread.memory, address, (arguments ++ 1)^ & 0xFFFF_FFFF)
+}
+
+wake_waiting :: (memory: ^Memory, address: u64, limit: u64 -> u64) #any_thread {
+    *woken := u64'0
+    with lock_memory(memory) {
+        *link := ^memory.waiting
+        while link^ != null and woken < limit {
+            w := link^
+            if w.address != address {
+                link = ^w.next
+                continue
+            }
+
+            // (it's out of the list, and may be gone from its thread's stack,
+            // as soon as it's told: its address is all that's used after)
+            link^ = w.next
+            woken += 1
+            Atomics.store(^w.woken, 1)
+            wake_address(^w.woken, all: false)
+        }
+    }
+
+    return woken
+}

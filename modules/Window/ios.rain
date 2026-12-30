@@ -1,0 +1,815 @@
+// Window on iOS and iPadOS (TODO 163): an app's one window, a UIWindow of
+// its scene, its content a UIView of the module's own (RainView, the
+// window's handle), through UIKit's Objective-C (Cocoa, by the Objective-C
+// runtime's calls). The app's start (the LLVM text's) has UIKit run main
+// from a turn of the main run loop once the app's launched, so each
+// update_windows runs the loop on (CFRunLoopRunInMode) for what's come:
+// UIKit's touches and keys, which the view's methods take, and what the
+// main queue's been given (GameKit's answers). Then it reads the window's
+// size, scale, what covers it, and whether the app's in front.
+//
+// Sizes are pixels: points times the screen's scale (2 or 3), the window's
+// scale. Each finger is a touch (w.touches), the first the mouse too
+// without the window's TOUCHES flag, as on Android; a pencil's tip is a
+// pen. A keyboard's keys are keys by their HID usage (each labelled as a
+// US keyboard's), and its characters typed text; the keyboard on the
+// screen is up while the program sets the window's text_input, its text
+// typed, its return Enter and its delete Backspace. What covers the window
+// (the status bar, the home indicator, the keyboard) is what `uncovered`
+// leaves out. While the app's hidden (another in front, or the home
+// screen) update_windows waits for it to come back. The clipboard is the
+// system's (UIPasteboard), its text and images. There's no menu, tray or
+// file dialog yet.
+
+core_foundation :: #system_library "CoreFoundation.framework"
+CFRunLoopRunInMode :: (mode: ^void, seconds: f64, return_after_source_handled: bool -> i32) #foreign core_foundation
+RUN_LOOP_TIMED_OUT : i32 : 3 // kCFRunLoopRunTimedOut
+uikit :: #system_library "UIKit.framework"
+UIImagePNGRepresentation :: (image: Cocoa.Id -> Cocoa.Id) #foreign uikit
+
+// UIKeyModifierFlags
+CONTROL_HELD : u64 : 1 << 18
+COMMAND_HELD : u64 : 1 << 20
+
+TOUCH_TYPE_PENCIL : u64 : 2 // UITouchTypePencil
+SCENE_FOREGROUND_ACTIVE : u64 : 0 // UISceneActivationStateForegroundActive
+SCENE_BACKGROUND : u64 : 2 // UISceneActivationStateBackground
+ORIENTATIONS_ALL : u64 : 0x1E // UIInterfaceOrientationMaskAll
+
+application: Cocoa.Id // UIApplication's shared one, once started (null for a command-line program)
+started: bool
+app: ^Window // create_window's, or null
+waited: bool // wait_for_input has begun the next frame: what came as it waited is that frame's
+view_class: Cocoa.Class // RainView (the touches' and keys', and UIKeyInput's)
+controller_class: Cocoa.Class // RainViewController (the status bar, the home indicator, the ways up)
+observer_class: Cocoa.Class // RainObserver (the keyboard's notifications)
+observer: Cocoa.Id
+default_mode: ^void // kCFRunLoopDefaultMode
+touch_objects: [16] Cocoa.Id // each finger's UITouch, by its touch's id
+hardware_held: i64 // a keyboard's keys held, whose text is taken from their presses
+keyboard_seen: bool // a keyboard's key has been pressed
+keyboard_shown: bool // the keyboard on the screen was asked for
+keyboard_top: f64 = -1 // the keyboard's top, in the screen's points from its top, or -1 while it's away
+status_hidden: bool // set_fullscreen's
+orientations: u64 = ORIENTATIONS_ALL // keep_orientation's, a UIInterfaceOrientationMask
+
+// The application and the module's classes, once: false for a program with
+// no application (a command-line one, a test's).
+start_app :: (-> bool) {
+    if started
+        return application != null
+
+    started = true
+    application = Cocoa.send(Cocoa.class_named("UIApplication"), Cocoa.selector("sharedApplication"))
+    if application == null then return false
+
+    default_mode = Cocoa.global_object("kCFRunLoopDefaultMode")
+
+    view_class = Cocoa.make_class("RainView", Cocoa.class_named("UIView"))
+    _ := Cocoa.add_protocol(view_class, "UIKeyInput")
+    Cocoa.add_method(view_class, Cocoa.selector("canBecomeFirstResponder"), yes, "B@:")
+    Cocoa.add_method(view_class, Cocoa.selector("hasText"), yes, "B@:")
+    Cocoa.add_method(view_class, Cocoa.selector("insertText:"), insert_text, "v@:@")
+    Cocoa.add_method(view_class, Cocoa.selector("deleteBackward"), delete_backward, "v@:")
+    Cocoa.add_method(view_class, Cocoa.selector("autocorrectionType"), plain_text, "q@:")
+    Cocoa.add_method(view_class, Cocoa.selector("autocapitalizationType"), no_capitals, "q@:")
+    Cocoa.add_method(view_class, Cocoa.selector("spellCheckingType"), plain_text, "q@:")
+    Cocoa.add_method(view_class, Cocoa.selector("touchesBegan:withEvent:"), touches_began, "v@:@@")
+    Cocoa.add_method(view_class, Cocoa.selector("touchesMoved:withEvent:"), touches_moved, "v@:@@")
+    Cocoa.add_method(view_class, Cocoa.selector("touchesEnded:withEvent:"), touches_ended, "v@:@@")
+    Cocoa.add_method(view_class, Cocoa.selector("touchesCancelled:withEvent:"), touches_cancelled, "v@:@@")
+    Cocoa.add_method(view_class, Cocoa.selector("pressesBegan:withEvent:"), presses_began, "v@:@@")
+    Cocoa.add_method(view_class, Cocoa.selector("pressesEnded:withEvent:"), presses_ended, "v@:@@")
+    Cocoa.add_method(view_class, Cocoa.selector("pressesCancelled:withEvent:"), presses_ended, "v@:@@")
+    Cocoa.register_class(view_class)
+
+    controller_class = Cocoa.make_class("RainViewController", Cocoa.class_named("UIViewController"))
+    Cocoa.add_method(controller_class, Cocoa.selector("prefersStatusBarHidden"), bars_hidden, "B@:")
+    Cocoa.add_method(controller_class, Cocoa.selector("prefersHomeIndicatorAutoHidden"), bars_hidden, "B@:")
+    Cocoa.add_method(controller_class, Cocoa.selector("supportedInterfaceOrientations"), ways_up, "Q@:")
+    Cocoa.register_class(controller_class)
+
+    // (the keyboard on the screen's frame, as it comes and goes)
+    observer_class = Cocoa.make_class("RainObserver", Cocoa.class_named("NSObject"))
+    Cocoa.add_method(observer_class, Cocoa.selector("rainKeyboard:"), keyboard_moved, "v@:@")
+    Cocoa.add_method(observer_class, Cocoa.selector("rainKeyboardGone:"), keyboard_gone, "v@:@")
+    Cocoa.register_class(observer_class)
+    observer = Cocoa.send(Cocoa.send(observer_class, Cocoa.selector("alloc")), Cocoa.selector("init"))
+    center := Cocoa.send(Cocoa.class_named("NSNotificationCenter"), Cocoa.selector("defaultCenter"))
+    _ := Cocoa.send_id_selector_id_id(center, Cocoa.selector("addObserver:selector:name:object:"), observer, Cocoa.selector("rainKeyboard:"), Cocoa.global_object("UIKeyboardWillChangeFrameNotification"), null)
+    _ := Cocoa.send_id_selector_id_id(center, Cocoa.selector("addObserver:selector:name:object:"), observer, Cocoa.selector("rainKeyboardGone:"), Cocoa.global_object("UIKeyboardWillHideNotification"), null)
+
+    return true
+}
+
+// The run loop run on for what's come (UIKit's events, timers, the main
+// queue's work), for up to `seconds` until the first, then on for whatever
+// else is waiting: whether anything came.
+pump :: (seconds: f64 -> bool) {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    if CFRunLoopRunInMode(default_mode, seconds, true) == RUN_LOOP_TIMED_OUT
+        return false
+
+    for 1 <= 100 {
+        if CFRunLoopRunInMode(default_mode, 0, true) == RUN_LOOP_TIMED_OUT
+            return true
+    }
+
+    return true
+}
+
+////////////////////////////////
+// The view's and the controller's methods
+
+yes :: (object: Cocoa.Id, message: Cocoa.Selector -> bool) #c { return true }
+plain_text :: (object: Cocoa.Id, message: Cocoa.Selector -> u64) #c { return 1 } // UITextAutocorrectionTypeNo, UITextSpellCheckingTypeNo
+no_capitals :: (object: Cocoa.Id, message: Cocoa.Selector -> u64) #c { return 0 } // UITextAutocapitalizationTypeNone
+bars_hidden :: (object: Cocoa.Id, message: Cocoa.Selector -> bool) #c { return status_hidden }
+ways_up :: (object: Cocoa.Id, message: Cocoa.Selector -> u64) #c { return orientations }
+
+// Text from the keyboard on the screen (a hardware keyboard's is taken from
+// its presses): its return is Enter.
+insert_text :: (object: Cocoa.Id, message: Cocoa.Selector, text: Cocoa.Id) #c {
+    with scratch.rewind()
+
+    w := app
+    if w == null or hardware_held > 0
+        return
+
+    typed := `scratch Cocoa.text_of(text)
+    for c: Unicode.code_points(typed) {
+        if c == 0x0A then soft_key(w, .ENTER) else w.add_typed(c)
+    }
+}
+
+delete_backward :: (object: Cocoa.Id, message: Cocoa.Selector) #c {
+    w := app
+    if w == null or hardware_held > 0
+        return
+
+    soft_key(w, .BACKSPACE)
+}
+
+// A key of the keyboard on the screen: pressed and let go at once.
+soft_key :: (w: ^Window, key: Key) {
+    w.key_changed(key, key_label(key), true, false)
+    w.key_changed(key, key_label(key), false, false)
+}
+
+Touch_Phase :: enum {
+    BEGAN
+    MOVED
+    ENDED
+}
+
+touches_began :: (object: Cocoa.Id, message: Cocoa.Selector, touches: Cocoa.Id, event: Cocoa.Id) #c { each_touch(touches, .BEGAN) }
+touches_moved :: (object: Cocoa.Id, message: Cocoa.Selector, touches: Cocoa.Id, event: Cocoa.Id) #c { each_touch(touches, .MOVED) }
+touches_ended :: (object: Cocoa.Id, message: Cocoa.Selector, touches: Cocoa.Id, event: Cocoa.Id) #c { each_touch(touches, .ENDED) }
+
+// (taken by the system, a gesture of its own: each lifted)
+touches_cancelled :: (object: Cocoa.Id, message: Cocoa.Selector, touches: Cocoa.Id, event: Cocoa.Id) #c {
+    each_touch(touches, .ENDED)
+}
+
+// Each UITouch of a set, at its place in the view in pixels, by its id: its
+// place in touch_objects.
+each_touch :: (touches: Cocoa.Id, phase: Touch_Phase) {
+    w := app
+    if w == null then return
+
+    list := Cocoa.send(touches, Cocoa.selector("allObjects"))
+    n := i64'Cocoa.u64_of(list, Cocoa.selector("count"))
+    scale := f64'w.scale
+    for i: 0 < n {
+        touch := Cocoa.send_i64(list, Cocoa.selector("objectAtIndex:"), i)
+        p := Cocoa.point_of_id(touch, Cocoa.selector("locationInView:"), w.handle)
+        at := Wide.f32x2⦃f32'(p.x * scale), f32'(p.y * scale)⦄
+        slot := touch_slot(touch, phase == .BEGAN)
+        if slot < 0 then continue
+
+        if phase is {
+            case .BEGAN: w.touch_pressed(u32'slot, at, Cocoa.u64_of(touch, Cocoa.selector("type")) == TOUCH_TYPE_PENCIL)
+            case .MOVED: w.touch_moved(u32'slot, at)
+            case .ENDED:
+                w.touch_released(u32'slot, at)
+                touch_objects[slot] = null
+        }
+    }
+}
+
+// A touch's place in touch_objects, given one if it's new; -1 for none.
+touch_slot :: (touch: Cocoa.Id, new: bool -> i64) {
+    for t, i: touch_objects {
+        if t == touch then return i
+    }
+
+    if !new then return -1
+
+    for t, i: touch_objects {
+        if t == null {
+            touch_objects[i] = touch
+            return i
+        }
+    }
+
+    return -1
+}
+
+presses_began :: (object: Cocoa.Id, message: Cocoa.Selector, presses: Cocoa.Id, event: Cocoa.Id) #c { each_press(presses, true) }
+presses_ended :: (object: Cocoa.Id, message: Cocoa.Selector, presses: Cocoa.Id, event: Cocoa.Id) #c { each_press(presses, false) }
+
+// A keyboard's keys (each UIPress's UIKey), by their HID usage, and as each
+// goes down its characters typed, but with Control or Command held: a
+// shortcut's.
+each_press :: (presses: Cocoa.Id, down: bool) {
+    with scratch.rewind()
+
+    w := app
+    if w == null then return
+
+    list := Cocoa.send(presses, Cocoa.selector("allObjects"))
+    n := i64'Cocoa.u64_of(list, Cocoa.selector("count"))
+    for i: 0 < n {
+        press := Cocoa.send_i64(list, Cocoa.selector("objectAtIndex:"), i)
+        pressed := Cocoa.send(press, Cocoa.selector("key"))
+        if pressed == null then continue
+
+        keyboard_seen = true
+        if down {
+            hardware_held += 1
+        }
+        else if hardware_held > 0 {
+            hardware_held -= 1
+        }
+
+        key := key_from_usage(Cocoa.u64_of(pressed, Cocoa.selector("keyCode")))
+        if key != .UNKNOWN then w.key_changed(key, key_label(key), down, false)
+        if down and (Cocoa.u64_of(pressed, Cocoa.selector("modifierFlags")) & (CONTROL_HELD | COMMAND_HELD)) == 0 {
+            typed := `scratch Cocoa.text_of(Cocoa.send(pressed, Cocoa.selector("characters")))
+            for c: Unicode.code_points(typed) {
+                // (return's a CR; an arrow's and the like are UIKit's names)
+                if c == 0x0D or c == 0x0A {
+                    w.add_typed(0x0A)
+                }
+                else if (c >= 0x20 and c != 0x7F and (c < 0xF700 or c > 0xF8FF)) or c == 0x09 {
+                    w.add_typed(c)
+                }
+            }
+        }
+    }
+}
+
+// The keyboard on the screen's frame as it moves, in the screen's points:
+// what it covers of the window is its height from its top.
+keyboard_moved :: (object: Cocoa.Id, message: Cocoa.Selector, notice: Cocoa.Id) #c {
+    info := Cocoa.send(notice, Cocoa.selector("userInfo"))
+    if info == null then return
+
+    value := Cocoa.send_id(info, Cocoa.selector("objectForKey:"), Cocoa.global_object("UIKeyboardFrameEndUserInfoKey"))
+    if value == null then return
+
+    frame := Cocoa.rect_of(value, Cocoa.selector("CGRectValue"))
+    keyboard_top = frame.origin.y
+}
+
+keyboard_gone :: (object: Cocoa.Id, message: Cocoa.Selector, notice: Cocoa.Id) #c { keyboard_top = -1 }
+
+////////////////////////////////
+// The window
+
+// The app's window: one, its scene's (a second create_window gives the
+// first, while it's open). It's made once UIKit has connected the app's
+// scene (waiting up to 5 s), at the scene's size: what `size` asks is
+// UIKit's to say, as on a phone a window is the whole screen.
+create_window :: (title: string, size: Wide.i32x2, flags: Window_Flags = .DEFAULT, monitor: i32 = -1, position: Wide.i32x2 = ⦃CENTRED, CENTRED⦄, background: u32 = 0x262633 -> window: ^Window) [os_error: Window_Error] {
+    window = null
+    if app != null and app.is_open {
+        window = app
+        return
+    }
+
+    if !start_app() then fail: os_error = .ENOSYS // (a command-line program has no window)
+
+    // (the scene, as UIKit connects it after launching)
+    *scene: Cocoa.Id = null
+    for 1 <= 50 {
+        scene = window_scene()
+        if scene != null then break
+
+        _ := pump(0.1)
+    }
+
+    if scene == null then fail: os_error = .ENODEV
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    ui_window := Cocoa.send_id(Cocoa.send(Cocoa.class_named("UIWindow"), Cocoa.selector("alloc")), Cocoa.selector("initWithWindowScene:"), scene)
+    if ui_window == null then fail: os_error = .ENOMEM
+
+    controller := Cocoa.send(Cocoa.send(controller_class, Cocoa.selector("alloc")), Cocoa.selector("init"))
+    view := Cocoa.send(Cocoa.send(view_class, Cocoa.selector("alloc")), Cocoa.selector("init"))
+    _ := Cocoa.send_bool(view, Cocoa.selector("setMultipleTouchEnabled:"), true)
+    colour := Cocoa.send_f64_f64_f64_f64(Cocoa.class_named("UIColor"), Cocoa.selector("colorWithRed:green:blue:alpha:"), f64'((background >> 16) & 0xFF) / 255, f64'((background >> 8) & 0xFF) / 255, f64'(background & 0xFF) / 255, 1)
+    _ := Cocoa.send_id(view, Cocoa.selector("setBackgroundColor:"), colour)
+    _ := Cocoa.send_id(controller, Cocoa.selector("setView:"), view)
+    Cocoa.release(view) // (the controller keeps it)
+    _ := Cocoa.send_id(ui_window, Cocoa.selector("setRootViewController:"), controller)
+    _ := Cocoa.send(ui_window, Cocoa.selector("makeKeyAndVisible"))
+
+    window = new_window(flags)
+    w := window
+    w.handle = view
+    w.native.window = ui_window
+    w.native.controller = controller
+    w.native.background = background
+    w.is_open = true
+    w.has_been_shown = true
+    app = window
+    w.read_geometry(false)
+    w.has_focus = Cocoa.u64_of(scene, Cocoa.selector("activationState")) == SCENE_FOREGROUND_ACTIVE
+}
+
+// The app's first window scene (a UIWindowScene), or null while UIKit hasn't
+// connected one.
+window_scene :: (-> Cocoa.Id) {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    scenes := Cocoa.send(Cocoa.send(application, Cocoa.selector("connectedScenes")), Cocoa.selector("allObjects"))
+    n := i64'Cocoa.u64_of(scenes, Cocoa.selector("count"))
+    kind := Cocoa.class_named("UIWindowScene")
+    for i: 0 < n {
+        scene := Cocoa.send_i64(scenes, Cocoa.selector("objectAtIndex:"), i)
+        if (u64'Cocoa.send_id(scene, Cocoa.selector("isKindOfClass:"), kind) & 0xFF) != 0
+            return scene
+    }
+
+    return null
+}
+
+destroy :: (w: ^Window) {
+    if !w.is_open then return
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    _ := Cocoa.send_bool(w.native.window, Cocoa.selector("setHidden:"), true)
+    Cocoa.release(w.native.controller)
+    Cocoa.release(w.native.window)
+    w.native.window = null
+    w.native.controller = null
+    w.closed()
+    if app == w {
+        app = null
+        mouse_finger = -1
+        for *t: touch_objects { t = null }
+    }
+}
+
+// The window's size, scale and what covers it as they are now (with events,
+// where they've changed, when `told`).
+read_geometry :: (w: ^Window, told: bool) {
+    view := w.handle
+    scale := Cocoa.f64_of(view, Cocoa.selector("contentScaleFactor"))
+    if scale <= 0 then return
+
+    bounds := Cocoa.rect_of(view, Cocoa.selector("bounds"))
+    size := Wide.i32x2⦃i32'(bounds.size.width * scale + 0.5), i32'(bounds.size.height * scale + 0.5)⦄
+    if told {
+        w.scale_changed(f32'scale)
+        w.size_changed(size)
+    }
+    else {
+        w.scale = f32'scale
+        w.size = size
+    }
+
+    // (the safe area's, and the keyboard's from its top down, in the screen's
+    // points: the window's the screen's)
+    safe := Cocoa.insets_of(view, Cocoa.selector("safeAreaInsets"))
+    *bottom := safe.bottom
+    if keyboard_top >= 0 and bounds.size.height - keyboard_top > bottom then bottom = bounds.size.height - keyboard_top
+    w.native.insets = ⟦i32'(safe.left * scale + 0.5), i32'(safe.top * scale + 0.5), i32'(safe.right * scale + 0.5), i32'(bottom * scale + 0.5)⟧
+}
+
+update_system_windows :: (location: ^Source_Location -> bool) {
+    heartbeat(location) // (a turn of the main loop: rain -watch and the hang watchdog count it)
+    if app == null then return false
+
+    sync_keyboard()
+    if !waited then app.clear_frame()
+    waited = false
+    _ := pump(0)
+
+    // (hidden, the app waits to be in front again: iOS stops what's drawn in
+    // the background, a GPU's work an error)
+    with heartbeat_paused() {
+        while app != null and app.is_open and scene_state() == SCENE_BACKGROUND {
+            _ := pump(0.25)
+        }
+    }
+
+    w := app
+    if w == null then return false
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    w.read_geometry(true)
+    if w.focus_changed(scene_state() == SCENE_FOREGROUND_ACTIVE) and !w.has_focus {
+        mouse_finger = -1
+        hardware_held = 0
+    }
+
+    return w.is_open
+}
+
+// The window's scene's activation state, a UISceneActivationState.
+scene_state :: (-> u64) {
+    w := app
+    if w == null or w.native.window == null
+        return SCENE_FOREGROUND_ACTIVE
+
+    scene := Cocoa.send(w.native.window, Cocoa.selector("windowScene"))
+    if scene == null then return SCENE_FOREGROUND_ACTIVE
+
+    return Cocoa.u64_of(scene, Cocoa.selector("activationState"))
+}
+
+// The keyboard on the screen as the program last asked (text_input): the
+// view the first responder while it's wanted, so it's up, and not, so it's
+// put away.
+sync_keyboard :: () {
+    w := app
+    if w == null or w.text_input == keyboard_shown
+        return
+
+    keyboard_shown = w.text_input
+    _ := Cocoa.send(w.handle, if keyboard_shown then Cocoa.selector("becomeFirstResponder") else Cocoa.selector("resignFirstResponder"))
+}
+
+// What a window on a phone has no part in: its own title, size and place
+// (the scene's are UIKit's), opacity.
+set_title :: (w: ^Window, title: string) { }
+set_size :: (w: ^Window, size: Wide.i32x2) { }
+set_position :: (w: ^Window, position: Wide.i32x2) { }
+show :: (w: ^Window) { }
+hide :: (w: ^Window) { }
+bring_to_front :: (w: ^Window) { }
+is_maximized :: (w: ^Window -> bool) { return false }
+
+// (the status bar hidden, and the home indicator once it's not been touched
+// a while)
+set_fullscreen :: (w: ^Window, on: bool) {
+    w.is_fullscreen = on
+    status_hidden = on
+    if w.native.controller == null then return
+
+    _ := Cocoa.send(w.native.controller, Cocoa.selector("setNeedsStatusBarAppearanceUpdate"))
+    _ := Cocoa.send(w.native.controller, Cocoa.selector("setNeedsUpdateOfHomeIndicatorAutoHidden"))
+}
+
+set_opacity :: (w: ^Window, opacity: f32) { }
+
+// (iOS has no call for it, only a password field's trick)
+block_capture :: (w: ^Window, on: bool) [unsupported] { fail: unsupported }
+
+add_tray_icon :: (w: ^Window, tooltip: string, icon: Icon_Handle = null) [os_error: Window_Error] { fail: os_error = .ENOSYS }
+notify :: (w: ^Window, title: string, message: string) { }
+remove_tray_icon :: (w: ^Window) { }
+set_tray_menu :: (w: ^Window, items: [] Menu_Item) { _ := w.store_tray_menu(items) }
+set_menu :: (w: ^Window, items: [] Menu_Item) { _ := w.store_bar_menu(items) }
+
+show_menu :: (items: [] Menu_Item -> chosen: i64) [cancelled] {
+    chosen = 0
+    fail: cancelled
+}
+
+// (not yet: UIDocumentPickerViewController)
+choose_file :: (w: ^Window, choice: File_Choice -> path: string) [cancelled, os_error: Window_Error] {
+    path = ""
+    if choice.save and choice.choose_folder
+        fail: cancelled
+
+    fail: os_error = .ENOSYS
+}
+
+// Waits for UIKit's next event, or one of `events` (a descriptor, polled a
+// hundredth of a second at a time between the run loop's waits). UIKit gives
+// its events as they come, to the view's methods, so the next frame begins
+// here: update_windows would otherwise clear what the wait was for.
+wait_for_input :: (events: [] Event_Handle = ⦃⦄, milliseconds: u32 = INFINITE -> event: i64) [timed_out] {
+    with heartbeat_paused()
+
+    event = -1
+    if !start_app() then fail: timed_out
+
+    if app != null and !waited {
+        sync_keyboard()
+        app.clear_frame()
+        waited = true
+    }
+
+    if events.count == 0 {
+        seconds := if milliseconds == INFINITE then 1.0e10 else f64'milliseconds / 1000
+        if !pump(seconds) then fail: timed_out
+
+        return
+    }
+
+    with scratch.rewind() {
+        *entries: [events.count] OS_MacOS.Poll_Entry in scratch
+        for e, i: events { entries[i] = ⦃i32'e, i16'OS_MacOS.POLLIN, 0⦄ }
+        *left := i64'milliseconds
+        loop {
+            if ready := OS_MacOS.poll(entries, 0) is not os_error {
+                if ready > 0 {
+                    for p, i: entries {
+                        if p.returned != 0 {
+                            event = i
+                            return
+                        }
+                    }
+                }
+            }
+
+            slice := if milliseconds == INFINITE or left > 10 then 0.01 else f64'left / 1000
+            if pump(slice) then return
+
+            if milliseconds != INFINITE {
+                left -= 10
+                if left <= 0 then fail: timed_out
+            }
+        }
+    }
+}
+
+// The next frame, about: a sixtieth of a second.
+wait_for_next_frame :: () { OS_MacOS.sleep(16) }
+
+////////////////////////////////
+// The clipboard: UIPasteboard's general one, its text and its images as PNG
+// (iOS asks the user, the first time, whether the app may read another's).
+
+pasteboard :: (-> Cocoa.Id) {
+    return Cocoa.send(Cocoa.class_named("UIPasteboard"), Cocoa.selector("generalPasteboard"))
+}
+
+autoreleased :: (text: string -> Cocoa.Id) {
+    return Cocoa.send(Cocoa.string_object(text), Cocoa.selector("autorelease"))
+}
+
+clipboard_text :: (-> text: string) [absent, os_error: Window_Error] {
+    text = ""
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    got := Cocoa.send(pasteboard(), Cocoa.selector("string"))
+    if got == null then fail: absent
+
+    text = Cocoa.text_of(got)
+
+    return
+
+    unreachable os_error
+}
+
+set_clipboard_text :: (text: string) [os_error: Window_Error] {
+    with scratch.rewind()
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    _ := Cocoa.send_id(pasteboard(), Cocoa.selector("setString:"), autoreleased(text))
+
+    return
+
+    unreachable os_error
+}
+
+open_link :: (address: string) [unsupported, os_error: Window_Error] {
+    with scratch.rewind()
+
+    if application == null then fail: unsupported
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    url := Cocoa.send_id(Cocoa.class_named("NSURL"), Cocoa.selector("URLWithString:"), autoreleased(address))
+    if url == null then fail: os_error = .EINVAL
+
+    options := Cocoa.send(Cocoa.class_named("NSDictionary"), Cocoa.selector("dictionary"))
+    _ := Cocoa.send_id_id_id(application, Cocoa.selector("openURL:options:completionHandler:"), url, options, null)
+}
+
+clipboard_image :: (-> size: Wide.i32x2, pixels: [] u32) [absent, os_error: Window_Error] {
+    size = ⦃0, 0⦄
+    pixels = ⦃⦄
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    board := pasteboard()
+    *data := Cocoa.send_id(board, Cocoa.selector("dataForPasteboardType:"), autoreleased("public.png"))
+    if data == null {
+        // (another kind, a JPEG say, as UIKit makes a PNG of it)
+        image := Cocoa.send(board, Cocoa.selector("image"))
+        if image == null then fail: absent
+
+        data = UIImagePNGRepresentation(image)
+        if data == null then fail: absent
+    }
+
+    bytes := `scratch Cocoa.bytes_of(data)
+    if got_size, got := Image_Files.decode_image(bytes) is bad_image
+        fail: absent
+
+    size = got_size
+    pixels = got
+
+    return
+
+    unreachable os_error
+}
+
+set_clipboard_image :: (size: Wide.i32x2, pixels: [] u32) [os_error: Window_Error] {
+    with scratch.rewind()
+
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+    png := `scratch Image_Files.encode_png(size, pixels, alpha: true)
+    data := Cocoa.send(Cocoa.data_object(png), Cocoa.selector("autorelease"))
+    _ := Cocoa.send_id_id(pasteboard(), Cocoa.selector("setData:forPasteboardType:"), data, autoreleased("public.png"))
+
+    return
+
+    unreachable os_error
+}
+
+clipboard_changes :: (-> u64) {
+    pool := Cocoa.push_pool()
+    defer Cocoa.pop_pool(pool)
+
+    return Cocoa.u64_of(pasteboard(), Cocoa.selector("changeCount"))
+}
+
+// The ways up the app may be turned to while it's in front (a
+// UIInterfaceOrientationMask), told to UIKit, which turns it to one of them.
+keep_orientation :: (orientation: Display_Orientation -> bool) {
+    orientations = if orientation is {
+        case .ANY: ORIENTATIONS_ALL
+        case .LANDSCAPE: (1 << 3) | (1 << 4) // UIInterfaceOrientationMaskLandscape
+        case .PORTRAIT: (1 << 1) | (1 << 2) // UIInterfaceOrientationMaskPortrait, upside down too
+        case .CURRENT: current_orientation_mask()
+    }
+
+    w := app
+    if w != null and w.native.controller != null {
+        _ := Cocoa.send(w.native.controller, Cocoa.selector("setNeedsUpdateOfSupportedInterfaceOrientations"))
+    }
+
+    return true
+}
+
+// The way up the window's scene is now, as a mask of it alone (all, where
+// there's no window yet).
+current_orientation_mask :: (-> u64) {
+    w := app
+    if w == null or w.native.window == null
+        return ORIENTATIONS_ALL
+
+    scene := Cocoa.send(w.native.window, Cocoa.selector("windowScene"))
+    if scene == null then return ORIENTATIONS_ALL
+
+    way := Cocoa.u64_of(scene, Cocoa.selector("interfaceOrientation")) // a UIInterfaceOrientation, 1 to 4
+    if way < 1 or way > 4
+        return ORIENTATIONS_ALL
+
+    return u64'1 << way
+}
+
+// (a keyboard's attached once one of its keys has been pressed: a phone's
+// or a tablet's otherwise is the one on the screen)
+keyboard_attached :: (-> bool) { return keyboard_seen }
+
+////////////////////////////////
+// Keys: a keyboard's HID usages (UIKeyboardHIDUsage) as Window's Keys.
+
+Usage_Key :: struct {
+    key: Key
+    usage: u64
+}
+
+USAGE_KEYS :: [] Usage_Key⟦
+    ⦃.A, 4⦄,
+    ⦃.B, 5⦄,
+    ⦃.C, 6⦄,
+    ⦃.D, 7⦄,
+    ⦃.E, 8⦄,
+    ⦃.F, 9⦄,
+    ⦃.G, 10⦄,
+    ⦃.H, 11⦄,
+    ⦃.I, 12⦄,
+    ⦃.J, 13⦄,
+    ⦃.K, 14⦄,
+    ⦃.L, 15⦄,
+    ⦃.M, 16⦄,
+    ⦃.N, 17⦄,
+    ⦃.O, 18⦄,
+    ⦃.P, 19⦄,
+    ⦃.Q, 20⦄,
+    ⦃.R, 21⦄,
+    ⦃.S, 22⦄,
+    ⦃.T, 23⦄,
+    ⦃.U, 24⦄,
+    ⦃.V, 25⦄,
+    ⦃.W, 26⦄,
+    ⦃.X, 27⦄,
+    ⦃.Y, 28⦄,
+    ⦃.Z, 29⦄,
+    ⦃.DIGIT_1, 30⦄,
+    ⦃.DIGIT_2, 31⦄,
+    ⦃.DIGIT_3, 32⦄,
+    ⦃.DIGIT_4, 33⦄,
+    ⦃.DIGIT_5, 34⦄,
+    ⦃.DIGIT_6, 35⦄,
+    ⦃.DIGIT_7, 36⦄,
+    ⦃.DIGIT_8, 37⦄,
+    ⦃.DIGIT_9, 38⦄,
+    ⦃.DIGIT_0, 39⦄,
+    ⦃.ENTER, 40⦄,
+    ⦃.ESCAPE, 41⦄,
+    ⦃.BACKSPACE, 42⦄,
+    ⦃.TAB, 43⦄,
+    ⦃.SPACE, 44⦄,
+    ⦃.MINUS, 45⦄,
+    ⦃.EQUALS, 46⦄,
+    ⦃.LEFT_BRACKET, 47⦄,
+    ⦃.RIGHT_BRACKET, 48⦄,
+    ⦃.BACKSLASH, 49⦄,
+    ⦃.SEMICOLON, 51⦄,
+    ⦃.APOSTROPHE, 52⦄,
+    ⦃.GRAVE, 53⦄,
+    ⦃.COMMA, 54⦄,
+    ⦃.PERIOD, 55⦄,
+    ⦃.SLASH, 56⦄,
+    ⦃.CAPS_LOCK, 57⦄,
+    ⦃.F1, 58⦄,
+    ⦃.F2, 59⦄,
+    ⦃.F3, 60⦄,
+    ⦃.F4, 61⦄,
+    ⦃.F5, 62⦄,
+    ⦃.F6, 63⦄,
+    ⦃.F7, 64⦄,
+    ⦃.F8, 65⦄,
+    ⦃.F9, 66⦄,
+    ⦃.F10, 67⦄,
+    ⦃.F11, 68⦄,
+    ⦃.F12, 69⦄,
+    ⦃.PRINT_SCREEN, 70⦄,
+    ⦃.SCROLL_LOCK, 71⦄,
+    ⦃.PAUSE, 72⦄,
+    ⦃.INSERT, 73⦄,
+    ⦃.HOME, 74⦄,
+    ⦃.PAGE_UP, 75⦄,
+    ⦃.DELETE, 76⦄,
+    ⦃.END, 77⦄,
+    ⦃.PAGE_DOWN, 78⦄,
+    ⦃.RIGHT, 79⦄,
+    ⦃.LEFT, 80⦄,
+    ⦃.DOWN, 81⦄,
+    ⦃.UP, 82⦄,
+    ⦃.NUM_LOCK, 83⦄,
+    ⦃.NUMPAD_DIVIDE, 84⦄,
+    ⦃.NUMPAD_MULTIPLY, 85⦄,
+    ⦃.NUMPAD_MINUS, 86⦄,
+    ⦃.NUMPAD_PLUS, 87⦄,
+    ⦃.NUMPAD_ENTER, 88⦄,
+    ⦃.NUMPAD_1, 89⦄,
+    ⦃.NUMPAD_2, 90⦄,
+    ⦃.NUMPAD_3, 91⦄,
+    ⦃.NUMPAD_4, 92⦄,
+    ⦃.NUMPAD_5, 93⦄,
+    ⦃.NUMPAD_6, 94⦄,
+    ⦃.NUMPAD_7, 95⦄,
+    ⦃.NUMPAD_8, 96⦄,
+    ⦃.NUMPAD_9, 97⦄,
+    ⦃.NUMPAD_0, 98⦄,
+    ⦃.NUMPAD_PERIOD, 99⦄,
+    ⦃.MENU, 101⦄,
+    ⦃.NUMPAD_EQUALS, 103⦄,
+    ⦃.LEFT_CONTROL, 224⦄,
+    ⦃.LEFT_SHIFT, 225⦄,
+    ⦃.LEFT_ALT, 226⦄,
+    ⦃.LEFT_META, 227⦄,
+    ⦃.RIGHT_CONTROL, 228⦄,
+    ⦃.RIGHT_SHIFT, 229⦄,
+    ⦃.RIGHT_ALT, 230⦄,
+    ⦃.RIGHT_META, 231⦄,
+⟧
+
+// (a hardware keyboard's labels are its layout's, which UIKit gives only as
+// its characters: a US one's)
+key_label :: (key: Key -> u32) { return us_key_label(key) }
+
+key_from_usage :: (usage: u64 -> Key) {
+    for k: USAGE_KEYS {
+        if k.usage == usage
+            return k.key
+    }
+
+    return .UNKNOWN
+}

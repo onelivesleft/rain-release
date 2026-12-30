@@ -46,8 +46,8 @@ a further ordinary 'rain callback called by the handler must have an
 <!-- rain-example: program -->
 ```rain
 Overflows :: program {
-    rain: "0.0.1"
-    faults: ⟨overflow: report_fault_once⟩
+    rain: "0.1.0"
+    faults: ⦃overflow: report_fault_once⦄
 }
 
 
@@ -83,8 +83,8 @@ continue gives the kind a handler that returns (`report_fault_once`) or
 makes it defined. Tests install exiting handlers except for float
 division by zero, under any the program gives.
 
-Configure policies in the program's declaration, `faults: ⟨overflow: .DEFINED,
-bounds: log_bounds⟩`, or with `-faults:overflow=defined`; command-line levels
+Configure policies in the program's declaration, `faults: ⦃overflow: .DEFINED,
+bounds: log_bounds⦄`, or with `-faults:overflow=defined`; command-line levels
 override the declaration's. Raw bounds requires `-unsafe`. Raw arithmetic can
 trap; raw division by zero through LLVM is undefined.
 

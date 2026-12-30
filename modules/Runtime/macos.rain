@@ -44,7 +44,7 @@ FILE_MODE :: 0x1A4 // S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH
 
 // libSystem's copy of the command line, as main was given it.
 split_command_line :: (-> args: [] string) {
-    args = ⟨⟩
+    args = ⦃⦄
     count := i64'mac_NSGetArgc()^
     argv := mac_NSGetArgv()^
     if count <= 0 or argv == null
@@ -254,8 +254,10 @@ wake_address :: (value: ^i64, all: bool) {
 mac_sigaction :: (signal: i32, action: ^Signal_Action, old: ^Signal_Action -> i32) #foreign libsystem "sigaction"
 mac_sigaltstack :: (stack: ^Signal_Stack, old: ^Signal_Stack -> i32) #foreign libsystem "sigaltstack"
 
+SIGINT :: 2
 SIGBUS :: 10
 SIGSEGV :: 11
+SIGTERM :: 15
 SA_ONSTACK : i32 : 0x0001
 SA_SIGINFO : i32 : 0x0040
 SS_DISABLE :: 4
@@ -285,7 +287,7 @@ SetThreadStackGuarantee :: (StackSizeInBytes: ^u32 -> i32) {
     stack := VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
     if stack == null then return 0
 
-    *alternate := Signal_Stack⟨sp: stack, size: size⟩
+    *alternate := Signal_Stack⦃sp: stack, size: size⦄
     if mac_sigaltstack(^alternate, null) != 0
         return 0
 
@@ -294,7 +296,7 @@ SetThreadStackGuarantee :: (StackSizeInBytes: ^u32 -> i32) {
 
 AddVectoredExceptionHandler :: (First: u32, Handler: Exception_Handler -> ^void) {
     exception_handler = Handler
-    *action := Signal_Action⟨handler: on_signal, flags: SA_SIGINFO | SA_ONSTACK⟩
+    *action := Signal_Action⦃handler: on_signal, flags: SA_SIGINFO | SA_ONSTACK⦄
     if mac_sigaction(SIGSEGV, ^action, null) != 0
         return null
 
@@ -310,7 +312,7 @@ on_signal :: (signal: i32, info: ^u8, context: ^u8) #c {
     mcontext := (^^u8'(context ++ CONTEXT_MCONTEXT_AT))^
     hear_bad_access((^u64'(info ++ SIGINFO_ADDRESS_AT))^, (^u64'(mcontext ++ MCONTEXT_SP_AT))^)
     on_crash(signal, info, context) // (a crash the Runtime doesn't check: its dump, if they're caught)
-    *own := Signal_Action⟨⟩
+    *own := Signal_Action⦃⦄
     _ := mac_sigaction(signal, ^own, null)
 }
 
@@ -371,7 +373,7 @@ CreateThread :: (lpThreadAttributes: ^void, dwStackSize: u64, lpStartAddress: Th
 mac_thread_start :: (parameter: ^void -> ^void) #c {
     thread := ^Mac_Thread'parameter
     if thread.alternate != null {
-        *alternate := Signal_Stack⟨sp: thread.alternate, size: ALTERNATE_STACK⟩
+        *alternate := Signal_Stack⦃sp: thread.alternate, size: ALTERNATE_STACK⦄
         _ := mac_sigaltstack(^alternate, null)
     }
 
@@ -460,6 +462,8 @@ PROFILE_TEXT : u64 : 1024 * 1024 // room for the modules' entries
 Profile_State :: struct #c {
     stop: i64 // 1 as the program ends
     stopped: i64 // 1 once the sampler has
+    asked: i64 // 1 once the run's asked to end (on_end_asked)
+    ends: i64 // when it's to end (RAIN_PROFILE_SECONDS), 0 for never
     wall: u32
     ticks: u32
     task: u32 // the task's port
@@ -487,6 +491,7 @@ Profile_State :: struct #c {
 
 // The profiler's state, or null.
 profile_mac: ^Profile_State
+profile_finishing: i64 // 1 once the recording's being written
 
 // A loaded image's __TEXT, as its header says (before dyld's slide).
 mac_text_segment :: (header: ^u8 -> low: u64, size: u64) {
@@ -524,12 +529,44 @@ start_profile :: () {
     s.text_low, s.text_size = mac_text_segment(mac_dyld_get_image_header(0)) // (the first image is the program)
     s.slide = u64'mac_dyld_get_image_vmaddr_slide(0)
     QueryPerformanceCounter(^s.start)
+    seconds := profile_seconds()
+    if seconds > 0 then s.ends = s.start + seconds * 1_000_000_000
     s.data = ^u8'VirtualAlloc(null, PROFILE_RESERVE, MEM_RESERVE, PAGE_READWRITE)
     if s.data == null or !start_timing(^s.timing)
         return
 
     profile_mac = s
-    if CreateThread(null, 0, profile_sampler, ^void's, 0, null) == null then profile_mac = null
+    if CreateThread(null, 0, profile_sampler, ^void's, 0, null) == null {
+        profile_mac = null
+        return
+    }
+
+    *action := Signal_Action⦃handler: on_end_asked, flags: SA_SIGINFO | SA_ONSTACK⦄
+    _ := mac_sigaction(SIGINT, ^action, null)
+    _ := mac_sigaction(SIGTERM, ^action, null)
+}
+
+// How long the run is to be, in seconds (RAIN_PROFILE_SECONDS, -profile's
+// -seconds:n), 0 for as long as the program goes on.
+profile_seconds :: (-> seconds: i64) {
+    seconds = 0
+    text, found := starting_variable("RAIN_PROFILE_SECONDS")
+    if !found then return
+
+    for c: text {
+        if c < 0x30 or c > 0x39 or seconds > 1_000_000
+            break
+
+        seconds = seconds * 10 + i64'(c - 0x30)
+    }
+}
+
+// A profiled run asked to end, by Ctrl+C or a SIGTERM (an iOS app's, as it's
+// left: rain_clang.c's start), which would otherwise end it with its recording
+// unwritten: the sampler, which can do what a signal's handler mustn't, ends it.
+on_end_asked :: (signal: i32, info: ^u8, context: ^u8) #c {
+    s := profile_mac
+    if s != null then store(^s.asked, 1)
 }
 
 profile_thread_started :: () { } // (the sampler lists the threads each tenth tick)
@@ -557,14 +594,20 @@ profile_sampler :: (block: ^void -> u32) #c {
     period: i64 = 1_000_000
     profile_find_threads(s)
     *tick: u32 = 0
+    *asked := false
     while load(^s.stop) == 0 {
         next += period
         *now: i64 = 0
         QueryPerformanceCounter(^now)
         if next > now {
-            *due := Mac_Time_Spec⟨0, next - now⟩
+            *due := Mac_Time_Spec⦃0, next - now⦄
             _ := mac_nanosleep(^due, null)
             QueryPerformanceCounter(^now)
+        }
+
+        if load(^s.asked) != 0 or (s.ends != 0 and now >= s.ends) {
+            asked = true
+            break
         }
 
         if now > next + period then next = now // (fallen behind: don't hurry to catch up)
@@ -576,6 +619,7 @@ profile_sampler :: (block: ^void -> u32) #c {
 
     store(^s.stopped, 1)
     wake_address(^s.stopped, true)
+    if asked then ExitProcess(0) // (which writes the recording)
 
     return 0
 }
@@ -771,6 +815,15 @@ recording_write :: (file: Recording_File, data: ^u8, size: u64) {
 // each image dyld loaded (its __TEXT's address, its size and its path: the
 // program's as its file has it), then the samples.
 finish_profile :: () {
+    if compare_exchange(^profile_finishing, 0, 1) != 0 {
+        // Another thread's writing it (the sampler, the run asked to end as
+        // the program ended by itself): it ends the program once it has.
+        *second := Mac_Time_Spec⦃1, 0⦄
+        for 1 <= 60 { _ := mac_nanosleep(^second, null) }
+
+        return
+    }
+
     s := profile_mac
     if s == null then return
 
@@ -1344,7 +1397,7 @@ add_segment :: (plan: ^Dump_Plan, address: u64, size: u64, protection: i32) {
     if size == 0 or plan.segment_count == DUMP_MOST_SEGMENTS
         return
 
-    plan.segments[plan.segment_count] = ⟨address, size, protection, 0⟩
+    plan.segments[plan.segment_count] = ⦃address, size, protection, 0⦄
     plan.segment_count += 1
 }
 
@@ -1736,7 +1789,7 @@ bytes_before :: (a: ^u8, b: ^u8, size: i64 -> bool) {
 // again is macOS's own).
 catch_crashes :: () {
     crashes_caught = true
-    *action := Signal_Action⟨handler: on_crash_signal, flags: SA_SIGINFO | SA_ONSTACK | SA_RESETHAND⟩
+    *action := Signal_Action⦃handler: on_crash_signal, flags: SA_SIGINFO | SA_ONSTACK | SA_RESETHAND⦄
     _ := mac_sigaction(SIGILL, ^action, null)
     _ := mac_sigaction(SIGTRAP, ^action, null)
     _ := mac_sigaction(SIGABRT, ^action, null)
@@ -1778,8 +1831,8 @@ on_crash :: (signal: i32, info: ^u8, context: ^u8) {
     }
 
     write_error("\n")
-    *record := Exception_Record⟨code: u32'signal, address: ^void'address⟩
-    *pointers := Exception_Pointers⟨record: ^record, context: ^void'mcontext⟩
+    *record := Exception_Record⦃code: u32'signal, address: ^void'address⦄
+    *pointers := Exception_Pointers⦃record: ^record, context: ^void'mcontext⦄
     write_dump(dump_kind(), false, ^pointers)
 }
 
@@ -1795,7 +1848,7 @@ name_thread :: (name: string) {
 WATCHDOG_STACK : u64 : 256 * 1024
 
 sleep_a_second :: () {
-    *second := Mac_Time_Spec⟨1, 0⟩
+    *second := Mac_Time_Spec⦃1, 0⦄
     _ := mac_nanosleep(^second, null)
 }
 

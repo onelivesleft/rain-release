@@ -1,0 +1,214 @@
+// What a Maven library needs, worked out from the POMs its repository
+// publishes, as Gradle works it out: each library its dependencies name for
+// compiling or running, and theirs, the highest version any of them asks for.
+// Google's repository is asked first, then Maven Central. Only POMs are read
+// here, and nothing is written.
+
+GOOGLE_MAVEN :: "https://dl.google.com/dl/android/maven2"
+MAVEN_CENTRAL :: "https://repo1.maven.org/maven2"
+
+// A library: its group, name and version, and once its POM is read, where it
+// is and how it's packed (aar or jar) and what its licence is.
+Library :: struct {
+    group: string
+    name: string
+    version: string
+    repository: string
+    packaging: string
+    licence: string
+    needs: [] Need
+    constraints: [] Need // what it asks of a library only where another needs it (its POM's dependencyManagement)
+}
+
+// What a library's POM says it needs: at least that version.
+Need :: struct {
+    group: string
+    name: string
+    version: string
+}
+
+// A library's folder's address, and the start of its files' names there.
+library_address :: (repository: string, group: string, name: string, version: string -> string) {
+    *b: String.Builder
+    b.add(repository, "/")
+    for c: group { b.add_byte(if c == "." then "/" else c) }
+    b.add("/", name, "/", version, "/", name, "-", version)
+
+    return b.build_and_reset()
+}
+
+// Whether version a is below b: by each number between the dots, and a
+// release above what comes before it (1.0.0-beta01 is below 1.0.0).
+is_older :: (a: string, b: string -> bool) {
+    with scratch.rewind()
+
+    a_release, a_before := split_version(a)
+    b_release, b_before := split_version(b)
+    x := `scratch a_release.split(".")
+    y := `scratch b_release.split(".")
+    for i: 0 < Math.max(x.count, y.count) {
+        m := if i < x.count then number_of(x[i]) else 0
+        n := if i < y.count then number_of(y[i]) else 0
+        if m != n
+            return m < n
+    }
+
+    if a_before == "" or b_before == ""
+        return a_before != "" and b_before == ""
+
+    return a_before < b_before
+}
+
+split_version :: (version: string -> release: string, before: string) {
+    release = version
+    before = ""
+    if at := version.first_index("-") is not absent {
+        release = version[:at]
+        before = version[at + 1:]
+    }
+}
+
+// The text of the element so named directly inside another, or "".
+inner_text :: (elements: [] Xml.Element, at: i64, name: string -> text: string) {
+    text = ""
+    if child := Xml.first_child(elements, at, name) is not absent then text = String.trim(Xml.text_of(elements[child].inner))
+}
+
+// The dependencies listed in elements[at], but those for tests or for the
+// library's own build. A version that's the library's own is written so, and a
+// range of one, [1.2.0], is that one.
+needs_in :: (elements: [] Xml.Element, at: i64, version: string -> needs: [] Need) [failed: string] {
+    *found: [..] Need
+    for d: Xml.children(elements, at, "dependency") {
+        scope := `scratch inner_text(elements, d, "scope")
+        if scope != "" and scope != "compile" and scope != "runtime" or `scratch inner_text(elements, d, "optional") == "true"
+            continue
+
+        *need: Need = ⦃inner_text(elements, d, "groupId"), inner_text(elements, d, "artifactId"), inner_text(elements, d, "version")⦄
+        if need.version == "${project.version}" then need.version = version
+        if need.version.starts_with("[") and need.version.ends_with("]") and !need.version.contains(",") then need.version = need.version[1:# - 1]
+
+        if need.version == "" or need.version.contains("$") or need.version.contains(",")
+            fail: failed = "«need.group»:«need.name»'s version is written '«need.version»', which this doesn't read"
+
+        found.add(need)
+    }
+
+    needs = found
+}
+
+// A library's POM read, from whichever repository has it.
+read_library :: (group: string, name: string, version: string -> library: Library) [failed: string] {
+    library = ⦃group: group, name: name, version: version⦄
+    *pom := ""
+    for repository: [] string⟦GOOGLE_MAVEN, MAVEN_CENTRAL⟧ {
+        if pom != "" then break
+
+        url := "«library_address(repository, group, name, version)».pom"
+        if status, body := `scratch Http.get(url, agent: "rain-tools") is bad_url or unsupported {
+            fail: failed = "can't read «url» on this system"
+        }
+        else if os_error {
+            fail: failed = "reading «url» failed: «os_error»"
+        }
+
+        if status == 200 {
+            pom = string'body
+            library.repository = repository
+        }
+    }
+
+    if pom == "" then fail: failed = "neither Google's Maven repository nor Maven Central has «group»:«name»:«version»"
+
+    if elements := `scratch Xml.parse_xml(pom) is bad_xml
+        fail: failed = "«group»:«name»:«version»'s POM isn't XML, at byte «bad_xml»"
+
+    library.packaging = inner_text(elements, 0, "packaging")
+    if library.packaging == "" or library.packaging == "bundle" then library.packaging = "jar"
+    if licences := Xml.first_child(elements, 0, "licenses") is not absent {
+        if licence := Xml.first_child(elements, licences, "license") is not absent then library.licence = inner_text(elements, licence, "name")
+    }
+
+    if listed := Xml.first_child(elements, 0, "dependencies") is not absent {
+        if needs := needs_in(elements, listed, version) is failed
+            fail: failed = "«group»:«name»:«version»: «failed»"
+
+        library.needs = needs
+    }
+
+    if managed := Xml.first_child(elements, 0, "dependencyManagement") is not absent {
+        if asked := Xml.first_child(elements, managed, "dependencies") is not absent {
+            if constraints := needs_in(elements, asked, version) is failed
+                fail: failed = "«group»:«name»:«version»: «failed»"
+
+            library.constraints = constraints
+        }
+    }
+}
+
+// Every library the roots need, themselves first, each once, at the highest
+// version any that's kept asks for: worked out again each time one's raised,
+// as the higher version may need others, and the lower one's not.
+resolve :: (roots: [] Need -> libraries: [] Library) [failed: string] {
+    *versions: Table⟨string, string⟩
+    *read: Table⟨string, Library⟩
+    loop {
+        *kept: [..] Library
+        *seen: Set⟨string⟩
+        *waiting: [..] Need
+        `scratch waiting.append(roots)
+        *raised := false
+        *at := 0
+        while next: at < waiting.count {
+            need := waiting[at]
+            at += 1
+            key := `scratch "«need.group»:«need.name»"
+            *version := need.version
+            if chosen := versions[key] is not absent {
+                if is_older(chosen, version) then raised = true else version = chosen
+            }
+
+            `scratch versions[key] = version
+            if !(`scratch seen.add_new(key))
+                continue next
+
+            whole := `scratch "«key»:«version»"
+            if library := read[whole] is absent {
+                if fetched := read_library(need.group, need.name, version) is failed
+                    fail: failed
+
+                library = fetched
+                `scratch read[whole] = fetched
+            }
+
+            kept.add(library)
+            `scratch waiting.append(library.needs)
+        }
+
+        for library: kept {
+            for c: library.constraints {
+                key := `scratch "«c.group»:«c.name»"
+                if !seen.contains(key) then continue c
+
+                if chosen := versions[key] is not absent {
+                    if is_older(chosen, c.version) {
+                        `scratch versions[key] = c.version
+                        raised = true
+                    }
+                }
+            }
+        }
+
+        if !raised {
+            libraries = kept
+            return
+        }
+    }
+}
+
+number_of :: (text: string -> i64) {
+    if n := String.to_i64(text) is not invalid or too_big
+        return n
+
+    return 0
+}

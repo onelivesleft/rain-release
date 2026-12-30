@@ -1,0 +1,140 @@
+// Unit tests for Controller: deadzones, kind detection, button prompts,
+// BEGAN / HELD / ENDED state transitions, and outgoing feedback signals.
+
+deadzone_math :: () #test {
+    zero := apply_stick_deadzone(0.05, -0.05, 0.15)
+    assert(zero[0] == 0 and zero[1] == 0)
+
+    full := apply_stick_deadzone(1, 0, 0.15)
+    assert(Math.abs(full[0] - 1) < 0.001 and Math.abs(full[1]) < 0.001)
+
+    mid := apply_stick_deadzone(0.575, 0, 0.15)
+    assert(Math.abs(mid[0] - 0.5) < 0.01)
+
+    assert(apply_trigger_deadzone(0.02, 0.05) == 0)
+    assert(Math.abs(apply_trigger_deadzone(1, 0.05) - 1) < 0.001)
+}
+
+kind_detection_and_labels :: () #test {
+    assert(detect_kind("DualSense Wireless Controller") == .PLAYSTATION)
+    assert(detect_kind("Sony Interactive", 0x054C) == .PLAYSTATION)
+    assert(detect_kind("Nintendo Switch Pro Controller") == .NINTENDO)
+    assert(detect_kind("Xbox Wireless Controller") == .XBOX)
+    assert(detect_kind("Generic USB Pad") == .UNKNOWN)
+
+    assert(button_label(.XBOX, .SOUTH) == "A")
+    assert(button_label(.PLAYSTATION, .SOUTH) == "Cross")
+    assert(button_label(.NINTENDO, .SOUTH) == "B")
+    assert(button_label(.NINTENDO, .EAST) == "A")
+    assert(button_label(.PLAYSTATION, .RIGHT_TRIGGER) == "R2")
+}
+
+#if #program.os == .LINUX {
+    is_down :: (lp: Linux_Pad, b: Button -> bool) { return (lp.raw.buttons_mask & (u32'1 << u32'b)) != 0 }
+
+    // Sony's and Nintendo's drivers send a face button by its place, Xbox's by
+    // its letter: 0x133 is a DualSense's Triangle and an Xbox pad's X.
+    linux_face_buttons :: () #test {
+        for kind: [] Kind⟦.PLAYSTATION, .NINTENDO⟧ {
+            assert(evdev_button_bit(kind, 0x133) == i32'Button.NORTH and evdev_button_bit(kind, 0x134) == i32'Button.WEST)
+        }
+
+        for kind: [] Kind⟦.XBOX, .UNKNOWN⟧ {
+            assert(evdev_button_bit(kind, 0x133) == i32'Button.WEST and evdev_button_bit(kind, 0x134) == i32'Button.NORTH)
+        }
+    }
+
+    // Events the kernel dropped: what follows is passed over to the end of its
+    // report, and the pad asked how it is. (A pipe in its place, which can't be
+    // asked, so no button is left down.)
+    linux_lost_events :: () #test {
+        if from, to := OS_Linux.pipe() is os_error {
+            assert(false, "no pipe")
+            return
+        }
+
+        defer {
+            OS_Linux.close(from)
+            OS_Linux.close(to)
+        }
+
+        happen :: (events: [] Input_Event) {
+            if OS_Linux.write_all(to, [] u8''events) is os_error then assert(false, "not written")
+        }
+
+        // (opened again for reads that don't wait, as a pad is)
+        if reads := OS_Linux.open(`scratch "/proc/self/fd/«from»", OS_Linux.O_RDONLY | OS_Linux.O_NONBLOCK) is os_error {
+            assert(false, "not opened")
+            return
+        }
+
+        defer OS_Linux.close(reads)
+        *lp := Linux_Pad⦃fd: reads⦄
+        happen(⟦⦃type: EV_KEY, code: 0x130, value: 1⦄, ⦃type: EV_SYN, code: SYN_REPORT⦄⟧)
+        drain_linux_pad(lp)
+        assert(is_down(lp, .SOUTH))
+
+        // (its release lost, and the report cut in two)
+        happen(⟦⦃type: EV_SYN, code: SYN_DROPPED⦄, ⦃type: EV_KEY, code: 0x131, value: 1⦄⟧)
+        drain_linux_pad(lp)
+        assert(lp.lost and is_down(lp, .SOUTH) and !is_down(lp, .EAST))
+        happen(⟦⦃type: EV_SYN, code: SYN_REPORT⦄⟧)
+        drain_linux_pad(lp)
+        assert(!lp.lost and lp.raw.buttons_mask == 0)
+
+        happen(⟦⦃type: EV_KEY, code: 0x131, value: 1⦄⟧)
+        drain_linux_pad(lp)
+        assert(is_down(lp, .EAST))
+    }
+
+    // What the kernel says is down is what's down, whatever was.
+    linux_buttons_asked_for :: () #test {
+        *lp := Linux_Pad⦃⦄
+        lp.raw.kind = .PLAYSTATION
+        set_pad_button(lp, 0x130, true)
+        *bits: [96] u8
+        bits[0x133 / 8] = u8'1 << (0x133 % 8)
+        bits[0x220 / 8] = u8'1 << (0x220 % 8)
+        set_pad_buttons(lp, bits[:])
+        assert(is_down(lp, .NORTH) and is_down(lp, .DPAD_UP) and !is_down(lp, .SOUTH))
+    }
+}
+
+button_state_transitions_and_feedback :: () #test {
+    defer clear_test_pads()
+
+    clear_test_pads()
+    set_test_pad(0, true, .PLAYSTATION, u32'1 << u32'PS.X, ⟦0, 0, 0, 0, 0, 0.8⟧)
+    update()
+    p1 := pad(0)
+    assert(p1.connected and p1.just_connected and p1.kind == .PLAYSTATION)
+    assert(p1.buttons[i64'Button.SOUTH].HELD and p1.buttons[i64'Button.SOUTH].BEGAN and !p1.buttons[i64'Button.SOUTH].ENDED)
+    assert(p1.buttons[i64'Button.RIGHT_TRIGGER].HELD and p1.buttons[i64'Button.RIGHT_TRIGGER].BEGAN)
+    assert(p1.axes[i64'Axis.RIGHT_TRIGGER] > 0.7)
+
+    // Outgoing feedback signals (haptics, trigger force, lightbar).
+    set_haptics(0, ⦃low: 0.6, high: 0.3, left_trigger: 0.5, milliseconds: 150⦄)
+    set_trigger_force(0, .LEFT, .vibration(⦃start: 0.2, strength: 0.8, frequency: 30⦄))
+    set_light(0, ⦃r: 0, g: 0.2, b: 1⦄)
+    pf := pad(0)
+    assert(Math.abs(pf.haptics.low - 0.6) < 0.001 and Math.abs(pf.haptics.left_trigger - 0.5) < 0.001)
+    assert(pf.left_trigger_effect is vibration)
+    assert(pf.right_trigger_effect is off)
+    assert(Math.abs(pf.light.b - 1) < 0.001)
+
+    clear_feedback(0)
+    pc := pad(0)
+    assert(pc.haptics.low == 0 and pc.left_trigger_effect is off and pc.light.b == 0)
+
+    // Next frame still held: BEGAN clears, HELD remains.
+    update()
+    p2 := pad(0)
+    assert(!p2.just_connected)
+    assert(p2.buttons[i64'Button.SOUTH].HELD and !p2.buttons[i64'Button.SOUTH].BEGAN and !p2.buttons[i64'Button.SOUTH].ENDED)
+
+    // Released: HELD clears, ENDED sets.
+    set_test_pad(0, true, .PLAYSTATION, 0, ⟦0, 0, 0, 0, 0, 0⟧)
+    update()
+    p3 := pad(0)
+    assert(!p3.buttons[i64'Button.SOUTH].HELD and !p3.buttons[i64'Button.SOUTH].BEGAN and p3.buttons[i64'Button.SOUTH].ENDED)
+}
